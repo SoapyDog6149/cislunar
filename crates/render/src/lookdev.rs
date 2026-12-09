@@ -64,10 +64,17 @@ impl LookdevError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LookdevView {
-    /// Mid-altitude Reiner: Moon-centered NAC 2 m patch on LDEM globe + lander.
+    /// Mid-altitude Reiner (~12 km): Moon-centered NAC 2 m + coarse globe + local collar.
     NearField,
+    /// Close approach below High Gate (~2.5 km): NAC 2 m relief fills more of the frame.
+    CloseField,
     /// Whole Moon displaced by preferred LOLA (LDEM_64 when chunks exist).
     Orbital,
+}
+
+/// NearField / CloseField composite the Moon-centered NAC patch; Orbital does not.
+pub fn lookdev_includes_nac_for_band(band: GlobeLodBand) -> bool {
+    !matches!(band, GlobeLodBand::Orbital)
 }
 
 pub struct LookdevRequest<'a> {
@@ -227,16 +234,12 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
 
     let (eye, target, z_near, fovy_deg, sun_dir, ambient, exposure) = match req.view {
         LookdevView::NearField => {
-            // Mid-altitude above Reiner Gamma: NAC relief visible, curved Moon continues
-            // beyond the ~4 km patch (globe drawn underneath).
+            // Mid-altitude above Reiner Gamma (~12 km up, ~24 km east).
             let lat = terrain::REINER_LAT_DEG.to_radians();
             let lon = terrain::REINER_LON_EAST_DEG.to_radians();
             let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
-            // Rough site elevation (~NAC reference); exact lander radius set later.
             let site_r = MOON_RADIUS_M - 1_765.0;
             let surface = dir * site_r;
-            // Mid-alt compromise: ~12 km up, ~24 km east — NAC relief readable,
-            // curved limb + terrain beyond the ~4 km patch still in frame.
             let east = DVec3::new(-dir.z, 0.0, dir.x).normalize();
             let north = dir.cross(east).normalize();
             let eye = surface + dir * 12_000.0 + east * 24_000.0 + north * 2_500.0;
@@ -244,6 +247,21 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
             let sun = (face + Vec3::new(0.32, 0.20, -0.14)).normalize();
             (eye, target, 150.0_f32, 46.0_f32, sun, 0.055_f32, 2.15_f32)
+        }
+        LookdevView::CloseField => {
+            // Below High Gate (~2.5 km): NAC 2 m relief should clearly read.
+            let lat = terrain::REINER_LAT_DEG.to_radians();
+            let lon = terrain::REINER_LON_EAST_DEG.to_radians();
+            let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
+            let site_r = MOON_RADIUS_M - 1_765.0;
+            let surface = dir * site_r;
+            let east = DVec3::new(-dir.z, 0.0, dir.x).normalize();
+            let north = dir.cross(east).normalize();
+            let eye = surface + dir * 2_500.0 + east * 1_800.0 + north * 400.0;
+            let target = surface + east * 200.0;
+            let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
+            let sun = (face + Vec3::new(0.35, 0.18, -0.12)).normalize();
+            (eye, target, 5.0_f32, 50.0_f32, sun, 0.04_f32, 1.9_f32)
         }
         LookdevView::Orbital => {
             // Face the Reiner hemisphere; pull back for a clear curved limb.
@@ -382,7 +400,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     let mut draws: Vec<DrawItem> = Vec::new();
 
     match req.view {
-        LookdevView::NearField => {
+        LookdevView::NearField | LookdevView::CloseField => {
             let (terrain, seam) = terrain::load_nasa_reiner_heightfield_moon_centered(
                 req.assets_root,
                 HeightfieldMeshOptions {
@@ -410,7 +428,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 terrain.mesh.vertices.len()
             );
 
-            // Altitude-based LOD: denser sphere + local LDEM collar under descent.
+            // Altitude LOD: coarse sphere (orbital budget) + local LDEM collar under descent/near.
             let site_r = MOON_RADIUS_M + terrain.reference_elevation_m as f64;
             let alt_m = eye.length() - site_r;
             let lod = moon_globe::select_globe_lod(
@@ -473,11 +491,9 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             if let Some(collar) = local_collar.as_ref() {
                 draws.push(upload_cpu(collar, &material_bgs["nasa_lunar_global"]));
             }
-            // Near band: feathered/gain-matched NAC orthophoto on NAC 2 m mesh.
-            // Descent/mid-alt: skip the NAC mesh — a 4 km patch is only ~70 px and
-            // shaded as a rectangular island even with WAC UVs; relief comes from the
-            // altitude LOD denser sphere + local LDEM_64 collar instead.
-            if matches!(lod.band, GlobeLodBand::Near) {
+            // Feathered / gain-matched NAC orthophoto on Moon-centered 2 m mesh
+            // for mid-alt (Descent) and close (Near) bands — not Orbital.
+            if lookdev_includes_nac_for_band(lod.band) {
                 let mut nac_mesh = terrain.mesh.clone();
                 for v in &mut nac_mesh.vertices {
                     let px = v.position[0] as f64;
@@ -488,10 +504,10 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     v.position = [(px * s) as f32, (py * s) as f32, (pz * s) as f32];
                 }
                 draws.push(upload_cpu(&nac_mesh, &material_bgs["nasa_lunar"]));
-            } else {
                 eprintln!(
-                    "NAC mesh omitted at {:?} (mid-alt uses LDEM collar for surround relief)",
-                    lod.band
+                    "NAC mesh drawn band={:?} verts={}",
+                    lod.band,
+                    nac_mesh.vertices.len()
                 );
             }
 

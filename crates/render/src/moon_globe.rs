@@ -348,11 +348,10 @@ pub fn latlon_to_unit(lat_deg: f64, lon_east_deg: f64) -> [f64; 3] {
 /// Bands (documented in docs/phase3-lookdev.md):
 /// - Orbital (>= ORBITAL_ALT_M): coarse full sphere. At full-disk scale LDEM_64
 ///   posts are far below one pixel, so extra verts cost performance for no gain.
-/// - Descent (NEAR_ALT_M .. ORBITAL_ALT_M): denser full sphere (still << LDEM grid)
-///   plus a local dense LDEM collar around the look site so mid-alt limbs lose the
-///   coarse meridian grid and near-field surround can show LDEM_64 relief.
-/// - Near / High Gate (< NEAR_ALT_M): densest local collar (~LDEM_64 spacing) with
-///   the denser sphere kept so a horizon look does not reintroduce grid lines.
+/// The full-sphere base stays at the orbital coarse budget (whole-Moon LOD deferred).
+/// Extra detail is a local LDEM collar around the look site only.
+/// - Descent (NEAR_ALT_M .. ORBITAL_ALT_M): same coarse sphere + wider local collar.
+/// - Near / High Gate (< NEAR_ALT_M): same coarse sphere + densest local collar.
 pub const ORBITAL_ALT_M: f64 = 150_000.0;
 pub const NEAR_ALT_M: f64 = 5_000.0;
 /// Soft step width when interpolating segment counts across band edges.
@@ -383,10 +382,6 @@ pub struct GlobeLod {
     pub local: Option<LocalDenseOpts>,
 }
 
-fn lerp_u32(a: u32, b: u32, t: f64) -> u32 {
-    let t = t.clamp(0.0, 1.0);
-    (a as f64 + (b as f64 - a as f64) * t).round() as u32
-}
 
 fn descend_blend(altitude_m: f64, hi: f64, width: f64) -> f64 {
     if altitude_m >= hi {
@@ -407,10 +402,11 @@ pub fn select_globe_lod(
 ) -> GlobeLod {
     use crate::QualityTier;
 
-    let (orb_lon, orb_lat, des_lon, des_lat, near_spacing, des_spacing, half_deg) = match tier {
-        QualityTier::Low => (360, 180, 1200, 600, 0.028, 0.035, 2.2),
-        QualityTier::Medium => (720, 360, 1440, 720, 0.02, 0.028, 2.5),
-        QualityTier::High => (720, 360, 2160, 1080, 0.015625, 0.022, 3.0),
+    // Base sphere is always the orbital coarse budget — do not densify the far side.
+    let (orb_lon, orb_lat, near_spacing, des_spacing, near_half, des_half) = match tier {
+        QualityTier::Low => (360, 180, 0.03, 0.04, 3.0, 5.0),
+        QualityTier::Medium => (720, 360, 0.015625, 0.022, 3.5, 6.5),
+        QualityTier::High => (720, 360, 0.015625, 0.018, 4.0, 8.0),
     };
 
     let to_descent = descend_blend(altitude_m, ORBITAL_ALT_M, LOD_BLEND_ALT_M);
@@ -420,9 +416,8 @@ pub fn select_globe_lod(
         LOD_BLEND_ALT_M * 0.35,
     );
 
-    let lon = lerp_u32(orb_lon, des_lon, to_descent);
-    let lat = lerp_u32(orb_lat, des_lat, to_descent);
     let spacing = des_spacing + (near_spacing - des_spacing) * to_near;
+    let half_deg = des_half + (near_half - des_half) * to_near;
 
     let band = if altitude_m >= ORBITAL_ALT_M {
         GlobeLodBand::Orbital
@@ -447,11 +442,12 @@ pub fn select_globe_lod(
         band,
         altitude_m,
         coarse: SphereMeshOptions {
-            lon_segments: lon.max(8),
-            lat_segments: lat.max(4),
+            lon_segments: orb_lon.max(8),
+            lat_segments: orb_lat.max(4),
         },
         local,
     }
+
 }
 
 /// Local lat/lon LDEM collar around a site (denser than the coarse sphere).
@@ -808,23 +804,39 @@ mod tests {
     }
 
     #[test]
-    fn globe_lod_dense_at_descent_coarse_at_orbital() {
+    fn globe_lod_local_collar_not_full_sphere_at_descent() {
         use crate::QualityTier;
         let des = select_globe_lod(12_000.0, QualityTier::Medium, 7.585, 301.275);
         assert_eq!(des.band, GlobeLodBand::Descent);
         assert!(des.local.is_some(), "descent must add a local dense collar");
-        let des_verts = (des.coarse.lon_segments + 1) * (des.coarse.lat_segments + 1);
         let orb = select_globe_lod(2_000_000.0, QualityTier::Medium, 7.585, 301.275);
         assert_eq!(orb.band, GlobeLodBand::Orbital);
         assert!(orb.local.is_none(), "orbital must not build a local collar");
         assert_eq!(orb.coarse.lon_segments, 720);
         assert_eq!(orb.coarse.lat_segments, 360);
-        let orb_verts = (orb.coarse.lon_segments + 1) * (orb.coarse.lat_segments + 1);
-        assert!(des_verts > orb_verts, "descent coarse denser than orbital");
+        assert_eq!(
+            des.coarse.lon_segments, orb.coarse.lon_segments,
+            "descent base sphere must stay at orbital coarseness"
+        );
+        assert_eq!(des.coarse.lat_segments, orb.coarse.lat_segments);
+        let des_local = des.local.unwrap();
+        assert!(des_local.half_extent_deg >= 2.0);
+        assert!(des_local.spacing_deg <= 0.05);
         let near = select_globe_lod(1_500.0, QualityTier::Medium, 7.585, 301.275);
         assert_eq!(near.band, GlobeLodBand::Near);
+        assert_eq!(near.coarse.lon_segments, orb.coarse.lon_segments);
         let near_sp = near.local.expect("near collar").spacing_deg;
-        let des_sp = des.local.unwrap().spacing_deg;
-        assert!(near_sp <= des_sp + 1e-9);
+        assert!(near_sp <= des_local.spacing_deg + 1e-9);
     }
+
+    #[test]
+    fn mid_alt_descent_includes_nac_patch() {
+        assert!(
+            crate::lookdev_includes_nac_for_band(GlobeLodBand::Descent),
+            "mid-alt descent view must draw the Moon-centered NAC patch"
+        );
+        assert!(crate::lookdev_includes_nac_for_band(GlobeLodBand::Near));
+        assert!(!crate::lookdev_includes_nac_for_band(GlobeLodBand::Orbital));
+    }
+
 }

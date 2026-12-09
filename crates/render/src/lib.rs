@@ -20,7 +20,7 @@ mod terrain;
 pub use camera::{look_at_camera_relative, perspective_reversed_z};
 pub use gpu::{GpuContext, GpuInitError};
 pub use lander::{load_lander, DISCARDED_GROUND_NODE};
-pub use lookdev::{render_lookdev_png, LookdevError, LookdevRequest, LookdevView};
+pub use lookdev::{lookdev_includes_nac_for_band, render_lookdev_png, LookdevError, LookdevRequest, LookdevView};
 pub use moon_globe::{
     assemble_ldem64, load_moon_globe, load_moon_globe_with_lod, select_globe_lod, GlobalDemKind,
     GlobalLdem, GlobalLdem16, GlobeLod, GlobeLodBand, LocalDenseOpts, SphereMeshOptions,

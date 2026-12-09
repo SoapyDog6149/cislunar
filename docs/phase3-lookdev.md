@@ -75,7 +75,7 @@ This is a DEM-displaced lat/lon sphere (local curvature of the globe), not a sph
 | Look-dev | `assets/lookdev/phase3_midalt_frame.png` |
 | Test | `moon_centered_patch_vertices_near_lunar_radius` — verts near 1.737e6 m, not a flat Y-up plane |
 
-## Altitude-based globe LOD
+## Altitude-based globe LOD (Reiner local surround; whole-Moon LOD deferred)
 
 Surrounding terrain (outside the NAC 2 m patch) uses altitude above the surface,
 not a uniform ultra-dense Moon sphere.
@@ -88,3 +88,12 @@ not a uniform ultra-dense Moon sphere.
 
 Quality tiers scale the budgets (Low fewer segments / coarser collar, High more).
 Altitude is the primary control; tier is the secondary budget.
+
+
+## Close look-dev frame
+
+| Piece | Note |
+|---|---|
+| Camera | ~2.5 km AGL at Reiner (CloseField / lookdev_frame close) |
+| PNG | assets/lookdev/phase3_near_frame.png |
+| Content | Moon-centered NAC 2 m + feathered albedo, coarse globe + dense local collar |

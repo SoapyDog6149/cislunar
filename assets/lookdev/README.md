@@ -12,10 +12,9 @@ Mid-altitude camera above Reiner Gamma (landing ref 7.585° N, 58.725° W).
 - **Bright-rectangle cause (fixed):** NAC orthophoto mean/border ~154 vs WAC at
   Reiner ~53 under the same exposure, with hard UV edges — a radiometric stamp,
   not the ~0..6 m height seam.
-- **Mid-alt draw:** Descent LOD omits the NAC mesh (only ~70 px on screen and it
-  shaded as a rectangular island). Surround relief comes from a denser sphere
-  (Medium 1440×720) plus a local LDEM_64 collar. Near-band still draws feathered,
-  gain-matched NAC orthophoto on the 2 m Moon-centered mesh.
+- **Mid-alt draw:** Descent keeps the coarse orbital sphere and puts extra detail
+  in a local LDEM_64 collar. The Moon-centered NAC 2 m mesh is drawn again with
+  gain-matched / edge-feathered albedo. Whole-Moon LOD is deferred.
 - **Altitude LOD:** orbital keeps the coarse globe; descent/near densify with a
   soft altitude blend (see docs/phase3-lookdev.md).
 - **Albedo:** NAC orthophoto on the patch; LROC WAC 16 ppd (0–360° E) on the globe.
@@ -60,3 +59,14 @@ cargo run -p render --release --bin lookdev_frame -- \
 
 Archived flat-plane development frame. Flat plane remains only as a labeled
 dev fallback in code.
+
+## phase3_near_frame.png
+
+Close approach below High Gate (~2.5 km AGL) at Reiner Gamma. Moon-centered NAC
+2 m heightfield with gain-matched / edge-feathered albedo over the coarse LDEM
+globe + dense local collar.
+
+```bash
+cargo run -p render --release --bin lookdev_frame -- \
+  assets/lookdev/phase3_near_frame.png assets close 2
+```
