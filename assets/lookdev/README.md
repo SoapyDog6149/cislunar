@@ -1,28 +1,27 @@
 # Look-dev frames (Phase 3)
 
-## phase3_heightfield_frame.png (current)
+## phase3_orbital_frame.png
 
-Offscreen wgpu render (lavapipe on Linux; DX12 on Windows):
-
-- Displaced **heightfield mesh** from NASA LROC NAC 2 m DTM (`nac_dtm_reiner_2m_height_2048.*`)
-- True horizontal scale: **2 m/post**, **~4096 m** patch (not squashed onto a 120 m plane)
-- Co-registered NASA NAC orthophoto albedo
-- Normals from the heightfield (finite differences); low sun for rim/slope shading
-- Nova-C lander (`Moon_Moon_0` skipped)
-- Black lunar sky; no Earth (Blue Marble not obtained); no cockpit
-
-Local tangent-plane DEM (Moon curvature sagitta ~1 m over 4 km). **Not** a spherical clipmap.
-
-Regenerate (full 2 m grid):
+Whole-Moon sphere displaced by **LOLA LDEM_16** (`assets/lunar/global/ldem_16.img`),
+albedo from LROC WAC 16 ppd (rolled to 0–360° E). Curved limb + global relief.
+Not a spherical clipmap — lat/lon DEM-displaced sphere.
 
 ```bash
 cargo run -p render --release --bin lookdev_frame -- \
-  assets/lookdev/phase3_heightfield_frame.png assets 1
+  assets/lookdev/phase3_orbital_frame.png assets orbital
 ```
 
-Optional third arg = post stride (`1` = 2 m, `2` = 4 m, …).
+## phase3_heightfield_frame.png
 
-## phase3_first_frame.png (development archive)
+Near-field **NAC 2 m DTM** heightfield (~4 km, true 2 m/post) + co-registered
+orthophoto + Nova-C lander.
 
-Earlier flat-plane albedo look-dev. Kept for history. Flat plane path remains in code
-only as `load_nasa_reiner_plane_dev_fallback` / `near_field_plane_dev_only`.
+```bash
+cargo run -p render --release --bin lookdev_frame -- \
+  assets/lookdev/phase3_heightfield_frame.png assets near 1
+```
+
+## phase3_first_frame.png
+
+Archived flat-plane development frame. Flat plane remains only as a labeled
+dev fallback in code.

@@ -1,9 +1,9 @@
-//! Render one Phase 3 look-dev PNG (black sky, NASA heightfield, Nova-C, one sun).
+//! Render Phase 3 look-dev PNGs (near-field heightfield or orbital whole Moon).
 
 use std::path::PathBuf;
 
 use render::{
-    render_lookdev_png, GraphicsBackend, LookdevRequest, QualityTier, TierSelection,
+    render_lookdev_png, GraphicsBackend, LookdevRequest, LookdevView, QualityTier, TierSelection,
 };
 
 fn main() {
@@ -16,10 +16,13 @@ fn main() {
         .next()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("assets"));
-    let stride: u32 = args
-        .next()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1); // full 2 m NAC grid by default
+    let mode = args.next().unwrap_or_else(|| "near".into());
+    let stride: u32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+
+    let view = match mode.as_str() {
+        "orbital" | "orbit" | "globe" => LookdevView::Orbital,
+        _ => LookdevView::NearField,
+    };
 
     let req = LookdevRequest {
         assets_root: &assets,
@@ -30,15 +33,14 @@ fn main() {
         tier_selection: TierSelection::Auto,
         manual_tier: QualityTier::Medium,
         terrain_stride: stride,
+        view,
     };
 
     match render_lookdev_png(req) {
         Ok(settings) => {
             println!(
-                "ok tier={} aniso={} msaa={} stride={} -> {}",
+                "ok view={mode:?} tier={} stride={} -> {}",
                 settings.tier.as_str(),
-                settings.aniso_max,
-                settings.msaa_samples,
                 stride,
                 out.display()
             );

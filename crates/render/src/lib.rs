@@ -2,8 +2,8 @@
 //!
 //! Phase 3: wgpu look-dev (DX12 on Windows, Vulkan elsewhere), camera-relative
 //! f32 transforms, reversed-Z Depth32Float, Nova-C lander without the zip ground
-//! node, NASA LROC NAC Reiner Gamma **heightfield** (2 m DTM) + co-registered
-//! albedo, black sky. Flat plane remains only as a development fallback.
+//! node, NASA LROC NAC Reiner Gamma **heightfield** (2 m DTM) near-field plus a
+//! whole-Moon sphere displaced by LOLA LDEM_16 + WAC albedo, black sky. Flat plane remains only as a development fallback.
 //!
 //! Physics stays untouched. See docs/settings-quality-tiers.md.
 
@@ -12,13 +12,15 @@ mod gpu;
 mod lander;
 mod lookdev;
 mod mesh;
+mod moon_globe;
 mod settings;
 mod terrain;
 
 pub use camera::{look_at_camera_relative, perspective_reversed_z};
 pub use gpu::{GpuContext, GpuInitError};
 pub use lander::{load_lander, DISCARDED_GROUND_NODE};
-pub use lookdev::{render_lookdev_png, LookdevError, LookdevRequest};
+pub use lookdev::{render_lookdev_png, LookdevError, LookdevRequest, LookdevView};
+pub use moon_globe::{load_moon_globe, GlobalLdem16, SphereMeshOptions, MOON_RADIUS_M, LDEM16_IMG_REL};
 pub use settings::{PlumeMode, RenderSettings};
 pub use terrain::{
     load_nasa_reiner_heightfield, load_nasa_reiner_plane_dev_fallback, HeightGrid,
@@ -111,6 +113,32 @@ mod tests {
     }
 
     #[test]
+    fn lookdev_orbital_smoke_or_skip_without_adapter() {
+        let assets = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let out = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/lookdev_orbital_test_frame.png");
+        let req = LookdevRequest {
+            assets_root: &assets,
+            out_png: &out,
+            width: 640,
+            height: 360,
+            backend: GraphicsBackend::Dx12,
+            tier_selection: TierSelection::Manual,
+            manual_tier: QualityTier::Low,
+            terrain_stride: 4,
+            view: LookdevView::Orbital,
+        };
+        match render_lookdev_png(req) {
+            Ok(_) => {
+                assert!(out.is_file());
+                assert!(std::fs::metadata(&out).unwrap().len() > 1000);
+            }
+            Err(e) if e.is_no_adapter() => eprintln!("orbital lookdev skipped: {e}"),
+            Err(e) => panic!("orbital lookdev failed: {e}"),
+        }
+    }
+
+    #[test]
     fn lookdev_offscreen_smoke_or_skip_without_adapter() {
         let assets = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
         let out = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -125,6 +153,7 @@ mod tests {
             manual_tier: QualityTier::Low,
             // Stride 4 => 8 m posts over the full 4 km extent (still true-scale patch).
             terrain_stride: 4,
+            view: LookdevView::NearField,
         };
         match render_lookdev_png(req) {
             Ok(settings) => {

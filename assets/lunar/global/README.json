@@ -1,0 +1,44 @@
+{
+  "height": {
+    "file": "ldem_16.img",
+    "label": "ldem_16.lbl",
+    "source_url": "https://imbrium.mit.edu/DATA/LOLA_GDR/CYLINDRICAL/IMG/LDEM_16.IMG",
+    "credit": "NASA / GSFC / MIT LOLA",
+    "lines": 2880,
+    "line_samples": 5760,
+    "sample_bits": 16,
+    "sample_type": "LSB_INTEGER",
+    "scaling_factor_m": 0.5,
+    "reference_radius_m": 1737400.0,
+    "decode_height_m": "height_m = dn * 0.5",
+    "decode_radius_m": "radius_m = 1737400 + dn * 0.5",
+    "map_projection": "SIMPLE_CYLINDRICAL",
+    "map_resolution_ppd": 16,
+    "center_longitude_east_deg": 180,
+    "longitude_range_east_deg": [
+      0,
+      360
+    ],
+    "latitude_range_deg": [
+      -90,
+      90
+    ],
+    "sample_projection_offset": 2879.5,
+    "line_projection_offset": 1439.5
+  },
+  "albedo": {
+    "file": "wac_global_16ppd_0_360.png",
+    "source_product": "WAC_GLOBAL_E000N0000_016P",
+    "source_url_tif": "https://pds.lroc.im-ldi.com/data/LRO-L-LROC-5-RDR-V1.0/LROLRC_2001/EXTRAS/BROWSE/WAC_GLOBAL/WAC_GLOBAL_E000N0000_016P.TIF",
+    "credit": "NASA / LROC / ASU",
+    "note": "Rolled from -180..180 (E000) to 0..360 to match LDEM_16",
+    "lines": 2880,
+    "line_samples": 5760
+  },
+  "not_used": [
+    "Moon_Moon_0",
+    "Moon_Surface_*",
+    "Ground_opacity.jpg",
+    "assets/discarded-zip-lunar-ground"
+  ]
+}

@@ -50,3 +50,15 @@ Left for a later small fix; did not block graphics:
 | Flat plane | Dev-only fallback; not the terrain result |
 
 Elevation in the committed crop: about −1871.93 … −1738.58 m (≈133.3 m relief).
+
+## Whole-Moon LDEM_16 sphere
+
+| Piece | Note |
+|---|---|
+| Global DEM | `assets/lunar/global/ldem_16.img` (LOLA 16 ppd, 33 MB) |
+| Global albedo | `assets/lunar/global/wac_global_16ppd_0_360.png` (WAC 16 ppd, rolled 0–360) |
+| Mesh | `crates/render/src/moon_globe.rs` — radius = 1737400 + height |
+| Look-dev | `assets/lookdev/phase3_orbital_frame.png` |
+| Near-field | Unchanged NAC 2 m heightfield patch |
+
+This is a DEM-displaced lat/lon sphere (local curvature of the globe), not a spherical clipmap LOD system.
