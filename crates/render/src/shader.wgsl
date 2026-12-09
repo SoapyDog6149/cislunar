@@ -1,5 +1,6 @@
-// Nova-C IM-3 look-dev shader (Phase 3 first slice).
+// Nova-C IM-3 look-dev shader (Phase 3).
 // Camera-relative f32 positions; reversed-Z depth (clear 0, GreaterEqual).
+// Alpha from albedo.a feathers the NAC patch over the LDEM/WAC globe.
 
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
@@ -41,9 +42,10 @@ fn vs_main(in: VsIn) -> VsOut {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
-    let albedo = textureSample(albedo_tex, albedo_samp, in.uv).rgb;
+    let tex = textureSample(albedo_tex, albedo_samp, in.uv);
+    let albedo = tex.rgb;
     let ndotl = max(dot(n, normalize(frame.sun_dir_world)), 0.0);
     let lit = albedo * (frame.ambient + ndotl);
     let color = lit * frame.exposure;
-    return vec4<f32>(color, 1.0);
+    return vec4<f32>(color, tex.a);
 }

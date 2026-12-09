@@ -22,12 +22,13 @@ pub use gpu::{GpuContext, GpuInitError};
 pub use lander::{load_lander, DISCARDED_GROUND_NODE};
 pub use lookdev::{render_lookdev_png, LookdevError, LookdevRequest, LookdevView};
 pub use moon_globe::{
-    assemble_ldem64, load_moon_globe, GlobalDemKind, GlobalLdem, GlobalLdem16, SphereMeshOptions,
-    LDEM16_IMG_REL, LDEM64_MANIFEST_REL, MOON_RADIUS_M,
+    assemble_ldem64, load_moon_globe, load_moon_globe_with_lod, select_globe_lod, GlobalDemKind,
+    GlobalLdem, GlobalLdem16, GlobeLod, GlobeLodBand, LocalDenseOpts, SphereMeshOptions,
+    LDEM16_IMG_REL, LDEM64_MANIFEST_REL, MOON_RADIUS_M, NEAR_ALT_M, ORBITAL_ALT_M,
 };
 pub use settings::{PlumeMode, RenderSettings};
 pub use terrain::{
-    load_nasa_reiner_heightfield, load_nasa_reiner_heightfield_moon_centered,
+    load_nasa_reiner_heightfield, build_nac_albedo_matched_feathered, load_nasa_reiner_heightfield_moon_centered,
     load_nasa_reiner_plane_dev_fallback, HeightGrid, HeightMeta, HeightfieldMeshOptions,
     SeamSample, NASA_REINER_ALBEDO_REL, NASA_REINER_HEIGHT_META_REL, NASA_REINER_HEIGHT_PNG_REL,
     REINER_LAT_DEG, REINER_LON_EAST_DEG,

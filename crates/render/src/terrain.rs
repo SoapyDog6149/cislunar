@@ -648,6 +648,116 @@ pub fn load_nasa_reiner_heightfield_moon_centered(
     ))
 }
 
+/// Radiometrically match NAC orthophoto to local WAC and feather edges.
+///
+/// Cause of the bright mid-alt rectangle: NAC crop mean ~132 vs WAC at Reiner
+/// ~47 (same exposure), with hard UV edges — a stamp, not a height cliff
+/// (seam was only ~0..6 m). Output RGB is gain-matched; alpha feathers so the
+/// patch blends over the LDEM/WAC globe instead of cutting a hard rectangle.
+pub fn build_nac_albedo_matched_feathered(
+    assets_root: &Path,
+) -> Result<(u32, u32, Vec<u8>), TerrainError> {
+    let nac_path = assets_root.join(NASA_REINER_ALBEDO_REL);
+    let wac_path = assets_root.join(crate::moon_globe::WAC_GLOBAL_ALBEDO_REL);
+    let nac_img = image::open(&nac_path)
+        .map_err(|e| TerrainError::Missing(format!("open NAC albedo {nac_path:?}: {e}")))?
+        .to_rgba8();
+    let wac_img = image::open(&wac_path)
+        .map_err(|e| TerrainError::Missing(format!("open WAC albedo {wac_path:?}: {e}")))?
+        .to_luma8();
+    let (nw, nh) = nac_img.dimensions();
+    let (ww, wh) = wac_img.dimensions();
+    if nw < 8 || nh < 8 {
+        return Err(TerrainError::Decode("NAC albedo too small".into()));
+    }
+
+    // Border mean of NAC (unmatched) vs local WAC around landing site.
+    let mut border_sum = 0.0_f64;
+    let mut border_n = 0_u32;
+    let band = 8_u32;
+    for y in 0..nh {
+        for x in 0..nw {
+            if x < band || y < band || x >= nw - band || y >= nh - band {
+                let p = nac_img.get_pixel(x, y).0;
+                border_sum += (p[0] as f64 + p[1] as f64 + p[2] as f64) / 3.0;
+                border_n += 1;
+            }
+        }
+    }
+    let nac_border = border_sum / border_n.max(1) as f64;
+
+    let sample_wac = |lon_east: f64, lat: f64| -> f64 {
+        let lon = lon_east.rem_euclid(360.0);
+        let u = lon / 360.0 * ww as f64;
+        let v = ((90.0 - lat).clamp(0.0, 180.0) / 180.0) * wh as f64;
+        let x = (u.floor() as i64).rem_euclid(ww as i64) as u32;
+        let y = v.floor().clamp(0.0, (wh - 1) as f64) as u32;
+        wac_img.get_pixel(x, y).0[0] as f64
+    };
+
+    // Local WAC mean in a small window about Reiner.
+    let mut wac_sum = 0.0_f64;
+    let mut wac_n = 0_u32;
+    for dlat in -4..=4 {
+        for dlon in -4..=4 {
+            wac_sum += sample_wac(
+                REINER_LON_EAST_DEG + dlon as f64 * 0.02,
+                REINER_LAT_DEG + dlat as f64 * 0.02,
+            );
+            wac_n += 1;
+        }
+    }
+    let wac_local = wac_sum / wac_n as f64;
+    let gain = (wac_local / nac_border.max(1.0)).clamp(0.05, 2.0);
+
+    // Feather ~22% of half-extent so mid-alt on-screen edges soft-dissolve.
+    let feather_uv = 0.42_f64;
+    let r_mean = crate::moon_globe::MOON_RADIUS_M;
+    let cos_lat0 = REINER_LAT_DEG.to_radians().cos().max(1e-6);
+    // NAC crop is ~4 km: half extent in metres from meta spacing*1023.5 ≈ 2047.
+    let half_m = 2047.0_f64;
+
+    let mut out = Vec::with_capacity((nw * nh * 4) as usize);
+    for y in 0..nh {
+        let v = y as f64 / (nh - 1) as f64;
+        for x in 0..nw {
+            let u = x as f64 / (nw - 1) as f64;
+            let edge = (u.min(1.0 - u).min(v).min(1.0 - v) / feather_uv).clamp(0.0, 1.0);
+            // Smoothstep
+            let a = edge * edge * (3.0 - 2.0 * edge);
+
+            let p = nac_img.get_pixel(x, y).0;
+            let mut r = p[0] as f64 * gain;
+            let mut g = p[1] as f64 * gain;
+            let mut b = p[2] as f64 * gain;
+
+            // Geocode this post and lerp toward WAC at the soft edge.
+            let east_m = -half_m + u * 2.0 * half_m;
+            let south_m = -half_m + v * 2.0 * half_m;
+            let north_m = -south_m;
+            let lat = REINER_LAT_DEG + (north_m / r_mean).to_degrees();
+            let lon = REINER_LON_EAST_DEG + (east_m / (r_mean * cos_lat0)).to_degrees();
+            let w = sample_wac(lon, lat);
+            // Soften high-frequency NAC contrast near the edge so the mesh
+            // rectangle does not read as a textured stamp even when means match.
+            let detail = a * a; // keep full NAC detail only deep inside
+            r = w + (r - w) * detail;
+            g = w + (g - w) * detail;
+            b = w + (b - w) * detail;
+
+            out.push(r.clamp(0.0, 255.0).round() as u8);
+            out.push(g.clamp(0.0, 255.0).round() as u8);
+            out.push(b.clamp(0.0, 255.0).round() as u8);
+            out.push((a * 255.0).clamp(0.0, 255.0).round() as u8);
+        }
+    }
+
+    eprintln!(
+        "NAC albedo match: nac_border={nac_border:.1} wac_local={wac_local:.1} gain={gain:.3} feather_uv={feather_uv}"
+    );
+    Ok((nw, nh, out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

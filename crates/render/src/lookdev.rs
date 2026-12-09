@@ -14,7 +14,7 @@ use crate::gpu::{GpuContext, GpuInitError};
 use crate::lander::{self, LanderLoadError};
 use crate::mesh::{GpuMesh, Vertex};
 use crate::settings::RenderSettings;
-use crate::moon_globe::{self, MoonGlobeError, SphereMeshOptions, MOON_RADIUS_M};
+use crate::moon_globe::{self, GlobeLodBand, MoonGlobeError, SphereMeshOptions, MOON_RADIUS_M};
 use crate::terrain::{self, HeightfieldMeshOptions, TerrainError};
 use crate::{GraphicsBackend, QualityTier, TierSelection};
 
@@ -151,6 +151,69 @@ fn make_albedo_bind_group(
         ],
     }))
 }
+
+fn make_albedo_bind_group_rgba(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    label: &str,
+) -> Result<wgpu::BindGroup, LookdevError> {
+    if pixels.len() != (width * height * 4) as usize {
+        return Err(LookdevError::Image(format!(
+            "rgba size mismatch for {label}"
+        )));
+    }
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * width),
+            rows_per_image: Some(height),
+        },
+        size,
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    }))
+}
+
 
 /// Render one look-dev PNG. Soft-fails with `is_no_adapter` when no Vulkan/DX12 device exists.
 pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, LookdevError> {
@@ -347,23 +410,30 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 terrain.mesh.vertices.len()
             );
 
-            // Global LDEM sphere under / beyond the NAC patch (prefer LDEM_64).
-            let segments = if matches!(settings.tier, crate::QualityTier::Low) {
-                SphereMeshOptions {
-                    lon_segments: 360,
-                    lat_segments: 180,
-                }
-            } else {
-                SphereMeshOptions::default()
-            };
-            let globe = moon_globe::load_moon_globe(req.assets_root, segments)
-                .map_err(LookdevError::Globe)?;
-            eprintln!(
-                "globe under NAC: {:?} verts={} dem={}",
-                globe.dem_kind,
-                globe.mesh.vertices.len(),
-                globe.dem_path.display()
+            // Altitude-based LOD: denser sphere + local LDEM collar under descent.
+            let site_r = MOON_RADIUS_M + terrain.reference_elevation_m as f64;
+            let alt_m = eye.length() - site_r;
+            let lod = moon_globe::select_globe_lod(
+                alt_m,
+                settings.tier,
+                terrain::REINER_LAT_DEG,
+                terrain::REINER_LON_EAST_DEG,
             );
+            let (globe, local_collar) = moon_globe::load_moon_globe_with_lod(req.assets_root, &lod)
+                .map_err(LookdevError::Globe)?;
+            let coarse_verts = globe.mesh.vertices.len();
+            let local_verts = local_collar.as_ref().map(|m| m.vertices.len()).unwrap_or(0);
+            eprintln!(
+                "globe LOD band={:?} alt_m={:.0} coarse={}x{} verts={} local_verts={} dem={:?}",
+                lod.band,
+                lod.altitude_m,
+                lod.coarse.lon_segments,
+                lod.coarse.lat_segments,
+                coarse_verts,
+                local_verts,
+                globe.dem_kind
+            );
+            let _ = GlobeLodBand::Descent;
 
             let globe_bg = make_albedo_bind_group(
                 device,
@@ -375,48 +445,55 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             )?;
             material_bgs.insert("nasa_lunar_global".into(), globe_bg);
 
-            let nasa_bg = make_albedo_bind_group(
-                device,
-                queue,
-                &tex_bgl,
-                &sampler,
-                &terrain.albedo_path,
-                "nasa_lunar",
+            let (nw, nh, nac_rgba) = terrain::build_nac_albedo_matched_feathered(req.assets_root)
+                .map_err(LookdevError::Terrain)?;
+            let nasa_bg = make_albedo_bind_group_rgba(
+                device, queue, &tex_bgl, &sampler, nw, nh, &nac_rgba, "nasa_lunar_matched",
             )?;
             material_bgs.insert("nasa_lunar".into(), nasa_bg);
 
-            // Draw globe first, then NAC patch (same depth buffer; NAC sits on / above LOLA).
-            let positions: Vec<[f32; 3]> = globe.mesh.vertices.iter().map(|v| v.position).collect();
-            let rel = translate_positions_camera_relative(&positions, eye_out, DVec3::ZERO);
-            let mut verts = Vec::with_capacity(globe.mesh.vertices.len());
-            for (i, v) in globe.mesh.vertices.iter().enumerate() {
-                verts.push(Vertex {
-                    position: rel[i],
-                    normal: v.normal,
-                    uv: v.uv,
-                });
-            }
-            let mesh = GpuMesh::upload(device, &verts, &globe.mesh.indices);
-            draws.push(DrawItem {
-                mesh,
-                bind_group: material_bgs["nasa_lunar_global"].clone(),
-            });
+            let upload_cpu = |cpu: &crate::mesh::CpuMesh, bg: &wgpu::BindGroup| -> DrawItem {
+                let positions: Vec<[f32; 3]> = cpu.vertices.iter().map(|v| v.position).collect();
+                let rel = translate_positions_camera_relative(&positions, eye_out, DVec3::ZERO);
+                let mut verts = Vec::with_capacity(cpu.vertices.len());
+                for (i, v) in cpu.vertices.iter().enumerate() {
+                    verts.push(Vertex {
+                        position: rel[i],
+                        normal: v.normal,
+                        uv: v.uv,
+                    });
+                }
+                DrawItem {
+                    mesh: GpuMesh::upload(device, &verts, &cpu.indices),
+                    bind_group: bg.clone(),
+                }
+            };
 
-            let positions: Vec<[f32; 3]> = terrain.mesh.vertices.iter().map(|v| v.position).collect();
-            let rel = translate_positions_camera_relative(&positions, eye_out, DVec3::ZERO);
-            let mut verts = Vec::with_capacity(terrain.mesh.vertices.len());
-            for (i, v) in terrain.mesh.vertices.iter().enumerate() {
-                verts.push(Vertex {
-                    position: rel[i],
-                    normal: v.normal,
-                    uv: v.uv,
-                });
+            draws.push(upload_cpu(&globe.mesh, &material_bgs["nasa_lunar_global"]));
+            if let Some(collar) = local_collar.as_ref() {
+                draws.push(upload_cpu(collar, &material_bgs["nasa_lunar_global"]));
             }
-            let mesh = GpuMesh::upload(device, &verts, &terrain.mesh.indices);
-            draws.push(DrawItem {
-                mesh,
-                bind_group: material_bgs["nasa_lunar"].clone(),
-            });
+            // Near band: feathered/gain-matched NAC orthophoto on NAC 2 m mesh.
+            // Descent/mid-alt: skip the NAC mesh — a 4 km patch is only ~70 px and
+            // shaded as a rectangular island even with WAC UVs; relief comes from the
+            // altitude LOD denser sphere + local LDEM_64 collar instead.
+            if matches!(lod.band, GlobeLodBand::Near) {
+                let mut nac_mesh = terrain.mesh.clone();
+                for v in &mut nac_mesh.vertices {
+                    let px = v.position[0] as f64;
+                    let py = v.position[1] as f64;
+                    let pz = v.position[2] as f64;
+                    let r = (px * px + py * py + pz * pz).sqrt().max(1.0);
+                    let s = (r + 1.5) / r;
+                    v.position = [(px * s) as f32, (py * s) as f32, (pz * s) as f32];
+                }
+                draws.push(upload_cpu(&nac_mesh, &material_bgs["nasa_lunar"]));
+            } else {
+                eprintln!(
+                    "NAC mesh omitted at {:?} (mid-alt uses LDEM collar for surround relief)",
+                    lod.band
+                );
+            }
 
             // Lander at landing site on the sphere (tiny at mid-alt; still present).
             let lat = terrain::REINER_LAT_DEG.to_radians();
@@ -520,7 +597,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             entry_point: Some("fs_main"),
             targets: &[Some(wgpu::ColorTargetState {
                 format: color_format,
-                blend: Some(wgpu::BlendState::REPLACE),
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: Default::default(),

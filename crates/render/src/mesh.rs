@@ -65,6 +65,7 @@ impl GpuMesh {
     }
 }
 
+#[derive(Clone)]
 pub struct CpuMesh {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,

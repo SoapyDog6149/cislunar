@@ -30,7 +30,7 @@ fn main() {
         width: 1280,
         height: 720,
         backend: GraphicsBackend::Dx12,
-        tier_selection: TierSelection::Auto,
+        tier_selection: TierSelection::Manual,
         manual_tier: QualityTier::Medium,
         terrain_stride: stride,
         view,

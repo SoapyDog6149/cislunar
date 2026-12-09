@@ -9,6 +9,15 @@ Mid-altitude camera above Reiner Gamma (landing ref 7.585° N, 58.725° W).
 - **Surround:** Preferred global LOLA sphere — **LDEM_64** when
   `assets/lunar/global/ldem_64/` chunks + manifest are present (else LDEM_16).
   Coarse mesh (~720×360); not a uniform 23040×11520 vertex sphere.
+- **Bright-rectangle cause (fixed):** NAC orthophoto mean/border ~154 vs WAC at
+  Reiner ~53 under the same exposure, with hard UV edges — a radiometric stamp,
+  not the ~0..6 m height seam.
+- **Mid-alt draw:** Descent LOD omits the NAC mesh (only ~70 px on screen and it
+  shaded as a rectangular island). Surround relief comes from a denser sphere
+  (Medium 1440×720) plus a local LDEM_64 collar. Near-band still draws feathered,
+  gain-matched NAC orthophoto on the 2 m Moon-centered mesh.
+- **Altitude LOD:** orbital keeps the coarse globe; descent/near densify with a
+  soft altitude blend (see docs/phase3-lookdev.md).
 - **Albedo:** NAC orthophoto on the patch; LROC WAC 16 ppd (0–360° E) on the globe.
 - Terrain continues past the NAC patch onto the curved Moon (no rectangular
   black-sky edge).

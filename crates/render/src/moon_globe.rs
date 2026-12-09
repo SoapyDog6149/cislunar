@@ -343,6 +343,253 @@ pub fn latlon_to_unit(lat_deg: f64, lon_east_deg: f64) -> [f64; 3] {
 }
 
 
+/// Altitude above the lunar surface (metres) that drives globe mesh density.
+///
+/// Bands (documented in docs/phase3-lookdev.md):
+/// - Orbital (>= ORBITAL_ALT_M): coarse full sphere. At full-disk scale LDEM_64
+///   posts are far below one pixel, so extra verts cost performance for no gain.
+/// - Descent (NEAR_ALT_M .. ORBITAL_ALT_M): denser full sphere (still << LDEM grid)
+///   plus a local dense LDEM collar around the look site so mid-alt limbs lose the
+///   coarse meridian grid and near-field surround can show LDEM_64 relief.
+/// - Near / High Gate (< NEAR_ALT_M): densest local collar (~LDEM_64 spacing) with
+///   the denser sphere kept so a horizon look does not reintroduce grid lines.
+pub const ORBITAL_ALT_M: f64 = 150_000.0;
+pub const NEAR_ALT_M: f64 = 5_000.0;
+/// Soft step width when interpolating segment counts across band edges.
+pub const LOD_BLEND_ALT_M: f64 = 40_000.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlobeLodBand {
+    Orbital,
+    Descent,
+    Near,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LocalDenseOpts {
+    pub center_lat_deg: f64,
+    pub center_lon_east_deg: f64,
+    /// Half-width of the collar in degrees (lon and lat).
+    pub half_extent_deg: f64,
+    /// Target post spacing in degrees (LDEM_64 is ~1/64 deg).
+    pub spacing_deg: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct GlobeLod {
+    pub band: GlobeLodBand,
+    pub altitude_m: f64,
+    pub coarse: SphereMeshOptions,
+    pub local: Option<LocalDenseOpts>,
+}
+
+fn lerp_u32(a: u32, b: u32, t: f64) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    (a as f64 + (b as f64 - a as f64) * t).round() as u32
+}
+
+fn descend_blend(altitude_m: f64, hi: f64, width: f64) -> f64 {
+    if altitude_m >= hi {
+        return 0.0;
+    }
+    if altitude_m <= hi - width {
+        return 1.0;
+    }
+    (hi - altitude_m) / width
+}
+
+/// Pick globe LOD from altitude above the surface and quality tier.
+pub fn select_globe_lod(
+    altitude_m: f64,
+    tier: crate::QualityTier,
+    center_lat_deg: f64,
+    center_lon_east_deg: f64,
+) -> GlobeLod {
+    use crate::QualityTier;
+
+    let (orb_lon, orb_lat, des_lon, des_lat, near_spacing, des_spacing, half_deg) = match tier {
+        QualityTier::Low => (360, 180, 1200, 600, 0.028, 0.035, 2.2),
+        QualityTier::Medium => (720, 360, 1440, 720, 0.02, 0.028, 2.5),
+        QualityTier::High => (720, 360, 2160, 1080, 0.015625, 0.022, 3.0),
+    };
+
+    let to_descent = descend_blend(altitude_m, ORBITAL_ALT_M, LOD_BLEND_ALT_M);
+    let to_near = descend_blend(
+        altitude_m,
+        NEAR_ALT_M + LOD_BLEND_ALT_M * 0.35,
+        LOD_BLEND_ALT_M * 0.35,
+    );
+
+    let lon = lerp_u32(orb_lon, des_lon, to_descent);
+    let lat = lerp_u32(orb_lat, des_lat, to_descent);
+    let spacing = des_spacing + (near_spacing - des_spacing) * to_near;
+
+    let band = if altitude_m >= ORBITAL_ALT_M {
+        GlobeLodBand::Orbital
+    } else if altitude_m >= NEAR_ALT_M {
+        GlobeLodBand::Descent
+    } else {
+        GlobeLodBand::Near
+    };
+
+    let local = if to_descent > 0.05 {
+        Some(LocalDenseOpts {
+            center_lat_deg,
+            center_lon_east_deg,
+            half_extent_deg: half_deg,
+            spacing_deg: spacing,
+        })
+    } else {
+        None
+    };
+
+    GlobeLod {
+        band,
+        altitude_m,
+        coarse: SphereMeshOptions {
+            lon_segments: lon.max(8),
+            lat_segments: lat.max(4),
+        },
+        local,
+    }
+}
+
+/// Local lat/lon LDEM collar around a site (denser than the coarse sphere).
+pub fn build_ldem_local_patch(
+    dem: &GlobalLdem,
+    opts: LocalDenseOpts,
+) -> Result<CpuMesh, MoonGlobeError> {
+    let spacing = opts.spacing_deg.max(0.005);
+    let half = opts.half_extent_deg.max(spacing);
+    let n = ((2.0 * half / spacing).ceil() as u32).max(2);
+    let posts = n + 1;
+
+    let mut positions = Vec::with_capacity((posts * posts) as usize);
+    let mut uvs = Vec::with_capacity(positions.capacity());
+
+    for j in 0..posts {
+        let v = j as f64 / n as f64;
+        let lat = opts.center_lat_deg + half - v * 2.0 * half;
+        for i in 0..posts {
+            let u = i as f64 / n as f64;
+            let lon = (opts.center_lon_east_deg - half + u * 2.0 * half).rem_euclid(360.0);
+            let r = dem.radius_m(lon, lat) as f64;
+            let dir = latlon_to_unit(lat, lon);
+            positions.push([
+                (dir[0] * r) as f32,
+                (dir[1] * r) as f32,
+                (dir[2] * r) as f32,
+            ]);
+            let uu = (lon / 360.0) as f32;
+            let vv = ((90.0 - lat) / 180.0) as f32;
+            uvs.push([uu, vv]);
+        }
+    }
+
+    let idx = |x: u32, y: u32| -> usize { (y * posts + x) as usize };
+    let mut normals = vec![[0.0_f32; 3]; positions.len()];
+    for j in 0..posts {
+        for i in 0..posts {
+            let i0 = idx(i, j);
+            let il = idx(i.saturating_sub(1), j);
+            let ir = idx((i + 1).min(posts - 1), j);
+            let id = idx(i, j.saturating_sub(1));
+            let iu = idx(i, (j + 1).min(posts - 1));
+            let p = positions[i0];
+            let dx = [
+                positions[ir][0] - positions[il][0],
+                positions[ir][1] - positions[il][1],
+                positions[ir][2] - positions[il][2],
+            ];
+            let dz = [
+                positions[iu][0] - positions[id][0],
+                positions[iu][1] - positions[id][1],
+                positions[iu][2] - positions[id][2],
+            ];
+            let mut nrm = [
+                dx[1] * dz[2] - dx[2] * dz[1],
+                dx[2] * dz[0] - dx[0] * dz[2],
+                dx[0] * dz[1] - dx[1] * dz[0],
+            ];
+            if nrm[0] * p[0] + nrm[1] * p[1] + nrm[2] * p[2] < 0.0 {
+                nrm = [-nrm[0], -nrm[1], -nrm[2]];
+            }
+            let len = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2])
+                .sqrt()
+                .max(1e-12);
+            normals[i0] = [nrm[0] / len, nrm[1] / len, nrm[2] / len];
+        }
+    }
+
+    let mut vertices = Vec::with_capacity(positions.len());
+    for i in 0..positions.len() {
+        vertices.push(Vertex {
+            position: positions[i],
+            normal: normals[i],
+            uv: uvs[i],
+        });
+    }
+
+    let mut indices = Vec::with_capacity((n * n * 6) as usize);
+    for j in 0..n {
+        for i in 0..n {
+            let i0 = j * posts + i;
+            let i1 = i0 + 1;
+            let i2 = i0 + posts;
+            let i3 = i2 + 1;
+            indices.push(i0);
+            indices.push(i2);
+            indices.push(i1);
+            indices.push(i1);
+            indices.push(i2);
+            indices.push(i3);
+        }
+    }
+
+    Ok(CpuMesh {
+        vertices,
+        indices,
+        material: "nasa_lunar_global".into(),
+    })
+}
+
+pub fn load_moon_globe_with_lod(
+    assets_root: &Path,
+    lod: &GlobeLod,
+) -> Result<(MoonGlobe, Option<CpuMesh>), MoonGlobeError> {
+    let dem = GlobalLdem::load_preferred(assets_root)?;
+    let (height_min_m, height_max_m) = dem.height_range_m();
+    if height_max_m - height_min_m < 100.0 {
+        return Err(MoonGlobeError::Decode(format!(
+            "global DEM relief too small: {height_min_m}..{height_max_m}"
+        )));
+    }
+    let albedo_path = assets_root.join(WAC_GLOBAL_ALBEDO_REL);
+    if !albedo_path.is_file() {
+        return Err(MoonGlobeError::Missing(format!(
+            "missing global albedo {albedo_path:?}"
+        )));
+    }
+    let dem_kind = dem.kind;
+    let dem_path = dem.path.clone();
+    let mesh = build_ldem_displaced_sphere(&dem, lod.coarse)?;
+    let local = match lod.local {
+        Some(opts) => Some(build_ldem_local_patch(&dem, opts)?),
+        None => None,
+    };
+    Ok((
+        MoonGlobe {
+            mesh,
+            albedo_path,
+            dem_path,
+            dem_kind,
+            height_min_m,
+            height_max_m,
+        },
+        local,
+    ))
+}
+
 /// DEM-displaced lat/lon sphere (not a spherical clipmap).
 pub fn build_ldem_displaced_sphere(
     dem: &GlobalLdem,
@@ -558,5 +805,26 @@ mod tests {
             "sphere radius span too small for 3D Moon: {rmin}..{rmax}"
         );
         assert!(rmin > 1.7e6 && rmax < 1.76e6);
+    }
+
+    #[test]
+    fn globe_lod_dense_at_descent_coarse_at_orbital() {
+        use crate::QualityTier;
+        let des = select_globe_lod(12_000.0, QualityTier::Medium, 7.585, 301.275);
+        assert_eq!(des.band, GlobeLodBand::Descent);
+        assert!(des.local.is_some(), "descent must add a local dense collar");
+        let des_verts = (des.coarse.lon_segments + 1) * (des.coarse.lat_segments + 1);
+        let orb = select_globe_lod(2_000_000.0, QualityTier::Medium, 7.585, 301.275);
+        assert_eq!(orb.band, GlobeLodBand::Orbital);
+        assert!(orb.local.is_none(), "orbital must not build a local collar");
+        assert_eq!(orb.coarse.lon_segments, 720);
+        assert_eq!(orb.coarse.lat_segments, 360);
+        let orb_verts = (orb.coarse.lon_segments + 1) * (orb.coarse.lat_segments + 1);
+        assert!(des_verts > orb_verts, "descent coarse denser than orbital");
+        let near = select_globe_lod(1_500.0, QualityTier::Medium, 7.585, 301.275);
+        assert_eq!(near.band, GlobeLodBand::Near);
+        let near_sp = near.local.expect("near collar").spacing_deg;
+        let des_sp = des.local.unwrap().spacing_deg;
+        assert!(near_sp <= des_sp + 1e-9);
     }
 }

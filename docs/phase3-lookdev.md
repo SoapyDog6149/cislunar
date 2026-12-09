@@ -74,3 +74,17 @@ This is a DEM-displaced lat/lon sphere (local curvature of the globe), not a sph
 | Seam | NAC − LOLA elevation at center/corners (~0…6 m); simple overlap, no crop |
 | Look-dev | `assets/lookdev/phase3_midalt_frame.png` |
 | Test | `moon_centered_patch_vertices_near_lunar_radius` — verts near 1.737e6 m, not a flat Y-up plane |
+
+## Altitude-based globe LOD
+
+Surrounding terrain (outside the NAC 2 m patch) uses altitude above the surface,
+not a uniform ultra-dense Moon sphere.
+
+| Band | Altitude | Density | Why |
+|---|---|---|---|
+| Orbital | >= 150 km | Coarse sphere (~720x360 Medium; ~360x180 Low). No local collar. | Full-disk: LDEM_64 posts are far below one pixel; extra verts waste performance. |
+| Descent / mid-alt | 5 km .. 150 km | Denser sphere (Medium ~1440x720) + local LDEM collar (~0.02-0.03 deg posts, +/-2-3 deg) around the look site. Segment counts blend across a 40 km edge. | Readable relief near the camera; removes coarse meridian grid on the limb without a 23040x11520 sphere. Mid-alt omits the NAC mesh (too small on screen / rectangular shading); Near band keeps it. |
+| Near / High Gate | < 5 km | Same denser sphere + collar spacing toward ~LDEM_64 (1/64 deg). Feathered gain-matched NAC orthophoto on the 2 m Moon-centered mesh. | Descent approach; NAC 2 m is the finest near-field source. |
+
+Quality tiers scale the budgets (Low fewer segments / coarser collar, High more).
+Altitude is the primary control; tier is the secondary budget.
