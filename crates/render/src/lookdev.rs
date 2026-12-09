@@ -1,0 +1,529 @@
+//! Offscreen look-dev frame: black lunar sky, one sun, NASA ground, Nova-C lander.
+
+use std::path::{Path, PathBuf};
+
+use bytemuck::{Pod, Zeroable};
+use glam::{DVec3, Mat4, Vec3};
+use image::RgbaImage;
+use wgpu::util::DeviceExt;
+
+use crate::camera::{
+    look_at_camera_relative, perspective_reversed_z, translate_positions_camera_relative,
+};
+use crate::gpu::{GpuContext, GpuInitError};
+use crate::lander::{self, LanderLoadError};
+use crate::mesh::{GpuMesh, Vertex};
+use crate::settings::RenderSettings;
+use crate::terrain::{self, near_field_plane, TerrainError};
+use crate::{GraphicsBackend, QualityTier, TierSelection};
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FrameUniforms {
+    view_proj: [[f32; 4]; 4],
+    sun_dir_world: [f32; 3],
+    _pad0: f32,
+    camera_pos_world_f32: [f32; 3],
+    _pad1: f32,
+    ambient: f32,
+    exposure: f32,
+    _pad2: f32,
+    _pad3: f32,
+}
+
+#[derive(Debug)]
+pub enum LookdevError {
+    Gpu(GpuInitError),
+    Lander(LanderLoadError),
+    Terrain(TerrainError),
+    Image(String),
+    Io(String),
+}
+
+impl std::fmt::Display for LookdevError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gpu(e) => write!(f, "{e}"),
+            Self::Lander(e) => write!(f, "{e}"),
+            Self::Terrain(e) => write!(f, "{e}"),
+            Self::Image(s) | Self::Io(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+impl std::error::Error for LookdevError {}
+
+impl LookdevError {
+    pub fn is_no_adapter(&self) -> bool {
+        matches!(self, Self::Gpu(GpuInitError::NoAdapter(_)))
+    }
+}
+
+pub struct LookdevRequest<'a> {
+    pub assets_root: &'a Path,
+    pub out_png: &'a Path,
+    pub width: u32,
+    pub height: u32,
+    pub backend: GraphicsBackend,
+    pub tier_selection: TierSelection,
+    pub manual_tier: QualityTier,
+}
+
+struct DrawItem {
+    mesh: GpuMesh,
+    bind_group: wgpu::BindGroup,
+}
+
+fn load_rgba8(path: &Path) -> Result<(u32, u32, Vec<u8>), LookdevError> {
+    let img = image::open(path)
+        .map_err(|e| LookdevError::Image(format!("open {path:?}: {e}")))?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    Ok((w, h, img.into_raw()))
+}
+
+fn make_albedo_bind_group(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    path: &Path,
+    label: &str,
+) -> Result<wgpu::BindGroup, LookdevError> {
+    let (w, h, pixels) = load_rgba8(path)?;
+    let size = wgpu::Extent3d {
+        width: w,
+        height: h,
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * w),
+            rows_per_image: Some(h),
+        },
+        size,
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    }))
+}
+
+/// Render one look-dev PNG. Soft-fails with `is_no_adapter` when no Vulkan/DX12 device exists.
+pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, LookdevError> {
+    let gpu = GpuContext::init(req.backend, req.tier_selection, req.manual_tier)
+        .map_err(LookdevError::Gpu)?;
+    let settings = gpu.settings.clone();
+    let device = &gpu.device;
+    let queue = &gpu.queue;
+
+    let lander = lander::load_lander(&req.assets_root.join("lander")).map_err(LookdevError::Lander)?;
+    let mut terrain = terrain::load_nasa_reiner_plane(req.assets_root).map_err(LookdevError::Terrain)?;
+    // Close look-dev: spread the NASA crop across a ~120 m plane so crater
+    // albedo is visible under the lander. True 2 m/px world scale needs clipmaps.
+    terrain.mesh = near_field_plane(60.0);
+    terrain.half_extent_m = 60.0;
+
+    // Camera: three-quarter view of the lander above the NASA patch.
+    let eye = DVec3::new(12.0, 7.0, 14.0);
+    let target = DVec3::new(0.0, 1.5, 0.0);
+    let (view, eye_out) = look_at_camera_relative(eye, target, DVec3::Y);
+    let aspect = req.width as f32 / req.height as f32;
+    let proj = perspective_reversed_z(50.0_f32.to_radians(), aspect, 0.05);
+    let view_proj = proj * view;
+
+    // Low sun for crater relief on the NASA albedo.
+    let sun_dir = Vec3::new(0.35, 0.55, 0.75).normalize();
+
+    let uniforms = FrameUniforms {
+        view_proj: view_proj.to_cols_array_2d(),
+        sun_dir_world: sun_dir.to_array(),
+        _pad0: 0.0,
+        camera_pos_world_f32: [
+            eye_out.x as f32,
+            eye_out.y as f32,
+            eye_out.z as f32,
+        ],
+        _pad1: 0.0,
+        ambient: 0.04,
+        exposure: 1.35,
+        _pad2: 0.0,
+        _pad3: 0.0,
+    };
+
+    let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("frame-uniforms"),
+        contents: bytemuck::bytes_of(&uniforms),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+
+    let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("frame-bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("frame-bg"),
+        layout: &frame_bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: uniform_buffer.as_entire_binding(),
+        }],
+    });
+
+    let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("tex-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+
+    let aniso = settings.aniso_for_device(16.0);
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("albedo-sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::FilterMode::Linear,
+        anisotropy_clamp: aniso as u16,
+        ..Default::default()
+    });
+
+    // Material bind groups.
+    let mut material_bgs: std::collections::HashMap<String, wgpu::BindGroup> =
+        std::collections::HashMap::new();
+    for (mat, path) in &lander.albedo_paths {
+        let bg = make_albedo_bind_group(device, queue, &tex_bgl, &sampler, path, mat)?;
+        material_bgs.insert(mat.clone(), bg);
+    }
+    let nasa_bg = make_albedo_bind_group(
+        device,
+        queue,
+        &tex_bgl,
+        &sampler,
+        &terrain.albedo_path,
+        "nasa_lunar",
+    )?;
+    material_bgs.insert("nasa_lunar".into(), nasa_bg);
+
+    // Fallback 1x1 grey if a mesh material is missing a map.
+    if !material_bgs.contains_key("fallback") {
+        let fallback_path = {
+            // synthesize in-memory via temp write under out dir parent
+            let dir = req
+                .out_png
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let p = dir.join("_fallback_albedo.png");
+            let img = RgbaImage::from_pixel(1, 1, image::Rgba([180, 180, 180, 255]));
+            img.save(&p)
+                .map_err(|e| LookdevError::Io(format!("fallback png: {e}")))?;
+            p
+        };
+        let bg = make_albedo_bind_group(
+            device,
+            queue,
+            &tex_bgl,
+            &sampler,
+            &fallback_path,
+            "fallback",
+        )?;
+        material_bgs.insert("fallback".into(), bg);
+        let _ = std::fs::remove_file(fallback_path);
+    }
+
+    let lander_world = DVec3::ZERO;
+    let mut draws: Vec<DrawItem> = Vec::new();
+
+    for cpu in &lander.meshes {
+        let positions: Vec<[f32; 3]> = cpu.vertices.iter().map(|v| v.position).collect();
+        let rel = translate_positions_camera_relative(&positions, eye_out, lander_world);
+        let mut verts = Vec::with_capacity(cpu.vertices.len());
+        for (i, v) in cpu.vertices.iter().enumerate() {
+            verts.push(Vertex {
+                position: rel[i],
+                normal: v.normal,
+                uv: v.uv,
+            });
+        }
+        let mesh = GpuMesh::upload(device, &verts, &cpu.indices);
+        let bg = material_bgs
+            .get(&cpu.material)
+            .or_else(|| material_bgs.get("fallback"))
+            .expect("fallback")
+            .clone();
+        draws.push(DrawItem { mesh, bind_group: bg });
+    }
+
+    // Terrain plane (NASA), camera-relative.
+    {
+        let positions: Vec<[f32; 3]> = terrain.mesh.vertices.iter().map(|v| v.position).collect();
+        let rel = translate_positions_camera_relative(&positions, eye_out, DVec3::ZERO);
+        let mut verts = Vec::with_capacity(terrain.mesh.vertices.len());
+        for (i, v) in terrain.mesh.vertices.iter().enumerate() {
+            verts.push(Vertex {
+                position: rel[i],
+                normal: v.normal,
+                uv: v.uv,
+            });
+        }
+        let mesh = GpuMesh::upload(device, &verts, &terrain.mesh.indices);
+        draws.push(DrawItem {
+            mesh,
+            bind_group: material_bgs["nasa_lunar"].clone(),
+        });
+    }
+
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("lookdev"),
+        source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("shader.wgsl"))),
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("lookdev-pl"),
+        bind_group_layouts: &[&frame_bgl, &tex_bgl],
+        push_constant_ranges: &[],
+    });
+
+    let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let sample_count = settings.msaa_for_device(false); // offscreen path: no MSAA resolve this slice
+
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("lookdev-pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Vertex::layout()],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None, // lander materials are double-sided
+            front_face: wgpu::FrontFace::Ccw,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::GreaterEqual, // reversed-Z
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        multiview: None,
+        cache: None,
+    });
+
+    let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("lookdev-color"),
+        size: wgpu::Extent3d {
+            width: req.width,
+            height: req.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: color_format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let color_view = color_tex.create_view(&Default::default());
+
+    let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("lookdev-depth"),
+        size: wgpu::Extent3d {
+            width: req.width,
+            height: req.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let depth_view = depth_tex.create_view(&Default::default());
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("lookdev-enc"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("lookdev-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &color_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    // Black lunar sky (no atmosphere).
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0), // reversed-Z clear
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            occlusion_query_set: None,
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &frame_bg, &[]);
+        for draw in &draws {
+            pass.set_bind_group(1, &draw.bind_group, &[]);
+            pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(draw.mesh.index_buffer.slice(..), draw.mesh.index_format);
+            pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
+        }
+    }
+
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let unpadded = req.width * 4;
+    let padded = (unpadded + align - 1) / align * align;
+    let buffer_size = (padded * req.height) as u64;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("lookdev-readback"),
+        size: buffer_size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &color_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(req.height),
+            },
+        },
+        wgpu::Extent3d {
+            width: req.width,
+            height: req.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(Some(encoder.finish()));
+
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    device.poll(wgpu::Maintain::Wait);
+    rx.recv()
+        .map_err(|e| LookdevError::Io(format!("map_async channel: {e}")))?
+        .map_err(|e| LookdevError::Io(format!("map_async: {e:?}")))?;
+
+    let data = slice.get_mapped_range();
+    let mut rgba = Vec::with_capacity((req.width * req.height * 4) as usize);
+    for row in 0..req.height {
+        let start = (row * padded) as usize;
+        let end = start + unpadded as usize;
+        rgba.extend_from_slice(&data[start..end]);
+    }
+    drop(data);
+    readback.unmap();
+
+    let img = RgbaImage::from_raw(req.width, req.height, rgba)
+        .ok_or_else(|| LookdevError::Image("rgba buffer size mismatch".into()))?;
+    if let Some(parent) = req.out_png.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| LookdevError::Io(format!("mkdir {parent:?}: {e}")))?;
+    }
+    img.save(req.out_png)
+        .map_err(|e| LookdevError::Io(format!("save {}: {e}", req.out_png.display())))?;
+
+    eprintln!(
+        "lookdev: wrote {} ({}x{}) adapter={} backend={:?} tier={}",
+        req.out_png.display(),
+        req.width,
+        req.height,
+        gpu.adapter_info.name,
+        gpu.adapter_info.backend,
+        settings.tier.as_str()
+    );
+
+    let _ = Mat4::IDENTITY; // keep glam Mat4 import used if optimized later
+    Ok(settings)
+}

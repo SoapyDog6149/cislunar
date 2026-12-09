@@ -7,3 +7,9 @@
 
 # Local settings (the checked-in schema is config/settings.example.toml)
 settings.toml
+
+# Raw NASA GeoTIFF / PDS downloads (bake crops into assets/lunar/; keep multi-100MB out of git)
+*.tif
+*.tiff
+*.IMG
+/assets-src/

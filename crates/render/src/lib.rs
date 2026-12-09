@@ -1,10 +1,26 @@
 //! Nova-C IM-3 render crate.
 //!
-//! Phase 0 scope: quality-tier contract only. No wgpu dependency yet.
-//! Later: wgpu with DirectX 12 forced on Windows, camera-relative f32
-//! transforms from an f64 Moon-centered simulation state, reversed-Z
-//! `Depth32Float` depth (clear 0.0, compare GreaterEqual).
-//! See `docs/settings-quality-tiers.md` and `config/settings.example.toml`.
+//! Phase 3 first slice: wgpu look-dev (DX12 on Windows, Vulkan elsewhere),
+//! camera-relative f32 transforms from an f64 Moon-centered pose, reversed-Z
+//! Depth32Float depth (clear 0.0, compare GreaterEqual), Nova-C lander without
+//! the zip ground node, NASA LROC NAC Reiner Gamma albedo plane, black sky.
+//!
+//! Physics stays untouched. See docs/settings-quality-tiers.md.
+
+mod camera;
+mod gpu;
+mod lander;
+mod lookdev;
+mod mesh;
+mod settings;
+mod terrain;
+
+pub use camera::{look_at_camera_relative, perspective_reversed_z};
+pub use gpu::{GpuContext, GpuInitError};
+pub use lander::{load_lander, DISCARDED_GROUND_NODE};
+pub use lookdev::{render_lookdev_png, LookdevError, LookdevRequest};
+pub use settings::{PlumeMode, RenderSettings};
+pub use terrain::{load_nasa_reiner_plane, NASA_REINER_ALBEDO_REL};
 
 /// Graphics quality tier. Affects **rendering only**.
 ///
@@ -54,7 +70,7 @@ impl QualityTier {
 /// How the tier is chosen at startup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TierSelection {
-    /// Detect from the GPU adapter (Phase 3). Falls back to Medium.
+    /// Detect from the GPU adapter. Falls back to Medium (Low for software adapters).
     #[default]
     Auto,
     /// Use the tier written in settings.
@@ -67,6 +83,7 @@ pub enum GraphicsBackend {
     #[default]
     Dx12,
     /// NVIDIA debugging only; never the default on Windows-on-ARM.
+    /// Also used for Vulkan look-dev on this Linux box (lavapipe).
     VulkanDebugOnly,
 }
 
@@ -87,5 +104,33 @@ mod tests {
             assert_eq!(QualityTier::parse(t.as_str()), Some(t));
         }
         assert_eq!(QualityTier::parse("ultra"), None);
+    }
+
+    #[test]
+    fn lookdev_offscreen_smoke_or_skip_without_adapter() {
+        let assets = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let out = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/lookdev_test_frame.png");
+        let req = LookdevRequest {
+            assets_root: &assets,
+            out_png: &out,
+            width: 640,
+            height: 360,
+            backend: GraphicsBackend::Dx12, // resolves to Vulkan off Windows
+            tier_selection: TierSelection::Manual,
+            manual_tier: QualityTier::Low,
+        };
+        match render_lookdev_png(req) {
+            Ok(settings) => {
+                assert_eq!(settings.tier, QualityTier::Low);
+                assert!(out.is_file(), "expected PNG at {out:?}");
+                let bytes = std::fs::metadata(&out).unwrap().len();
+                assert!(bytes > 1000, "PNG too small: {bytes}");
+            }
+            Err(e) if e.is_no_adapter() => {
+                eprintln!("lookdev skipped (no adapter): {e}");
+            }
+            Err(e) => panic!("lookdev failed: {e}"),
+        }
     }
 }

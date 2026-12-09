@@ -12,8 +12,8 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# Phase 0: no third-party dependencies. wgpu (DX12 on Windows) and egui/eframe
-# are added in later phases, not here.
+# Phase 3: wgpu (DX12 on Windows, Vulkan elsewhere) lives in crates/render.
+# egui/eframe cockpit is still Phase 4.
 [workspace.dependencies]
 sim = { path = "crates/sim" }
 render = { path = "crates/render" }

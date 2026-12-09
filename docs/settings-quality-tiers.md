@@ -1,7 +1,7 @@
 # Quality tiers and settings schema (Phase 0 draft)
 
-Code: `crates/render/src/lib.rs` (`QualityTier`, `TierSelection`, `GraphicsBackend`).
-Schema: `config/settings.example.toml`. No loader and no settings UI in Phase 0.
+Code: `crates/render/src/lib.rs` (`QualityTier`, `TierSelection`, `GraphicsBackend`) and `crates/render/src/settings.rs` (`RenderSettings::from_tier`).
+Schema: `config/settings.example.toml`. Phase 3 first slice wires tier → aniso/MSAA/plume placeholders for the offscreen look-dev path; no settings file loader or UI yet.
 
 | Tier | Reference hardware | Terrain / clipmap | Shadows | Sky / Earth | Ray tracing | Plume |
 |---|---|---|---|---|---|---|

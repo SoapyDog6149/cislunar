@@ -5,3 +5,13 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.29"
+gltf = { version = "1", default-features = true, features = ["utils"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+pollster = "0.4"
+wgpu = { version = "24", default-features = true }
+
+[[bin]]
+name = "lookdev_frame"
+path = "src/bin/lookdev_frame.rs"
