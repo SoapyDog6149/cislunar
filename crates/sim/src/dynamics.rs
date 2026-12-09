@@ -1,0 +1,422 @@
+//! Fixed-step RK4 6-DOF rigid-body dynamics (Phase 1).
+//!
+//! - 200 Hz, dt = 5 ms, decoupled from render.
+//! - State in f64, Moon-centered inertial.
+//! - Point-mass lunar gravity. Spherical Moon radius for altitude.
+//! - Main-engine mass depletion via Isp; RCS helium Isp is TBD (not depleted).
+
+use crate::actuators::{
+    rcs_force_torque_body, tvc_thrust_body, tvc_torque_body, GimbalAngles, RcsLayout, TvcGeometry,
+};
+use crate::constants::{
+    self, CG_Z_WET_DRY_M, DRY_MASS_KG, G0_M_S2, IXX_WET_DRY, IYY_WET_DRY, IZZ_WET_DRY,
+    MAIN_PROP_INITIAL_KG, MOON_MU_M3_S2, MOON_RADIUS_M, PHYSICS_DT_S, RCS_HE_INITIAL_KG,
+    VR900_ISP_S, VR900_MAX_THRUST_N, VR900_THROTTLE_MAX, VR900_THROTTLE_MIN, WET_MASS_KG,
+};
+use crate::frames::{
+    AngularRate, Body, BodyAttitude, Force, MoonCentered, Position, Torque, Vec3, Velocity,
+};
+use crate::rcs_layout::approximate_nova_c_rcs_layout;
+
+/// Diagonal inertia in body principal axes (kg·m²).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InertiaDiag {
+    pub ixx: f64,
+    pub iyy: f64,
+    pub izz: f64,
+}
+
+impl InertiaDiag {
+    pub fn apply(&self, w: Vec3<Body>) -> Vec3<Body> {
+        Vec3::new(self.ixx * w.x, self.iyy * w.y, self.izz * w.z)
+    }
+
+    pub fn inverse_apply(&self, h: Vec3<Body>) -> Vec3<Body> {
+        Vec3::new(h.x / self.ixx, h.y / self.iyy, h.z / self.izz)
+    }
+}
+
+/// Propellant-dependent mass properties (linear wet→dry blend on main prop fraction).
+#[derive(Clone, Copy, Debug)]
+pub struct MassProperties {
+    pub mass_kg: f64,
+    pub cg_body: Position<Body>,
+    pub inertia: InertiaDiag,
+}
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+/// `prop_remaining / MAIN_PROP_INITIAL`: 1 = wet, 0 = dry main tanks.
+pub fn mass_properties(main_prop_kg: f64, he_kg: f64) -> MassProperties {
+    let prop = main_prop_kg.clamp(0.0, MAIN_PROP_INITIAL_KG);
+    let t_dry = 1.0 - prop / MAIN_PROP_INITIAL_KG; // 0 wet → 1 dry
+    let mass = DRY_MASS_KG + prop + he_kg;
+    let cg_z = lerp(CG_Z_WET_DRY_M.0, CG_Z_WET_DRY_M.1, t_dry);
+    MassProperties {
+        mass_kg: mass,
+        cg_body: Position(Vec3::new(0.0, 0.0, cg_z)),
+        inertia: InertiaDiag {
+            ixx: lerp(IXX_WET_DRY.0, IXX_WET_DRY.1, t_dry),
+            iyy: lerp(IYY_WET_DRY.0, IYY_WET_DRY.1, t_dry),
+            izz: lerp(IZZ_WET_DRY.0, IZZ_WET_DRY.1, t_dry),
+        },
+    }
+}
+
+/// Actuator commands for one physics step.
+#[derive(Clone, Debug)]
+pub struct ActuatorCommand {
+    /// Main-engine throttle in [0, 1] (plant clamps to the 40–100% band when > 0).
+    pub main_throttle: f64,
+    pub gimbal: GimbalAngles,
+    /// One entry per RCS thruster in the vehicle layout.
+    pub rcs_throttle: Vec<f64>,
+}
+
+impl ActuatorCommand {
+    pub fn idle(n_rcs: usize) -> Self {
+        Self {
+            main_throttle: 0.0,
+            gimbal: GimbalAngles::default(),
+            rcs_throttle: vec![0.0; n_rcs],
+        }
+    }
+}
+
+/// Full 6-DOF vehicle state.
+#[derive(Clone, Debug)]
+pub struct VehicleState {
+    pub t_s: f64,
+    pub position_mci: Position<MoonCentered>,
+    pub velocity_mci: Velocity<MoonCentered>,
+    pub attitude: BodyAttitude,
+    pub omega_body: AngularRate<Body>,
+    pub main_prop_kg: f64,
+    /// Helium RCS propellant (kg). Isp TBD — not depleted in Phase 1.
+    pub he_kg: f64,
+}
+
+impl VehicleState {
+    pub fn wet_circular_100km() -> Self {
+        let r = MOON_RADIUS_M + 100_000.0;
+        let v = (MOON_MU_M3_S2 / r).sqrt();
+        // Orbit in MCI X–Y plane, position on +X, velocity +Y.
+        Self {
+            t_s: 0.0,
+            position_mci: Position(Vec3::new(r, 0.0, 0.0)),
+            velocity_mci: Velocity(Vec3::new(0.0, v, 0.0)),
+            attitude: BodyAttitude::IDENTITY,
+            omega_body: AngularRate(Vec3::ZERO),
+            main_prop_kg: MAIN_PROP_INITIAL_KG,
+            he_kg: RCS_HE_INITIAL_KG,
+        }
+    }
+
+    pub fn mass_properties(&self) -> MassProperties {
+        mass_properties(self.main_prop_kg, self.he_kg)
+    }
+
+    pub fn altitude_m(&self) -> f64 {
+        self.position_mci.0.norm() - MOON_RADIUS_M
+    }
+
+    pub fn radial_rate_m_s(&self) -> f64 {
+        let r = self.position_mci.0;
+        let n = r.norm();
+        if n == 0.0 {
+            return 0.0;
+        }
+        r.dot(self.velocity_mci.0) / n
+    }
+}
+
+/// Vehicle plant: layout, TVC geometry, fixed step.
+#[derive(Clone, Debug)]
+pub struct Vehicle {
+    pub rcs: RcsLayout,
+    pub tvc: TvcGeometry,
+    pub dt_s: f64,
+}
+
+impl Default for Vehicle {
+    fn default() -> Self {
+        Self {
+            rcs: approximate_nova_c_rcs_layout(),
+            tvc: TvcGeometry::handoff_nominal(),
+            dt_s: PHYSICS_DT_S,
+        }
+    }
+}
+
+impl Vehicle {
+    pub fn n_rcs(&self) -> usize {
+        self.rcs.len()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TranslationalDeriv {
+    v: Vec3<MoonCentered>,
+    a: Vec3<MoonCentered>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AttitudeDeriv {
+    /// Quaternion derivative (w,x,y,z) of Body→MCI.
+    qw: f64,
+    qx: f64,
+    qy: f64,
+    qz: f64,
+    /// ω̇ body.
+    alpha: Vec3<Body>,
+}
+
+fn point_mass_gravity(pos: Vec3<MoonCentered>) -> Vec3<MoonCentered> {
+    let r2 = pos.dot(pos);
+    if r2 == 0.0 {
+        return Vec3::ZERO;
+    }
+    let r = r2.sqrt();
+    pos.scale(-MOON_MU_M3_S2 / (r2 * r))
+}
+
+fn clamp_main_throttle(cmd: f64) -> f64 {
+    if cmd <= 0.0 {
+        0.0
+    } else {
+        cmd.clamp(VR900_THROTTLE_MIN, VR900_THROTTLE_MAX)
+    }
+}
+
+/// Effective thrust (N) from throttle command.
+pub fn main_thrust_n(throttle_cmd: f64) -> f64 {
+    clamp_main_throttle(throttle_cmd) * VR900_MAX_THRUST_N
+}
+
+fn quat_deriv(q: BodyAttitude, w: Vec3<Body>) -> (f64, f64, f64, f64) {
+    // q̇ = 0.5 * q ⊗ ω_body (ω as pure quaternion).
+    let (qw, qx, qy, qz) = (q.w, q.x, q.y, q.z);
+    let (wx, wy, wz) = (w.x, w.y, w.z);
+    (
+        0.5 * (-qx * wx - qy * wy - qz * wz),
+        0.5 * (qw * wx + qy * wz - qz * wy),
+        0.5 * (qw * wy + qz * wx - qx * wz),
+        0.5 * (qw * wz + qx * wy - qy * wx),
+    )
+}
+
+fn euler_alpha(inertia: InertiaDiag, w: Vec3<Body>, tau: Vec3<Body>) -> Vec3<Body> {
+    // I α + ω × (I ω) = τ  ⇒  α = I^{-1} (τ − ω × Iω)
+    let h = inertia.apply(w);
+    let gyro = w.cross(h);
+    inertia.inverse_apply(tau - gyro)
+}
+
+fn forces_torques(
+    vehicle: &Vehicle,
+    state: &VehicleState,
+    cmd: &ActuatorCommand,
+    mp: &MassProperties,
+) -> (Force<MoonCentered>, Torque<Body>, f64) {
+    let thrust_n = main_thrust_n(cmd.main_throttle);
+    let f_body_tvc = tvc_thrust_body(thrust_n, cmd.gimbal);
+    let lever = vehicle.tvc.lever_arm_from_cg(mp.cg_body);
+    let tau_tvc = tvc_torque_body(lever, f_body_tvc);
+
+    let (f_rcs_body, tau_rcs) =
+        rcs_force_torque_body(&vehicle.rcs, &cmd.rcs_throttle, mp.cg_body);
+
+    let f_body = f_body_tvc.0 + f_rcs_body.0;
+    let tau_body = tau_tvc.0 + tau_rcs.0;
+
+    let f_mci = Force(state.attitude.rotate(f_body));
+    let mdot = if thrust_n > 0.0 {
+        thrust_n / (VR900_ISP_S * G0_M_S2)
+    } else {
+        0.0
+    };
+    (f_mci, Torque(tau_body), mdot)
+}
+
+fn translational_deriv(
+    vehicle: &Vehicle,
+    state: &VehicleState,
+    cmd: &ActuatorCommand,
+) -> (TranslationalDeriv, f64, Torque<Body>, MassProperties) {
+    let mp = state.mass_properties();
+    let (f_mci, tau, mdot) = forces_torques(vehicle, state, cmd, &mp);
+    let g = point_mass_gravity(state.position_mci.0);
+    let a = g + f_mci.0.scale(1.0 / mp.mass_kg);
+    (
+        TranslationalDeriv {
+            v: state.velocity_mci.0,
+            a,
+        },
+        mdot,
+        tau,
+        mp,
+    )
+}
+
+fn attitude_deriv(state: &VehicleState, mp: &MassProperties, tau: Torque<Body>) -> AttitudeDeriv {
+    let (qw, qx, qy, qz) = quat_deriv(state.attitude, state.omega_body.0);
+    let alpha = euler_alpha(mp.inertia, state.omega_body.0, tau.0);
+    AttitudeDeriv {
+        qw,
+        qx,
+        qy,
+        qz,
+        alpha,
+    }
+}
+
+/// Advance one fixed physics step with classical RK4 on translation + attitude.
+///
+/// Actuator commands are held constant over the step (no servo lag model beyond
+/// recording the 45 ms time constant in `constants`; Phase 1 does not filter).
+pub fn step(vehicle: &Vehicle, state: &mut VehicleState, cmd: &ActuatorCommand) {
+    let dt = vehicle.dt_s;
+    let s0 = state.clone();
+
+    // k1
+    let (tr1, mdot1, tau1, mp1) = translational_deriv(vehicle, state, cmd);
+    let at1 = attitude_deriv(state, &mp1, tau1);
+
+    // k2 at midpoint with Euler half-step from k1
+    let mut s2 = s0.clone();
+    apply_euler(&mut s2, &tr1, &at1, mdot1, 0.5 * dt);
+    let (tr2, mdot2, tau2, mp2) = translational_deriv(vehicle, &s2, cmd);
+    let at2 = attitude_deriv(&s2, &mp2, tau2);
+
+    // k3
+    let mut s3 = s0.clone();
+    apply_euler(&mut s3, &tr2, &at2, mdot2, 0.5 * dt);
+    let (tr3, mdot3, tau3, mp3) = translational_deriv(vehicle, &s3, cmd);
+    let at3 = attitude_deriv(&s3, &mp3, tau3);
+
+    // k4
+    let mut s4 = s0.clone();
+    apply_euler(&mut s4, &tr3, &at3, mdot3, dt);
+    let (tr4, mdot4, tau4, mp4) = translational_deriv(vehicle, &s4, cmd);
+    let at4 = attitude_deriv(&s4, &mp4, tau4);
+
+    // Combine
+    let v = s0.velocity_mci.0;
+    let r = s0.position_mci.0;
+    let a_sum = tr1.a + tr2.a.scale(2.0) + tr3.a.scale(2.0) + tr4.a;
+    let v_sum = tr1.v + tr2.v.scale(2.0) + tr3.v.scale(2.0) + tr4.v;
+    state.position_mci = Position(r + v_sum.scale(dt / 6.0));
+    state.velocity_mci = Velocity(v + a_sum.scale(dt / 6.0));
+
+    let qw = s0.attitude.w
+        + (at1.qw + 2.0 * at2.qw + 2.0 * at3.qw + at4.qw) * (dt / 6.0);
+    let qx = s0.attitude.x
+        + (at1.qx + 2.0 * at2.qx + 2.0 * at3.qx + at4.qx) * (dt / 6.0);
+    let qy = s0.attitude.y
+        + (at1.qy + 2.0 * at2.qy + 2.0 * at3.qy + at4.qy) * (dt / 6.0);
+    let qz = s0.attitude.z
+        + (at1.qz + 2.0 * at2.qz + 2.0 * at3.qz + at4.qz) * (dt / 6.0);
+    state.attitude.w = qw;
+    state.attitude.x = qx;
+    state.attitude.y = qy;
+    state.attitude.z = qz;
+    state.attitude.renormalize();
+
+    let w = s0.omega_body.0;
+    let alpha_sum = at1.alpha + at2.alpha.scale(2.0) + at3.alpha.scale(2.0) + at4.alpha;
+    state.omega_body = AngularRate(w + alpha_sum.scale(dt / 6.0));
+
+    let mdot = (mdot1 + 2.0 * mdot2 + 2.0 * mdot3 + mdot4) / 6.0;
+    state.main_prop_kg = (state.main_prop_kg - mdot * dt).max(0.0);
+    // Helium Isp TBD — do not invent depletion.
+    let _ = (WET_MASS_KG, constants::PHYSICS_HZ);
+    state.t_s += dt;
+}
+
+fn apply_euler(
+    s: &mut VehicleState,
+    tr: &TranslationalDeriv,
+    at: &AttitudeDeriv,
+    mdot: f64,
+    h: f64,
+) {
+    s.position_mci = Position(s.position_mci.0 + tr.v.scale(h));
+    s.velocity_mci = Velocity(s.velocity_mci.0 + tr.a.scale(h));
+    s.attitude.w += at.qw * h;
+    s.attitude.x += at.qx * h;
+    s.attitude.y += at.qy * h;
+    s.attitude.z += at.qz * h;
+    s.attitude.renormalize();
+    s.omega_body = AngularRate(s.omega_body.0 + at.alpha.scale(h));
+    s.main_prop_kg = (s.main_prop_kg - mdot * h).max(0.0);
+}
+
+/// Inertial angular momentum `R(q) (I ω)` in MCI.
+pub fn angular_momentum_mci(state: &VehicleState) -> Vec3<MoonCentered> {
+    let mp = state.mass_properties();
+    let h_body = mp.inertia.apply(state.omega_body.0);
+    state.attitude.rotate(h_body)
+}
+
+/// Apply a pure body torque for tests by injecting via a one-shot override.
+/// Prefer RCS for plant-level tests; this helper exists for analytic slews.
+pub fn step_with_external_torque(
+    vehicle: &Vehicle,
+    state: &mut VehicleState,
+    cmd: &ActuatorCommand,
+    tau_extra_body: Vec3<Body>,
+) {
+    // Temporarily wrap by augmenting RCS-free torque: run a custom step.
+    // Simplest approach: add an equal-and-opposite pair is hard; instead do a
+    // specialized RK4 that adds tau_extra. Duplicated lightly for clarity.
+    let dt = vehicle.dt_s;
+    let s0 = state.clone();
+
+    let deriv = |s: &VehicleState| {
+        let mp = s.mass_properties();
+        let (f_mci, tau, mdot) = forces_torques(vehicle, s, cmd, &mp);
+        let tau = Torque(tau.0 + tau_extra_body);
+        let g = point_mass_gravity(s.position_mci.0);
+        let a = g + f_mci.0.scale(1.0 / mp.mass_kg);
+        let tr = TranslationalDeriv {
+            v: s.velocity_mci.0,
+            a,
+        };
+        let at = attitude_deriv(s, &mp, tau);
+        (tr, at, mdot)
+    };
+
+    let (tr1, at1, mdot1) = deriv(&s0);
+    let mut s2 = s0.clone();
+    apply_euler(&mut s2, &tr1, &at1, mdot1, 0.5 * dt);
+    let (tr2, at2, mdot2) = deriv(&s2);
+    let mut s3 = s0.clone();
+    apply_euler(&mut s3, &tr2, &at2, mdot2, 0.5 * dt);
+    let (tr3, at3, mdot3) = deriv(&s3);
+    let mut s4 = s0.clone();
+    apply_euler(&mut s4, &tr3, &at3, mdot3, dt);
+    let (tr4, at4, mdot4) = deriv(&s4);
+
+    let v = s0.velocity_mci.0;
+    let r = s0.position_mci.0;
+    let a_sum = tr1.a + tr2.a.scale(2.0) + tr3.a.scale(2.0) + tr4.a;
+    let v_sum = tr1.v + tr2.v.scale(2.0) + tr3.v.scale(2.0) + tr4.v;
+    state.position_mci = Position(r + v_sum.scale(dt / 6.0));
+    state.velocity_mci = Velocity(v + a_sum.scale(dt / 6.0));
+    state.attitude.w =
+        s0.attitude.w + (at1.qw + 2.0 * at2.qw + 2.0 * at3.qw + at4.qw) * (dt / 6.0);
+    state.attitude.x =
+        s0.attitude.x + (at1.qx + 2.0 * at2.qx + 2.0 * at3.qx + at4.qx) * (dt / 6.0);
+    state.attitude.y =
+        s0.attitude.y + (at1.qy + 2.0 * at2.qy + 2.0 * at3.qy + at4.qy) * (dt / 6.0);
+    state.attitude.z =
+        s0.attitude.z + (at1.qz + 2.0 * at2.qz + 2.0 * at3.qz + at4.qz) * (dt / 6.0);
+    state.attitude.renormalize();
+    let alpha_sum = at1.alpha + at2.alpha.scale(2.0) + at3.alpha.scale(2.0) + at4.alpha;
+    state.omega_body = AngularRate(s0.omega_body.0 + alpha_sum.scale(dt / 6.0));
+    let mdot = (mdot1 + 2.0 * mdot2 + 2.0 * mdot3 + mdot4) / 6.0;
+    state.main_prop_kg = (state.main_prop_kg - mdot * dt).max(0.0);
+    state.t_s += dt;
+}

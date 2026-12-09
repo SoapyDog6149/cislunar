@@ -49,4 +49,4 @@ Reading: the consultation is done (stack decided, stage 0 approved), so the plan
 - Vehicle constant table (see gap above).
 
 ## RCS thrusters
-Neither document lists individual RCS thruster positions, directions or thrust levels. **TBD.**
+Neither handoff nor plan lists individual RCS thruster positions. Phase 1 (Darren t45u) uses an **approximate** 4-quad layout with public 4.45 N/nozzle (Wikipedia/eoPortal), documented in `docs/design-frame-torque-contracts.md` §5 and `crates/sim/src/rcs_layout.rs`. Not flight-measured.

@@ -1,45 +1,46 @@
-# Design note: frame and torque contracts (Phase 0)
+# Design note: frame and torque contracts
 
-Status: Phase 0 draft, 9 Dec 2026. Contracts only. No integrator, RCS dynamics,
-guidance or rendering is implemented. Code: `crates/sim/src/lib.rs`,
-`crates/render/src/lib.rs`.
+Status: Phase 1 (9 Dec 2026). Phase 0 contracts retained; Phase 1 locks the
+pilot mapping, adds an approximate RCS layout, and implements RK4 6-DOF.
 
-Sources: engineering handoff §2.1, §3.1, §4.2; plan §6, §7 (Phase 0/1), §8.
+Code: `crates/sim/` (`frames`, `pilot`, `actuators`, `rcs_layout`, `dynamics`, `orbit`, `log`).
+
+Sources: engineering handoff §2.1, §3.1, §4.2, §5 Phase 1; plan §6, §7; Darren
+t45u (approximate RCS OK; select pitch/yaw mapping; put model/textures on GitHub).
 
 ## 1. Frames
 
 | Tag (Rust) | Meaning | Axes |
 |---|---|---|
 | `Body` | Spacecraft body | `+x_B` starboard/right, `+y_B` dorsal/top, `+z_B` thrust/nose. Right-handed: `x_B × y_B = z_B` (unit-tested). |
-| `MoonCentered` | Simulation-state frame, Moon centre origin | Axis orientation (inertial vs Moon-fixed) to be fixed in Phase 1. The tag only stops it being confused with Body/LVLH. |
-| `Lvlh` | Local vertical / local horizontal | LVLH Euler pitch/yaw/roll are display/guidance quantities, **never** body rates. |
+| `MoonCentered` | Moon-centered **inertial** (MCI) for Phase 1 | Non-rotating; point-mass gravity toward the origin. Sidereal rate is stored but not applied to gravity. |
+| `Lvlh` | Local vertical / local horizontal | Display/guidance only; **never** body rates. |
 
 Rules enforced by types:
-- `Vec3<F>` carries its frame `F`. Addition, subtraction and cross product exist only between vectors of the same `F`. Mixing `Vec3<Body>` and `Vec3<MoonCentered>` does not compile.
-- `Position`, `LeverArm`, `Force`, `Torque`, `AngularRate` are distinct newtypes. A force cannot be passed where a torque is expected.
-- `Attitude<From, To>` is a Hamilton, scalar-first unit quaternion that re-expresses a vector from `From` into `To`. `inverse()` swaps the type parameters; composition `then_after` only chains when the middle frames match. `BodyAttitude = Attitude<Body, MoonCentered>`.
+- `Vec3<F>` carries its frame `F`. Mixing frames does not compile.
+- `Position`, `Velocity`, `LeverArm`, `Force`, `Torque`, `AngularRate` are distinct newtypes.
+- `Attitude<From, To>` is a Hamilton, scalar-first unit quaternion. `BodyAttitude = Attitude<Body, MoonCentered>`.
 
-## 2. Precision (contract only)
+## 2. Precision
 
-- Simulation state (position, velocity, attitude): **f64**, Moon-centered.
-- Rendering (later): **camera-relative f32**. Subtract the camera position in f64 on the CPU, upload f32 offsets.
-- Depth (later): **reversed-Z**, `Depth32Float`, clear 0.0, compare GreaterEqual.
+- Simulation state: **f64**, Moon-centered.
+- Rendering (later): camera-relative f32; reversed-Z (unchanged plan).
 
-## 3. Pilot channels vs body axes
+## 3. Pilot channels ↔ body axes (**locked in Phase 1**)
 
-Pilot channels (handoff §4.2 B): `W/S` pitch, `A/D` yaw, `Q/E` roll. In code these are `PilotChannel::{Pitch, Yaw, Roll}`, kept separate from `BodyAxis::{XStarboard, YDorsal, ZNose}`.
+| Pilot channel | Body axis | Positive pilot command |
+|---|---|---|
+| **Pitch** | rotation about **`x_B`** (starboard) | **Nose up** (toward `+y_B` dorsal) = **negative** `ω_x` |
+| **Yaw** | rotation about **`y_B`** (dorsal) | **Nose to starboard** = **positive** `ω_y` |
+| **Roll** | rotation about **`z_B`** (nose) | Positive right-hand about `+z_B` = **positive** `ω_z` |
 
-Prototype bug (handoff §2.1):
-- manual pitch (`W/S`) was mapped to `targetWy` (rotation about `+y_B`);
-- manual yaw (`A/D`) was mapped to `targetWx` (rotation about `+x_B`);
-- LVLH Euler `pitchDeg/yawDeg/rollDeg` were mixed with body rates `(ω_x, ω_y, ω_z)`, causing cross-axis coupling and sign inversions when rolled or pitched near vertical.
+Encoded in `PilotChannel::{body_axis, positive_command_rate_sign, positive_command_rate_body}` and tested by `pilot_mapping_locked`.
 
-**The channel → body-axis mapping is intentionally not encoded in Phase 0.** It is fixed in Phase 1 by sign tests against the geometry in §4 and §5. Geometry check to use there (derived here from the axis definitions, right-hand rule):
-- A positive rotation about `+x_B` (starboard) moves the nose `+z_B` toward `-y_B` (ventral). The nose moves in the dorsal/ventral plane, which is a **pitch** motion.
-- A positive rotation about `+y_B` (dorsal) moves the nose `+z_B` toward `+x_B` (starboard). The nose moves in the left/right plane, which is a **yaw** motion.
-- A rotation about `+z_B` is **roll**.
+This is the **opposite** of the prototype (`pitch → targetWy`, `yaw → targetWx`).
 
-So on these axis definitions, a pure pitch rotation is about `x_B`, and a pure yaw rotation is about `y_B`. That is the opposite assignment from the prototype's `pitch → targetWy`, `yaw → targetWx`. This is a reading of the geometry, not a decision; Darren should confirm it before Phase 1 locks the mapping.
+Geometry (right-hand rule on the handoff axes):
+- Positive rotation about `+x_B` moves the nose toward `-y_B` (ventral) → nose-down pitch.
+- Positive rotation about `+y_B` moves the nose toward `+x_B` (starboard) → yaw to starboard.
 
 ## 4. TVC
 
@@ -53,42 +54,53 @@ Because `l_z < 0`:
 - positive gimbal pitch (`δ_p > 0 ⇒ F_x > 0`) produces **negative τ_y**;
 - positive gimbal yaw (`δ_y > 0 ⇒ F_y < 0`) produces **negative τ_x**.
 
-Both are unit-tested (`tvc_torque_matches_handoff_expansion`, `positive_gimbal_pitch_gives_negative_tau_y`, `positive_gimbal_yaw_gives_negative_tau_x`).
+**Gimbal labels stay as handoff subscripts.** They do **not** match pilot channels:
+- `δ_p` tilts thrust toward `+x_B` and torques about `y_B` (pilot **yaw** axis);
+- `δ_y` torques about `x_B` (pilot **pitch** axis).
 
-Lever arm and CG: `l_z` is measured from the instantaneous CG. CG migrates `z = +0.12 m` (wet) → `-0.32 m` (dry). If pivot and CG share a body-z origin:
-- wet: `l_z = -1.52 − 0.12 = −1.64 m`
-- dry: `l_z = −1.52 − (−0.32) = −1.20 m`
+Combined-angle rotation order remains **provisional** (handoff silent). Servo 45 ms
+time constant is recorded in `constants`; Phase 1 does not filter commands through a servo model.
 
-Both negative, so the sign statements hold across the burn. Code: `TvcGeometry::lever_arm_from_cg`. Assumption to confirm: pivot z and CG z use the same origin.
+## 5. RCS (approximate layout)
 
-Gimbal model in code: `tvc_thrust_body` builds `F = T·[sin δ_p·cos δ_y, −sin δ_y, cos δ_p·cos δ_y]`. This reproduces the handoff's single-axis sign rules. **The order of the two gimbal rotations for combined deflections is not specified in the handoff**; treat combined-angle behaviour as provisional until Phase 1.
+- Plant API: body-mounted thrusters only — `τ = Σ r_i × F_i`. **No** abstract yaw/pitch torque API.
+- Layout: `approximate_nova_c_rcs_layout()` — **approximate, not measured**.
+  - 4 quads × 4 nozzles ( ±x, ±y ) = 16 thrusters at body corners `(±0.95, ±0.95, +1.15) m`.
+  - Per-nozzle thrust **4.45 N** from public Wikipedia / eoPortal Nova-C figures (1 lbf). Not an IM ICD in this repo.
+  - Pitch/yaw couple authority ≈ 4 × 4.45 × (1.15−0.12) ≈ 18 N·m — far below the prototype's abstract 280 N·m clamp; that clamp is not treated as a thruster spec.
+- Helium load 18 kg is tracked; **Isp TBD — not depleted** (no invented Isp).
+- Model → body map (assumption, preserves right-handedness):
+  `(x,y,z)_model → (x, −z, y)_body` (model +Y up → body +Z nose; model +X → body +X starboard assumed).
 
-Naming clash to flag: under the handoff's gimbal labels, `δ_p` ("gimbal pitch") tilts thrust toward `+x_B` and makes torque about `y_B`; `δ_y` ("gimbal yaw") makes torque about `x_B`. Under the geometry in §3, torque about `y_B` yaws and torque about `x_B` pitches. So the gimbal subscript labels do not line up with the geometric pitch/yaw axes. Keep gimbal angles named by their subscript (`δ_p`, `δ_y`) and never infer a pilot channel from the subscript.
+## 6. Dynamics (Phase 1)
 
-## 5. RCS
+- Fixed step **200 Hz**, `dt = 5 ms`, classical **RK4**.
+- Rigid body: `I α + ω × (I ω) = τ`; quaternion `q̇ = ½ q ⊗ ω_body`.
+- Point-mass lunar gravity; altitude = `|r| − R_moon`.
+- Main-engine mass flow `ṁ = T / (Isp g0)`, `g0 = 9.80665`.
+- Replay: `BurnLog` CSV hooks for DOI burns.
 
-- RCS is **body-mounted thruster pods**: `τ_RCS = Σ r_i × F_i`, with `r_i` from the instantaneous CG, in body. Code: `RcsThruster`, `RcsLayout`, `rcs_torque_body`.
-- There is **no abstract "yaw torque" / "pitch torque" plant API**. The prototype's clamped scalar `maxRcsPitchYaw = 280 N·m` is not carried over.
-- **Individual RCS thruster positions, directions and thrust levels are not in the handoff. TBD.** `RcsLayout::default()` is empty on purpose and a test asserts it stays empty until real data is supplied. No layout is invented.
-- Handoff context: cold-gas helium RCS, 18 kg initial; "3-axis cold-gas RCS thruster manifold". The plan cites a public source describing two redundant branches, 4 quads total; that is not a position list.
-
-## 6. Reference numbers (handoff §3.1; data only, `sim::constants`)
+## 7. Reference numbers
 
 | Item | Value |
 |---|---|
 | Moon radius / μ / sidereal rate | 1,737,400 m / 4.902800066e12 m³/s² / 2.6616995e-6 rad/s |
 | Dry / main prop / wet / He RCS | 940 / 960 / 1,900 / 18 kg |
-| VR900 | 4,000 N, Isp 335 s, deep throttle 40–100 % |
-| TVC | ±8°, servo time constant 45 ms |
-| Inertia wet → dry | Ixx = Iyy 2,200 → 1,580; Izz 800 → 620 kg·m² |
+| VR900 | 4,000 N, Isp 335 s, throttle 40–100 % |
+| TVC | ±8°, servo τ 45 ms (recorded, not filtered in Phase 1) |
+| Inertia wet → dry | Ixx=Iyy 2,200→1,580; Izz 800→620 kg·m² |
 | CG z wet → dry | +0.12 → −0.32 m |
 | Footpads | (±1.32, ±1.32, −1.92) m |
-| Physics step | 200 Hz (5 ms), fixed |
+| Physics step | 200 Hz (5 ms) |
+| DOI | 100×100 km circular → pe 15.25 km; analytic ΔV ≈ 19.4 m/s |
 
-## 7. Later regression (Phase 1, not now)
+## 8. DOI regression (plant-level)
 
-DOI failure: vertical rate **+85.5 m/s**, apoapsis **244 km** (Pe 15.0 km). The handoff attributes it to the attitude controller failing to hold retrograde, so the 4,000 N engine fired off-axis. Phase 1 must add a DOI regression asserting radial-rate and apoapsis gates. Not implemented in Phase 0.
+Aligned retrograde open-loop burn must not reproduce prototype failure
+(+85.5 m/s vertical, apoapsis ~244 km). Phase 1 tests the **plant** with attitude
+held by the test harness — this is **not** a guidance/attitude controller.
+Misaligned contrast burn shows elevated apoapsis / radial rate when thrust is off retrograde.
 
-## 8. Terrain structure (plan §18.1 #18 asked for a Phase 0 pick)
+## 9. Terrain structure
 
-Not picked. Cube-sphere quadtree (plan §18.1 #17) and spherical clipmaps (#18) both remain candidates. It is a Phase 3 rendering decision and nothing in Phase 0 depends on it.
+Still not picked (Phase 3).

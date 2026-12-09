@@ -1,15 +1,14 @@
 # ARM64 build smoke (Phase 0)
 
-Status: **documented only, not attempted.**
+Status: **passed on GitHub Actions**, run 48303459268 (9 Dec 2026, triggered by the single Phase 0 push).
+- `aarch64-pc-windows-msvc`: native `windows-11-arm` runner (image `windows-11-vs2026-arm64`). `cargo test --workspace --locked` passed (8 sim + 2 render tests).
+- `x86_64-pc-windows-msvc`: `windows-latest` runner (image `windows-2025-vs2026`). Passed, same tests.
 
-Why not attempted on this box:
+Scope of that result: compile-and-test smoke of the Phase 0 skeleton, which has no wgpu, no egui and no GPU work. It does not show anything about runtime or graphics on the Surface Laptop 7.
+
+Not done on this Linux box (cross-compile):
 - Host is `x86_64-unknown-linux-gnu`.
-- `rustup` is not installed; `rustc 1.85.1` ships only the host std (`lib/rustlib/` contains `etc` and `x86_64-unknown-linux-gnu`).
-- No `aarch64-pc-windows-msvc` std, no Windows SDK, no MSVC/lld-link/clang-cl, no MinGW cross compiler.
+- `rustup` is not installed; `rustc 1.85.1` ships only the host std.
+- No `aarch64-pc-windows-msvc` std, no Windows SDK, no MSVC/lld-link/clang-cl.
 
-What would run the smoke:
-1. GitHub Actions `windows-11-arm` runner (native), via `.github/workflows/ci.yml`, once the repo is pushed and Actions is enabled.
-2. Or on the Surface Laptop 7 itself: install Rust MSVC toolchain, `cargo test --workspace`.
-3. Cross from Linux would need the target std plus the MSVC CRT/SDK (e.g. cargo-xwin). Not set up, and a cross-compile would not prove it runs on Adreno.
-
-No Windows or ARM64 build is claimed to have passed.
+Note: this file was updated locally after the push. The copy on GitHub still says the smoke was "documented only". It will be corrected in the next push.
