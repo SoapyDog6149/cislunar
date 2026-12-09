@@ -16,6 +16,7 @@ use crate::constants::{
 use crate::frames::{
     AngularRate, Body, BodyAttitude, Force, MoonCentered, Position, Torque, Vec3, Velocity,
 };
+use crate::gravity::GravityModel;
 use crate::rcs_layout::approximate_nova_c_rcs_layout;
 
 /// Diagonal inertia in body principal axes (kg·m²).
@@ -173,15 +174,6 @@ struct AttitudeDeriv {
     alpha: Vec3<Body>,
 }
 
-fn point_mass_gravity(pos: Vec3<MoonCentered>) -> Vec3<MoonCentered> {
-    let r2 = pos.dot(pos);
-    if r2 == 0.0 {
-        return Vec3::ZERO;
-    }
-    let r = r2.sqrt();
-    pos.scale(-MOON_MU_M3_S2 / (r2 * r))
-}
-
 fn clamp_main_throttle(cmd: f64) -> f64 {
     if cmd <= 0.0 {
         0.0
@@ -244,10 +236,11 @@ fn translational_deriv(
     vehicle: &Vehicle,
     state: &VehicleState,
     cmd: &ActuatorCommand,
+    gravity: &GravityModel,
 ) -> (TranslationalDeriv, f64, Torque<Body>, MassProperties) {
     let mp = state.mass_properties();
     let (f_mci, tau, mdot) = forces_torques(vehicle, state, cmd, &mp);
-    let g = point_mass_gravity(state.position_mci.0);
+    let g = gravity.acceleration(state.position_mci.0, state.t_s);
     let a = g + f_mci.0.scale(1.0 / mp.mass_kg);
     (
         TranslationalDeriv {
@@ -274,32 +267,37 @@ fn attitude_deriv(state: &VehicleState, mp: &MassProperties, tau: Torque<Body>) 
 
 /// Advance one fixed physics step with classical RK4 on translation + attitude.
 ///
-/// Actuator commands are held constant over the step (no servo lag model beyond
-/// recording the 45 ms time constant in `constants`; Phase 1 does not filter).
-pub fn step(vehicle: &Vehicle, state: &mut VehicleState, cmd: &ActuatorCommand) {
+/// Actuator commands are held constant over the step. Optional servo lag is
+/// applied by the caller via `servo::ActuatorLagState` before invoking `step`.
+pub fn step(
+    vehicle: &Vehicle,
+    state: &mut VehicleState,
+    cmd: &ActuatorCommand,
+    gravity: &GravityModel,
+) {
     let dt = vehicle.dt_s;
     let s0 = state.clone();
 
     // k1
-    let (tr1, mdot1, tau1, mp1) = translational_deriv(vehicle, state, cmd);
+    let (tr1, mdot1, tau1, mp1) = translational_deriv(vehicle, state, cmd, gravity);
     let at1 = attitude_deriv(state, &mp1, tau1);
 
     // k2 at midpoint with Euler half-step from k1
     let mut s2 = s0.clone();
     apply_euler(&mut s2, &tr1, &at1, mdot1, 0.5 * dt);
-    let (tr2, mdot2, tau2, mp2) = translational_deriv(vehicle, &s2, cmd);
+    let (tr2, mdot2, tau2, mp2) = translational_deriv(vehicle, &s2, cmd, gravity);
     let at2 = attitude_deriv(&s2, &mp2, tau2);
 
     // k3
     let mut s3 = s0.clone();
     apply_euler(&mut s3, &tr2, &at2, mdot2, 0.5 * dt);
-    let (tr3, mdot3, tau3, mp3) = translational_deriv(vehicle, &s3, cmd);
+    let (tr3, mdot3, tau3, mp3) = translational_deriv(vehicle, &s3, cmd, gravity);
     let at3 = attitude_deriv(&s3, &mp3, tau3);
 
     // k4
     let mut s4 = s0.clone();
     apply_euler(&mut s4, &tr3, &at3, mdot3, dt);
-    let (tr4, mdot4, tau4, mp4) = translational_deriv(vehicle, &s4, cmd);
+    let (tr4, mdot4, tau4, mp4) = translational_deriv(vehicle, &s4, cmd, gravity);
     let at4 = attitude_deriv(&s4, &mp4, tau4);
 
     // Combine
@@ -367,6 +365,7 @@ pub fn step_with_external_torque(
     state: &mut VehicleState,
     cmd: &ActuatorCommand,
     tau_extra_body: Vec3<Body>,
+    gravity: &GravityModel,
 ) {
     // Temporarily wrap by augmenting RCS-free torque: run a custom step.
     // Simplest approach: add an equal-and-opposite pair is hard; instead do a
@@ -378,7 +377,7 @@ pub fn step_with_external_torque(
         let mp = s.mass_properties();
         let (f_mci, tau, mdot) = forces_torques(vehicle, s, cmd, &mp);
         let tau = Torque(tau.0 + tau_extra_body);
-        let g = point_mass_gravity(s.position_mci.0);
+        let g = gravity.acceleration(s.position_mci.0, s.t_s);
         let a = g + f_mci.0.scale(1.0 / mp.mass_kg);
         let tr = TranslationalDeriv {
             v: s.velocity_mci.0,

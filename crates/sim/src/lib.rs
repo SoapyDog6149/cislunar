@@ -1,38 +1,63 @@
-//! Nova-C IM-3 simulation crate — Phase 1 deterministic 6-DOF core.
+//! Nova-C IM-3 simulation crate — Phase 2 GNC on the Phase 1 6-DOF plant.
 //!
 //! - Fixed-step RK4 at 200 Hz (`constants::PHYSICS_DT_S`).
-//! - Body-mounted RCS (approximate 4-quad layout) + TVC.
-//! - Point-mass lunar gravity; spherical Moon radius for altitude.
-//! - Locked pilot pitch/yaw/roll ↔ body-axis mapping (see `pilot`).
-//! - Headless tests only; no GPU, no guidance (PVG/MEKF are Phase 2).
+//! - Body-mounted RCS (approximate 4-quad layout) + TVC + optional actuator lag.
+//! - Gravity: point-mass / GRAIL low-degree / mascons-TBD.
+//! - Guidance: 3D PVG + 2D bilinear tangent (planar baseline), ZEM/ZEV, DOI closed-loop.
+//! - 15-state MEKF (ideal consistency; ASSUMED noise when enabled).
+//! - Headless tests only; no GPU / cockpit UI (Phase 3–4).
 
 pub mod actuators;
+pub mod attitude_ctrl;
+pub mod config;
 pub mod constants;
 pub mod dynamics;
 pub mod frames;
+pub mod gravity;
+pub mod guidance;
 pub mod log;
+pub mod mekf;
+pub mod mission;
 pub mod orbit;
 pub mod pilot;
 pub mod rcs_layout;
+pub mod servo;
 
 pub use actuators::{
     rcs_force_torque_body, rcs_torque_body, tvc_thrust_body, tvc_torque_body, GimbalAngles,
     RcsLayout, RcsThruster, TvcGeometry,
+};
+pub use attitude_ctrl::{
+    allocate_rcs_torque, attitude_torque_cmd, command_from_mode, quat_error_body, AttitudeCommand,
+    AttitudeGains, ManualCommand, PilotMode,
+};
+pub use config::{
+    AssumptionToggles, GateConditions, GravityMode, GuidanceLawKind, LandingSite, PresetKind,
+    RunConfig, SensorMode,
 };
 pub use dynamics::{
     angular_momentum_mci, main_thrust_n, mass_properties, step, step_with_external_torque,
     ActuatorCommand, InertiaDiag, MassProperties, Vehicle, VehicleState,
 };
 pub use frames::{
-    attitude_from_body_z_x, torque_from, AngularRate, Attitude, Body, BodyAttitude, Force,
-    Frame, LeverArm, Lvlh, MoonCentered, Position, Torque, Vec3, Velocity,
+    attitude_from_body_z_x, torque_from, AngularRate, Attitude, Body, BodyAttitude, Force, Frame,
+    LeverArm, Lvlh, MoonCentered, Position, Torque, Vec3, Velocity,
+};
+pub use gravity::{GrailLowDegree, GravityModel, GRAIL_R_REF_M};
+pub use guidance::{
+    bilinear_steering_plane, run_doi_closed_loop, Bilinear2dSolution, Bilinear2dSolver,
+    DoiBurnResult, HazardFlag, Pvg3dProblem, Pvg3dSolution, Pvg3dSolver, PvgSolveStatus,
+    ZemZevCommand, ZemZevGuidance,
 };
 pub use log::BurnLog;
+pub use mekf::Mekf;
+pub use mission::{evaluate_gates, GateStatus, GncMode, MissionMode};
 pub use orbit::{doi_delta_v_analytic, osculating, OsculatingElements};
 pub use pilot::{BodyAxis, PilotChannel};
 pub use rcs_layout::{
     approximate_nova_c_rcs_layout, RCS_QUAD_ARM_M, RCS_QUAD_Z_M, RCS_THRUSTER_THRUST_N,
 };
+pub use servo::ActuatorLagState;
 
 #[cfg(test)]
 mod tests;

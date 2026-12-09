@@ -104,3 +104,11 @@ Misaligned contrast burn shows elevated apoapsis / radial rate when thrust is of
 ## 9. Terrain structure
 
 Still not picked (Phase 3).
+
+
+## 10. Phase 2 additions
+
+- Gravity model injectable into `dynamics::step` (`GravityModel`).
+- Actuator lag optional via `servo::ActuatorLagState` (caller-side).
+- Attitude loop: `attitude_ctrl` + RCS allocator; TVC assist optional.
+- Guidance comparison: 3D PVG vs 2D bilinear (see `docs/phase2-gnc.md`).

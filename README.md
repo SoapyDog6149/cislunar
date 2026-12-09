@@ -1,36 +1,19 @@
 # Nova-C IM-3 native simulator
 
-Private. Native Windows rebuild of the Nova-C IM-3 6-DOF lunar descent and 3D Primer Vector Guidance prototype, landing at Reiner Gamma.
+Private. Native Windows rebuild of the Nova-C IM-3 6-DOF lunar descent and 3D Primer Vector Guidance prototype, landing at Reiner Gamma (7.585° N, 58.725° W).
 
-Stack: Rust + wgpu (DirectX 12 forced on Windows) + egui/eframe cockpit, hand-rolled fixed-timestep 200 Hz RK4 6-DOF core.
+Stack: Rust + wgpu (DirectX 12 on Windows) + egui/eframe cockpit (later), hand-rolled fixed-timestep 200 Hz RK4 6-DOF core.
 
-## Status: Phase 1 (deterministic 6-DOF core)
+## Status
 
-| Crate | Role | Content |
-|---|---|---|
-| `crates/sim` | 6-DOF core | Frame-tagged types, locked pilot mapping, approximate 4-quad RCS, TVC, RK4 plant, point-mass gravity, DOI burn log, headless tests |
-| `crates/render` | wgpu rendering (later) | `QualityTier` schema only |
-| `crates/ui` | egui cockpit (later) | placeholder |
-| `crates/assets-tooling` | offline asset baking (later) | placeholder |
+- **Phase 0** — workspace, frame/torque contracts, quality tiers, CI matrix.
+- **Phase 1** — RK4 200 Hz 6-DOF, locked pitch/yaw, approximate RCS, lander assets on GitHub.
+- **Phase 2** — GNC (handoff): 3D PVG, 2D bilinear tangent (planar baseline), ZEM/ZEV + HDA gate interface, 15-state MEKF, assumption toggles/presets, closed-loop attitude + DOI. Headless only — no cockpit UI / wgpu (Phase 3–4).
 
-No PVG, MEKF, cockpit UI, plume, or terrain rendering yet (Phase 2+).
+See `docs/phase2-gnc.md` and `docs/design-frame-torque-contracts.md`.
 
-Docs:
-- `docs/design-frame-torque-contracts.md` — frames, locked pitch/yaw, TVC/RCS, dynamics
-- `docs/settings-quality-tiers.md` + `config/settings.example.toml`
-- `docs/ci-matrix-plan.md`, `docs/arm64-build-smoke.md`
-- `docs/handoff-vs-plan.md`
-
-## Build (dev host)
-
-```
+```bash
 cargo test --workspace --locked
 ```
 
-## Assets
-
-Under `assets/`:
-- `assets/lander/` — GLB, glTF+bin, `M-1_*` lander textures.
-- `assets/discarded-zip-lunar-ground/` — zip `Moon_Surface_*` / `Ground_opacity.jpg` archived only; **not** the lunar-surface source (NASA / RSS-Textures later).
-
-The original model zip (~111 MB) is not in git (GitHub 100 MB file limit). Duplicate exports (`file.osgjs`, wireframe, preview JPEGs) are omitted.
+The zip's lunar ground is archived under `assets/discarded-zip-lunar-ground/` and is not used as terrain.
