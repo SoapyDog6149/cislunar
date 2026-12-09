@@ -1,4 +1,4 @@
-//! Render one Phase 3 look-dev PNG (black sky, NASA ground, Nova-C, one sun).
+//! Render one Phase 3 look-dev PNG (black sky, NASA heightfield, Nova-C, one sun).
 
 use std::path::PathBuf;
 
@@ -16,6 +16,10 @@ fn main() {
         .next()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("assets"));
+    let stride: u32 = args
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1); // full 2 m NAC grid by default
 
     let req = LookdevRequest {
         assets_root: &assets,
@@ -25,15 +29,17 @@ fn main() {
         backend: GraphicsBackend::Dx12,
         tier_selection: TierSelection::Auto,
         manual_tier: QualityTier::Medium,
+        terrain_stride: stride,
     };
 
     match render_lookdev_png(req) {
         Ok(settings) => {
             println!(
-                "ok tier={} aniso={} msaa={} -> {}",
+                "ok tier={} aniso={} msaa={} stride={} -> {}",
                 settings.tier.as_str(),
                 settings.aniso_max,
                 settings.msaa_samples,
+                stride,
                 out.display()
             );
         }

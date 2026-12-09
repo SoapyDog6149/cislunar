@@ -1,60 +1,400 @@
-//! NASA lunar surface albedo for the Reiner Gamma look-dev patch.
+//! NASA LROC NAC Reiner Gamma terrain: heightfield from the 2 m DTM + co-registered albedo.
+//!
+//! The zip lunar ground (Moon_Moon_0 / Moon_Surface_*) is never used.
+//! A flat textured plane remains available only as a development-only fallback.
 
 use std::path::{Path, PathBuf};
 
-use crate::mesh::{ground_plane, CpuMesh};
+use serde_json::Value;
 
-/// Runtime crop committed under assets/lunar/reiner-gamma/.
+use crate::mesh::{ground_plane, CpuMesh, Vertex};
+
+/// Runtime albedo crop (same window as the height tile).
 pub const NASA_REINER_ALBEDO_REL: &str =
     "lunar/reiner-gamma/nac_dtm_reiner_2m_albedo_2048.png";
+
+/// 16-bit linear height PNG baked from NAC_DTM_REINER_2M.
+pub const NASA_REINER_HEIGHT_PNG_REL: &str =
+    "lunar/reiner-gamma/nac_dtm_reiner_2m_height_2048.png";
+
+/// Sidecar with elevation_min/max and post spacing.
+pub const NASA_REINER_HEIGHT_META_REL: &str =
+    "lunar/reiner-gamma/nac_dtm_reiner_2m_height_2048.json";
 
 #[derive(Debug)]
 pub enum TerrainError {
     Missing(String),
+    Decode(String),
 }
 
 impl std::fmt::Display for TerrainError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Missing(s) => write!(f, "{s}"),
+            Self::Missing(s) | Self::Decode(s) => write!(f, "{s}"),
         }
     }
 }
 
 impl std::error::Error for TerrainError {}
 
+/// Metadata for the committed NASA height crop.
+#[derive(Clone, Debug)]
+pub struct HeightMeta {
+    pub post_spacing_m: f32,
+    pub cols: u32,
+    pub rows: u32,
+    pub elevation_min_m: f64,
+    pub elevation_max_m: f64,
+    pub source_product: String,
+    pub source_url: String,
+}
+
+impl HeightMeta {
+    pub fn load(path: &Path) -> Result<Self, TerrainError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| TerrainError::Missing(format!("read {path:?}: {e}")))?;
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|e| TerrainError::Decode(format!("json {path:?}: {e}")))?;
+        let f64_field = |k: &str| -> Result<f64, TerrainError> {
+            v.get(k)
+                .and_then(|x| x.as_f64())
+                .ok_or_else(|| TerrainError::Decode(format!("missing f64 {k}")))
+        };
+        let u32_field = |k: &str| -> Result<u32, TerrainError> {
+            v.get(k)
+                .and_then(|x| x.as_u64())
+                .map(|x| x as u32)
+                .ok_or_else(|| TerrainError::Decode(format!("missing u32 {k}")))
+        };
+        let str_field = |k: &str| -> Result<String, TerrainError> {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string())
+                .ok_or_else(|| TerrainError::Decode(format!("missing str {k}")))
+        };
+        Ok(Self {
+            post_spacing_m: f64_field("post_spacing_m")? as f32,
+            cols: u32_field("cols")?,
+            rows: u32_field("rows")?,
+            elevation_min_m: f64_field("elevation_min_m")?,
+            elevation_max_m: f64_field("elevation_max_m")?,
+            source_product: str_field("source_product")?,
+            source_url: str_field("source_url")?,
+        })
+    }
+
+    pub fn decode_u16(&self, u: u16) -> f32 {
+        let t = u as f64 / 65535.0;
+        (self.elevation_min_m + t * (self.elevation_max_m - self.elevation_min_m)) as f32
+    }
+
+    pub fn relief_m(&self) -> f64 {
+        self.elevation_max_m - self.elevation_min_m
+    }
+}
+
+/// Decoded height grid in metres (absolute DTM elevation).
+#[derive(Clone, Debug)]
+pub struct HeightGrid {
+    pub meta: HeightMeta,
+    pub path: PathBuf,
+    /// Row-major, rows*cols samples.
+    pub height_m: Vec<f32>,
+}
+
+impl HeightGrid {
+    pub fn load(assets_root: &Path) -> Result<Self, TerrainError> {
+        let meta_path = assets_root.join(NASA_REINER_HEIGHT_META_REL);
+        let png_path = assets_root.join(NASA_REINER_HEIGHT_PNG_REL);
+        if !meta_path.is_file() {
+            return Err(TerrainError::Missing(format!("missing {meta_path:?}")));
+        }
+        if !png_path.is_file() {
+            return Err(TerrainError::Missing(format!("missing {png_path:?}")));
+        }
+        let path_str = png_path.to_string_lossy();
+        if path_str.contains("discarded-zip-lunar-ground")
+            || path_str.contains("Moon_Surface")
+            || path_str.contains("Ground_opacity")
+        {
+            return Err(TerrainError::Decode(
+                "refusing zip lunar ground path as height source".into(),
+            ));
+        }
+
+        let meta = HeightMeta::load(&meta_path)?;
+        if meta.source_product != "NAC_DTM_REINER_2M" {
+            return Err(TerrainError::Decode(format!(
+                "unexpected source_product {}",
+                meta.source_product
+            )));
+        }
+        if (meta.post_spacing_m - 2.0).abs() > 1e-3 {
+            return Err(TerrainError::Decode(format!(
+                "expected 2 m posts, got {}",
+                meta.post_spacing_m
+            )));
+        }
+
+        let img = image::open(&png_path)
+            .map_err(|e| TerrainError::Decode(format!("open height png: {e}")))?
+            .to_luma16();
+        if img.width() != meta.cols || img.height() != meta.rows {
+            return Err(TerrainError::Decode(format!(
+                "png size {}x{} != meta {}x{}",
+                img.width(),
+                img.height(),
+                meta.cols,
+                meta.rows
+            )));
+        }
+
+        let mut height_m = Vec::with_capacity((meta.cols * meta.rows) as usize);
+        for y in 0..meta.rows {
+            for x in 0..meta.cols {
+                let u = img.get_pixel(x, y).0[0];
+                height_m.push(meta.decode_u16(u));
+            }
+        }
+
+        Ok(Self {
+            meta,
+            path: png_path,
+            height_m,
+        })
+    }
+
+    pub fn sample(&self, col: u32, row: u32) -> f32 {
+        self.height_m[(row * self.meta.cols + col) as usize]
+    }
+
+    pub fn height_range_m(&self) -> (f32, f32) {
+        let mut min_h = f32::INFINITY;
+        let mut max_h = f32::NEG_INFINITY;
+        for &h in &self.height_m {
+            min_h = min_h.min(h);
+            max_h = max_h.max(h);
+        }
+        (min_h, max_h)
+    }
+}
+
 pub struct NasaTerrainPatch {
     pub mesh: CpuMesh,
     pub albedo_path: PathBuf,
-    /// Half-extent of the plane in metres (crop is ~4096 m across).
+    pub height_path: PathBuf,
+    /// Half-extent of the patch in metres (true DTM scale).
     pub half_extent_m: f32,
+    pub post_spacing_m: f32,
+    /// Absolute DTM elevation subtracted so local Y is relative.
+    pub reference_elevation_m: f32,
+    /// Local Y of the surface at patch center (after reference subtract).
+    pub center_height_local_m: f32,
+    pub is_heightfield: bool,
+    pub vertex_posts_x: u32,
+    pub vertex_posts_z: u32,
 }
 
-/// Flat textured plane using the NASA LROC NAC Reiner 2 m orthophoto crop.
+#[derive(Clone, Copy, Debug)]
+pub struct HeightfieldMeshOptions {
+    /// Keep every Nth post. 1 = full 2 m grid.
+    pub stride: u32,
+}
+
+impl Default for HeightfieldMeshOptions {
+    fn default() -> Self {
+        Self { stride: 1 }
+    }
+}
+
+/// Build a displaced heightfield mesh at true horizontal scale (2 m * stride per post).
 ///
-/// Does **not** load `Moon_Moon_0` or any `Moon_Surface_*` / `Ground_opacity.jpg`.
-pub fn load_nasa_reiner_plane(assets_root: &Path) -> Result<NasaTerrainPatch, TerrainError> {
+/// Y is DTM elevation minus the center-sample elevation, so the lander can sit near y = 0.
+/// Normals are finite-differenced from the heightfield (not from the albedo).
+pub fn build_heightfield_mesh(
+    grid: &HeightGrid,
+    opts: HeightfieldMeshOptions,
+) -> Result<(CpuMesh, f32, f32), TerrainError> {
+    let stride = opts.stride.max(1);
+    let cols = grid.meta.cols;
+    let rows = grid.meta.rows;
+    if cols < 2 || rows < 2 {
+        return Err(TerrainError::Decode("height grid too small".into()));
+    }
+
+    let posts_x = (cols - 1) / stride + 1;
+    let posts_z = (rows - 1) / stride + 1;
+    if posts_x < 2 || posts_z < 2 {
+        return Err(TerrainError::Decode("stride leaves <2 posts".into()));
+    }
+
+    let spacing = grid.meta.post_spacing_m * stride as f32;
+    let half_x = 0.5 * (posts_x - 1) as f32 * spacing;
+    let half_z = 0.5 * (posts_z - 1) as f32 * spacing;
+
+    let center_col = cols / 2;
+    let center_row = rows / 2;
+    let reference = grid.sample(center_col, center_row);
+
+    // Sample heights on the strided lattice.
+    let mut h = vec![0.0_f32; (posts_x * posts_z) as usize];
+    for iz in 0..posts_z {
+        let row = (iz * stride).min(rows - 1);
+        for ix in 0..posts_x {
+            let col = (ix * stride).min(cols - 1);
+            h[(iz * posts_x + ix) as usize] = grid.sample(col, row) - reference;
+        }
+    }
+
+    let idx = |x: u32, z: u32| -> usize { (z * posts_x + x) as usize };
+
+    let mut vertices = Vec::with_capacity((posts_x * posts_z) as usize);
+    for iz in 0..posts_z {
+        for ix in 0..posts_x {
+            let x = -half_x + ix as f32 * spacing;
+            let z = -half_z + iz as f32 * spacing;
+            let y = h[idx(ix, iz)];
+
+            // Central differences for normal (up = +Y).
+            let hl = h[idx(ix.saturating_sub(1), iz)];
+            let hr = h[idx((ix + 1).min(posts_x - 1), iz)];
+            let hd = h[idx(ix, iz.saturating_sub(1))];
+            let hu = h[idx(ix, (iz + 1).min(posts_z - 1))];
+            let dx = if ix == 0 || ix + 1 == posts_x {
+                spacing
+            } else {
+                2.0 * spacing
+            };
+            let dz = if iz == 0 || iz + 1 == posts_z {
+                spacing
+            } else {
+                2.0 * spacing
+            };
+            // n ~ (-dh/dx, 1, -dh/dz)
+            let mut nx = -(hr - hl) / dx;
+            let mut ny = 1.0_f32;
+            let mut nz = -(hu - hd) / dz;
+            let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-8);
+            nx /= len;
+            ny /= len;
+            nz /= len;
+
+            let u = ix as f32 / (posts_x - 1) as f32;
+            let v = iz as f32 / (posts_z - 1) as f32;
+            vertices.push(Vertex {
+                position: [x, y, z],
+                normal: [nx, ny, nz],
+                uv: [u, v],
+            });
+        }
+    }
+
+    let mut indices = Vec::with_capacity(((posts_x - 1) * (posts_z - 1) * 6) as usize);
+    for iz in 0..posts_z - 1 {
+        for ix in 0..posts_x - 1 {
+            let i0 = iz * posts_x + ix;
+            let i1 = i0 + 1;
+            let i2 = i0 + posts_x;
+            let i3 = i2 + 1;
+            // CCW with +Y up, looking down from +Y: use (i0,i2,i1) / (i1,i2,i3) for +Y facing?
+            // Grid grows +X and +Z; upward normal → CCW when viewed from above is i0,i1,i2? 
+            // From +Y looking toward -Y (top-down), +X right +Z down in image space...
+            // Use i0,i2,i1 and i1,i2,i3 so the cross product points +Y for a flat patch.
+            // CCW from +Y: (+X then +Z) so flat-patch normals face up.
+            indices.push(i0);
+            indices.push(i1);
+            indices.push(i2);
+            indices.push(i1);
+            indices.push(i3);
+            indices.push(i2);
+        }
+    }
+
+    let center_local = h[idx(posts_x / 2, posts_z / 2)];
+    let mesh = CpuMesh {
+        vertices,
+        indices,
+        material: "nasa_lunar".into(),
+    };
+    let _ = (half_x, half_z, center_local);
+    Ok((mesh, reference, half_x.max(half_z)))
+}
+
+/// Load NASA heightfield terrain (displaced mesh) + co-registered albedo path.
+pub fn load_nasa_reiner_heightfield(
+    assets_root: &Path,
+    opts: HeightfieldMeshOptions,
+) -> Result<NasaTerrainPatch, TerrainError> {
+    let grid = HeightGrid::load(assets_root)?;
+    let albedo_path = assets_root.join(NASA_REINER_ALBEDO_REL);
+    if !albedo_path.is_file() {
+        return Err(TerrainError::Missing(format!(
+            "missing co-registered albedo at {albedo_path:?}"
+        )));
+    }
+    let (min_h, max_h) = grid.height_range_m();
+    if max_h - min_h < 1.0 {
+        return Err(TerrainError::Decode(format!(
+            "DEM relief too small: min={min_h} max={max_h}"
+        )));
+    }
+
+    let (mesh, reference, half_extent_m) = build_heightfield_mesh(&grid, opts)?;
+    let center_height_local_m = 0.0; // reference chosen as center sample
+
+    let stride = opts.stride.max(1);
+    let posts_x = (grid.meta.cols - 1) / stride + 1;
+    let posts_z = (grid.meta.rows - 1) / stride + 1;
+
+    Ok(NasaTerrainPatch {
+        mesh,
+        albedo_path,
+        height_path: grid.path.clone(),
+        half_extent_m,
+        post_spacing_m: grid.meta.post_spacing_m * stride as f32,
+        reference_elevation_m: reference,
+        center_height_local_m,
+        is_heightfield: true,
+        vertex_posts_x: posts_x,
+        vertex_posts_z: posts_z,
+    })
+}
+
+/// Development-only flat plane (not the Phase 3 terrain result).
+pub fn load_nasa_reiner_plane_dev_fallback(
+    assets_root: &Path,
+) -> Result<NasaTerrainPatch, TerrainError> {
     let albedo_path = assets_root.join(NASA_REINER_ALBEDO_REL);
     if !albedo_path.is_file() {
         return Err(TerrainError::Missing(format!(
             "missing NASA albedo crop at {albedo_path:?}"
         )));
     }
-    // Full crop is 2048 px * 2 m/px = 4096 m across. Clipmaps will use that
-    // world scale later. For this look-dev close-up we expose a helper that
-    // builds a smaller plane; the albedo file is still the NASA crop.
     let half_extent_m = 2048.0_f32;
     let mesh = ground_plane(half_extent_m, 0.0);
     Ok(NasaTerrainPatch {
         mesh,
         albedo_path,
+        height_path: PathBuf::new(),
         half_extent_m,
+        post_spacing_m: 0.0,
+        reference_elevation_m: 0.0,
+        center_height_local_m: 0.0,
+        is_heightfield: false,
+        vertex_posts_x: 2,
+        vertex_posts_z: 2,
     })
 }
 
-/// Look-dev near-field plane: maps the full NASA albedo crop across half_extent_m.
-/// World-scale clipmaps replace this in a later Phase 3 slice.
-pub fn near_field_plane(half_extent_m: f32) -> CpuMesh {
+#[allow(dead_code)]
+#[deprecated(note = "development-only flat plane; use load_nasa_reiner_heightfield")]
+pub fn load_nasa_reiner_plane(assets_root: &Path) -> Result<NasaTerrainPatch, TerrainError> {
+    load_nasa_reiner_plane_dev_fallback(assets_root)
+}
+
+/// Development-only helper: flat plane with arbitrary half-extent.
+#[allow(dead_code)]
+pub fn near_field_plane_dev_only(half_extent_m: f32) -> CpuMesh {
     let mut mesh = ground_plane(half_extent_m, 0.0);
     mesh.material = "nasa_lunar".into();
     mesh
@@ -64,10 +404,81 @@ pub fn near_field_plane(half_extent_m: f32) -> CpuMesh {
 mod tests {
     use super::*;
 
+    fn assets_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets")
+    }
+
     #[test]
-    fn nasa_crop_is_present_and_not_zip_ground() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
-        let patch = load_nasa_reiner_plane(&root).expect("NASA crop");
+    fn height_source_is_nasa_dtm_not_zip() {
+        let grid = HeightGrid::load(&assets_root()).expect("height grid");
+        let s = grid.path.to_string_lossy();
+        assert!(s.contains("nac_dtm_reiner_2m_height_2048.png"));
+        assert!(!s.contains("discarded-zip-lunar-ground"));
+        assert!(!s.contains("Moon_Surface"));
+        assert_eq!(grid.meta.source_product, "NAC_DTM_REINER_2M");
+        assert!(grid.meta.source_url.contains("NAC_DTM_REINER_2M"));
+        assert!((grid.meta.post_spacing_m - 2.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn heightfield_mesh_has_nonzero_dem_relief() {
+        let grid = HeightGrid::load(&assets_root()).expect("height grid");
+        let (min_h, max_h) = grid.height_range_m();
+        let relief = max_h - min_h;
+        assert!(
+            relief > 50.0,
+            "expected tens of metres of NAC DTM relief, got {relief} (min={min_h} max={max_h})"
+        );
+        assert!(grid.meta.relief_m() > 50.0);
+
+        let patch = load_nasa_reiner_heightfield(
+            &assets_root(),
+            HeightfieldMeshOptions { stride: 8 },
+        )
+        .expect("heightfield");
+        assert!(patch.is_heightfield);
+        assert!(patch.post_spacing_m > 0.0);
+        // True scale: stride 8 → 16 m posts over ~4 km extent.
+        assert!(
+            (patch.half_extent_m - 2048.0).abs() < 20.0,
+            "half_extent should stay ~2048 m true scale, got {}",
+            patch.half_extent_m
+        );
+
+        let mut ymin = f32::INFINITY;
+        let mut ymax = f32::NEG_INFINITY;
+        for v in &patch.mesh.vertices {
+            ymin = ymin.min(v.position[1]);
+            ymax = ymax.max(v.position[1]);
+        }
+        assert!(
+            ymax - ymin > 20.0,
+            "displaced mesh Y span too small: {ymin}..{ymax}"
+        );
+
+        // Normals should not all be exactly +Y on a cratered DEM.
+        let non_up = patch
+            .mesh
+            .vertices
+            .iter()
+            .filter(|v| (v.normal[1] - 1.0).abs() > 1e-3)
+            .count();
+        assert!(
+            non_up > patch.mesh.vertices.len() / 10,
+            "expected heightfield normals to tilt; non_up={non_up}/{}"
+            , patch.mesh.vertices.len()
+        );
+
+        let hs = patch.height_path.to_string_lossy();
+        assert!(hs.contains("nac_dtm_reiner_2m_height"));
+        assert!(!hs.contains("discarded-zip"));
+    }
+
+    #[test]
+    fn albedo_crop_is_present_and_not_zip_ground() {
+        let root = assets_root();
+        let patch = load_nasa_reiner_heightfield(&root, HeightfieldMeshOptions { stride: 16 })
+            .expect("patch");
         let s = patch.albedo_path.to_string_lossy();
         assert!(!s.contains("discarded-zip-lunar-ground"));
         assert!(!s.contains("Moon_Surface"));

@@ -1,0 +1,28 @@
+{
+  "source_product": "NAC_DTM_REINER_2M",
+  "source_url": "https://pds.mcp.nasa.gov/data/store/img/lunar_reconnaissance_orbiter/pds4/lroc/lro-l-lroc-5-rdr/LROLRC_2001/DATA/SDP/NAC_DTM/REINER_2M/NAC_DTM_REINER_2M.TIF",
+  "product_page": "https://data.lroc.im-ldi.com/lroc/view_rdr_product/NAC_DTM_REINER_2M",
+  "credit": "NASA / LROC / ASU",
+  "post_spacing_m": 2.0,
+  "cols": 2048,
+  "rows": 2048,
+  "elevation_min_m": -1871.9251708984375,
+  "elevation_max_m": -1738.5753173828125,
+  "decode": "height_m = elevation_min_m + (u16 / 65535.0) * (elevation_max_m - elevation_min_m)",
+  "center_lat_deg": 7.585,
+  "center_lon_deg_west": 58.725,
+  "half_extent_m": 2048.0,
+  "extent_m": 4096.0,
+  "projected_ulx_m": 3648004.000001101,
+  "projected_uly_m": 232052.00000006842,
+  "pixel_size_m": 2.0,
+  "crs": "Equirectangular Moon, std parallel 7 deg, lon origin 180 deg",
+  "lola_rms_m": 1.22,
+  "co_registered_albedo": "nac_dtm_reiner_2m_albedo_2048.png",
+  "not_used": [
+    "Moon_Moon_0",
+    "Moon_Surface_*",
+    "Ground_opacity.jpg",
+    "assets/discarded-zip-lunar-ground"
+  ]
+}

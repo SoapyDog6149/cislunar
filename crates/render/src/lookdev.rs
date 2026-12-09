@@ -14,7 +14,7 @@ use crate::gpu::{GpuContext, GpuInitError};
 use crate::lander::{self, LanderLoadError};
 use crate::mesh::{GpuMesh, Vertex};
 use crate::settings::RenderSettings;
-use crate::terrain::{self, near_field_plane, TerrainError};
+use crate::terrain::{self, HeightfieldMeshOptions, TerrainError};
 use crate::{GraphicsBackend, QualityTier, TierSelection};
 
 #[repr(C)]
@@ -67,6 +67,8 @@ pub struct LookdevRequest<'a> {
     pub backend: GraphicsBackend,
     pub tier_selection: TierSelection,
     pub manual_tier: QualityTier,
+    /// Heightfield post stride. 1 = full 2 m NAC grid; tests may use 4–8.
+    pub terrain_stride: u32,
 }
 
 struct DrawItem {
@@ -147,22 +149,39 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     let queue = &gpu.queue;
 
     let lander = lander::load_lander(&req.assets_root.join("lander")).map_err(LookdevError::Lander)?;
-    let mut terrain = terrain::load_nasa_reiner_plane(req.assets_root).map_err(LookdevError::Terrain)?;
-    // Close look-dev: spread the NASA crop across a ~120 m plane so crater
-    // albedo is visible under the lander. True 2 m/px world scale needs clipmaps.
-    terrain.mesh = near_field_plane(60.0);
-    terrain.half_extent_m = 60.0;
+    // True-scale NAC 2 m heightfield (stride may thin posts for tests / lavapipe).
+    let terrain = terrain::load_nasa_reiner_heightfield(
+        req.assets_root,
+        HeightfieldMeshOptions {
+            stride: req.terrain_stride.max(1),
+        },
+    )
+    .map_err(LookdevError::Terrain)?;
+    assert!(
+        terrain.is_heightfield,
+        "look-dev must use displaced heightfield, not the flat-plane fallback"
+    );
+    eprintln!(
+        "terrain: heightfield posts={}x{} spacing_m={:.3} half_extent_m={:.1} ref_elev_m={:.2} verts={}",
+        terrain.vertex_posts_x,
+        terrain.vertex_posts_z,
+        terrain.post_spacing_m,
+        terrain.half_extent_m,
+        terrain.reference_elevation_m,
+        terrain.mesh.vertices.len()
+    );
 
-    // Camera: three-quarter view of the lander above the NASA patch.
-    let eye = DVec3::new(12.0, 7.0, 14.0);
-    let target = DVec3::new(0.0, 1.5, 0.0);
+    // Mid-field camera: lander readable, nearby DEM relief + low sun for rims.
+    // Finite ~4 km patch edge remains visible toward the horizon.
+    let eye = DVec3::new(95.0, 42.0, 120.0);
+    let target = DVec3::new(0.0, 3.0, 0.0);
     let (view, eye_out) = look_at_camera_relative(eye, target, DVec3::Y);
     let aspect = req.width as f32 / req.height as f32;
-    let proj = perspective_reversed_z(50.0_f32.to_radians(), aspect, 0.05);
+    let proj = perspective_reversed_z(42.0_f32.to_radians(), aspect, 0.25);
     let view_proj = proj * view;
 
-    // Low sun for crater relief on the NASA albedo.
-    let sun_dir = Vec3::new(0.35, 0.55, 0.75).normalize();
+    // Low sun angle so heightfield normals create crater-rim / slope shading.
+    let sun_dir = Vec3::new(0.92, 0.18, 0.15).normalize();
 
     let uniforms = FrameUniforms {
         view_proj: view_proj.to_cols_array_2d(),
@@ -174,8 +193,8 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             eye_out.z as f32,
         ],
         _pad1: 0.0,
-        ambient: 0.04,
-        exposure: 1.35,
+        ambient: 0.03,
+        exposure: 1.55,
         _pad2: 0.0,
         _pad3: 0.0,
     };
@@ -287,7 +306,8 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         let _ = std::fs::remove_file(fallback_path);
     }
 
-    let lander_world = DVec3::ZERO;
+    // Heightfield Y is relative to the center DTM sample, so y=0 is local surface.
+    let lander_world = DVec3::new(0.0, terrain.center_height_local_m as f64, 0.0);
     let mut draws: Vec<DrawItem> = Vec::new();
 
     for cpu in &lander.meshes {

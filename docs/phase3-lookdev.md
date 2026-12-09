@@ -37,3 +37,16 @@ Left for a later small fix; did not block graphics:
 
 - `pvg3d_newton_converges_on_uniform_g_truth` does not assert the full H(tf)=0 solve
 - `bilinear2d_stays_planar` discards `solve_planar_gate`
+
+
+## Heightfield slice (continued)
+
+| Piece | Note |
+|---|---|
+| DTM source | NAC_DTM_REINER_2M Float32 GeoTIFF (~418 MB, not in git) |
+| Runtime height | `assets/lunar/reiner-gamma/nac_dtm_reiner_2m_height_2048.png` + `.json` |
+| Mesh | `load_nasa_reiner_heightfield` — displaced grid, DEM normals, 2 m * stride |
+| Look-dev PNG | `assets/lookdev/phase3_heightfield_frame.png` |
+| Flat plane | Dev-only fallback; not the terrain result |
+
+Elevation in the committed crop: about −1871.93 … −1738.58 m (≈133.3 m relief).

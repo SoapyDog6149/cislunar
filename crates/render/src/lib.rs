@@ -1,9 +1,9 @@
 //! Nova-C IM-3 render crate.
 //!
-//! Phase 3 first slice: wgpu look-dev (DX12 on Windows, Vulkan elsewhere),
-//! camera-relative f32 transforms from an f64 Moon-centered pose, reversed-Z
-//! Depth32Float depth (clear 0.0, compare GreaterEqual), Nova-C lander without
-//! the zip ground node, NASA LROC NAC Reiner Gamma albedo plane, black sky.
+//! Phase 3: wgpu look-dev (DX12 on Windows, Vulkan elsewhere), camera-relative
+//! f32 transforms, reversed-Z Depth32Float, Nova-C lander without the zip ground
+//! node, NASA LROC NAC Reiner Gamma **heightfield** (2 m DTM) + co-registered
+//! albedo, black sky. Flat plane remains only as a development fallback.
 //!
 //! Physics stays untouched. See docs/settings-quality-tiers.md.
 
@@ -20,7 +20,11 @@ pub use gpu::{GpuContext, GpuInitError};
 pub use lander::{load_lander, DISCARDED_GROUND_NODE};
 pub use lookdev::{render_lookdev_png, LookdevError, LookdevRequest};
 pub use settings::{PlumeMode, RenderSettings};
-pub use terrain::{load_nasa_reiner_plane, NASA_REINER_ALBEDO_REL};
+pub use terrain::{
+    load_nasa_reiner_heightfield, load_nasa_reiner_plane_dev_fallback, HeightGrid,
+    HeightMeta, HeightfieldMeshOptions, NASA_REINER_ALBEDO_REL, NASA_REINER_HEIGHT_META_REL,
+    NASA_REINER_HEIGHT_PNG_REL,
+};
 
 /// Graphics quality tier. Affects **rendering only**.
 ///
@@ -119,6 +123,8 @@ mod tests {
             backend: GraphicsBackend::Dx12, // resolves to Vulkan off Windows
             tier_selection: TierSelection::Manual,
             manual_tier: QualityTier::Low,
+            // Stride 4 => 8 m posts over the full 4 km extent (still true-scale patch).
+            terrain_stride: 4,
         };
         match render_lookdev_png(req) {
             Ok(settings) => {
