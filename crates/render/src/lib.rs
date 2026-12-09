@@ -3,7 +3,8 @@
 //! Phase 3: wgpu look-dev (DX12 on Windows, Vulkan elsewhere), camera-relative
 //! f32 transforms, reversed-Z Depth32Float, Nova-C lander without the zip ground
 //! node, NASA LROC NAC Reiner Gamma **heightfield** (2 m DTM) near-field plus a
-//! whole-Moon sphere displaced by LOLA LDEM_16 + WAC albedo, black sky. Flat plane remains only as a development fallback.
+//! whole-Moon sphere displaced by preferred LOLA (LDEM_64 when chunks exist) + WAC albedo,
+//! black sky. Near-field NAC is Moon-centered on that sphere. Flat plane is development-only.
 //!
 //! Physics stays untouched. See docs/settings-quality-tiers.md.
 
@@ -26,9 +27,10 @@ pub use moon_globe::{
 };
 pub use settings::{PlumeMode, RenderSettings};
 pub use terrain::{
-    load_nasa_reiner_heightfield, load_nasa_reiner_plane_dev_fallback, HeightGrid,
-    HeightMeta, HeightfieldMeshOptions, NASA_REINER_ALBEDO_REL, NASA_REINER_HEIGHT_META_REL,
-    NASA_REINER_HEIGHT_PNG_REL,
+    load_nasa_reiner_heightfield, load_nasa_reiner_heightfield_moon_centered,
+    load_nasa_reiner_plane_dev_fallback, HeightGrid, HeightMeta, HeightfieldMeshOptions,
+    SeamSample, NASA_REINER_ALBEDO_REL, NASA_REINER_HEIGHT_META_REL, NASA_REINER_HEIGHT_PNG_REL,
+    REINER_LAT_DEG, REINER_LON_EAST_DEG,
 };
 
 /// Graphics quality tier. Affects **rendering only**.

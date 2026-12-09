@@ -1,10 +1,34 @@
 # Look-dev frames (Phase 3)
 
+## phase3_midalt_frame.png
+
+Mid-altitude camera above Reiner Gamma (landing ref 7.585° N, 58.725° W).
+
+- **Near patch:** NASA LROC NAC 2 m DTM heightfield, Moon-centered (radius =
+  1,737,400 m + elevation), true 2 m horizontal spacing on a ~4 km patch.
+- **Surround:** Preferred global LOLA sphere — **LDEM_64** when
+  `assets/lunar/global/ldem_64/` chunks + manifest are present (else LDEM_16).
+  Coarse mesh (~720×360); not a uniform 23040×11520 vertex sphere.
+- **Albedo:** NAC orthophoto on the patch; LROC WAC 16 ppd (0–360° E) on the globe.
+- Terrain continues past the NAC patch onto the curved Moon (no rectangular
+  black-sky edge).
+
+Seam (NAC − LOLA height at patch center/corners, measured at load): center +1.3 m,
+nw +2.2 m, ne +5.7 m, sw −0.2 m, se −3.1 m. Simple overlap; no crop to hide a cliff.
+
+
+```bash
+cargo run -p render --release --bin lookdev_frame -- \
+  assets/lookdev/phase3_midalt_frame.png assets near 1
+```
+
 ## phase3_orbital_frame.png
 
-Whole-Moon sphere displaced by **LOLA LDEM_16** (`assets/lunar/global/ldem_16.img`),
-albedo from LROC WAC 16 ppd (rolled to 0–360° E). Curved limb + global relief.
-Not a spherical clipmap — lat/lon DEM-displaced sphere.
+Whole-Moon sphere look-dev. The **committed** PNG was rendered when the loader
+already preferred **LDEM_64** (chunked under `assets/lunar/global/ldem_64/`) with
+WAC albedo; an earlier README that said LDEM_16 was stale. Runtime still falls
+back to LDEM_16 if LDEM_64 chunks are missing. Curved limb + global relief.
+Not a spherical clipmap — lat/lon DEM-displaced sphere (~720×360 segments).
 
 ```bash
 cargo run -p render --release --bin lookdev_frame -- \
@@ -13,10 +37,12 @@ cargo run -p render --release --bin lookdev_frame -- \
 
 ## phase3_heightfield_frame.png
 
-Near-field **NAC 2 m DTM** heightfield (~4 km, true 2 m/post) + co-registered
-orthophoto + Nova-C lander.
+Archived **flat tangent-plane** NAC 2 m heightfield + lander (local Y-up about
+the origin). Superseded for Phase 3 by `phase3_midalt_frame.png` (Moon-centered
+NAC on the LDEM globe). Kept for history.
 
 ```bash
+# Historical; NearField now renders the Moon-centered composite.
 cargo run -p render --release --bin lookdev_frame -- \
   assets/lookdev/phase3_heightfield_frame.png assets near 1
 ```

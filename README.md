@@ -9,7 +9,7 @@ Stack: Rust + wgpu (DirectX 12 on Windows) + egui/eframe cockpit (later), hand-r
 - **Phase 0** — workspace, frame/torque contracts, quality tiers, CI matrix.
 - **Phase 1** — RK4 200 Hz 6-DOF, locked pitch/yaw, approximate RCS, lander assets on GitHub.
 - **Phase 2** — GNC (handoff): 3D PVG, 2D bilinear tangent (planar baseline), ZEM/ZEV + HDA gate interface, 15-state MEKF, assumption toggles/presets, closed-loop attitude + DOI.
-- **Phase 3** — wgpu look-dev: near-field **NASA NAC 2 m heightfield** (`assets/lookdev/phase3_heightfield_frame.png`) plus whole-Moon **LOLA LDEM_16** displaced sphere + WAC albedo (`assets/lookdev/phase3_orbital_frame.png`). Zip ground skipped. No cockpit UI yet (Phase 4).
+- **Phase 3** — wgpu look-dev: Moon-centered **NASA NAC 2 m** patch on preferred **LOLA LDEM_64** globe (`assets/lookdev/phase3_midalt_frame.png`) plus orbital LDEM sphere + WAC albedo (`assets/lookdev/phase3_orbital_frame.png`). Zip ground skipped. No cockpit UI yet (Phase 4).
 
 See `docs/phase2-gnc.md` and `docs/design-frame-torque-contracts.md`.
 

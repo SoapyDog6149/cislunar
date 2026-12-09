@@ -335,7 +335,7 @@ impl Default for SphereMeshOptions {
     }
 }
 
-fn latlon_to_unit(lat_deg: f64, lon_east_deg: f64) -> [f64; 3] {
+pub fn latlon_to_unit(lat_deg: f64, lon_east_deg: f64) -> [f64; 3] {
     let lat = lat_deg.to_radians();
     let lon = lon_east_deg.to_radians();
     let cl = lat.cos();

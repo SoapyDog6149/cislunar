@@ -22,11 +22,12 @@ Raw browse GeoTIFF (~99.7 MB) is kept out of git; only the PNG crop is committed
 
 ## Still Phase 3
 
-- Spherical / clipmap terrain at true world scale; DEM displacement
+- Spherical clipmap / LOD around the lander (coarse globe + NAC patch is interim)
+- Soft NAC↔LDEM blend / bias if seam grows with larger crops
 - Lunar photometric BRDF (Lommel–Seeliger / lunar-Lambert)
 - Vacuum plume (mesh / volumetric by tier)
 - Earth BMNG sphere
-- NAC 2 m / 5 m DTM near-field height + orthophoto co-registration
+- NAC 5 m DTM / larger near-field extent
 - Shadow cascades / terrain self-shadow
 - Tier validation on real GPUs (RTX 3060 / 5080 / SL7 Adreno)
 - GRAIL harmonics in gravity (physics; separate from this graphics slice)
@@ -51,14 +52,25 @@ Left for a later small fix; did not block graphics:
 
 Elevation in the committed crop: about −1871.93 … −1738.58 m (≈133.3 m relief).
 
-## Whole-Moon LDEM_16 sphere
+## Whole-Moon LOLA sphere (LDEM_64 preferred)
 
 | Piece | Note |
 |---|---|
-| Global DEM | `assets/lunar/global/ldem_16.img` (LOLA 16 ppd, 33 MB) |
+| Global DEM | Prefers LDEM_64 (`assets/lunar/global/ldem_64/` chunks + manifest); falls back to `ldem_16.img` |
 | Global albedo | `assets/lunar/global/wac_global_16ppd_0_360.png` (WAC 16 ppd, rolled 0–360) |
-| Mesh | `crates/render/src/moon_globe.rs` — radius = 1737400 + height |
-| Look-dev | `assets/lookdev/phase3_orbital_frame.png` |
-| Near-field | Unchanged NAC 2 m heightfield patch |
+| Mesh | `crates/render/src/moon_globe.rs` — radius = 1737400 + height; ~720×360 segments |
+| Look-dev | `assets/lookdev/phase3_orbital_frame.png` (committed frame used preferred LDEM_64 path) |
+| Near-field | Moon-centered NAC 2 m patch on the same globe — see mid-alt frame |
 
 This is a DEM-displaced lat/lon sphere (local curvature of the globe), not a spherical clipmap LOD system.
+
+## Moon-centered NAC + mid-altitude composite
+
+| Piece | Note |
+|---|---|
+| Placement | NAC posts → local east/north geodesic offsets about 7.585° N, 58.725° W → lat/lon → `(R+h)*unit` |
+| Spacing | True 2 m * stride horizontal on the ~4 km patch |
+| Surround | Same preferred LDEM globe under / beyond the patch |
+| Seam | NAC − LOLA elevation at center/corners (~0…6 m); simple overlap, no crop |
+| Look-dev | `assets/lookdev/phase3_midalt_frame.png` |
+| Test | `moon_centered_patch_vertices_near_lunar_radius` — verts near 1.737e6 m, not a flat Y-up plane |

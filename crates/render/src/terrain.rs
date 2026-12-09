@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::mesh::{ground_plane, CpuMesh, Vertex};
+use crate::moon_globe::{self, GlobalLdem, MOON_RADIUS_M};
 
 /// Runtime albedo crop (same window as the height tile).
 pub const NASA_REINER_ALBEDO_REL: &str =
@@ -20,6 +21,11 @@ pub const NASA_REINER_HEIGHT_PNG_REL: &str =
 /// Sidecar with elevation_min/max and post spacing.
 pub const NASA_REINER_HEIGHT_META_REL: &str =
     "lunar/reiner-gamma/nac_dtm_reiner_2m_height_2048.json";
+
+/// Plan landing / Reiner Gamma reference (deg). Lon east = 360 - west.
+pub const REINER_LAT_DEG: f64 = 7.585;
+pub const REINER_LON_EAST_DEG: f64 = 301.275; // 58.725 W
+
 
 #[derive(Debug)]
 pub enum TerrainError {
@@ -193,6 +199,10 @@ pub struct NasaTerrainPatch {
     pub is_heightfield: bool,
     pub vertex_posts_x: u32,
     pub vertex_posts_z: u32,
+    /// True when vertices are Moon-centered (radius ~ R_moon), not a local Y-up plane.
+    pub moon_centered: bool,
+    /// Mean vertex radius (m) when moon_centered; else 0.
+    pub mean_radius_m: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -357,6 +367,8 @@ pub fn load_nasa_reiner_heightfield(
         is_heightfield: true,
         vertex_posts_x: posts_x,
         vertex_posts_z: posts_z,
+        moon_centered: false,
+        mean_radius_m: 0.0,
     })
 }
 
@@ -383,6 +395,8 @@ pub fn load_nasa_reiner_plane_dev_fallback(
         is_heightfield: false,
         vertex_posts_x: 2,
         vertex_posts_z: 2,
+        moon_centered: false,
+        mean_radius_m: 0.0,
     })
 }
 
@@ -398,6 +412,240 @@ pub fn near_field_plane_dev_only(half_extent_m: f32) -> CpuMesh {
     let mut mesh = ground_plane(half_extent_m, 0.0);
     mesh.material = "nasa_lunar".into();
     mesh
+}
+
+
+/// Build the NAC heightfield on the Moon sphere (Moon-centered metres).
+///
+/// Horizontal posts keep true 2 m * stride spacing via local east/north
+/// geodesic offsets about REINER_LAT/LON. Radius = R_moon + NAC elevation.
+pub fn build_heightfield_mesh_moon_centered(
+    grid: &HeightGrid,
+    opts: HeightfieldMeshOptions,
+) -> Result<(CpuMesh, f32, f32, f32), TerrainError> {
+    let stride = opts.stride.max(1);
+    let cols = grid.meta.cols;
+    let rows = grid.meta.rows;
+    if cols < 2 || rows < 2 {
+        return Err(TerrainError::Decode("height grid too small".into()));
+    }
+    let posts_x = (cols - 1) / stride + 1;
+    let posts_z = (rows - 1) / stride + 1;
+    if posts_x < 2 || posts_z < 2 {
+        return Err(TerrainError::Decode("stride leaves <2 posts".into()));
+    }
+
+    let spacing = grid.meta.post_spacing_m * stride as f32;
+    let half_x = 0.5 * (posts_x - 1) as f32 * spacing;
+    let half_z = 0.5 * (posts_z - 1) as f32 * spacing;
+    let center_col = cols / 2;
+    let center_row = rows / 2;
+    let reference = grid.sample(center_col, center_row);
+
+    let r_mean = MOON_RADIUS_M;
+    let lat0 = REINER_LAT_DEG.to_radians();
+    let cos_lat0 = lat0.cos().max(1e-6);
+
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity((posts_x * posts_z) as usize);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(positions.capacity());
+    let mut heights = vec![0.0_f32; (posts_x * posts_z) as usize];
+
+    for iz in 0..posts_z {
+        let row = (iz * stride).min(rows - 1);
+        for ix in 0..posts_x {
+            let col = (ix * stride).min(cols - 1);
+            let east_m = -half_x + ix as f32 * spacing;
+            // Row increases south in the GeoTIFF crop; +Z was south on the tangent plane.
+            let south_m = -half_z + iz as f32 * spacing;
+            let north_m = -south_m;
+
+            let dlat = (north_m as f64) / r_mean;
+            let dlon = (east_m as f64) / (r_mean * cos_lat0);
+            let lat = REINER_LAT_DEG + dlat.to_degrees();
+            let lon = REINER_LON_EAST_DEG + dlon.to_degrees();
+
+            let h_abs = grid.sample(col, row);
+            heights[(iz * posts_x + ix) as usize] = h_abs;
+            let r = r_mean + h_abs as f64;
+            let dir = moon_globe::latlon_to_unit(lat, lon);
+            positions.push([
+                (dir[0] * r) as f32,
+                (dir[1] * r) as f32,
+                (dir[2] * r) as f32,
+            ]);
+            let u = ix as f32 / (posts_x - 1) as f32;
+            let v = iz as f32 / (posts_z - 1) as f32;
+            uvs.push([u, v]);
+        }
+    }
+
+    let idx = |x: u32, z: u32| -> usize { (z * posts_x + x) as usize };
+    let mut normals = vec![[0.0_f32; 3]; positions.len()];
+    for iz in 0..posts_z {
+        for ix in 0..posts_x {
+            let i0 = idx(ix, iz);
+            let il = idx(ix.saturating_sub(1), iz);
+            let ir = idx((ix + 1).min(posts_x - 1), iz);
+            let id = idx(ix, iz.saturating_sub(1));
+            let iu = idx(ix, (iz + 1).min(posts_z - 1));
+            let p = positions[i0];
+            let dx = [
+                positions[ir][0] - positions[il][0],
+                positions[ir][1] - positions[il][1],
+                positions[ir][2] - positions[il][2],
+            ];
+            let dz = [
+                positions[iu][0] - positions[id][0],
+                positions[iu][1] - positions[id][1],
+                positions[iu][2] - positions[id][2],
+            ];
+            let mut n = [
+                dx[1] * dz[2] - dx[2] * dz[1],
+                dx[2] * dz[0] - dx[0] * dz[2],
+                dx[0] * dz[1] - dx[1] * dz[0],
+            ];
+            // Outward (away from Moon center).
+            if n[0] * p[0] + n[1] * p[1] + n[2] * p[2] < 0.0 {
+                n = [-n[0], -n[1], -n[2]];
+            }
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
+            normals[i0] = [n[0] / len, n[1] / len, n[2] / len];
+        }
+    }
+
+    let mut vertices = Vec::with_capacity(positions.len());
+    let mut radius_sum = 0.0_f64;
+    for i in 0..positions.len() {
+        let p = positions[i];
+        radius_sum += ((p[0] as f64).powi(2) + (p[1] as f64).powi(2) + (p[2] as f64).powi(2)).sqrt();
+        vertices.push(Vertex {
+            position: p,
+            normal: normals[i],
+            uv: uvs[i],
+        });
+    }
+    let mean_radius = (radius_sum / positions.len() as f64) as f32;
+
+    let mut indices = Vec::with_capacity(((posts_x - 1) * (posts_z - 1) * 6) as usize);
+    for iz in 0..posts_z - 1 {
+        for ix in 0..posts_x - 1 {
+            let i0 = iz * posts_x + ix;
+            let i1 = i0 + 1;
+            let i2 = i0 + posts_x;
+            let i3 = i2 + 1;
+            indices.push(i0);
+            indices.push(i1);
+            indices.push(i2);
+            indices.push(i1);
+            indices.push(i3);
+            indices.push(i2);
+        }
+    }
+
+    let _ = heights;
+    Ok((
+        CpuMesh {
+            vertices,
+            indices,
+            material: "nasa_lunar".into(),
+        },
+        reference,
+        half_x.max(half_z),
+        mean_radius,
+    ))
+}
+
+/// Elevation seam sample: NAC absolute height minus LOLA height at the same lon/lat.
+#[derive(Clone, Debug)]
+pub struct SeamSample {
+    pub label: String,
+    pub nac_height_m: f32,
+    pub lola_height_m: f32,
+    pub delta_m: f32,
+}
+
+pub fn measure_nac_lola_seam(
+    grid: &HeightGrid,
+    lola: &GlobalLdem,
+) -> Vec<SeamSample> {
+    let cols = grid.meta.cols;
+    let rows = grid.meta.rows;
+    let spacing = grid.meta.post_spacing_m;
+    let half = 0.5 * (cols - 1) as f32 * spacing;
+    let r_mean = MOON_RADIUS_M;
+    let cos_lat0 = REINER_LAT_DEG.to_radians().cos().max(1e-6);
+
+    let mut samples = Vec::new();
+    let points: [(&str, u32, u32); 5] = [
+        ("center", cols / 2, rows / 2),
+        ("nw", 0, 0),
+        ("ne", cols - 1, 0),
+        ("sw", 0, rows - 1),
+        ("se", cols - 1, rows - 1),
+    ];
+    for (label, col, row) in points {
+        let east_m = -half + col as f32 * spacing;
+        let south_m = -half + row as f32 * spacing;
+        let north_m = -south_m;
+        let dlat = (north_m as f64) / r_mean;
+        let dlon = (east_m as f64) / (r_mean * cos_lat0);
+        let lat = REINER_LAT_DEG + dlat.to_degrees();
+        let lon = REINER_LON_EAST_DEG + dlon.to_degrees();
+        let nac = grid.sample(col, row);
+        let lola_h = lola.height_m(lon, lat);
+        samples.push(SeamSample {
+            label: label.into(),
+            nac_height_m: nac,
+            lola_height_m: lola_h,
+            delta_m: nac - lola_h,
+        });
+    }
+    samples
+}
+
+/// Moon-centered NAC patch (curved) for compositing with the global LDEM sphere.
+pub fn load_nasa_reiner_heightfield_moon_centered(
+    assets_root: &Path,
+    opts: HeightfieldMeshOptions,
+) -> Result<(NasaTerrainPatch, Vec<SeamSample>), TerrainError> {
+    let grid = HeightGrid::load(assets_root)?;
+    let albedo_path = assets_root.join(NASA_REINER_ALBEDO_REL);
+    if !albedo_path.is_file() {
+        return Err(TerrainError::Missing(format!(
+            "missing co-registered albedo at {albedo_path:?}"
+        )));
+    }
+    let (mesh, reference, half_extent_m, mean_radius_m) =
+        build_heightfield_mesh_moon_centered(&grid, opts)?;
+    let stride = opts.stride.max(1);
+    let posts_x = (grid.meta.cols - 1) / stride + 1;
+    let posts_z = (grid.meta.rows - 1) / stride + 1;
+
+    let seam = match GlobalLdem::load_preferred(assets_root) {
+        Ok(lola) => measure_nac_lola_seam(&grid, &lola),
+        Err(e) => {
+            eprintln!("seam measure skipped (no LOLA): {e}");
+            Vec::new()
+        }
+    };
+
+    Ok((
+        NasaTerrainPatch {
+            mesh,
+            albedo_path,
+            height_path: grid.path.clone(),
+            half_extent_m,
+            post_spacing_m: grid.meta.post_spacing_m * stride as f32,
+            reference_elevation_m: reference,
+            center_height_local_m: 0.0,
+            is_heightfield: true,
+            vertex_posts_x: posts_x,
+            vertex_posts_z: posts_z,
+            moon_centered: true,
+            mean_radius_m,
+        },
+        seam,
+    ))
 }
 
 #[cfg(test)]
@@ -483,5 +731,47 @@ mod tests {
         assert!(!s.contains("discarded-zip-lunar-ground"));
         assert!(!s.contains("Moon_Surface"));
         assert!(s.contains("nac_dtm_reiner_2m_albedo_2048.png"));
+    }
+
+    #[test]
+    fn moon_centered_patch_vertices_near_lunar_radius() {
+        let root = assets_root();
+        let (patch, seam) = load_nasa_reiner_heightfield_moon_centered(
+            &root,
+            HeightfieldMeshOptions { stride: 8 },
+        )
+        .expect("moon-centered NAC");
+        assert!(patch.moon_centered);
+        assert!(patch.is_heightfield);
+        assert!(
+            (patch.mean_radius_m as f64 - MOON_RADIUS_M).abs() < 5_000.0,
+            "mean radius {} far from Moon R",
+            patch.mean_radius_m
+        );
+        for v in patch.mesh.vertices.iter().step_by(17) {
+            let r = (v.position[0].powi(2) + v.position[1].powi(2) + v.position[2].powi(2))
+                .sqrt();
+            assert!(
+                (r as f64) > 1.72e6 && (r as f64) < 1.76e6,
+                "vertex radius {r} not near lunar radius (flat plane bug?)"
+            );
+        }
+        // Must not be a local Y-up plane around origin.
+        let near_origin = patch
+            .mesh
+            .vertices
+            .iter()
+            .filter(|v| v.position[0].abs() < 5000.0 && v.position[2].abs() < 5000.0)
+            .count();
+        assert!(
+            near_origin < patch.mesh.vertices.len() / 10,
+            "too many verts near origin; expected Moon-centered placement"
+        );
+        if !seam.is_empty() {
+            eprintln!(
+                "seam samples: {:?}",
+                seam.iter().map(|s| format!("{}:{:.1}", s.label, s.delta_m)).collect::<Vec<_>>()
+            );
+        }
     }
 }

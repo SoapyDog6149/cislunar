@@ -64,9 +64,9 @@ impl LookdevError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LookdevView {
-    /// Reiner NAC 2 m heightfield + lander (true 2 m scale patch).
+    /// Mid-altitude Reiner: Moon-centered NAC 2 m patch on LDEM globe + lander.
     NearField,
-    /// Whole Moon displaced by LOLA LDEM_16 (curved limb / disk).
+    /// Whole Moon displaced by preferred LOLA (LDEM_64 when chunks exist).
     Orbital,
 }
 
@@ -163,15 +163,25 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     let lander = lander::load_lander(&req.assets_root.join("lander")).map_err(LookdevError::Lander)?;
 
     let (eye, target, z_near, fovy_deg, sun_dir, ambient, exposure) = match req.view {
-        LookdevView::NearField => (
-            DVec3::new(95.0, 42.0, 120.0),
-            DVec3::new(0.0, 3.0, 0.0),
-            0.25_f32,
-            42.0_f32,
-            Vec3::new(0.92, 0.18, 0.15).normalize(),
-            0.03_f32,
-            1.55_f32,
-        ),
+        LookdevView::NearField => {
+            // Mid-altitude above Reiner Gamma: NAC relief visible, curved Moon continues
+            // beyond the ~4 km patch (globe drawn underneath).
+            let lat = terrain::REINER_LAT_DEG.to_radians();
+            let lon = terrain::REINER_LON_EAST_DEG.to_radians();
+            let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
+            // Rough site elevation (~NAC reference); exact lander radius set later.
+            let site_r = MOON_RADIUS_M - 1_765.0;
+            let surface = dir * site_r;
+            // Mid-alt compromise: ~12 km up, ~24 km east — NAC relief readable,
+            // curved limb + terrain beyond the ~4 km patch still in frame.
+            let east = DVec3::new(-dir.z, 0.0, dir.x).normalize();
+            let north = dir.cross(east).normalize();
+            let eye = surface + dir * 12_000.0 + east * 24_000.0 + north * 2_500.0;
+            let target = surface + east * (-500.0);
+            let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
+            let sun = (face + Vec3::new(0.32, 0.20, -0.14)).normalize();
+            (eye, target, 150.0_f32, 46.0_f32, sun, 0.055_f32, 2.15_f32)
+        }
         LookdevView::Orbital => {
             // Face the Reiner hemisphere; pull back for a clear curved limb.
             // Key the sun near the view direction so the facing hemisphere is
@@ -310,7 +320,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
 
     match req.view {
         LookdevView::NearField => {
-            let terrain = terrain::load_nasa_reiner_heightfield(
+            let (terrain, seam) = terrain::load_nasa_reiner_heightfield_moon_centered(
                 req.assets_root,
                 HeightfieldMeshOptions {
                     stride: req.terrain_stride.max(1),
@@ -318,17 +328,53 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             )
             .map_err(LookdevError::Terrain)?;
             assert!(
-                terrain.is_heightfield,
-                "near-field look-dev must use displaced heightfield, not the flat-plane fallback"
+                terrain.is_heightfield && terrain.moon_centered,
+                "near-field must be Moon-centered NAC heightfield"
             );
+            for s in &seam {
+                eprintln!(
+                    "seam[{}]: nac={:.1} lola={:.1} delta={:.1} m",
+                    s.label, s.nac_height_m, s.lola_height_m, s.delta_m
+                );
+            }
             eprintln!(
-                "terrain: heightfield posts={}x{} spacing_m={:.3} half_extent_m={:.1} verts={}",
+                "terrain: moon-centered posts={}x{} spacing_m={:.3} half_extent_m={:.1} mean_r={:.1} verts={}",
                 terrain.vertex_posts_x,
                 terrain.vertex_posts_z,
                 terrain.post_spacing_m,
                 terrain.half_extent_m,
+                terrain.mean_radius_m,
                 terrain.mesh.vertices.len()
             );
+
+            // Global LDEM sphere under / beyond the NAC patch (prefer LDEM_64).
+            let segments = if matches!(settings.tier, crate::QualityTier::Low) {
+                SphereMeshOptions {
+                    lon_segments: 360,
+                    lat_segments: 180,
+                }
+            } else {
+                SphereMeshOptions::default()
+            };
+            let globe = moon_globe::load_moon_globe(req.assets_root, segments)
+                .map_err(LookdevError::Globe)?;
+            eprintln!(
+                "globe under NAC: {:?} verts={} dem={}",
+                globe.dem_kind,
+                globe.mesh.vertices.len(),
+                globe.dem_path.display()
+            );
+
+            let globe_bg = make_albedo_bind_group(
+                device,
+                queue,
+                &tex_bgl,
+                &sampler,
+                &globe.albedo_path,
+                "nasa_lunar_global",
+            )?;
+            material_bgs.insert("nasa_lunar_global".into(), globe_bg);
+
             let nasa_bg = make_albedo_bind_group(
                 device,
                 queue,
@@ -339,7 +385,45 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             )?;
             material_bgs.insert("nasa_lunar".into(), nasa_bg);
 
-            let lander_world = DVec3::new(0.0, terrain.center_height_local_m as f64, 0.0);
+            // Draw globe first, then NAC patch (same depth buffer; NAC sits on / above LOLA).
+            let positions: Vec<[f32; 3]> = globe.mesh.vertices.iter().map(|v| v.position).collect();
+            let rel = translate_positions_camera_relative(&positions, eye_out, DVec3::ZERO);
+            let mut verts = Vec::with_capacity(globe.mesh.vertices.len());
+            for (i, v) in globe.mesh.vertices.iter().enumerate() {
+                verts.push(Vertex {
+                    position: rel[i],
+                    normal: v.normal,
+                    uv: v.uv,
+                });
+            }
+            let mesh = GpuMesh::upload(device, &verts, &globe.mesh.indices);
+            draws.push(DrawItem {
+                mesh,
+                bind_group: material_bgs["nasa_lunar_global"].clone(),
+            });
+
+            let positions: Vec<[f32; 3]> = terrain.mesh.vertices.iter().map(|v| v.position).collect();
+            let rel = translate_positions_camera_relative(&positions, eye_out, DVec3::ZERO);
+            let mut verts = Vec::with_capacity(terrain.mesh.vertices.len());
+            for (i, v) in terrain.mesh.vertices.iter().enumerate() {
+                verts.push(Vertex {
+                    position: rel[i],
+                    normal: v.normal,
+                    uv: v.uv,
+                });
+            }
+            let mesh = GpuMesh::upload(device, &verts, &terrain.mesh.indices);
+            draws.push(DrawItem {
+                mesh,
+                bind_group: material_bgs["nasa_lunar"].clone(),
+            });
+
+            // Lander at landing site on the sphere (tiny at mid-alt; still present).
+            let lat = terrain::REINER_LAT_DEG.to_radians();
+            let lon = terrain::REINER_LON_EAST_DEG.to_radians();
+            let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
+            let lander_r = MOON_RADIUS_M + terrain.reference_elevation_m as f64 + 1.5;
+            let lander_world = dir * lander_r;
             for cpu in &lander.meshes {
                 let positions: Vec<[f32; 3]> = cpu.vertices.iter().map(|v| v.position).collect();
                 let rel = translate_positions_camera_relative(&positions, eye_out, lander_world);
@@ -359,22 +443,6 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     .clone();
                 draws.push(DrawItem { mesh, bind_group: bg });
             }
-
-            let positions: Vec<[f32; 3]> = terrain.mesh.vertices.iter().map(|v| v.position).collect();
-            let rel = translate_positions_camera_relative(&positions, eye_out, DVec3::ZERO);
-            let mut verts = Vec::with_capacity(terrain.mesh.vertices.len());
-            for (i, v) in terrain.mesh.vertices.iter().enumerate() {
-                verts.push(Vertex {
-                    position: rel[i],
-                    normal: v.normal,
-                    uv: v.uv,
-                });
-            }
-            let mesh = GpuMesh::upload(device, &verts, &terrain.mesh.indices);
-            draws.push(DrawItem {
-                mesh,
-                bind_group: material_bgs["nasa_lunar"].clone(),
-            });
         }
         LookdevView::Orbital => {
             let segments = if matches!(settings.tier, crate::QualityTier::Low) {
