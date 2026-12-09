@@ -494,20 +494,27 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             // Feathered / gain-matched NAC orthophoto on Moon-centered 2 m mesh
             // for mid-alt (Descent) and close (Near) bands — not Orbital.
             if lookdev_includes_nac_for_band(lod.band) {
+                // Radial bias must clear NAC crater floors vs LOLA collar.
+                // Corner seam is only ~−3 m, but inside the ~4 km patch NAC can
+                // sit ~120 m below LDEM_64 (2 m DTM vs ~474 m LOLA posts). Those
+                // regions failed GreaterEqual and showed flat WAC collar = gray
+                // blobs. Lift past worst deficit (~119 m) with a small margin.
+                const NAC_RADIAL_BIAS_M: f64 = 130.0;
                 let mut nac_mesh = terrain.mesh.clone();
                 for v in &mut nac_mesh.vertices {
                     let px = v.position[0] as f64;
                     let py = v.position[1] as f64;
                     let pz = v.position[2] as f64;
                     let r = (px * px + py * py + pz * pz).sqrt().max(1.0);
-                    let s = (r + 1.5) / r;
+                    let s = (r + NAC_RADIAL_BIAS_M) / r;
                     v.position = [(px * s) as f32, (py * s) as f32, (pz * s) as f32];
                 }
                 draws.push(upload_cpu(&nac_mesh, &material_bgs["nasa_lunar"]));
                 eprintln!(
-                    "NAC mesh drawn band={:?} verts={}",
+                    "NAC mesh drawn band={:?} verts={} radial_bias_m={}",
                     lod.band,
-                    nac_mesh.vertices.len()
+                    nac_mesh.vertices.len(),
+                    NAC_RADIAL_BIAS_M
                 );
             }
 
@@ -515,7 +522,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let lat = terrain::REINER_LAT_DEG.to_radians();
             let lon = terrain::REINER_LON_EAST_DEG.to_radians();
             let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
-            let lander_r = MOON_RADIUS_M + terrain.reference_elevation_m as f64 + 1.5;
+            let lander_r = MOON_RADIUS_M + terrain.reference_elevation_m as f64 + 130.0;
             let lander_world = dir * lander_r;
             for cpu in &lander.meshes {
                 let positions: Vec<[f32; 3]> = cpu.vertices.iter().map(|v| v.position).collect();

@@ -652,8 +652,10 @@ pub fn load_nasa_reiner_heightfield_moon_centered(
 ///
 /// Cause of the bright mid-alt rectangle: NAC crop mean ~132 vs WAC at Reiner
 /// ~47 (same exposure), with hard UV edges — a stamp, not a height cliff
-/// (seam was only ~0..6 m). Output RGB is gain-matched; alpha feathers so the
-/// patch blends over the LDEM/WAC globe instead of cutting a hard rectangle.
+/// (seam was only ~0..6 m). Output RGB is gain-matched; alpha feathers a thin
+/// border so the patch blends over the LDEM/WAC globe without a hard rectangle.
+/// A wide feather (0.42) previously wiped most of the interior toward flat WAC
+/// gray (CloseField "gray blobs"); keep the dissolve to a ~6% UV border.
 pub fn build_nac_albedo_matched_feathered(
     assets_root: &Path,
 ) -> Result<(u32, u32, Vec<u8>), TerrainError> {
@@ -710,8 +712,12 @@ pub fn build_nac_albedo_matched_feathered(
     let wac_local = wac_sum / wac_n as f64;
     let gain = (wac_local / nac_border.max(1.0)).clamp(0.05, 2.0);
 
-    // Feather ~22% of half-extent so mid-alt on-screen edges soft-dissolve.
-    let feather_uv = 0.42_f64;
+    // Thin UV border feather only. feather_uv=0.42 left an opaque core of ~16%
+    // half-width (central ~3% of texels) and detail=a*a pushed most of the patch
+    // toward flat WAC gray — that read as large gray blobs in CloseField.
+    // Keep gain match (removed the bright mid-alt rectangle); dissolve only a
+    // ~6% UV border so the interior stays opaque NAC crater texture.
+    let feather_uv = 0.06_f64;
     let r_mean = crate::moon_globe::MOON_RADIUS_M;
     let cos_lat0 = REINER_LAT_DEG.to_radians().cos().max(1e-6);
     // NAC crop is ~4 km: half extent in metres from meta spacing*1023.5 ≈ 2047.
@@ -731,16 +737,16 @@ pub fn build_nac_albedo_matched_feathered(
             let mut g = p[1] as f64 * gain;
             let mut b = p[2] as f64 * gain;
 
-            // Geocode this post and lerp toward WAC at the soft edge.
+            // Geocode this post and lerp toward WAC only inside the thin border.
             let east_m = -half_m + u * 2.0 * half_m;
             let south_m = -half_m + v * 2.0 * half_m;
             let north_m = -south_m;
             let lat = REINER_LAT_DEG + (north_m / r_mean).to_degrees();
             let lon = REINER_LON_EAST_DEG + (east_m / (r_mean * cos_lat0)).to_degrees();
             let w = sample_wac(lon, lat);
-            // Soften high-frequency NAC contrast near the edge so the mesh
-            // rectangle does not read as a textured stamp even when means match.
-            let detail = a * a; // keep full NAC detail only deep inside
+            // Linear detail weight: with a thin feather the interior (a≈1) keeps
+            // full NAC; only the border softens into WAC.
+            let detail = a;
             r = w + (r - w) * detail;
             g = w + (g - w) * detail;
             b = w + (b - w) * detail;
@@ -883,5 +889,35 @@ mod tests {
                 seam.iter().map(|s| format!("{}:{:.1}", s.label, s.delta_m)).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn nac_feather_keeps_opaque_interior() {
+        let root = assets_root();
+        let (w, h, rgba) = build_nac_albedo_matched_feathered(&root).expect("matched nac");
+        assert_eq!(w, 2048);
+        assert_eq!(h, 2048);
+        let mut opaque = 0u64;
+        let mut total = 0u64;
+        // Sample a coarse grid for speed.
+        for y in (0..h).step_by(8) {
+            for x in (0..w).step_by(8) {
+                let a = rgba[((y * w + x) * 4 + 3) as usize];
+                total += 1;
+                if a >= 250 {
+                    opaque += 1;
+                }
+            }
+        }
+        let frac = opaque as f64 / total as f64;
+        assert!(
+            frac > 0.75,
+            "expected most of NAC patch opaque after thin feather, got frac={frac:.3} opaque={opaque}/{total}"
+        );
+        // Center texel must be fully opaque with NAC detail (not flat WAC).
+        let cx = w / 2;
+        let cy = h / 2;
+        let i = ((cy * w + cx) * 4) as usize;
+        assert_eq!(rgba[i + 3], 255, "center alpha");
     }
 }
