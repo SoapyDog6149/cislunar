@@ -173,15 +173,18 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             1.55_f32,
         ),
         LookdevView::Orbital => {
-            // Face the Reiner hemisphere so the near-field site is on-disk; pull
-            // back for a clear curved limb. Low sun for global relief.
+            // Face the Reiner hemisphere; pull back for a clear curved limb.
+            // Key the sun near the view direction so the facing hemisphere is
+            // lit (previous frame left half the disk black), with a small
+            // offset so DEM normals still read as relief.
             let lat = 7.585_f64.to_radians();
             let lon = 301.275_f64.to_radians();
             let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
             let eye = dir * (MOON_RADIUS_M * 3.6);
             let target = DVec3::ZERO;
-            let sun = Vec3::new(0.55, 0.15, 0.82).normalize();
-            (eye, target, (MOON_RADIUS_M * 0.05) as f32, 35.0_f32, sun, 0.02_f32, 1.7_f32)
+            let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
+            let sun = (face + Vec3::new(0.40, 0.22, -0.18)).normalize();
+            (eye, target, (MOON_RADIUS_M * 0.05) as f32, 35.0_f32, sun, 0.06_f32, 2.35_f32)
         }
     };
     let (view, eye_out) = look_at_camera_relative(eye, target, DVec3::Y);
@@ -385,7 +388,8 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let globe = moon_globe::load_moon_globe(req.assets_root, segments)
                 .map_err(LookdevError::Globe)?;
             eprintln!(
-                "globe: LDEM_16 displaced sphere verts={} relief_m={:.1}..{:.1} dem={}",
+                "globe: {:?} displaced sphere verts={} relief_m={:.1}..{:.1} dem={}",
+                globe.dem_kind,
                 globe.mesh.vertices.len(),
                 globe.height_min_m,
                 globe.height_max_m,

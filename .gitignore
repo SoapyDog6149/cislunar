@@ -13,3 +13,6 @@ settings.toml
 *.tiff
 *.IMG
 /assets-src/
+
+# Assembled from chunked parts (do not commit the 531 MB blob)
+/assets/lunar/global/ldem_64.img

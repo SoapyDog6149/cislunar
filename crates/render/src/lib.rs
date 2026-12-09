@@ -20,7 +20,10 @@ pub use camera::{look_at_camera_relative, perspective_reversed_z};
 pub use gpu::{GpuContext, GpuInitError};
 pub use lander::{load_lander, DISCARDED_GROUND_NODE};
 pub use lookdev::{render_lookdev_png, LookdevError, LookdevRequest, LookdevView};
-pub use moon_globe::{load_moon_globe, GlobalLdem16, SphereMeshOptions, MOON_RADIUS_M, LDEM16_IMG_REL};
+pub use moon_globe::{
+    assemble_ldem64, load_moon_globe, GlobalDemKind, GlobalLdem, GlobalLdem16, SphereMeshOptions,
+    LDEM16_IMG_REL, LDEM64_MANIFEST_REL, MOON_RADIUS_M,
+};
 pub use settings::{PlumeMode, RenderSettings};
 pub use terrain::{
     load_nasa_reiner_heightfield, load_nasa_reiner_plane_dev_fallback, HeightGrid,

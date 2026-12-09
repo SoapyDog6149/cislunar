@@ -1,0 +1,78 @@
+{
+  "product": "LDEM_64",
+  "source_url": "https://imbrium.mit.edu/DATA/LOLA_GDR/CYLINDRICAL/IMG/LDEM_64.IMG",
+  "label_url": "https://imbrium.mit.edu/DATA/LOLA_GDR/CYLINDRICAL/IMG/LDEM_64.LBL",
+  "credit": "NASA / GSFC / MIT LOLA",
+  "assembled_file": "ldem_64.img",
+  "assembled_byte_length": 530841600,
+  "assembled_sha256": "1c4958699d4cffd7e777d51421b6044bba300aa0bef286a544309efb082cdbd6",
+  "lines": 11520,
+  "line_samples": 23040,
+  "sample_bits": 16,
+  "sample_type": "LSB_INTEGER",
+  "scaling_factor_m": 0.5,
+  "reference_radius_m": 1737400.0,
+  "map_resolution_ppd": 64,
+  "center_longitude_east_deg": 180,
+  "longitude_range_east_deg": [
+    0,
+    360
+  ],
+  "latitude_range_deg": [
+    -90,
+    90
+  ],
+  "sample_projection_offset": 11519.5,
+  "line_projection_offset": 5759.5,
+  "decode_height_m": "height_m = dn * 0.5",
+  "decode_radius_m": "radius_m = 1737400 + dn * 0.5",
+  "chunks": [
+    {
+      "file": "ldem_64/ldem_64.img.part00",
+      "index": 0,
+      "byte_offset": 0,
+      "byte_length": 88473600,
+      "sha256": "42a2b7ee8579657f63acd99d693fa11365867e2e19131acc75de5027b9c3885f"
+    },
+    {
+      "file": "ldem_64/ldem_64.img.part01",
+      "index": 1,
+      "byte_offset": 88473600,
+      "byte_length": 88473600,
+      "sha256": "98dae87b589cdab4abe10ff47e03a4f7e2229944e981196080b04bc48fa9365d"
+    },
+    {
+      "file": "ldem_64/ldem_64.img.part02",
+      "index": 2,
+      "byte_offset": 176947200,
+      "byte_length": 88473600,
+      "sha256": "d4a6071561a936ddfa6d7a9b83108157ba2269884d41f5dcf2be43748d02251c"
+    },
+    {
+      "file": "ldem_64/ldem_64.img.part03",
+      "index": 3,
+      "byte_offset": 265420800,
+      "byte_length": 88473600,
+      "sha256": "9c0117689d5e2984370452b137cf54db26b26281b5b667e917a6730a27059912"
+    },
+    {
+      "file": "ldem_64/ldem_64.img.part04",
+      "index": 4,
+      "byte_offset": 353894400,
+      "byte_length": 88473600,
+      "sha256": "1e0f495697d89b6c547bb0e7afeddf3248e06cc655ec17a89036d0536784dcf7"
+    },
+    {
+      "file": "ldem_64/ldem_64.img.part05",
+      "index": 5,
+      "byte_offset": 442368000,
+      "byte_length": 88473600,
+      "sha256": "0e8d43a5f0fa7870b588a765eff6695868d2a3d39d0012bf09ef9794d290412b"
+    }
+  ],
+  "not_used": [
+    "Moon_Moon_0",
+    "Moon_Surface_*",
+    "Ground_opacity.jpg"
+  ]
+}
