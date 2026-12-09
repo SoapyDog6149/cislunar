@@ -1,0 +1,16 @@
+/target
+**/*.rs.bk
+
+# Large source assets stay outside git (plan §16): model zip, 54 MB GLB.
+*.zip
+*.glb
+*.bin
+/assets-src/
+
+# Lunar ground from the Nova-C zip is discarded (plan §20).
+Moon_Moon_0*
+Moon_Surface_*
+Ground_opacity.jpg
+
+# Local settings (the checked-in schema is config/settings.example.toml)
+settings.toml

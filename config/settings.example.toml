@@ -1,0 +1,48 @@
+# Nova-C IM-3 settings schema (DRAFT, Phase 0). Not read by any code yet.
+# Schema notes: docs/settings-quality-tiers.md
+#
+# Rule: quality_tier affects rendering only. Physics, guidance, coordinate
+# frames and the lunar photometric law are never gated on tier.
+
+schema_version = 1
+
+[graphics]
+# "auto"   : pick tier from the GPU adapter at startup (Phase 3); falls back to "medium".
+# "manual" : use quality_tier below.
+tier_selection = "auto"
+
+# "low"    : Surface Laptop 7 (Snapdragon X, Adreno, Windows-on-ARM)
+# "medium" : RTX 3060 laptop (default)
+# "high"   : RTX 5080 desktop
+quality_tier = "medium"
+
+# Windows production backend is DirectX 12. "vulkan_debug_only" is for NVIDIA debugging.
+backend = "dx12"
+
+# Render pacing only; does not change the physics step.
+vsync = true
+fps_cap = 0            # 0 = uncapped (or vsync). SL7 "battery" preset TBD on device.
+
+[graphics.tier_overrides]
+# Optional per-feature overrides on top of the tier. Unset = tier default.
+# clipmap_levels = 0
+# shadow_cascades = 0
+# plume = "mesh"       # "mesh" (Low) | "volumetric" (Medium/High)
+
+[physics]
+# Not user-tunable per tier. Recorded so the contract is visible.
+fixed_rate_hz = 200
+state_precision = "f64"
+state_frame = "moon_centered"
+
+[render_precision]
+camera_relative = true
+transform_precision = "f32"
+depth = "reversed_z_depth32float"
+
+[assets]
+# Runtime asset pack folder next to the executable.
+asset_dir = "assets"
+# Lunar surface source: NASA (SLDEM2015/LOLA, LROC WAC, LROC NAC DTMs) or
+# processed RSS-Textures Moon presets. Never the lunar ground from the Nova-C zip.
+lunar_surface_source = "nasa"

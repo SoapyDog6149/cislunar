@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sim",
+    "crates/render",
+    "crates/ui",
+    "crates/assets-tooling",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Phase 0: no third-party dependencies. wgpu (DX12 on Windows) and egui/eframe
+# are added in later phases, not here.
+[workspace.dependencies]
+sim = { path = "crates/sim" }
+render = { path = "crates/render" }
