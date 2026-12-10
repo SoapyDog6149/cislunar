@@ -463,8 +463,18 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             )?;
             material_bgs.insert("nasa_lunar_global".into(), globe_bg);
 
-            let (nw, nh, nac_rgba) = terrain::build_nac_albedo_matched_feathered(req.assets_root)
-                .map_err(LookdevError::Terrain)?;
+            // Mid-alt (Descent) only: lift opaque NAC vs WAC ring without the
+            // close-frame 1.70 overshoot that washed/brightened CloseField.
+            let nac_gain_boost = if matches!(lod.band, GlobeLodBand::Descent) {
+                1.65
+            } else {
+                1.0
+            };
+            let (nw, nh, nac_rgba) = terrain::build_nac_albedo_matched_feathered_with_gain_boost(
+                req.assets_root,
+                nac_gain_boost,
+            )
+            .map_err(LookdevError::Terrain)?;
             let nasa_bg = make_albedo_bind_group_rgba(
                 device, queue, &tex_bgl, &sampler, nw, nh, &nac_rgba, "nasa_lunar_matched",
             )?;
@@ -487,29 +497,31 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 }
             };
 
-            // Punch a hole under the opaque NAC core so globe/collar cannot win
-            // depth against true NAC elevations (replaces the +130 m slab hack).
+            // Underlay policy: keep globe/collar wherever NAC alpha < 1 (feather
+            // border) and outside the NAC mesh. Only punch the dense collar under
+            // the opaque NAC core so deep craters do not lose depth to LDEM.
+            // Do NOT AABB-punch the coarse globe (~15 km tris): that opens polygonal
+            // gaps larger than the feather underlay and blends to clear = dark
+            // blotches along the patch boundary (a9eaed9 regression vs d92d8e1).
             let hole_half = terrain::nac_hole_half_extent_m();
-            let mut globe_mesh = globe.mesh.clone();
-            let globe_idx_before = globe_mesh.indices.len();
-            terrain::exclude_triangles_inside_nac_footprint(&mut globe_mesh, terrain::NAC_HALF_EXTENT_M, terrain::NacHoleTest::Aabb);
-            eprintln!(
-                "globe NAC hole half_m={:.0} indices {} -> {}",
-                hole_half,
-                globe_idx_before,
-                globe_mesh.indices.len()
-            );
-            draws.push(upload_cpu(&globe_mesh, &material_bgs["nasa_lunar_global"]));
+            draws.push(upload_cpu(&globe.mesh, &material_bgs["nasa_lunar_global"]));
             if let Some(collar) = local_collar.as_ref() {
                 let mut collar_mesh = collar.clone();
                 let collar_idx_before = collar_mesh.indices.len();
-                terrain::exclude_triangles_inside_nac_footprint(&mut collar_mesh, hole_half, terrain::NacHoleTest::Centroid);
+                terrain::exclude_triangles_inside_nac_footprint(
+                    &mut collar_mesh,
+                    hole_half,
+                    terrain::NacHoleTest::Centroid,
+                );
                 eprintln!(
-                    "collar NAC hole indices {} -> {}",
+                    "collar NAC hole half_m={:.0} indices {} -> {} (globe unpunched)",
+                    hole_half,
                     collar_idx_before,
                     collar_mesh.indices.len()
                 );
                 draws.push(upload_cpu(&collar_mesh, &material_bgs["nasa_lunar_global"]));
+            } else {
+                eprintln!("no local collar; globe left intact under NAC (no AABB punch)");
             }
             // Feathered / gain-matched NAC orthophoto on Moon-centered 2 m mesh
             // for mid-alt (Descent) and close (Near) bands — not Orbital.

@@ -63,14 +63,16 @@ dev fallback in code.
 ## phase3_near_frame.png
 
 Close approach below High Gate (~2.5 km AGL) at Reiner Gamma. Moon-centered NAC
-2 m heightfield at **true elevation** (+2 m z-fight bias only) with gain-matched
-albedo and a ~18% UV border feather. Globe + local collar triangles under the
-opaque NAC core are dropped (AABB on the coarse globe, centroid on the collar)
-so deep NAC crater floors no longer lose reversed-Z to LDEM_64.
+2 m heightfield at **true elevation** (+2 m z-fight bias only).
 
-The +130 m radial slab from d92d8e1 is gone. Mid-alt gain blends border and
-mean match with a mild overshoot so the opaque NAC core is not a dark rectangle
-against WAC (cratered normals shade darker than smooth collar at the same DN).
+**Boundary blotches (a9eaed9):** AABB-punching the coarse globe (~15 km tris) with
+the full NAC half-extent opened polygonal gaps. Where NAC alpha < 1 (feather),
+fragments blended with clear → dark blotches along the patch edge. Fix: do **not**
+punch the globe when a local collar covers the site; centroid-punch only the
+collar under the opaque NAC core so the feather border keeps underlay.
+
+Gain: mild border/mean blend on CloseField. Descent/mid-alt uses a separate
+gain_boost so the rectangular stamp can be lifted without brightening close.
 
 KSA/KSP close-up rock/detail texturing and whole-Moon LOD stay deferred.
 

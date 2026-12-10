@@ -653,7 +653,7 @@ pub fn load_nasa_reiner_heightfield_moon_centered(
 pub const NAC_HALF_EXTENT_M: f64 = 2047.0;
 
 /// UV border width used by build_nac_albedo_matched_feathered.
-pub const NAC_FEATHER_UV: f64 = 0.18;
+pub const NAC_FEATHER_UV: f64 = 0.12;
 
 /// Radial lift for z-fighting only where NAC overlaps the collar rim (metres).
 /// Must stay a couple of metres — never a render slab like +130 m.
@@ -662,8 +662,10 @@ pub const NAC_ZFIGHT_BIAS_M: f64 = 2.0;
 /// Half-extent of the hole punched under the opaque NAC core (collar uses this
 /// with a centroid test so feather underlay stays).
 pub fn nac_hole_half_extent_m() -> f64 {
+    // Stay well inside the opaque UV core. Feather (alpha < 1) must keep collar
+    // underlay; punching out to the opaque edge left clear-color blotches.
     let opaque = NAC_HALF_EXTENT_M * (1.0 - 2.0 * NAC_FEATHER_UV);
-    (opaque - 40.0).max(NAC_HALF_EXTENT_M * 0.5)
+    (opaque - 200.0).max(NAC_HALF_EXTENT_M * 0.4)
 }
 
 fn moon_centered_to_east_north_m(pos: [f32; 3]) -> (f64, f64) {
@@ -692,6 +694,8 @@ pub enum NacHoleTest {
     /// Drop when triangle centroid is inside the hole (dense collar).
     Centroid,
     /// Drop when triangle AABB overlaps the hole (coarse globe ~15 km tris).
+    /// Kept for API completeness; lookdev no longer AABB-punches the globe.
+    #[allow(dead_code)]
     Aabb,
 }
 
@@ -752,6 +756,16 @@ pub fn exclude_triangles_inside_nac_footprint(
 /// gray (CloseField "gray blobs"); keep the dissolve to a ~6% UV border.
 pub fn build_nac_albedo_matched_feathered(
     assets_root: &Path,
+) -> Result<(u32, u32, Vec<u8>), TerrainError> {
+    build_nac_albedo_matched_feathered_with_gain_boost(assets_root, 1.0)
+}
+
+/// Like build_nac_albedo_matched_feathered, with an optional mid-alt gain boost.
+/// CloseField should pass 1.0; Descent/mid-alt may pass >1 to lift the opaque
+/// core without brightening the close look-dev frame.
+pub fn build_nac_albedo_matched_feathered_with_gain_boost(
+    assets_root: &Path,
+    gain_boost: f64,
 ) -> Result<(u32, u32, Vec<u8>), TerrainError> {
     let nac_path = assets_root.join(NASA_REINER_ALBEDO_REL);
     let wac_path = assets_root.join(crate::moon_globe::WAC_GLOBAL_ALBEDO_REL);
@@ -819,10 +833,10 @@ pub fn build_nac_albedo_matched_feathered(
     }
     let nac_mean = nac_mean / nac_n.max(1) as f64;
     let gain_mean = (wac_local / nac_mean.max(1.0)).clamp(0.05, 2.0);
-    // Overshoot mean match: cratered NAC normals shade darker than smooth WAC
-    // at the same albedo, so a 1:1 mean match still reads as a dark mid-alt
-    // rectangle (~35 DN below the ring vs ~12 DN on f3dd649's feathered speck).
-    let gain = (0.15 * gain_border + 0.85 * gain_mean * 1.70).clamp(0.05, 2.0);
+    // Mild border/mean blend only — no large overshoot (a9eaed9 1.70 made close
+    // too bright without cleaning the mid-alt stamp).
+    let gain = ((0.55 * gain_border + 0.45 * gain_mean) * gain_boost.clamp(0.5, 2.0))
+        .clamp(0.05, 2.0);
 
     // Thin UV border feather only. feather_uv=0.42 left an opaque core of ~16%
     // half-width (central ~3% of texels) and detail=a*a pushed most of the patch
@@ -871,7 +885,7 @@ pub fn build_nac_albedo_matched_feathered(
     }
 
     eprintln!(
-        "NAC albedo match: nac_border={nac_border:.1} nac_mean={nac_mean:.1} wac_local={wac_local:.1} gain_border={gain_border:.3} gain_mean={gain_mean:.3} gain={gain:.3} feather_uv={feather_uv}"
+        "NAC albedo match: nac_border={nac_border:.1} nac_mean={nac_mean:.1} wac_local={wac_local:.1} gain_border={gain_border:.3} gain_mean={gain_mean:.3} gain_boost={gain_boost:.3} gain={gain:.3} feather_uv={feather_uv}"
     );
     Ok((nw, nh, out))
 }
@@ -1023,7 +1037,7 @@ mod tests {
         }
         let frac = opaque as f64 / total as f64;
         assert!(
-            frac > 0.35,
+            frac > 0.50,
             "expected majority of NAC patch opaque after thin feather, got frac={frac:.3} opaque={opaque}/{total}"
         );
         // Center texel must be fully opaque with NAC detail (not flat WAC).
