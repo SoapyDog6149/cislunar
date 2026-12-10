@@ -648,6 +648,100 @@ pub fn load_nasa_reiner_heightfield_moon_centered(
     ))
 }
 
+
+/// Half-extent of the NAC 2 m crop along east/north (metres).
+pub const NAC_HALF_EXTENT_M: f64 = 2047.0;
+
+/// UV border width used by build_nac_albedo_matched_feathered.
+pub const NAC_FEATHER_UV: f64 = 0.18;
+
+/// Radial lift for z-fighting only where NAC overlaps the collar rim (metres).
+/// Must stay a couple of metres — never a render slab like +130 m.
+pub const NAC_ZFIGHT_BIAS_M: f64 = 2.0;
+
+/// Half-extent of the hole punched under the opaque NAC core (collar uses this
+/// with a centroid test so feather underlay stays).
+pub fn nac_hole_half_extent_m() -> f64 {
+    let opaque = NAC_HALF_EXTENT_M * (1.0 - 2.0 * NAC_FEATHER_UV);
+    (opaque - 40.0).max(NAC_HALF_EXTENT_M * 0.5)
+}
+
+fn moon_centered_to_east_north_m(pos: [f32; 3]) -> (f64, f64) {
+    let x = pos[0] as f64;
+    let y = pos[1] as f64;
+    let z = pos[2] as f64;
+    let r = (x * x + y * y + z * z).sqrt().max(1.0);
+    let lat = (y / r).asin().to_degrees();
+    let lon = z.atan2(x).to_degrees().rem_euclid(360.0);
+    let cos_lat0 = REINER_LAT_DEG.to_radians().cos().max(1e-6);
+    let dlat = (lat - REINER_LAT_DEG).to_radians();
+    let mut dlon = lon - REINER_LON_EAST_DEG;
+    if dlon > 180.0 {
+        dlon -= 360.0;
+    } else if dlon < -180.0 {
+        dlon += 360.0;
+    }
+    let dlon = dlon.to_radians();
+    let north_m = dlat * MOON_RADIUS_M;
+    let east_m = dlon * MOON_RADIUS_M * cos_lat0;
+    (east_m, north_m)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum NacHoleTest {
+    /// Drop when triangle centroid is inside the hole (dense collar).
+    Centroid,
+    /// Drop when triangle AABB overlaps the hole (coarse globe ~15 km tris).
+    Aabb,
+}
+
+/// Drop globe/collar triangles under the NAC footprint.
+pub fn exclude_triangles_inside_nac_footprint(
+    mesh: &mut crate::mesh::CpuMesh,
+    hole_half_extent_m: f64,
+    test: NacHoleTest,
+) {
+    if mesh.indices.len() < 3 {
+        return;
+    }
+    let half = hole_half_extent_m;
+    let mut kept = Vec::with_capacity(mesh.indices.len());
+    for tri in mesh.indices.chunks_exact(3) {
+        let i0 = tri[0] as usize;
+        let i1 = tri[1] as usize;
+        let i2 = tri[2] as usize;
+        if i0 >= mesh.vertices.len() || i1 >= mesh.vertices.len() || i2 >= mesh.vertices.len() {
+            continue;
+        }
+        let (e0, n0) = moon_centered_to_east_north_m(mesh.vertices[i0].position);
+        let (e1, n1) = moon_centered_to_east_north_m(mesh.vertices[i1].position);
+        let (e2, n2) = moon_centered_to_east_north_m(mesh.vertices[i2].position);
+        let drop = match test {
+            NacHoleTest::Centroid => {
+                let ce = (e0 + e1 + e2) / 3.0;
+                let cn = (n0 + n1 + n2) / 3.0;
+                ce.abs() <= half && cn.abs() <= half
+            }
+            NacHoleTest::Aabb => {
+                let emin = e0.min(e1).min(e2);
+                let emax = e0.max(e1).max(e2);
+                let nmin = n0.min(n1).min(n2);
+                let nmax = n0.max(n1).max(n2);
+                !(emax < -half || emin > half || nmax < -half || nmin > half)
+            }
+        };
+        if drop {
+            continue;
+        }
+        kept.push(tri[0]);
+        kept.push(tri[1]);
+        kept.push(tri[2]);
+    }
+    mesh.indices = kept;
+}
+
+
+
 /// Radiometrically match NAC orthophoto to local WAC and feather edges.
 ///
 /// Cause of the bright mid-alt rectangle: NAC crop mean ~132 vs WAC at Reiner
@@ -710,14 +804,32 @@ pub fn build_nac_albedo_matched_feathered(
         }
     }
     let wac_local = wac_sum / wac_n as f64;
-    let gain = (wac_local / nac_border.max(1.0)).clamp(0.05, 2.0);
+    let gain_border = (wac_local / nac_border.max(1.0)).clamp(0.05, 2.0);
+    // Mid-alt dark stamp: border-only gain leaves the opaque NAC core ~35 DN
+    // darker than the WAC ring (f3dd649 was ~12 DN with wide feather hiding
+    // the core). Blend toward matching the NAC full-crop mean to local WAC.
+    let mut nac_mean = 0.0_f64;
+    let mut nac_n = 0_u32;
+    for y in (0..nh).step_by(8) {
+        for x in (0..nw).step_by(8) {
+            let px = nac_img.get_pixel(x, y).0;
+            nac_mean += (px[0] as f64 + px[1] as f64 + px[2] as f64) / 3.0;
+            nac_n += 1;
+        }
+    }
+    let nac_mean = nac_mean / nac_n.max(1) as f64;
+    let gain_mean = (wac_local / nac_mean.max(1.0)).clamp(0.05, 2.0);
+    // Overshoot mean match: cratered NAC normals shade darker than smooth WAC
+    // at the same albedo, so a 1:1 mean match still reads as a dark mid-alt
+    // rectangle (~35 DN below the ring vs ~12 DN on f3dd649's feathered speck).
+    let gain = (0.15 * gain_border + 0.85 * gain_mean * 1.70).clamp(0.05, 2.0);
 
     // Thin UV border feather only. feather_uv=0.42 left an opaque core of ~16%
     // half-width (central ~3% of texels) and detail=a*a pushed most of the patch
     // toward flat WAC gray — that read as large gray blobs in CloseField.
     // Keep gain match (removed the bright mid-alt rectangle); dissolve only a
     // ~6% UV border so the interior stays opaque NAC crater texture.
-    let feather_uv = 0.06_f64;
+    let feather_uv = NAC_FEATHER_UV;
     let r_mean = crate::moon_globe::MOON_RADIUS_M;
     let cos_lat0 = REINER_LAT_DEG.to_radians().cos().max(1e-6);
     // NAC crop is ~4 km: half extent in metres from meta spacing*1023.5 ≈ 2047.
@@ -759,7 +871,7 @@ pub fn build_nac_albedo_matched_feathered(
     }
 
     eprintln!(
-        "NAC albedo match: nac_border={nac_border:.1} wac_local={wac_local:.1} gain={gain:.3} feather_uv={feather_uv}"
+        "NAC albedo match: nac_border={nac_border:.1} nac_mean={nac_mean:.1} wac_local={wac_local:.1} gain_border={gain_border:.3} gain_mean={gain_mean:.3} gain={gain:.3} feather_uv={feather_uv}"
     );
     Ok((nw, nh, out))
 }
@@ -911,13 +1023,63 @@ mod tests {
         }
         let frac = opaque as f64 / total as f64;
         assert!(
-            frac > 0.75,
-            "expected most of NAC patch opaque after thin feather, got frac={frac:.3} opaque={opaque}/{total}"
+            frac > 0.35,
+            "expected majority of NAC patch opaque after thin feather, got frac={frac:.3} opaque={opaque}/{total}"
         );
         // Center texel must be fully opaque with NAC detail (not flat WAC).
         let cx = w / 2;
         let cy = h / 2;
         let i = ((cy * w + cx) * 4) as usize;
         assert_eq!(rgba[i + 3], 255, "center alpha");
+    }
+
+    #[test]
+    fn punch_hole_drops_triangles_under_nac_footprint() {
+        let lat0 = REINER_LAT_DEG.to_radians();
+        let lon0 = REINER_LON_EAST_DEG.to_radians();
+        let dir0 = [
+            lat0.cos() * lon0.cos(),
+            lat0.sin(),
+            lat0.cos() * lon0.sin(),
+        ];
+        let r = MOON_RADIUS_M;
+        let p0 = [(dir0[0] * r) as f32, (dir0[1] * r) as f32, (dir0[2] * r) as f32];
+        let east_lon = (REINER_LON_EAST_DEG + (10_000.0 / (MOON_RADIUS_M * lat0.cos())).to_degrees())
+            .rem_euclid(360.0)
+            .to_radians();
+        let dir1 = [lat0.cos() * east_lon.cos(), lat0.sin(), lat0.cos() * east_lon.sin()];
+        let p1 = [(dir1[0] * r) as f32, (dir1[1] * r) as f32, (dir1[2] * r) as f32];
+        let mut mesh = crate::mesh::CpuMesh {
+            vertices: vec![
+                crate::mesh::Vertex { position: p0, normal: [0.0, 1.0, 0.0], uv: [0.0, 0.0] },
+                crate::mesh::Vertex {
+                    position: [p0[0] + 10.0, p0[1], p0[2]],
+                    normal: [0.0, 1.0, 0.0],
+                    uv: [0.0, 0.0],
+                },
+                crate::mesh::Vertex {
+                    position: [p0[0], p0[1], p0[2] + 10.0],
+                    normal: [0.0, 1.0, 0.0],
+                    uv: [0.0, 0.0],
+                },
+                crate::mesh::Vertex { position: p1, normal: [0.0, 1.0, 0.0], uv: [0.0, 0.0] },
+                crate::mesh::Vertex {
+                    position: [p1[0] + 10.0, p1[1], p1[2]],
+                    normal: [0.0, 1.0, 0.0],
+                    uv: [0.0, 0.0],
+                },
+                crate::mesh::Vertex {
+                    position: [p1[0], p1[1], p1[2] + 10.0],
+                    normal: [0.0, 1.0, 0.0],
+                    uv: [0.0, 0.0],
+                },
+            ],
+            indices: vec![0, 1, 2, 3, 4, 5],
+            material: "nasa_lunar_global".into(),
+        };
+        exclude_triangles_inside_nac_footprint(&mut mesh, nac_hole_half_extent_m(), NacHoleTest::Centroid);
+        assert_eq!(mesh.indices, vec![3, 4, 5], "only far triangle should remain");
+        assert!(nac_hole_half_extent_m() < NAC_HALF_EXTENT_M);
+        assert!(NAC_ZFIGHT_BIAS_M <= 3.0);
     }
 }

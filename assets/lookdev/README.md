@@ -14,7 +14,7 @@ Mid-altitude camera above Reiner Gamma (landing ref 7.585° N, 58.725° W).
   not the ~0..6 m height seam.
 - **Mid-alt draw:** Descent keeps the coarse orbital sphere and puts extra detail
   in a local LDEM_64 collar. The Moon-centered NAC 2 m mesh is drawn again with
-  gain-matched / thin-border-feathered albedo (+130 m radial bias so NAC stays in front of the collar). Whole-Moon LOD is deferred.
+  gain-matched / thin-border-feathered albedo; globe/collar punched under the NAC core (true height, +2 m z-fight only). Whole-Moon LOD is deferred.
 - **Altitude LOD:** orbital keeps the coarse globe; descent/near densify with a
   soft altitude blend (see docs/phase3-lookdev.md).
 - **Albedo:** NAC orthophoto on the patch; LROC WAC 16 ppd (0–360° E) on the globe.
@@ -63,19 +63,16 @@ dev fallback in code.
 ## phase3_near_frame.png
 
 Close approach below High Gate (~2.5 km AGL) at Reiner Gamma. Moon-centered NAC
-2 m heightfield with gain-matched albedo and a **thin** UV border feather over
-the coarse LDEM globe + dense local collar.
+2 m heightfield at **true elevation** (+2 m z-fight bias only) with gain-matched
+albedo and a ~18% UV border feather. Globe + local collar triangles under the
+opaque NAC core are dropped (AABB on the coarse globe, centroid on the collar)
+so deep NAC crater floors no longer lose reversed-Z to LDEM_64.
 
-**Close-frame gray blobs (fixed):** two stacked causes —
-1. `feather_uv=0.42` + `detail=a*a` left only a tiny opaque NAC core and lerped
-   most of the patch toward flat WAC gray;
-2. NAC crater floors sit up to ~120 m below LDEM_64 while the mesh was lifted
-   only +1.5 m, so collar WAC won the reversed-Z depth test inside deep craters.
+The +130 m radial slab from d92d8e1 is gone. Mid-alt gain blends border and
+mean match with a mild overshoot so the opaque NAC core is not a dark rectangle
+against WAC (cratered normals shade darker than smooth collar at the same DN).
 
-Fix: `feather_uv=0.06` (interior stays opaque NAC) and radial bias +130 m (past
-worst NAC−LOLA deficit). Gain match that removed the mid-alt bright rectangle
-is unchanged. KSA/KSP close-up rock/detail texturing and whole-Moon LOD stay
-deferred.
+KSA/KSP close-up rock/detail texturing and whole-Moon LOD stay deferred.
 
 ```bash
 cargo run -p render --release --bin lookdev_frame -- \
