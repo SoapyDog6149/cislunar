@@ -578,7 +578,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let target = surface + east * 200.0;
             let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
             let sun = (face + Vec3::new(0.35, 0.18, -0.12)).normalize();
-            (eye, target, 5.0_f32, 50.0_f32, sun, 0.012_f32, 2.60_f32)
+            (eye, target, 5.0_f32, 50.0_f32, sun, 0.012_f32, 2.05_f32)
         }
         LookdevView::LanderPad => {
             // Whole lander in frame, large enough to read hull + bell.
