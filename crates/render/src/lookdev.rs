@@ -186,6 +186,8 @@ enum DrawRole {
     Nac,
     /// Lander and anything else that should ignore the NAC stencil.
     Other,
+    /// Translucent mesh vacuum plume: blended, depth-tested, no depth write.
+    Plume,
 }
 
 struct DrawItem {
@@ -349,19 +351,24 @@ fn make_solid_detail_view(
 
 /// Map Nova-C model metres into Moon-centered world using the body contract:
 /// `(x,y,z)_model → (x, −z, y)_body`, then body → local ENU (`+x` east, `+y` north, `+z` up).
-fn model_to_world_pad(
+fn model_to_camera_relative_pad(
     model: [f32; 3],
     east: DVec3,
     north: DVec3,
     up: DVec3,
     origin: DVec3,
+    eye: DVec3,
 ) -> [f32; 3] {
     let x = model[0] as f64;
     let y = model[1] as f64;
     let z = model[2] as f64;
-    let world = origin + east * x + north * (-z) + up * y;
-    [world.x as f32, world.y as f32, world.z as f32]
+    // Subtract the eye in f64: f32 world coords near 1.7e6 m quantize to ~0.125 m.
+    let rel = origin + east * x + north * (-z) + up * y - eye;
+    [rel.x as f32, rel.y as f32, rel.z as f32]
 }
+
+/// Pad look-dev hover height (m) above the NAC surface + z-fight bias.
+const PAD_HOVER_M: f64 = 14.0;
 
 fn model_normal_to_world(model_n: [f32; 3], east: DVec3, north: DVec3, up: DVec3) -> [f32; 3] {
     let x = model_n[0] as f64;
@@ -421,8 +428,10 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let surface = dir * site_r;
             let east = DVec3::new(-dir.z, 0.0, dir.x).normalize();
             let north = dir.cross(east).normalize();
-            let eye = surface + dir * 12.0 + east * 28.0 + north * 8.0;
-            let target = surface + dir * 2.0;
+            // ~42 m out, slightly above the pad, aimed between the hovering
+            // lander and the plume tip so both fit in frame.
+            let eye = surface + dir * 9.0 + east * 40.0 + north * 14.0;
+            let target = surface + dir * 9.0;
             let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
             let sun = (face + Vec3::new(0.40, 0.15, -0.10)).normalize();
             (eye, target, 0.5_f32, 55.0_f32, sun, 0.05_f32, 1.7_f32)
@@ -442,7 +451,17 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             (eye, target, (MOON_RADIUS_M * 0.05) as f32, 35.0_f32, sun, 0.06_f32, 2.35_f32)
         }
     };
-    let (view, eye_out) = look_at_camera_relative(eye, target, DVec3::Y);
+    // Pad view: camera up must be the local surface normal. World +Y (lunar pole)
+    // is ~82 deg from local up at Reiner Gamma, which rolled the frame so the
+    // upright lander read as lying on its side and the horizon ran vertically.
+    let cam_up = if matches!(req.view, LookdevView::LanderPad) {
+        let lat = terrain::REINER_LAT_DEG.to_radians();
+        let lon = terrain::REINER_LON_EAST_DEG.to_radians();
+        DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin())
+    } else {
+        DVec3::Y
+    };
+    let (view, eye_out) = look_at_camera_relative(eye, target, cam_up);
     let aspect = req.width as f32 / req.height as f32;
     let proj = perspective_reversed_z(fovy_deg.to_radians(), aspect, z_near);
     let view_proj = proj * view;
@@ -839,14 +858,29 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let east = DVec3::new(-up.z, 0.0, up.x).normalize();
             let north = up.cross(east).normalize();
             let lander_r = MOON_RADIUS_M + terrain.reference_elevation_m as f64 + terrain::NAC_ZFIGHT_BIAS_M;
-            let lander_origin = up * lander_r;
+            // Pad look-dev: hover so the mesh plume below the engine is above
+            // the surface instead of buried in the terrain (depth-occluded).
+            let hover_m = if matches!(req.view, LookdevView::LanderPad) {
+                PAD_HOVER_M
+            } else {
+                0.0
+            };
+            let lander_origin = up * (lander_r + hover_m);
             for cpu in &lander.meshes {
-                let world_pos: Vec<[f32; 3]> = cpu
+                let rel: Vec<[f32; 3]> = cpu
                     .vertices
                     .iter()
-                    .map(|v| model_to_world_pad(v.position, east, north, up, lander_origin))
+                    .map(|v| {
+                        model_to_camera_relative_pad(
+                            v.position,
+                            east,
+                            north,
+                            up,
+                            lander_origin,
+                            eye_out,
+                        )
+                    })
                     .collect();
-                let rel = translate_positions_camera_relative(&world_pos, eye_out, DVec3::ZERO);
                 let mut verts = Vec::with_capacity(cpu.vertices.len());
                 for (i, v) in cpu.vertices.iter().enumerate() {
                     verts.push(Vertex {
@@ -868,12 +902,20 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             // rewrite accepted surface look-dev frames under assets/lookdev/.
             {
                 let cpu = plume::lookdev_mesh_plume();
-                let world_pos: Vec<[f32; 3]> = cpu
+                let rel: Vec<[f32; 3]> = cpu
                     .vertices
                     .iter()
-                    .map(|v| model_to_world_pad(v.position, east, north, up, lander_origin))
+                    .map(|v| {
+                        model_to_camera_relative_pad(
+                            v.position,
+                            east,
+                            north,
+                            up,
+                            lander_origin,
+                            eye_out,
+                        )
+                    })
                     .collect();
-                let rel = translate_positions_camera_relative(&world_pos, eye_out, DVec3::ZERO);
                 let mut verts = Vec::with_capacity(cpu.vertices.len());
                 for (i, v) in cpu.vertices.iter().enumerate() {
                     verts.push(Vertex {
@@ -887,11 +929,11 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 draws.push(DrawItem {
                     mesh,
                     bind_group: bg,
-                    role: DrawRole::Other,
+                    role: DrawRole::Plume,
                 });
                 eprintln!(
-                    "vacuum plume mesh mode={:?} verts={} length~25m along local -up",
-                    settings.plume_mode,
+                    "vacuum plume mesh mode={:?} verts={} length~12m mesh cone along local -up (mesh path on every tier)",
+                    settings.plume_mode, // tier request; volumetric not implemented
                     cpu.vertices.len()
                 );
             }
@@ -1113,6 +1155,49 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         cache: None,
     });
 
+    // Translucent mesh plume: alpha blend, depth-tested against terrain/lander,
+    // no depth write (front and back of the open cone both contribute).
+    let plume_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("lookdev-plume"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Vertex::layout()],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            front_face: wgpu::FrontFace::Ccw,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_format,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::GreaterEqual,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        multiview: None,
+        cache: None,
+    });
+
     let color_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("lookdev-color"),
         size: wgpu::Extent3d {
@@ -1197,8 +1282,19 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         }
 
         // 3) NAC color + lander, normal reversed-Z, stencil ignored.
+        //    Plume is drawn afterwards with its own translucent pipeline.
         pass.set_pipeline(&pipeline);
-        for draw in draws.iter().filter(|d| d.role != DrawRole::Underlay) {
+        for draw in draws.iter().filter(|d| d.role != DrawRole::Underlay && d.role != DrawRole::Plume) {
+            pass.set_bind_group(1, &draw.bind_group, &[]);
+            pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(draw.mesh.index_buffer.slice(..), draw.mesh.index_format);
+            pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
+        }
+
+        // 4) Mesh plume: alpha blended, depth test on, depth write off, so the
+        //    cone's back faces are not hidden by its own front faces.
+        pass.set_pipeline(&plume_pipeline);
+        for draw in draws.iter().filter(|d| d.role == DrawRole::Plume) {
             pass.set_bind_group(1, &draw.bind_group, &[]);
             pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(draw.mesh.index_buffer.slice(..), draw.mesh.index_format);

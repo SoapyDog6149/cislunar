@@ -70,7 +70,7 @@ pub fn mesh_vacuum_plume(
 
 /// Default look-dev plume: ~25 m exhaust, expanding vacuum cone.
 pub fn lookdev_mesh_plume() -> CpuMesh {
-    mesh_vacuum_plume(25.0, 0.35, 3.2, 20)
+    mesh_vacuum_plume(12.0, 0.45, 3.6, 24)
 }
 
 #[cfg(test)]
@@ -87,7 +87,7 @@ mod tests {
         let y_min = ys.iter().cloned().fold(f32::INFINITY, f32::min);
         let y_max = ys.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         assert!(y_max > -0.1, "nozzle near y=0, got max {y_max}");
-        assert!(y_min < -20.0, "plume extends along -Y, got min {y_min}");
+        assert!(y_min < -10.0, "plume extends along -Y, got min {y_min}");
         // UV.v increases as Y decreases (toward tip).
         let mut tip_v = 0.0_f32;
         let mut base_v = 1.0_f32;
