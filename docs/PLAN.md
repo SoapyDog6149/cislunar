@@ -714,7 +714,7 @@ The gold standard is the photos provided throughout, not the HLS still alone:
 
 HUD references (SpaceX webcast, Crew Dragon, KSP navball) are Phase 4.
 
-Current focus, 13 Dec 2026: lighting, shading, and the plume, to match these photos. The refined approach is §21. Implementation of that pass waits until the refined plan is accepted.
+Current focus, 13 Dec 2026: lighting, shading, and the plume, to match these photos. The refined approach is §21. Implementation of that pass proceeded after acceptance ("continue work", 13 Dec 2026). See `docs/lighting-shading-plume.md` status.
 
 ### 22.5 Documentation rule
 

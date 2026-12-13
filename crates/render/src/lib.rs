@@ -27,7 +27,7 @@ pub use moon_globe::{
     GlobalLdem, GlobalLdem16, GlobeLod, GlobeLodBand, LocalDenseOpts, SphereMeshOptions,
     LDEM16_IMG_REL, LDEM64_MANIFEST_REL, MOON_RADIUS_M, NEAR_ALT_M, ORBITAL_ALT_M,
 };
-pub use plume::{lookdev_mesh_plume, mesh_vacuum_plume};
+pub use plume::{engine_glow_quads, nested_mesh_plume, volumetric_bounds_cone, NozzleAssumptions};
 pub use settings::{PlumeMode, RenderSettings};
 pub use terrain::{
     load_nasa_reiner_heightfield, build_nac_albedo_matched_feathered, load_nasa_reiner_heightfield_moon_centered,

@@ -29,14 +29,15 @@ struct FrameUniforms {
     _pad1: f32,
     ambient: f32,
     exposure: f32,
-    _pad2: f32,
-    _pad3: f32,
+    shadow_enabled: f32,
+    shadow_bias: f32,
+    light_view_proj: [[f32; 4]; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct MaterialUniforms {
-    /// 0 = lunar-Lambert underlay, 1 = prelit NAC, 2 = lander Lambert, 3 = vacuum plume
+    /// 0 = lunar underlay, 1 = NAC/surround relit, 2 = lander PBR, 3 = plume, 4 = bell glow
     lighting_mode: f32,
     detail_strength: f32,
     detail_tiling: f32,
@@ -46,6 +47,21 @@ struct MaterialUniforms {
     surround_half_extent_m: f32,
     site_lat_deg: f32,
     site_lon_east_deg: f32,
+    /// Plume throttle 0..1 (look-dev; VR900 deep-throttle band is 0.40..1.00).
+    plume_throttle: f32,
+    /// Plume visible length (m), from nozzle assumptions.
+    plume_length_m: f32,
+    /// Nozzle exit radius (m).
+    plume_exit_radius_m: f32,
+    /// tan(theta), theta = Prandtl-Meyer vacuum boundary angle.
+    plume_tan_theta: f32,
+    /// Camera-relative plume origin (nozzle), world axes.
+    plume_origin_cam: [f32; 3],
+    /// 1 = volumetric raymarch, 0 = nested mesh shells.
+    plume_volumetric: f32,
+    /// Camera-relative unit exhaust direction (local -up), world axes.
+    plume_axis_cam: [f32; 3],
+    _plume_pad: f32,
 }
 
 impl MaterialUniforms {
@@ -59,13 +75,21 @@ impl MaterialUniforms {
             surround_half_extent_m: 0.0,
             site_lat_deg: terrain::REINER_LAT_DEG as f32,
             site_lon_east_deg: terrain::REINER_LON_EAST_DEG as f32,
+            plume_throttle: 0.0,
+            plume_length_m: 0.0,
+            plume_exit_radius_m: 0.0,
+            plume_tan_theta: 0.0,
+            plume_origin_cam: [0.0; 3],
+            plume_volumetric: 0.0,
+            plume_axis_cam: [0.0, -1.0, 0.0],
+            _plume_pad: 0.0,
         }
     }
 
     fn underlay_with_surround(settings: &RenderSettings, half_extent_m: f32) -> Self {
         Self {
-            // Prelit: surround is NAC orthophoto (+ matched WAC). Lambert double-lit it
-            // and crushed mid-alt surround contrast vs the prelit NAC patch.
+            // Relit with lunar photometric law (mode 1). Surround albedo still samples
+            // the site-local mosaic; lighting comes from the scene sun + DEM normals.
             lighting_mode: 1.0,
             detail_strength: 0.0,
             detail_tiling: 0.0,
@@ -74,6 +98,14 @@ impl MaterialUniforms {
             surround_half_extent_m: half_extent_m,
             site_lat_deg: terrain::REINER_LAT_DEG as f32,
             site_lon_east_deg: terrain::REINER_LON_EAST_DEG as f32,
+            plume_throttle: 0.0,
+            plume_length_m: 0.0,
+            plume_exit_radius_m: 0.0,
+            plume_tan_theta: 0.0,
+            plume_origin_cam: [0.0; 3],
+            plume_volumetric: 0.0,
+            plume_axis_cam: [0.0, -1.0, 0.0],
+            _plume_pad: 0.0,
         }
     }
 
@@ -87,6 +119,14 @@ impl MaterialUniforms {
             surround_half_extent_m: 0.0,
             site_lat_deg: terrain::REINER_LAT_DEG as f32,
             site_lon_east_deg: terrain::REINER_LON_EAST_DEG as f32,
+            plume_throttle: 0.0,
+            plume_length_m: 0.0,
+            plume_exit_radius_m: 0.0,
+            plume_tan_theta: 0.0,
+            plume_origin_cam: [0.0; 3],
+            plume_volumetric: 0.0,
+            plume_axis_cam: [0.0, -1.0, 0.0],
+            _plume_pad: 0.0,
         }
     }
 
@@ -100,6 +140,14 @@ impl MaterialUniforms {
             surround_half_extent_m: 0.0,
             site_lat_deg: 0.0,
             site_lon_east_deg: 0.0,
+            plume_throttle: 0.0,
+            plume_length_m: 0.0,
+            plume_exit_radius_m: 0.0,
+            plume_tan_theta: 0.0,
+            plume_origin_cam: [0.0; 3],
+            plume_volumetric: 0.0,
+            plume_axis_cam: [0.0, -1.0, 0.0],
+            _plume_pad: 0.0,
         }
     }
 
@@ -113,6 +161,14 @@ impl MaterialUniforms {
             surround_half_extent_m: 0.0,
             site_lat_deg: 0.0,
             site_lon_east_deg: 0.0,
+            plume_throttle: 0.0,
+            plume_length_m: 0.0,
+            plume_exit_radius_m: 0.0,
+            plume_tan_theta: 0.0,
+            plume_origin_cam: [0.0; 3],
+            plume_volumetric: 0.0,
+            plume_axis_cam: [0.0, -1.0, 0.0],
+            _plume_pad: 0.0,
         }
     }
 }
@@ -252,6 +308,56 @@ fn upload_rgba_texture(
     Ok(texture.create_view(&wgpu::TextureViewDescriptor::default()))
 }
 
+/// Data maps (metallic / roughness / OpenGL normals) must stay linear.
+fn upload_rgba_texture_linear(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    label: &str,
+) -> Result<wgpu::TextureView, LookdevError> {
+    if pixels.len() != (width * height * 4) as usize {
+        return Err(LookdevError::Image(format!(
+            "rgba size mismatch for {label}: got {} want {}",
+            pixels.len(),
+            width * height * 4
+        )));
+    }
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * width),
+            rows_per_image: Some(height),
+        },
+        size,
+    );
+    Ok(texture.create_view(&wgpu::TextureViewDescriptor::default()))
+}
+
+
 fn make_material_bind_group(
     device: &wgpu::Device,
     _queue: &wgpu::Queue,
@@ -259,6 +365,9 @@ fn make_material_bind_group(
     sampler: &wgpu::Sampler,
     albedo_view: &wgpu::TextureView,
     detail_view: &wgpu::TextureView,
+    metallic_view: &wgpu::TextureView,
+    roughness_view: &wgpu::TextureView,
+    normal_view: &wgpu::TextureView,
     material: MaterialUniforms,
     label: &str,
 ) -> wgpu::BindGroup {
@@ -287,6 +396,18 @@ fn make_material_bind_group(
                 binding: 3,
                 resource: wgpu::BindingResource::TextureView(detail_view),
             },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(metallic_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(roughness_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(normal_view),
+            },
         ],
     })
 }
@@ -298,6 +419,9 @@ fn make_albedo_bind_group(
     sampler: &wgpu::Sampler,
     path: &Path,
     detail_view: &wgpu::TextureView,
+    metallic_view: &wgpu::TextureView,
+    roughness_view: &wgpu::TextureView,
+    normal_view: &wgpu::TextureView,
     material: MaterialUniforms,
     label: &str,
 ) -> Result<wgpu::BindGroup, LookdevError> {
@@ -310,6 +434,9 @@ fn make_albedo_bind_group(
         sampler,
         &view,
         detail_view,
+        metallic_view,
+        roughness_view,
+        normal_view,
         material,
         label,
     ))
@@ -324,6 +451,9 @@ fn make_albedo_bind_group_rgba(
     height: u32,
     pixels: &[u8],
     detail_view: &wgpu::TextureView,
+    metallic_view: &wgpu::TextureView,
+    roughness_view: &wgpu::TextureView,
+    normal_view: &wgpu::TextureView,
     material: MaterialUniforms,
     label: &str,
 ) -> Result<wgpu::BindGroup, LookdevError> {
@@ -335,6 +465,9 @@ fn make_albedo_bind_group_rgba(
         sampler,
         &view,
         detail_view,
+        metallic_view,
+        roughness_view,
+        normal_view,
         material,
         label,
     ))
@@ -346,6 +479,34 @@ fn make_solid_detail_view(
 ) -> Result<wgpu::TextureView, LookdevError> {
     // Mid-gray so detail*2 leaves base albedo unchanged when strength>0 but no map.
     upload_rgba_texture(device, queue, 1, 1, &[128, 128, 128, 255], "detail-neutral")
+}
+
+fn make_solid_rgba_view(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    rgba: [u8; 4],
+    label: &str,
+) -> Result<wgpu::TextureView, LookdevError> {
+    upload_rgba_texture_linear(device, queue, 1, 1, &rgba, label)
+}
+
+/// Orthographic light matrix in camera-relative space (standard Z, near=0 far=1).
+fn sun_ortho_light_matrix(
+    sun_dir: Vec3,
+    center_cam: Vec3,
+    half_extent_m: f32,
+) -> Mat4 {
+    let forward = (-sun_dir).normalize();
+    let up = if forward.y.abs() > 0.9 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+    let eye = center_cam - forward * (half_extent_m * 1.5);
+    let view = Mat4::look_at_rh(eye, center_cam, up);
+    let h = half_extent_m;
+    let proj = Mat4::orthographic_rh(-h, h, -h, h, 0.5, half_extent_m * 3.0);
+    proj * view
 }
 
 
@@ -402,7 +563,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let target = surface + east * (-500.0);
             let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
             let sun = (face + Vec3::new(0.32, 0.20, -0.14)).normalize();
-            (eye, target, 150.0_f32, 46.0_f32, sun, 0.055_f32, 2.15_f32)
+            (eye, target, 150.0_f32, 46.0_f32, sun, 0.022_f32, 2.20_f32)
         }
         LookdevView::CloseField => {
             // Below High Gate (~2.5 km): NAC 2 m relief should clearly read.
@@ -417,10 +578,10 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let target = surface + east * 200.0;
             let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
             let sun = (face + Vec3::new(0.35, 0.18, -0.12)).normalize();
-            (eye, target, 5.0_f32, 50.0_f32, sun, 0.04_f32, 1.9_f32)
+            (eye, target, 5.0_f32, 50.0_f32, sun, 0.020_f32, 2.00_f32)
         }
         LookdevView::LanderPad => {
-            // ~35 m from the pad so the ~4 m lander and ~25 m plume fill the frame.
+            // Tight pad view: bell readable, lander fills the frame (PLAN §21.7).
             let lat = terrain::REINER_LAT_DEG.to_radians();
             let lon = terrain::REINER_LON_EAST_DEG.to_radians();
             let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
@@ -428,13 +589,16 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let surface = dir * site_r;
             let east = DVec3::new(-dir.z, 0.0, dir.x).normalize();
             let north = dir.cross(east).normalize();
-            // ~42 m out, slightly above the pad, aimed between the hovering
-            // lander and the plume tip so both fit in frame.
-            let eye = surface + dir * 9.0 + east * 40.0 + north * 14.0;
-            let target = surface + dir * 9.0;
+            // 3/4 pad view: lander + bell + ground in frame (PLAN §21.7).
+            // Pull back so the whole craft reads; sun from the camera side so metal
+            // panels are lit rather than a black silhouette.
+            let eye = surface + dir * 10.5 + east * 22.0 + north * 9.0;
+            let target = surface + dir * 12.0;
             let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
-            let sun = (face + Vec3::new(0.40, 0.15, -0.10)).normalize();
-            (eye, target, 0.5_f32, 55.0_f32, sun, 0.05_f32, 1.7_f32)
+            let east_f = Vec3::new(east.x as f32, east.y as f32, east.z as f32).normalize();
+            let north_f = Vec3::new(north.x as f32, north.y as f32, north.z as f32).normalize();
+            let sun = (face * 0.40 + east_f * 0.85 + north_f * 0.15).normalize();
+            (eye, target, 0.45_f32, 40.0_f32, sun, 0.022_f32, 2.35_f32)
         }
         LookdevView::Orbital => {
             // Face the Reiner hemisphere; pull back for a clear curved limb.
@@ -448,7 +612,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let target = DVec3::ZERO;
             let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
             let sun = (face + Vec3::new(0.40, 0.22, -0.18)).normalize();
-            (eye, target, (MOON_RADIUS_M * 0.05) as f32, 35.0_f32, sun, 0.06_f32, 2.35_f32)
+            (eye, target, (MOON_RADIUS_M * 0.05) as f32, 35.0_f32, sun, 0.025_f32, 2.40_f32)
         }
     };
     // Pad view: camera up must be the local surface normal. World +Y (lunar pole)
@@ -466,7 +630,9 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     let proj = perspective_reversed_z(fovy_deg.to_radians(), aspect, z_near);
     let view_proj = proj * view;
 
-    let uniforms = FrameUniforms {
+    // Shadow ortho is filled once draws exist (pad/near use lander+NAC bounds).
+    // Start disabled with identity; enabled after the light matrix is computed.
+    let mut uniforms = FrameUniforms {
         view_proj: view_proj.to_cols_array_2d(),
         sun_dir_world: sun_dir.to_array(),
         _pad0: 0.0,
@@ -478,8 +644,9 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         _pad1: 0.0,
         ambient,
         exposure,
-        _pad2: 0.0,
-        _pad3: 0.0,
+        shadow_enabled: 0.0,
+        shadow_bias: 0.002,
+        light_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
     };
 
     let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -490,24 +657,119 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
 
     let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("frame-bgl"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
             },
-            count: None,
-        }],
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                count: None,
+            },
+        ],
     });
+
+    // Shadow map: Low uses a smaller map; Medium/High 2048 (same sun, same contrast).
+    let shadow_res: u32 = match settings.tier {
+        crate::QualityTier::Low => 1024,
+        _ => 2048,
+    };
+    let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("lookdev-shadow"),
+        size: wgpu::Extent3d {
+            width: shadow_res,
+            height: shadow_res,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let shadow_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let shadow_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("shadow-compare"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::FilterMode::Nearest,
+        compare: Some(wgpu::CompareFunction::LessEqual),
+        ..Default::default()
+    });
+    // 1x1 dummy depth so orbital (no local lander shadow volume) still binds.
+    let shadow_dummy = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("shadow-dummy"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let shadow_dummy_view = shadow_dummy.create_view(&Default::default());
+
     let frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("frame-bg"),
         layout: &frame_bgl,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: uniform_buffer.as_entire_binding(),
-        }],
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&shadow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&shadow_samp),
+            },
+        ],
+    });
+    let frame_bg_no_shadow = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("frame-bg-no-shadow"),
+        layout: &frame_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&shadow_dummy_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&shadow_samp),
+            },
+        ],
     });
 
     let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -541,6 +803,36 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -588,10 +880,40 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         make_solid_detail_view(device, queue)?
     };
 
-    // Material bind groups.
+    // Neutral PBR maps for terrain / plume (non-lander). OpenGL flat normal = (0.5,0.5,1).
+    let metallic_zero = make_solid_rgba_view(device, queue, [0, 0, 0, 255], "metallic-zero")?;
+    let roughness_half = make_solid_rgba_view(device, queue, [128, 128, 128, 255], "roughness-half")?;
+    let normal_flat = make_solid_rgba_view(device, queue, [128, 128, 255, 255], "normal-flat")?;
+
+    // Material bind groups — spacecraft loads base color + metallic + roughness + OpenGL normals.
+    // Broken ORM maps are not used (PLAN.md §14 / §21).
     let mut material_bgs: std::collections::HashMap<String, wgpu::BindGroup> =
         std::collections::HashMap::new();
+    let lander_tex_dir = req.assets_root.join("lander/textures");
     for (mat, path) in &lander.albedo_paths {
+        let stem = mat.as_str(); // M-1_A or M-1_B
+        let metallic_path = lander_tex_dir.join(format!("{stem}_Metallic.png"));
+        let roughness_path = lander_tex_dir.join(format!("{stem}_Roughness.png"));
+        let normal_path = lander_tex_dir.join(format!("{stem}_Normal_OpenGL.png"));
+        let metallic_view = if metallic_path.is_file() {
+            let (w, h, px) = load_rgba8(&metallic_path)?;
+            upload_rgba_texture_linear(device, queue, w, h, &px, &format!("{stem}_metallic"))?
+        } else {
+            eprintln!("missing metallic map for {stem}; using 0");
+            make_solid_rgba_view(device, queue, [0, 0, 0, 255], &format!("{stem}_metallic_missing"))?
+        };
+        let roughness_view = if roughness_path.is_file() {
+            let (w, h, px) = load_rgba8(&roughness_path)?;
+            upload_rgba_texture_linear(device, queue, w, h, &px, &format!("{stem}_roughness"))?
+        } else {
+            make_solid_rgba_view(device, queue, [140, 140, 140, 255], &format!("{stem}_rough_missing"))?
+        };
+        let normal_view = if normal_path.is_file() {
+            let (w, h, px) = load_rgba8(&normal_path)?;
+            upload_rgba_texture_linear(device, queue, w, h, &px, &format!("{stem}_normal"))?
+        } else {
+            make_solid_rgba_view(device, queue, [128, 128, 255, 255], &format!("{stem}_normal_missing"))?
+        };
         let bg = make_albedo_bind_group(
             device,
             queue,
@@ -599,16 +921,19 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             &sampler,
             path,
             &detail_neutral,
+            &metallic_view,
+            &roughness_view,
+            &normal_view,
             MaterialUniforms::lander(),
             mat,
         )?;
         material_bgs.insert(mat.clone(), bg);
+        eprintln!("lander PBR {stem}: metallic={} roughness={} normal={}", metallic_path.is_file(), roughness_path.is_file(), normal_path.is_file());
     }
 
     // Fallback 1x1 grey if a mesh material is missing a map.
     if !material_bgs.contains_key("fallback") {
         let fallback_path = {
-            // synthesize in-memory via temp write under out dir parent
             let dir = req
                 .out_png
                 .parent()
@@ -627,6 +952,9 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             &sampler,
             &fallback_path,
             &detail_neutral,
+            &metallic_zero,
+            &roughness_half,
+            &normal_flat,
             MaterialUniforms::lander(),
             "fallback",
         )?;
@@ -634,10 +962,9 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         let _ = std::fs::remove_file(fallback_path);
     }
 
-    // Mesh vacuum plume (Low path). Volumetric is not implemented yet — every
-    // tier uses the mesh cone so look-dev can show thrust without a new pipeline.
+    // Plume / engine-glow materials (additive). Glow uses lighting_mode 4.
     let plume_albedo_view =
-        upload_rgba_texture(device, queue, 1, 1, &[255, 220, 160, 255], "plume_albedo")?;
+        upload_rgba_texture(device, queue, 1, 1, &[200, 210, 230, 255], "plume_albedo")?;
     {
         let plume_bg = make_material_bind_group(
             device,
@@ -646,15 +973,39 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             &sampler,
             &plume_albedo_view,
             &detail_neutral,
+            &metallic_zero,
+            &roughness_half,
+            &normal_flat,
             MaterialUniforms::plume(),
             "vacuum_plume",
         );
         material_bgs.insert("vacuum_plume".into(), plume_bg);
-        let _ = settings.plume_mode; // Mesh today; Volumetric later (same mesh until then).
-        let _ = PlumeMode::Mesh;
+        let mut glow_mat = MaterialUniforms::plume();
+        glow_mat.lighting_mode = 4.0;
+        glow_mat.plume_throttle = std::env::var("NOVA_PLUME_THROTTLE")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        let glow_bg = make_material_bind_group(
+            device,
+            queue,
+            &tex_bgl,
+            &sampler,
+            &plume_albedo_view,
+            &detail_neutral,
+            &metallic_zero,
+            &roughness_half,
+            &normal_flat,
+            glow_mat,
+            "engine_glow",
+        );
+        material_bgs.insert("engine_glow".into(), glow_bg);
     }
 
     let mut draws: Vec<DrawItem> = Vec::new();
+    // Camera-relative shadow volume center + half-extent (metres). Orbital stays None.
+    let mut shadow_volume: Option<(Vec3, f32)> = None;
 
     match req.view {
         LookdevView::NearField | LookdevView::CloseField | LookdevView::LanderPad => {
@@ -717,6 +1068,9 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 &sampler,
                 &globe.albedo_path,
                 &detail_neutral,
+                &metallic_zero,
+                &roughness_half,
+                &normal_flat,
                 MaterialUniforms::underlay(&settings),
                 "nasa_lunar_global",
             )?;
@@ -742,6 +1096,9 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     &sampler,
                     &globe.albedo_path,
                     &surround_view,
+                    &metallic_zero,
+                    &roughness_half,
+                    &normal_flat,
                     MaterialUniforms::underlay_with_surround(&settings, surround_half_m),
                     "nasa_lunar_collar",
                 )?
@@ -773,6 +1130,9 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 nh,
                 &nac_rgba,
                 &detail_nac_view,
+                &metallic_zero,
+                &roughness_half,
+                &normal_flat,
                 MaterialUniforms::nac_prelit(&settings),
                 "nasa_lunar_matched",
             )?;
@@ -866,6 +1226,53 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 0.0
             };
             let lander_origin = up * (lander_r + hover_m);
+            {
+                let c = lander_origin - eye_out;
+                let center_cam = Vec3::new(c.x as f32, c.y as f32, c.z as f32);
+                let half = match req.view {
+                    LookdevView::LanderPad => 28.0_f32,
+                    // Cover the NAC patch so the ortho does not stamp a smaller dark square.
+                    LookdevView::CloseField => 2200.0_f32,
+                    LookdevView::NearField => 3200.0_f32,
+                    LookdevView::Orbital => 48.0_f32,
+                };
+                shadow_volume = Some((center_cam, half));
+            }
+            // Engine-bell glow (throttle-driven), additive like the plume.
+            {
+                let cpu = plume::engine_glow_quads();
+                let rel: Vec<[f32; 3]> = cpu
+                    .vertices
+                    .iter()
+                    .map(|v| {
+                        model_to_camera_relative_pad(
+                            v.position,
+                            east,
+                            north,
+                            up,
+                            lander_origin,
+                            eye_out,
+                        )
+                    })
+                    .collect();
+                let verts: Vec<Vertex> = cpu
+                    .vertices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| Vertex {
+                        position: rel[i],
+                        normal: v.normal,
+                        uv: v.uv,
+                    })
+                    .collect();
+                let mesh = GpuMesh::upload(device, &verts, &cpu.indices);
+                draws.push(DrawItem {
+                    mesh,
+                    bind_group: material_bgs["engine_glow"].clone(),
+                    role: DrawRole::Plume,
+                });
+            }
+
             for cpu in &lander.meshes {
                 let rel: Vec<[f32; 3]> = cpu
                     .vertices
@@ -898,10 +1305,17 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 draws.push(DrawItem { mesh, bind_group: bg, role: DrawRole::Other });
             }
 
-            // Mesh plume for every tier this slice (volumetric later). Does not
-            // rewrite accepted surface look-dev frames under assets/lookdev/.
+            // Plume by tier (PLAN.md §18): Low = nested translucent mesh cones;
+            // Medium/High = one raymarched volume inside the bounding cone.
+            // Does not rewrite accepted surface frames under assets/lookdev/.
             {
-                let cpu = plume::lookdev_mesh_plume();
+                let nozzle = plume::NozzleAssumptions::default();
+                let volumetric = matches!(settings.plume_mode, PlumeMode::Volumetric);
+                let cpu = if volumetric {
+                    plume::volumetric_bounds_cone(&nozzle)
+                } else {
+                    plume::nested_mesh_plume(&nozzle)
+                };
                 let rel: Vec<[f32; 3]> = cpu
                     .vertices
                     .iter()
@@ -918,22 +1332,62 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     .collect();
                 let mut verts = Vec::with_capacity(cpu.vertices.len());
                 for (i, v) in cpu.vertices.iter().enumerate() {
+                    // Keep normal.x = shell radius fraction (not a geometric normal).
                     verts.push(Vertex {
                         position: rel[i],
-                        normal: model_normal_to_world(v.normal, east, north, up),
+                        normal: v.normal,
                         uv: v.uv,
                     });
                 }
                 let mesh = GpuMesh::upload(device, &verts, &cpu.indices);
-                let bg = material_bgs["vacuum_plume"].clone();
+
+                let throttle = std::env::var("NOVA_PLUME_THROTTLE")
+                    .ok()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0);
+                let nozzle_model = [0.0_f32, 0.05, 0.0];
+                let origin_cam = model_to_camera_relative_pad(
+                    nozzle_model, east, north, up, lander_origin, eye_out,
+                );
+                let axis = (-up).as_vec3();
+                let mut pm = MaterialUniforms::plume();
+                pm.plume_throttle = throttle;
+                pm.plume_length_m = nozzle.visible_length_m;
+                pm.plume_exit_radius_m = nozzle.exit_radius_m;
+                pm.plume_tan_theta =
+                    (plume::vacuum_boundary_angle(nozzle.exit_mach, nozzle.gamma) as f32).tan();
+                pm.plume_origin_cam = origin_cam;
+                pm.plume_volumetric = if volumetric { 1.0 } else { 0.0 };
+                pm.plume_axis_cam = axis.to_array();
+                let bg = make_material_bind_group(
+                    device,
+                    queue,
+                    &tex_bgl,
+                    &sampler,
+                    &plume_albedo_view,
+                    &detail_neutral,
+                    &metallic_zero,
+                    &roughness_half,
+                    &normal_flat,
+                    pm,
+                    "vacuum_plume",
+                );
                 draws.push(DrawItem {
                     mesh,
                     bind_group: bg,
                     role: DrawRole::Plume,
                 });
                 eprintln!(
-                    "vacuum plume mesh mode={:?} verts={} length~12m mesh cone along local -up (mesh path on every tier)",
-                    settings.plume_mode, // tier request; volumetric not implemented
+                    "plume tier_mode={:?} path={} throttle={:.2} gamma={:.2} exit_mach={:.2} pm_half_angle_deg={:.2} exit_r={:.2}m len={:.1}m verts={}",
+                    settings.plume_mode,
+                    if volumetric { "volumetric-raymarch" } else { "nested-mesh" },
+                    throttle,
+                    nozzle.gamma,
+                    nozzle.exit_mach,
+                    plume::vacuum_boundary_angle(nozzle.exit_mach, nozzle.gamma).to_degrees(),
+                    nozzle.exit_radius_m,
+                    nozzle.visible_length_m,
                     cpu.vertices.len()
                 );
             }
@@ -964,6 +1418,9 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 &sampler,
                 &globe.albedo_path,
                 &detail_neutral,
+                &metallic_zero,
+                &roughness_half,
+                &normal_flat,
                 MaterialUniforms::underlay(&settings),
                 "nasa_lunar_global",
             )?;
@@ -1171,7 +1628,18 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             entry_point: Some("fs_main"),
             targets: &[Some(wgpu::ColorTargetState {
                 format: color_format,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: Default::default(),
@@ -1194,6 +1662,38 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             mask: !0,
             alpha_to_coverage_enabled: false,
         },
+        multiview: None,
+        cache: None,
+    });
+
+    let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("lookdev-shadow"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_shadow"),
+            buffers: &[Vertex::layout()],
+            compilation_options: Default::default(),
+        },
+        fragment: None,
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            front_face: wgpu::FrontFace::Ccw,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState {
+                constant: 2,
+                slope_scale: 1.5,
+                clamp: 0.0,
+            },
+        }),
+        multisample: wgpu::MultisampleState::default(),
         multiview: None,
         cache: None,
     });
@@ -1230,9 +1730,63 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     });
     let depth_view = depth_tex.create_view(&Default::default());
 
+    // Enable sun shadows for descent views; orbital keeps lighting without a local map.
+    let active_frame_bg = if let Some((center, half)) = shadow_volume {
+        let light_vp = sun_ortho_light_matrix(sun_dir, center, half);
+        uniforms.light_view_proj = light_vp.to_cols_array_2d();
+        uniforms.shadow_enabled = 1.0;
+        uniforms.shadow_bias = match (req.view, settings.tier) {
+            (LookdevView::LanderPad, _) => 0.004,
+            (_, crate::QualityTier::Low) => 0.003,
+            _ => 0.002,
+        };
+        queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        eprintln!(
+            "shadow map {}x{} half_extent_m={:.0} enabled=1",
+            shadow_res, shadow_res, half
+        );
+        &frame_bg
+    } else {
+        queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        eprintln!("shadow map disabled (orbital / no volume)");
+        &frame_bg_no_shadow
+    };
+
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("lookdev-enc"),
     });
+
+    if shadow_volume.is_some() {
+        let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("lookdev-shadow-pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &shadow_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            occlusion_query_set: None,
+            timestamp_writes: None,
+        });
+        spass.set_pipeline(&shadow_pipeline);
+        // Bind the dummy shadow view so this pass does not sample the texture it writes.
+        spass.set_bind_group(0, &frame_bg_no_shadow, &[]);
+        // Terrain + lander cast shadows. Plume / glow do not.
+        let lander_casts = matches!(req.view, LookdevView::LanderPad);
+        for draw in draws.iter().filter(|d| {
+            matches!(d.role, DrawRole::Underlay | DrawRole::Nac)
+                || (lander_casts && d.role == DrawRole::Other)
+        }) {
+            spass.set_bind_group(1, &draw.bind_group, &[]);
+            spass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
+            spass.set_index_buffer(draw.mesh.index_buffer.slice(..), draw.mesh.index_format);
+            spass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
+        }
+    }
+
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("lookdev-pass"),
@@ -1259,7 +1813,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             occlusion_query_set: None,
             timestamp_writes: None,
         });
-        pass.set_bind_group(0, &frame_bg, &[]);
+        pass.set_bind_group(0, active_frame_bg, &[]);
         pass.set_stencil_reference(1);
 
         // 1) NAC opaque coverage -> stencil = 1, ignoring depth so NAC behind

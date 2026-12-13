@@ -33,7 +33,11 @@ fn main() {
         height: 720,
         backend: GraphicsBackend::Dx12,
         tier_selection: TierSelection::Manual,
-        manual_tier: QualityTier::Medium,
+        // Optional tier override for look-dev checks (low|medium|high).
+        manual_tier: std::env::var("NOVA_LOOKDEV_TIER")
+            .ok()
+            .and_then(|s| QualityTier::parse(&s))
+            .unwrap_or(QualityTier::Medium),
         terrain_stride: stride,
         view,
     };
