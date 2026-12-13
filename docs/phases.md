@@ -158,3 +158,5 @@ wins for implementation order** (cockpit is Phase 4 here).
 | `docs/future-roadmap.md` | Post-nominal + deferred surface (record only) |
 | `docs/design-frame-torque-contracts.md` | Frames / torque |
 | `docs/settings-quality-tiers.md` | Quality tiers |
+| `docs/PLAN.md` | Full plan, including later discussed standards (§21, §22) |
+| `docs/lighting-shading-plume.md` | Lighting, shading, and plume standard; read before building those |
