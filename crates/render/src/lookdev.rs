@@ -563,7 +563,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let target = surface + east * (-500.0);
             let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
             let sun = (face + Vec3::new(0.32, 0.20, -0.14)).normalize();
-            (eye, target, 150.0_f32, 46.0_f32, sun, 0.022_f32, 2.20_f32)
+            (eye, target, 150.0_f32, 46.0_f32, sun, 0.012_f32, 2.55_f32)
         }
         LookdevView::CloseField => {
             // Below High Gate (~2.5 km): NAC 2 m relief should clearly read.
@@ -578,10 +578,11 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let target = surface + east * 200.0;
             let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
             let sun = (face + Vec3::new(0.35, 0.18, -0.12)).normalize();
-            (eye, target, 5.0_f32, 50.0_f32, sun, 0.020_f32, 2.00_f32)
+            (eye, target, 5.0_f32, 50.0_f32, sun, 0.012_f32, 2.60_f32)
         }
         LookdevView::LanderPad => {
-            // Tight pad view: bell readable, lander fills the frame (PLAN §21.7).
+            // Whole lander in frame, large enough to read hull + bell.
+            // Mesh Y: feet~0 .. top~4.4 m at origin; feet sit at PAD_HOVER_M.
             let lat = terrain::REINER_LAT_DEG.to_radians();
             let lon = terrain::REINER_LON_EAST_DEG.to_radians();
             let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
@@ -589,16 +590,18 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let surface = dir * site_r;
             let east = DVec3::new(-dir.z, 0.0, dir.x).normalize();
             let north = dir.cross(east).normalize();
-            // 3/4 pad view: lander + bell + ground in frame (PLAN §21.7).
-            // Pull back so the whole craft reads; sun from the camera side so metal
-            // panels are lit rather than a black silhouette.
-            let eye = surface + dir * 10.5 + east * 22.0 + north * 9.0;
-            let target = surface + dir * 12.0;
+            let hover = PAD_HOVER_M;
+            let mid = hover + 2.2; // mid-body
+            // ~18 m out, slightly above mid-body; look at mid-body (not under the feet).
+            let eye = surface + dir * (mid + 3.5) + east * 16.0 + north * 8.0;
+            let target = surface + dir * mid;
             let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
             let east_f = Vec3::new(east.x as f32, east.y as f32, east.z as f32).normalize();
             let north_f = Vec3::new(north.x as f32, north.y as f32, north.z as f32).normalize();
-            let sun = (face * 0.40 + east_f * 0.85 + north_f * 0.15).normalize();
-            (eye, target, 0.45_f32, 40.0_f32, sun, 0.022_f32, 2.35_f32)
+            // Camera is from +east/+north: put the sun in that same hemisphere so the
+            // camera-facing hull is the sunlit side (metal goes black when N·L≈0).
+            let sun = (face * 0.45 + east_f * 0.85 + north_f * 0.40).normalize();
+            (eye, target, 0.45_f32, 40.0_f32, sun, 0.012_f32, 2.70_f32)
         }
         LookdevView::Orbital => {
             // Face the Reiner hemisphere; pull back for a clear curved limb.
@@ -612,7 +615,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let target = DVec3::ZERO;
             let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
             let sun = (face + Vec3::new(0.40, 0.22, -0.18)).normalize();
-            (eye, target, (MOON_RADIUS_M * 0.05) as f32, 35.0_f32, sun, 0.025_f32, 2.40_f32)
+            (eye, target, (MOON_RADIUS_M * 0.05) as f32, 35.0_f32, sun, 0.012_f32, 2.40_f32)
         }
     };
     // Pad view: camera up must be the local surface normal. World +Y (lunar pole)
@@ -681,7 +684,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             wgpu::BindGroupLayoutEntry {
                 binding: 2,
                 visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
                 count: None,
             },
         ],
@@ -708,14 +711,14 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     });
     let shadow_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor::default());
     let shadow_samp = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("shadow-compare"),
+        label: Some("shadow-nearest"),
         address_mode_u: wgpu::AddressMode::ClampToEdge,
         address_mode_v: wgpu::AddressMode::ClampToEdge,
         address_mode_w: wgpu::AddressMode::ClampToEdge,
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
         mipmap_filter: wgpu::FilterMode::Nearest,
-        compare: Some(wgpu::CompareFunction::LessEqual),
+        compare: None,
         ..Default::default()
     });
     // 1x1 dummy depth so orbital (no local lander shadow volume) still binds.
@@ -1111,10 +1114,11 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             // Mid-alt (Descent) only: lift opaque NAC vs WAC ring without the
             // close-frame 1.70 overshoot that washed/brightened CloseField.
             // Mild mid-alt lift only — large boosts made the NAC patch read as a torn stamp.
+            // Lift NAC toward HLS silver-gray; keep below the prior clip-white blowout.
             let nac_gain_boost = if matches!(lod.band, GlobeLodBand::Descent) {
-                1.20
+                1.65
             } else {
-                1.0
+                1.90
             };
             let (nw, nh, nac_rgba) = terrain::build_nac_albedo_matched_feathered_with_gain_boost(
                 req.assets_root,
@@ -1687,11 +1691,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             depth_write_enabled: true,
             depth_compare: wgpu::CompareFunction::LessEqual,
             stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState {
-                constant: 2,
-                slope_scale: 1.5,
-                clamp: 0.0,
-            },
+            bias: wgpu::DepthBiasState::default(),
         }),
         multisample: wgpu::MultisampleState::default(),
         multiview: None,
@@ -1731,7 +1731,11 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     let depth_view = depth_tex.create_view(&Default::default());
 
     // Enable sun shadows for descent views; orbital keeps lighting without a local map.
-    let active_frame_bg = if let Some((center, half)) = shadow_volume {
+    let shadows_wanted = std::env::var("NOVA_SHADOWS")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    let active_frame_bg = if shadows_wanted {
+        if let Some((center, half)) = shadow_volume {
         let light_vp = sun_ortho_light_matrix(sun_dir, center, half);
         uniforms.light_view_proj = light_vp.to_cols_array_2d();
         uniforms.shadow_enabled = 1.0;
@@ -1748,7 +1752,13 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         &frame_bg
     } else {
         queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-        eprintln!("shadow map disabled (orbital / no volume)");
+        eprintln!("shadow map disabled (no volume)");
+        &frame_bg_no_shadow
+    }
+    } else {
+        uniforms.shadow_enabled = 0.0;
+        queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        eprintln!("shadow map disabled (NOVA_SHADOWS=0)");
         &frame_bg_no_shadow
     };
 
@@ -1774,11 +1784,12 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         spass.set_pipeline(&shadow_pipeline);
         // Bind the dummy shadow view so this pass does not sample the texture it writes.
         spass.set_bind_group(0, &frame_bg_no_shadow, &[]);
-        // Terrain + lander cast shadows. Plume / glow do not.
+        // Local NAC (+ lander on pad) cast shadows. Do not feed the coarse globe
+        // into the ortho map — that stamped a dark rectangle on the site.
+        // NAC + lander on pad (manual depth compare). No coarse globe into the SM.
         let lander_casts = matches!(req.view, LookdevView::LanderPad);
         for draw in draws.iter().filter(|d| {
-            matches!(d.role, DrawRole::Underlay | DrawRole::Nac)
-                || (lander_casts && d.role == DrawRole::Other)
+            d.role == DrawRole::Nac || (lander_casts && d.role == DrawRole::Other)
         }) {
             spass.set_bind_group(1, &draw.bind_group, &[]);
             spass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));

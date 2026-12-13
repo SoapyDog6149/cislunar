@@ -4,7 +4,7 @@ Recorded 13 Dec 2026 (Asia/Hong_Kong). This is the standard to re-read before bu
 
 Full plan: [`docs/PLAN.md`](PLAN.md), especially §14, §18, §21, and §22.
 
-**Status:** Phase 3 lighting / shading / plume pass implemented on top of `29ed631` (docs). Filmic tonemap, spacecraft PBR (base/metallic/roughness/OpenGL normals), directional shadow maps, NAC photometric relight, short methalox core + reachable engine-glow mode 4. Look-dev frames under `/workspace/nova-c-im3-lighting-pass/frames/` (lavapipe; not a GPU FPS check). Remaining: metal still needs stronger sun specular / future IBL to match foil stills; pad lander is readable but not gold-standard; soft shadow floor and ortho feather are interim.
+**Status:** HLS lighting iteration (13 Dec 2026 evening). Pad lander back in frame and readable. Sunlit ground brighter than the charcoal 22:10 pad, still short of HLS silver. Terrain-band deferred. Not gold-standard.
 
 ## Reference set
 
@@ -28,15 +28,14 @@ HUD photos (SpaceX webcast, Crew Dragon, KSP navball) stay Phase 4.
 2. Waterfall was named as a benchmark. It remains the nested-cone method on Low, not the orange color. Do not vendor Waterfall assets.
 3. Later correction: the plume should be technically not very visible, and the engine should be glowing. The HLS still is methalox.
 
-## Current renderer, updated after lighting pass (13 Dec 2026)
+## Current renderer, lighting iteration (13 Dec 2026)
 
-- Lander uses spacecraft PBR (`lighting_mode` 2) from base color, metallic, roughness, and OpenGL normals. Broken ORM maps are not used. Dim env fill stands in for missing IBL so foil is not a black hole.
-- NAC / surround (`lighting_mode` 1) are relit with the lunar photometric law and DEM normals (no longer prelit-only).
-- Underlay keeps Lommel–Seeliger / lunar-Lambert.
-- One directional sun. Shadow maps on descent views (Low 1024, Medium/High 2048); orbital disables the local map. Ortho edges are feathered; a soft floor avoids acne crush. Cascades remain a later upgrade.
-- Linear lighting then restrained ACES-style filmic tonemap into an sRGB target.
-- Plume visible length ~1.6 m (short core). Nested mesh on Low, volumetric raymarch on Medium/High; both opacity-clamped for methalox. No orange flame, no Mach diamonds.
-- Engine-glow `lighting_mode` 4 is tested **before** mode 3, so the bell glow branch is reachable.
+- Focus: HLS-style environmental lighting and a readable pad lander. Terrain-band deferred (Darren).
+- Pad camera aims at mid-body (`PAD_HOVER_M + 2.2`) from ~18 m out. An earlier closer camera looked under the feet and dropped the craft from the frame.
+- Black pad silhouette was the craft itself (not a cast shadow). Cause: sun/camera mismatch plus dark MLI/metal with near-zero ambient — not self-shadow (`NOVA_SHADOWS=0` matched). Sun is now in the camera hemisphere; lit-side metal sheen added; ambient stays low.
+- `SUN_IRRADIANCE` 9.0, pad exposure ~2.7, mild NAC gain boost. Target: bright silver sunlit regolith with contrast, hard dark shadows, black sky — not clipped white, not lifted gray shadows.
+- Lander PBR from base/metallic/roughness/OpenGL normals. Plume short core; mode 4 glow before mode 3.
+- Still short of HLS: pad ground p90 below HLS ~222; main-body MLI stays dark by albedo; close can look washed with a tile pattern (not chased this pass).
 
 
 ## Lighting

@@ -44,7 +44,7 @@ struct MaterialUniforms {
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
-@group(0) @binding(2) var shadow_samp: sampler_comparison;
+@group(0) @binding(2) var shadow_samp: sampler;
 
 @group(1) @binding(0) var albedo_tex: texture_2d<f32>;
 @group(1) @binding(1) var albedo_samp: sampler;
@@ -70,7 +70,7 @@ struct VsOut {
 const MOON_RADIUS_M: f32 = 1737400.0;
 const PI: f32 = 3.141592653589793;
 // Look-dev sun scale: cancels Lambert/PI so sunlit albedo reads near the stills.
-const SUN_IRRADIANCE: f32 = 3.8;
+const SUN_IRRADIANCE: f32 = 9.0;
 
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
@@ -162,24 +162,25 @@ fn sample_shadow(cam_rel: vec3<f32>, ndotl: f32) -> f32 {
     }
     let light_clip = frame.light_view_proj * vec4<f32>(cam_rel, 1.0);
     let ndc = light_clip.xyz / max(light_clip.w, 1e-6);
-    // Standard (non-reversed) ortho light clip: z 0 = near, 1 = far.
+    // Standard ortho: z 0 = near, 1 = far. Cleared to 1.0. Lit when SM >= recv.
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
         return 1.0;
     }
-    let recv = saturate(ndc.z) + frame.shadow_bias;
+    let recv = max(saturate(ndc.z) - frame.shadow_bias, 0.0);
+    let dims = vec2<f32>(textureDimensions(shadow_map));
     var sum = 0.0;
-    let texel = 1.0 / 2048.0;
     for (var yi = -1; yi <= 1; yi++) {
         for (var xi = -1; xi <= 1; xi++) {
-            let o = vec2<f32>(f32(xi), f32(yi)) * texel;
-            sum += textureSampleCompare(shadow_map, shadow_samp, uv + o, recv);
+            let px = vec2<i32>(uv * dims) + vec2<i32>(xi, yi);
+            let closest = textureLoad(shadow_map, px, 0);
+            // Clear/far ( ~1 ) => lit. Closer occluder => shadowed.
+            sum += select(0.0, 1.0, closest >= recv);
         }
     }
     let raw = sum / 9.0;
-    // Feather the ortho square so the map does not stamp a black rectangle on the NAC.
     let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    let fade = smoothstep(0.0, 0.08, edge);
+    let fade = smoothstep(0.0, 0.06, edge);
     return mix(1.0, raw, fade);
 }
 
@@ -232,9 +233,7 @@ fn lit_lunar(albedo: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f32
     let ndotv = max(dot(n, view_dir), 0.001);
     let ls = ndotl / max(ndotl + ndotv, 0.001);
     let shadow = sample_shadow(cam_rel, ndotl);
-    // Soften self-shadow so acne does not crush crater floors to pure black.
-    let sh = mix(0.12, 1.0, shadow);
-    let lit = albedo * (frame.ambient + (1.0 - frame.ambient) * ls * sh) * SUN_IRRADIANCE / PI;
+    let lit = albedo * (frame.ambient + (1.0 - frame.ambient) * ls * shadow) * SUN_IRRADIANCE / PI;
     return lit;
 }
 
@@ -254,14 +253,13 @@ fn lit_pbr(albedo: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f32>,
     let specular = (d * g * f) / max(4.0 * max(dot(n_mapped, v), 0.0) * ndotl + 1e-4, 1e-4);
     let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
     let diffuse = kd * albedo / PI;
-    let sh = mix(0.18, 1.0, shadow);
-    let direct = (diffuse + specular) * ndotl * sh * SUN_IRRADIANCE;
-    // No cubemap yet: dim env fill so foil/metal is not a black hole away from the
-    // specular spike. Shadow side stays dark; lit side can still read as metal.
-    let env = vec3<f32>(0.045) * SUN_IRRADIANCE;
+    let direct = (diffuse + specular) * ndotl * shadow * SUN_IRRADIANCE;
+    // Lit-side only (scaled by N·L): metal/MLI still shows form when sunlit without
+    // lifting the anti-sun hemisphere (ambient stays low; shadow sides stay dark).
+    let lit_fill = f0 * (0.28 * SUN_IRRADIANCE) * ndotl * shadow;
+    let lit_sheen = albedo * (0.20 * SUN_IRRADIANCE) * ndotl * shadow * metallic;
     let ambient_diff = albedo * frame.ambient * (1.0 - metallic);
-    let ambient_spec = f0 * env * (1.0 - roughness) * 0.65;
-    return ambient_diff + ambient_spec + direct;
+    return ambient_diff + lit_fill + lit_sheen + direct;
 }
 
 // Raymarched volumetric plume inside the bounding cone (Medium/High).
@@ -327,12 +325,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var rgb: vec3<f32>;
         if (in.normal.x < 1.5) {
             // Hot bell core: bright near-white emission inside the nozzle.
-            g = pow(saturate(1.0 - d), 1.8) * 2.4 + exp(-d * d * 8.0) * 1.1;
+            g = pow(saturate(1.0 - d), 1.2) * 4.8 + exp(-d * d * 4.0) * 2.4;
             rgb = vec3<f32>(1.0, 0.98, 0.94);
         } else {
             // Soft halo kept small so it reads as heat, not exhaust.
-            g = pow(saturate(1.0 - d), 4.0) * 0.22;
-            rgb = vec3<f32>(0.90, 0.94, 1.0);
+            g = pow(saturate(1.0 - d), 3.5) * 0.45;
+            rgb = vec3<f32>(0.92, 0.95, 1.0);
         }
         g *= throttle;
         // Additive premultiplied; skip tonemap so the bell can bloom bright.
