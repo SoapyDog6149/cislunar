@@ -4,7 +4,7 @@ Recorded 13 Dec 2026 (Asia/Hong_Kong). This is the standard to re-read before bu
 
 Full plan: [`docs/PLAN.md`](PLAN.md), especially §14, §18, §21, and §22.
 
-**Status:** HLS lighting iteration (13 Dec 2026 evening). Pad lander back in frame and readable. Sunlit ground brighter than the charcoal 22:10 pad, still short of HLS silver. Terrain-band deferred. Not gold-standard.
+**Status:** IM-3 professional renders recorded as the lighting gold standard (13 Dec 2026, 23:18 HKT). See §23 of PLAN.md and the section below. Implementation of that match is next. Not gold-standard yet.
 
 ## Reference set
 
@@ -80,3 +80,28 @@ HUD photos (SpaceX webcast, Crew Dragon, KSP navball) stay Phase 4.
 - Main plume is not a visible cone.
 - Frame rate stays reasonable and within spec. No FPS is claimed from software renders on the development computer.
 - Do not start Phase 4 from this pass.
+
+
+## IM-3 professional renders (13 Dec 2026, 23:18 HKT)
+
+Darren: these professional IM-3 renders are the gold standard of lighting. Match them, and keep performance reasonable. Full write-up: [`docs/PLAN.md`](PLAN.md) §23. Later sections override earlier ones.
+
+- [`docs/refs/im3_gold_front.png`](refs/im3_gold_front.png)
+- [`docs/refs/im3_gold_side.png`](refs/im3_gold_side.png)
+
+Target from these stills:
+
+1. One hard sun. Sharp, nearly black cast shadow and contact shadows. Black sky.
+2. Sunlit regolith is mid neutral gray, with grain, footprints, and small rocks visible. Not silver-white. This replaces the earlier bright-silver pad-ground target.
+3. White hull panels keep panel lines, seams, and readable NASA and Intuitive Machines logos. The shaded side stays darker and still shows panel detail.
+4. Solar panel: dark cells, red border, small red chevron marks. Not pale beige, and not a solid crimson fill.
+5. Gold foil is crinkled, with bright highlights and dark folds. Legs are silver with a lengthwise highlight. The bell is darker brushed metal.
+6. Reflections are specular highlights on metal and foil, not a ground mirror.
+7. No sun disk and no glare bloom in these stills. Do not add bloom to match them.
+8. Preserve detail. Do not wash out logos, panel lines, or regolith grain.
+
+Apply with one directional sun, the existing shadow map, spacecraft PBR from the existing maps, and a restrained tonemap. Optional cheap contact darkening only. No path tracing, no heavy SSR, no heavy bloom.
+
+Plume stays the accepted `be5a9ac` look. HLS remains the methalox plume reference.
+
+Performance: Low uses one shadow and no extra reflection pass. Medium may add cheap contact darkening if it earns its cost. High may sharpen shadows. No FPS is claimed from software renders.

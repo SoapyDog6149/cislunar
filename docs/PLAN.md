@@ -729,3 +729,53 @@ Current focus, 13 Dec 2026: lighting, shading, and the plume, to match these pho
 - Phase 4 cockpit HUD.
 - Future-roadmap extras (variable sites, multi-vehicle, post-landing ops, avionics, buses, firmware, sensors, propulsion detail, thermal/electrical, input devices).
 - Whole-Moon LOD and procedural close-up surface detail, until the deferred surface work is resumed.
+
+---
+
+## 23. IM-3 professional renders as the lighting gold standard (13 Dec 2026)
+
+Recorded 13 Dec 2026, 23:18 HKT. Darren attached two professional renders of the IM-3 lander and said they are the gold standard of lighting: "Really really try match this. Analyze what methods are used and how you would apply it here whilst performance is kept to reasonable limits." He then asked that this be written into the plan on GitHub, and then worked on.
+
+Later sections override earlier ones. Where this section conflicts with an earlier lighting target, this section wins for spacecraft and surface lighting.
+
+References, stored in the repo:
+
+- [`docs/refs/im3_gold_front.png`](refs/im3_gold_front.png) — front three-quarter view, sun from the right, hard shadow cast to the left.
+- [`docs/refs/im3_gold_side.png`](refs/im3_gold_side.png) — lower side view, sun from the left, long shadows to the right.
+
+The earlier photo set in §14, §21, and §22 still applies. The Starship HLS still remains the methalox plume reference. The accepted plume is the one at `be5a9ac`. Do not change plume visibility, shape, or add the rejected bell emission.
+
+These two stills replace the earlier pad-ground target of bright silver regolith. In them, sunlit ground is a mid neutral gray.
+
+### 23.1 What the stills do
+
+- One hard sun. The lander's shadow on the ground is sharp and nearly black. The feet have tight contact shadows. The sky is black.
+- Sunlit regolith is a mid neutral gray. Grain, footprints, and small rocks stay visible. It is not silver-white, not clipped, and not a flat wash.
+- White hull panels stay light gray or white, but panel lines, seams, and the NASA and Intuitive Machines logos stay readable. The shaded side of the craft is darker and still shows panel detail.
+- Materials are separated. The solar panel is dark cells with a red border and small red chevron marks. It is not pale beige, and not a solid crimson fill. Gold foil tanks are crinkled metal, with bright specular highlights and dark folds. Legs are bright silver tubes with a highlight streak along their length. The engine bell is darker brushed metal.
+- Reflections are specular highlights on metal and foil. They are not a mirror image of the ground.
+- Neither still shows a sun disk or a glare bloom. Do not add bloom to match these two. Bloom would lift the black sky and the shadows.
+- Lighting is managed so detail is preserved. Do not wash out logos, panel lines, or regolith grain to make the scene brighter.
+
+### 23.2 How to apply it here
+
+- Keep one directional sun and the existing shadow map. Darken cast shadows and contact shadows toward these stills. Do not lift ground shadows to gray.
+- Light the ground as mid-gray regolith with contrast, using the lunar photometric law. Do not raise exposure to chase a silver ground. Pad exposure stays 2.70 and close exposure stays 2.05 unless a later check shows detail is preserved.
+- Light the hull from the base-color, metallic, roughness, and OpenGL normal maps. Set the tonemap so white panels do not clip the logos. Do not expand albedo in a way that recolors the solar panel or turns the gray hull black.
+- Use the existing normal maps for foil wrinkles and panel seams. Keep GGX specular for foil and legs. That is the reflection cue. Screen-space reflections and ray-traced reflections are not required to match these frames.
+- Optional cheap contact darkening in creases and under the feet, only if it does not cost a reasonable frame rate.
+- No path tracing. No heavy full-screen bloom.
+- Terrain texture fidelity, whole-Moon LOD, and procedural close-up detail stay deferred, except where the remaining flatness is only shading.
+- Do not start Phase 4 from this pass.
+
+### 23.3 Performance
+
+- Low, Surface Laptop 7 Adreno: one shadow map, the same sun, the same materials. No extra reflection pass.
+- Medium, RTX 3060: the existing shadow map, plus a small contact-darkening pass only if it earns its cost.
+- High, RTX 5080: sharper shadows. Ray tracing is not required for this match.
+- Frame rate must stay reasonable and within spec. Do not invent FPS. Software renders on the development computer are not a GPU check.
+- Physics stays 200 Hz and independent of graphics tier.
+
+### 23.4 Check
+
+Compare the pad view against these two stills for: black sky, sharp nearly black cast shadow, mid-gray ground with visible grain, readable logos and panel lines, dark solar cells with the red border and chevrons, foil and leg specular, and no washed highlights. Say plainly where a frame still misses.
