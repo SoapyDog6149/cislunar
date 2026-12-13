@@ -1,0 +1,30 @@
+{
+  "sources": [
+    "NAC_DTM_REINER_2M_MOSAIC_2M browse (center)",
+    "NAC_ROI_REINRGAMHID_E075N3011_20M (20 m/px)",
+    "LROC WAC Global Morphology Mosaic 100 m (USGS June 2013) regional crop \u2014 NOT 16 ppd WAC"
+  ],
+  "blend": "100m morphology base; ROI/2m lowfreq-matched + wide blurred distance feathers; final LF level",
+  "no_16ppd_wac": true,
+  "no_gaussian_blur_wac": true,
+  "no_procedural": true,
+  "half_extent_m": 20480.0,
+  "out_size_px": 2048,
+  "post_spacing_m": 20.0,
+  "wac100_crop_lon_lat": [
+    300.4,
+    302.3,
+    6.2,
+    8.9
+  ],
+  "seam_roi_jump": 5.423133850097656,
+  "seam_m2_jump": 7.146644592285156,
+  "outside_std": 12.476822406497764,
+  "roi_only_std": 21.409997383289998,
+  "core_std": 27.877579667581635,
+  "block_mean_std": 11.854885995561473,
+  "frac_below_8": 0.0,
+  "mean": 44.030847787857056,
+  "std": 19.5178545357636,
+  "credit": "NASA / LROC / ASU / USGS"
+}

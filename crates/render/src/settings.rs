@@ -20,6 +20,16 @@ pub struct RenderSettings {
     pub ray_tracing: bool,
     /// Plume path: mesh on Low, volumetric later on Medium/High.
     pub plume_mode: PlumeMode,
+    /// Distance-faded detail-map strength on the NAC patch (0 = off).
+    pub detail_strength: f32,
+    /// Detail UV tiling across the NAC patch.
+    pub detail_tiling: f32,
+    /// Detail full-strength until this camera distance (metres).
+    pub detail_fade_start_m: f32,
+    /// Detail fully faded by this camera distance (metres).
+    pub detail_fade_end_m: f32,
+    /// Site-local surround albedo edge length in pixels (1024 Low / 2048 Med+High).
+    pub surround_tex_size: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +49,12 @@ impl RenderSettings {
                 clipmap_levels: 4,
                 ray_tracing: false,
                 plume_mode: PlumeMode::Mesh,
+                // Adreno / Surface Laptop 7: skip detail maps; smaller surround.
+                detail_strength: 0.0,
+                detail_tiling: 0.0,
+                detail_fade_start_m: 400.0,
+                detail_fade_end_m: 1_200.0,
+                surround_tex_size: 1024,
             },
             QualityTier::Medium => Self {
                 tier,
@@ -48,6 +64,11 @@ impl RenderSettings {
                 clipmap_levels: 6,
                 ray_tracing: false,
                 plume_mode: PlumeMode::Volumetric,
+                detail_strength: 0.40,
+                detail_tiling: 8.0,
+                detail_fade_start_m: 600.0,
+                detail_fade_end_m: 2_500.0,
+                surround_tex_size: 2048,
             },
             QualityTier::High => Self {
                 tier,
@@ -57,6 +78,11 @@ impl RenderSettings {
                 clipmap_levels: 8,
                 ray_tracing: true,
                 plume_mode: PlumeMode::Volumetric,
+                detail_strength: 0.65,
+                detail_tiling: 12.0,
+                detail_fade_start_m: 800.0,
+                detail_fade_end_m: 3_500.0,
+                surround_tex_size: 2048,
             },
         }
     }
@@ -72,6 +98,15 @@ impl RenderSettings {
             4
         } else {
             1
+        }
+    }
+
+    /// Relative path under assets/ for the site-local surround albedo.
+    pub fn surround_albedo_rel(&self) -> &'static str {
+        if self.surround_tex_size <= 1024 {
+            "lunar/reiner-gamma/surround_albedo_1024.png"
+        } else {
+            "lunar/reiner-gamma/surround_albedo_2048.png"
         }
     }
 }
@@ -91,5 +126,10 @@ mod tests {
         assert_eq!(med.plume_mode, PlumeMode::Volumetric);
         assert!(high.ray_tracing);
         assert!(!med.ray_tracing);
+        assert!(low.detail_strength < med.detail_strength);
+        assert!(med.detail_strength < high.detail_strength);
+        assert_eq!(low.surround_tex_size, 1024);
+        assert_eq!(med.surround_tex_size, 2048);
+        assert_eq!(high.surround_tex_size, 2048);
     }
 }

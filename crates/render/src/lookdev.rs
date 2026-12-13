@@ -32,6 +32,77 @@ struct FrameUniforms {
     _pad3: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MaterialUniforms {
+    /// 0 = lunar-Lambert underlay, 1 = prelit NAC, 2 = lander Lambert
+    lighting_mode: f32,
+    detail_strength: f32,
+    detail_tiling: f32,
+    detail_fade_start_m: f32,
+    detail_fade_end_m: f32,
+    /// >0: detail tex is site-local RGBA surround (world east/north sample).
+    surround_half_extent_m: f32,
+    site_lat_deg: f32,
+    site_lon_east_deg: f32,
+}
+
+impl MaterialUniforms {
+    fn underlay(settings: &RenderSettings) -> Self {
+        Self {
+            lighting_mode: 0.0,
+            detail_strength: 0.0,
+            detail_tiling: 0.0,
+            detail_fade_start_m: settings.detail_fade_start_m,
+            detail_fade_end_m: settings.detail_fade_end_m,
+            surround_half_extent_m: 0.0,
+            site_lat_deg: terrain::REINER_LAT_DEG as f32,
+            site_lon_east_deg: terrain::REINER_LON_EAST_DEG as f32,
+        }
+    }
+
+    fn underlay_with_surround(settings: &RenderSettings, half_extent_m: f32) -> Self {
+        Self {
+            // Prelit: surround is NAC orthophoto (+ matched WAC). Lambert double-lit it
+            // and crushed mid-alt surround contrast vs the prelit NAC patch.
+            lighting_mode: 1.0,
+            detail_strength: 0.0,
+            detail_tiling: 0.0,
+            detail_fade_start_m: settings.detail_fade_start_m,
+            detail_fade_end_m: settings.detail_fade_end_m,
+            surround_half_extent_m: half_extent_m,
+            site_lat_deg: terrain::REINER_LAT_DEG as f32,
+            site_lon_east_deg: terrain::REINER_LON_EAST_DEG as f32,
+        }
+    }
+
+    fn nac_prelit(settings: &RenderSettings) -> Self {
+        Self {
+            lighting_mode: 1.0,
+            detail_strength: settings.detail_strength,
+            detail_tiling: settings.detail_tiling,
+            detail_fade_start_m: settings.detail_fade_start_m,
+            detail_fade_end_m: settings.detail_fade_end_m,
+            surround_half_extent_m: 0.0,
+            site_lat_deg: terrain::REINER_LAT_DEG as f32,
+            site_lon_east_deg: terrain::REINER_LON_EAST_DEG as f32,
+        }
+    }
+
+    fn lander() -> Self {
+        Self {
+            lighting_mode: 2.0,
+            detail_strength: 0.0,
+            detail_tiling: 0.0,
+            detail_fade_start_m: 1.0,
+            detail_fade_end_m: 2.0,
+            surround_half_extent_m: 0.0,
+            site_lat_deg: 0.0,
+            site_lon_east_deg: 0.0,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum LookdevError {
     Gpu(GpuInitError),
@@ -90,9 +161,20 @@ pub struct LookdevRequest<'a> {
     pub view: LookdevView,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrawRole {
+    /// Globe / local collar. Stencil-tested so opaque NAC coverage hides it.
+    Underlay,
+    /// Moon-centered NAC 2 m mesh (color pass and stencil coverage prepass).
+    Nac,
+    /// Lander and anything else that should ignore the NAC stencil.
+    Other,
+}
+
 struct DrawItem {
     mesh: GpuMesh,
     bind_group: wgpu::BindGroup,
+    role: DrawRole,
 }
 
 fn load_rgba8(path: &Path) -> Result<(u32, u32, Vec<u8>), LookdevError> {
@@ -103,75 +185,19 @@ fn load_rgba8(path: &Path) -> Result<(u32, u32, Vec<u8>), LookdevError> {
     Ok((w, h, img.into_raw()))
 }
 
-fn make_albedo_bind_group(
+fn upload_rgba_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    layout: &wgpu::BindGroupLayout,
-    sampler: &wgpu::Sampler,
-    path: &Path,
-    label: &str,
-) -> Result<wgpu::BindGroup, LookdevError> {
-    let (w, h, pixels) = load_rgba8(path)?;
-    let size = wgpu::Extent3d {
-        width: w,
-        height: h,
-        depth_or_array_layers: 1,
-    };
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        &pixels,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(4 * w),
-            rows_per_image: Some(h),
-        },
-        size,
-    );
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some(label),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
-        ],
-    }))
-}
-
-fn make_albedo_bind_group_rgba(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    layout: &wgpu::BindGroupLayout,
-    sampler: &wgpu::Sampler,
     width: u32,
     height: u32,
     pixels: &[u8],
     label: &str,
-) -> Result<wgpu::BindGroup, LookdevError> {
+) -> Result<wgpu::TextureView, LookdevError> {
     if pixels.len() != (width * height * 4) as usize {
         return Err(LookdevError::Image(format!(
-            "rgba size mismatch for {label}"
+            "rgba size mismatch for {label}: got {} want {}",
+            pixels.len(),
+            width * height * 4
         )));
     }
     let size = wgpu::Extent3d {
@@ -204,23 +230,104 @@ fn make_albedo_bind_group_rgba(
         },
         size,
     );
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
+    Ok(texture.create_view(&wgpu::TextureViewDescriptor::default()))
+}
+
+fn make_material_bind_group(
+    device: &wgpu::Device,
+    _queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    albedo_view: &wgpu::TextureView,
+    detail_view: &wgpu::TextureView,
+    material: MaterialUniforms,
+    label: &str,
+) -> wgpu::BindGroup {
+    let mat_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(&format!("{label}-mat")),
+        contents: bytemuck::bytes_of(&material),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(label),
         layout,
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
+                resource: wgpu::BindingResource::TextureView(albedo_view),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: wgpu::BindingResource::Sampler(sampler),
             },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: mat_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(detail_view),
+            },
         ],
-    }))
+    })
 }
 
+fn make_albedo_bind_group(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    path: &Path,
+    detail_view: &wgpu::TextureView,
+    material: MaterialUniforms,
+    label: &str,
+) -> Result<wgpu::BindGroup, LookdevError> {
+    let (w, h, pixels) = load_rgba8(path)?;
+    let view = upload_rgba_texture(device, queue, w, h, &pixels, label)?;
+    Ok(make_material_bind_group(
+        device,
+        queue,
+        layout,
+        sampler,
+        &view,
+        detail_view,
+        material,
+        label,
+    ))
+}
+
+fn make_albedo_bind_group_rgba(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    detail_view: &wgpu::TextureView,
+    material: MaterialUniforms,
+    label: &str,
+) -> Result<wgpu::BindGroup, LookdevError> {
+    let view = upload_rgba_texture(device, queue, width, height, pixels, label)?;
+    Ok(make_material_bind_group(
+        device,
+        queue,
+        layout,
+        sampler,
+        &view,
+        detail_view,
+        material,
+        label,
+    ))
+}
+
+fn make_solid_detail_view(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> Result<wgpu::TextureView, LookdevError> {
+    // Mid-gray so detail*2 leaves base albedo unchanged when strength>0 but no map.
+    upload_rgba_texture(device, queue, 1, 1, &[128, 128, 128, 255], "detail-neutral")
+}
 
 /// Render one look-dev PNG. Soft-fails with `is_no_adapter` when no Vulkan/DX12 device exists.
 pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, LookdevError> {
@@ -346,6 +453,26 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     });
 
@@ -362,11 +489,43 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         ..Default::default()
     });
 
+    let detail_neutral = make_solid_detail_view(device, queue)?;
+    let detail_path = req.assets_root.join("lunar/reiner-gamma/detail_albedo_512.png");
+    let detail_nac_view = if detail_path.is_file() && settings.detail_strength > 0.0 {
+        let (dw, dh, dpix) = load_rgba8(&detail_path)?;
+        eprintln!(
+            "detail albedo {}x{} strength={:.2} tiling={:.1} fade={:.0}..{:.0}m",
+            dw,
+            dh,
+            settings.detail_strength,
+            settings.detail_tiling,
+            settings.detail_fade_start_m,
+            settings.detail_fade_end_m
+        );
+        upload_rgba_texture(device, queue, dw, dh, &dpix, "detail_albedo_512")?
+    } else {
+        eprintln!(
+            "detail albedo unused (strength={:.2}, present={})",
+            settings.detail_strength,
+            detail_path.is_file()
+        );
+        make_solid_detail_view(device, queue)?
+    };
+
     // Material bind groups.
     let mut material_bgs: std::collections::HashMap<String, wgpu::BindGroup> =
         std::collections::HashMap::new();
     for (mat, path) in &lander.albedo_paths {
-        let bg = make_albedo_bind_group(device, queue, &tex_bgl, &sampler, path, mat)?;
+        let bg = make_albedo_bind_group(
+            device,
+            queue,
+            &tex_bgl,
+            &sampler,
+            path,
+            &detail_neutral,
+            MaterialUniforms::lander(),
+            mat,
+        )?;
         material_bgs.insert(mat.clone(), bg);
     }
 
@@ -391,6 +550,8 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             &tex_bgl,
             &sampler,
             &fallback_path,
+            &detail_neutral,
+            MaterialUniforms::lander(),
             "fallback",
         )?;
         material_bgs.insert("fallback".into(), bg);
@@ -459,14 +620,46 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 &tex_bgl,
                 &sampler,
                 &globe.albedo_path,
+                &detail_neutral,
+                MaterialUniforms::underlay(&settings),
                 "nasa_lunar_global",
             )?;
             material_bgs.insert("nasa_lunar_global".into(), globe_bg);
 
+            // Site-local RGBA surround sampled in world east/north over WAC (no UV remap /
+            // clamp stretch). Texture size is tier-scaled; coverage alpha falls back to WAC.
+            let surround_rel = settings.surround_albedo_rel();
+            let surround_path = req.assets_root.join(surround_rel);
+            let surround_half_m = terrain::SurroundBounds::REINER_HALF_EXTENT_M as f32;
+            let collar_bg = if surround_path.is_file() {
+                let (sw, sh, spix) = load_rgba8(&surround_path)?;
+                eprintln!(
+                    "surround albedo {} {}x{} half_extent_m={:.0} (tier {} px)",
+                    surround_rel, sw, sh, surround_half_m, settings.surround_tex_size
+                );
+                let surround_view =
+                    upload_rgba_texture(device, queue, sw, sh, &spix, "nasa_lunar_surround")?;
+                make_albedo_bind_group(
+                    device,
+                    queue,
+                    &tex_bgl,
+                    &sampler,
+                    &globe.albedo_path,
+                    &surround_view,
+                    MaterialUniforms::underlay_with_surround(&settings, surround_half_m),
+                    "nasa_lunar_collar",
+                )?
+            } else {
+                eprintln!("surround albedo missing at {surround_path:?}; collar keeps WAC");
+                material_bgs["nasa_lunar_global"].clone()
+            };
+            material_bgs.insert("nasa_lunar_collar".into(), collar_bg);
+
             // Mid-alt (Descent) only: lift opaque NAC vs WAC ring without the
             // close-frame 1.70 overshoot that washed/brightened CloseField.
+            // Mild mid-alt lift only — large boosts made the NAC patch read as a torn stamp.
             let nac_gain_boost = if matches!(lod.band, GlobeLodBand::Descent) {
-                1.65
+                1.20
             } else {
                 1.0
             };
@@ -476,7 +669,16 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             )
             .map_err(LookdevError::Terrain)?;
             let nasa_bg = make_albedo_bind_group_rgba(
-                device, queue, &tex_bgl, &sampler, nw, nh, &nac_rgba, "nasa_lunar_matched",
+                device,
+                queue,
+                &tex_bgl,
+                &sampler,
+                nw,
+                nh,
+                &nac_rgba,
+                &detail_nac_view,
+                MaterialUniforms::nac_prelit(&settings),
+                "nasa_lunar_matched",
             )?;
             material_bgs.insert("nasa_lunar".into(), nasa_bg);
 
@@ -494,34 +696,38 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 DrawItem {
                     mesh: GpuMesh::upload(device, &verts, &cpu.indices),
                     bind_group: bg.clone(),
+                    role: DrawRole::Other,
                 }
             };
 
-            // Underlay policy: keep globe/collar wherever NAC alpha < 1 (feather
-            // border) and outside the NAC mesh. Only punch the dense collar under
-            // the opaque NAC core so deep craters do not lose depth to LDEM.
-            // Do NOT AABB-punch the coarse globe (~15 km tris): that opens polygonal
-            // gaps larger than the feather underlay and blends to clear = dark
-            // blotches along the patch boundary (a9eaed9 regression vs d92d8e1).
-            let hole_half = terrain::nac_hole_half_extent_m();
-            draws.push(upload_cpu(&globe.mesh, &material_bgs["nasa_lunar_global"]));
+            // Underlay stays geometrically intact (no triangle punch). A stencil
+            // coverage prepass marks pixels where the NAC texel is opaque; the
+            // underlay pipeline then skips those pixels so the coarse LDEM globe
+            // cannot win reversed-Z inside deep NAC crater floors. Feather alpha
+            // < 0.98 does not mark stencil, so the blend band keeps its underlay.
+            // Globe also samples site-local surround in world space (same material as collar)
+            // so mid-alt ground between camera and site is not forced to coarse WAC-only.
+            let mut globe_draw = upload_cpu(
+                &globe.mesh,
+                material_bgs
+                    .get("nasa_lunar_collar")
+                    .unwrap_or(&material_bgs["nasa_lunar_global"]),
+            );
+            globe_draw.role = DrawRole::Underlay;
+            draws.push(globe_draw);
             if let Some(collar) = local_collar.as_ref() {
-                let mut collar_mesh = collar.clone();
-                let collar_idx_before = collar_mesh.indices.len();
-                terrain::exclude_triangles_inside_nac_footprint(
-                    &mut collar_mesh,
-                    hole_half,
-                    terrain::NacHoleTest::Centroid,
-                );
+                // Keep lon/lat WAC UVs; surround is world-space in the shader.
+                let mut collar_draw =
+                    upload_cpu(collar, &material_bgs["nasa_lunar_collar"]);
+                collar_draw.role = DrawRole::Underlay;
+                draws.push(collar_draw);
                 eprintln!(
-                    "collar NAC hole half_m={:.0} indices {} -> {} (globe unpunched)",
-                    hole_half,
-                    collar_idx_before,
-                    collar_mesh.indices.len()
+                    "collar drawn intact verts={} indices={} wac_uv+world_surround (stencil masks opaque NAC core)",
+                    collar.vertices.len(),
+                    collar.indices.len()
                 );
-                draws.push(upload_cpu(&collar_mesh, &material_bgs["nasa_lunar_global"]));
             } else {
-                eprintln!("no local collar; globe left intact under NAC (no AABB punch)");
+                eprintln!("no local collar; globe intact (stencil masks opaque NAC core)");
             }
             // Feathered / gain-matched NAC orthophoto on Moon-centered 2 m mesh
             // for mid-alt (Descent) and close (Near) bands — not Orbital.
@@ -537,7 +743,9 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     let s = (r + bias) / r;
                     v.position = [(px * s) as f32, (py * s) as f32, (pz * s) as f32];
                 }
-                draws.push(upload_cpu(&nac_mesh, &material_bgs["nasa_lunar"]));
+                let mut nac_draw = upload_cpu(&nac_mesh, &material_bgs["nasa_lunar"]);
+                nac_draw.role = DrawRole::Nac;
+                draws.push(nac_draw);
                 eprintln!(
                     "NAC mesh drawn band={:?} verts={} zfight_bias_m={}",
                     lod.band,
@@ -569,7 +777,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     .or_else(|| material_bgs.get("fallback"))
                     .expect("fallback")
                     .clone();
-                draws.push(DrawItem { mesh, bind_group: bg });
+                draws.push(DrawItem { mesh, bind_group: bg, role: DrawRole::Other });
             }
         }
         LookdevView::Orbital => {
@@ -597,6 +805,8 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 &tex_bgl,
                 &sampler,
                 &globe.albedo_path,
+                &detail_neutral,
+                MaterialUniforms::underlay(&settings),
                 "nasa_lunar_global",
             )?;
             material_bgs.insert("nasa_lunar_global".into(), globe_bg);
@@ -616,6 +826,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             draws.push(DrawItem {
                 mesh,
                 bind_group: material_bgs["nasa_lunar_global"].clone(),
+                role: DrawRole::Underlay,
             });
         }
     }
@@ -633,6 +844,23 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
 
     let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let sample_count = settings.msaa_for_device(false); // offscreen path: no MSAA resolve this slice
+
+    // Depth24PlusStencil8 is a core WebGPU format (Depth32FloatStencil8 needs an
+    // optional feature). Reversed-Z at ~2.5 km still separates ~100 m NAC/LOLA
+    // deltas with 24-bit depth.
+    let depth_format = wgpu::TextureFormat::Depth24PlusStencil8;
+    let stencil_replace = wgpu::StencilFaceState {
+        compare: wgpu::CompareFunction::Always,
+        fail_op: wgpu::StencilOperation::Keep,
+        depth_fail_op: wgpu::StencilOperation::Keep,
+        pass_op: wgpu::StencilOperation::Replace,
+    };
+    let stencil_hide_marked = wgpu::StencilFaceState {
+        compare: wgpu::CompareFunction::NotEqual,
+        fail_op: wgpu::StencilOperation::Keep,
+        depth_fail_op: wgpu::StencilOperation::Keep,
+        pass_op: wgpu::StencilOperation::Keep,
+    };
 
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("lookdev-pipeline"),
@@ -660,10 +888,104 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             ..Default::default()
         },
         depth_stencil: Some(wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
+            format: depth_format,
             depth_write_enabled: true,
             depth_compare: wgpu::CompareFunction::GreaterEqual, // reversed-Z
             stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        multiview: None,
+        cache: None,
+    });
+
+    // NAC coverage prepass: no color, no depth write, depth Always.
+    let stencil_mask_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("lookdev-nac-stencil"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Vertex::layout()],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_nac_stencil"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::empty(),
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            front_face: wgpu::FrontFace::Ccw,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_format,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::Always,
+            stencil: wgpu::StencilState {
+                front: stencil_replace,
+                back: stencil_replace,
+                read_mask: 0xff,
+                write_mask: 0xff,
+            },
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        multiview: None,
+        cache: None,
+    });
+
+    // Globe / collar: skip pixels already marked as opaque NAC.
+    let underlay_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("lookdev-underlay-stencil"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Vertex::layout()],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            front_face: wgpu::FrontFace::Ccw,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_format,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::GreaterEqual,
+            stencil: wgpu::StencilState {
+                front: stencil_hide_marked,
+                back: stencil_hide_marked,
+                read_mask: 0xff,
+                write_mask: 0x00,
+            },
             bias: wgpu::DepthBiasState::default(),
         }),
         multisample: wgpu::MultisampleState {
@@ -701,7 +1023,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth32Float,
+        format: depth_format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
@@ -728,14 +1050,39 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     load: wgpu::LoadOp::Clear(0.0), // reversed-Z clear
                     store: wgpu::StoreOp::Store,
                 }),
-                stencil_ops: None,
+                stencil_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0),
+                    store: wgpu::StoreOp::Store,
+                }),
             }),
             occlusion_query_set: None,
             timestamp_writes: None,
         });
-        pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &frame_bg, &[]);
-        for draw in &draws {
+        pass.set_stencil_reference(1);
+
+        // 1) NAC opaque coverage -> stencil = 1, ignoring depth so NAC behind
+        //    the coarse globe still marks the pixel.
+        pass.set_pipeline(&stencil_mask_pipeline);
+        for draw in draws.iter().filter(|d| d.role == DrawRole::Nac) {
+            pass.set_bind_group(1, &draw.bind_group, &[]);
+            pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(draw.mesh.index_buffer.slice(..), draw.mesh.index_format);
+            pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
+        }
+
+        // 2) Underlay, discarded where stencil == 1.
+        pass.set_pipeline(&underlay_pipeline);
+        for draw in draws.iter().filter(|d| d.role == DrawRole::Underlay) {
+            pass.set_bind_group(1, &draw.bind_group, &[]);
+            pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(draw.mesh.index_buffer.slice(..), draw.mesh.index_format);
+            pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
+        }
+
+        // 3) NAC color + lander, normal reversed-Z, stencil ignored.
+        pass.set_pipeline(&pipeline);
+        for draw in draws.iter().filter(|d| d.role != DrawRole::Underlay) {
             pass.set_bind_group(1, &draw.bind_group, &[]);
             pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(draw.mesh.index_buffer.slice(..), draw.mesh.index_format);

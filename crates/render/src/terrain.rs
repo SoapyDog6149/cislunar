@@ -653,7 +653,7 @@ pub fn load_nasa_reiner_heightfield_moon_centered(
 pub const NAC_HALF_EXTENT_M: f64 = 2047.0;
 
 /// UV border width used by build_nac_albedo_matched_feathered.
-pub const NAC_FEATHER_UV: f64 = 0.12;
+pub const NAC_FEATHER_UV: f64 = 0.15;
 
 /// Radial lift for z-fighting only where NAC overlaps the collar rim (metres).
 /// Must stay a couple of metres — never a render slab like +130 m.
@@ -668,7 +668,7 @@ pub fn nac_hole_half_extent_m() -> f64 {
     (opaque - 200.0).max(NAC_HALF_EXTENT_M * 0.4)
 }
 
-fn moon_centered_to_east_north_m(pos: [f32; 3]) -> (f64, f64) {
+pub fn moon_centered_to_east_north_m(pos: [f32; 3]) -> (f64, f64) {
     let x = pos[0] as f64;
     let y = pos[1] as f64;
     let z = pos[2] as f64;
@@ -687,6 +687,43 @@ fn moon_centered_to_east_north_m(pos: [f32; 3]) -> (f64, f64) {
     let north_m = dlat * MOON_RADIUS_M;
     let east_m = dlon * MOON_RADIUS_M * cos_lat0;
     (east_m, north_m)
+}
+
+
+/// Site-local NAC mosaic surround bounds (metres east/north of Reiner Gamma).
+/// Matches assets/lunar/reiner-gamma/surround_albedo_*.png world-space mapping.
+#[derive(Clone, Copy, Debug)]
+pub struct SurroundBounds {
+    pub east_min_m: f64,
+    pub east_max_m: f64,
+    pub north_min_m: f64,
+    pub north_max_m: f64,
+}
+
+impl SurroundBounds {
+    /// Half-extent of the symmetric surround bake (metres).
+    pub const REINER_HALF_EXTENT_M: f64 = 20480.0;
+
+    /// Geo extent of the committed regional surround bake (site-local only).
+    pub const REINER: Self = Self {
+        east_min_m: -Self::REINER_HALF_EXTENT_M,
+        east_max_m: Self::REINER_HALF_EXTENT_M,
+        north_min_m: -Self::REINER_HALF_EXTENT_M,
+        north_max_m: Self::REINER_HALF_EXTENT_M,
+    };
+
+    pub fn uv_for_east_north(self, east_m: f64, north_m: f64) -> Option<[f32; 2]> {
+        if east_m < self.east_min_m
+            || east_m > self.east_max_m
+            || north_m < self.north_min_m
+            || north_m > self.north_max_m
+        {
+            return None;
+        }
+        let u = (east_m - self.east_min_m) / (self.east_max_m - self.east_min_m);
+        let v = (self.north_max_m - north_m) / (self.north_max_m - self.north_min_m);
+        Some([u as f32, v as f32])
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -805,19 +842,38 @@ pub fn build_nac_albedo_matched_feathered_with_gain_boost(
         wac_img.get_pixel(x, y).0[0] as f64
     };
 
-    // Local WAC mean in a small window about Reiner.
-    let mut wac_sum = 0.0_f64;
-    let mut wac_n = 0_u32;
-    for dlat in -4..=4 {
-        for dlon in -4..=4 {
-            wac_sum += sample_wac(
-                REINER_LON_EAST_DEG + dlon as f64 * 0.02,
-                REINER_LAT_DEG + dlat as f64 * 0.02,
-            );
-            wac_n += 1;
+    // Prefer site-local surround mean (100m morphology + ROI) so the NAC patch
+    // does not radiometrically stamp against the underlay. Fall back to WAC.
+    let surround_path = assets_root.join("lunar/reiner-gamma/surround_albedo_2048.png");
+    let wac_local = if let Ok(simg) = image::open(&surround_path) {
+        let g = simg.to_luma8();
+        let (sw, sh) = g.dimensions();
+        let mut sum = 0.0_f64;
+        let mut n = 0_u32;
+        // Center 50% of surround ≈ near-site ROI/morphology, not outer rim.
+        for y in (sh / 4)..(3 * sh / 4) {
+            for x in (sw / 4)..(3 * sw / 4) {
+                sum += g.get_pixel(x, y).0[0] as f64;
+                n += 1;
+            }
         }
-    }
-    let wac_local = wac_sum / wac_n as f64;
+        let m = sum / n.max(1) as f64;
+        eprintln!("NAC gain target from surround center mean={m:.1}");
+        m
+    } else {
+        let mut wac_sum = 0.0_f64;
+        let mut wac_n = 0_u32;
+        for dlat in -4..=4 {
+            for dlon in -4..=4 {
+                wac_sum += sample_wac(
+                    REINER_LON_EAST_DEG + dlon as f64 * 0.02,
+                    REINER_LAT_DEG + dlat as f64 * 0.02,
+                );
+                wac_n += 1;
+            }
+        }
+        wac_sum / wac_n as f64
+    };
     let gain_border = (wac_local / nac_border.max(1.0)).clamp(0.05, 2.0);
     // Mid-alt dark stamp: border-only gain leaves the opaque NAC core ~35 DN
     // darker than the WAC ring (f3dd649 was ~12 DN with wide feather hiding
@@ -849,13 +905,31 @@ pub fn build_nac_albedo_matched_feathered_with_gain_boost(
     // NAC crop is ~4 km: half extent in metres from meta spacing*1023.5 ≈ 2047.
     let half_m = 2047.0_f64;
 
+    // Prefer site-local surround (20 m ROI + 2 m core) as the feather target so the
+    // mid-alt NAC edge dissolves into real regional NASA texture, not coarse WAC.
+    let surround_path = assets_root.join("lunar/reiner-gamma/surround_albedo_2048.png");
+    let surround_img = image::open(&surround_path).ok().map(|i| i.to_luma8());
+    let surround_half = SurroundBounds::REINER_HALF_EXTENT_M;
+    let sample_surround_or_wac = |east_m: f64, north_m: f64, lon: f64, lat: f64| -> f64 {
+        if let Some(ref simg) = surround_img {
+            if let Some(uv) = SurroundBounds::REINER.uv_for_east_north(east_m, north_m) {
+                let (sw, sh) = simg.dimensions();
+                let sx = ((uv[0] as f64) * (sw - 1) as f64).round() as u32;
+                let sy = ((uv[1] as f64) * (sh - 1) as f64).round() as u32;
+                return simg.get_pixel(sx.min(sw - 1), sy.min(sh - 1)).0[0] as f64;
+            }
+            let _ = surround_half;
+        }
+        sample_wac(lon, lat)
+    };
+
     let mut out = Vec::with_capacity((nw * nh * 4) as usize);
     for y in 0..nh {
         let v = y as f64 / (nh - 1) as f64;
         for x in 0..nw {
             let u = x as f64 / (nw - 1) as f64;
             let edge = (u.min(1.0 - u).min(v).min(1.0 - v) / feather_uv).clamp(0.0, 1.0);
-            // Smoothstep
+            // Smoothstep — clean rectangular dissolve (not a torn silhouette).
             let a = edge * edge * (3.0 - 2.0 * edge);
 
             let p = nac_img.get_pixel(x, y).0;
@@ -863,19 +937,16 @@ pub fn build_nac_albedo_matched_feathered_with_gain_boost(
             let mut g = p[1] as f64 * gain;
             let mut b = p[2] as f64 * gain;
 
-            // Geocode this post and lerp toward WAC only inside the thin border.
             let east_m = -half_m + u * 2.0 * half_m;
             let south_m = -half_m + v * 2.0 * half_m;
             let north_m = -south_m;
             let lat = REINER_LAT_DEG + (north_m / r_mean).to_degrees();
             let lon = REINER_LON_EAST_DEG + (east_m / (r_mean * cos_lat0)).to_degrees();
-            let w = sample_wac(lon, lat);
-            // Linear detail weight: with a thin feather the interior (a≈1) keeps
-            // full NAC; only the border softens into WAC.
-            let detail = a;
-            r = w + (r - w) * detail;
-            g = w + (g - w) * detail;
-            b = w + (b - w) * detail;
+            let under = sample_surround_or_wac(east_m, north_m, lon, lat);
+            // Interior (a≈1) keeps full NAC; border softens into surround/WAC.
+            r = under + (r - under) * a;
+            g = under + (g - under) * a;
+            b = under + (b - under) * a;
 
             out.push(r.clamp(0.0, 255.0).round() as u8);
             out.push(g.clamp(0.0, 255.0).round() as u8);
@@ -1037,8 +1108,8 @@ mod tests {
         }
         let frac = opaque as f64 / total as f64;
         assert!(
-            frac > 0.50,
-            "expected majority of NAC patch opaque after thin feather, got frac={frac:.3} opaque={opaque}/{total}"
+            frac > 0.45,
+            "expected large opaque NAC core after thin feather, got frac={frac:.3} opaque={opaque}/{total}"
         );
         // Center texel must be fully opaque with NAC detail (not flat WAC).
         let cx = w / 2;
