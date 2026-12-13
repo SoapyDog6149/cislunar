@@ -127,7 +127,7 @@ Phase 3 work).
 
 Examples from handoff/plan that are **not** the deferred surface polish:
 
-- Vacuum plume (mesh on Low; volumetric later by tier).
+- Vacuum plume — **mesh path started** (`plume.rs`, pad look-dev view). Volumetric later by tier; not done.
 - Earth (optional thin limb / BMNG — visual choice).
 - Stars / black lunar sky polish beyond the current clear color.
 - Terrain self-shadow / shadow cascades.

@@ -25,7 +25,7 @@ Raw browse GeoTIFF (~99.7 MB) is kept out of git; only the PNG crop is committed
 - Spherical clipmap / LOD around the lander (coarse globe + NAC patch is interim)
 - Soft NAC↔LDEM blend / bias if seam grows with larger crops
 - Lunar photometric BRDF (Lommel–Seeliger / lunar-Lambert)
-- Vacuum plume (mesh / volumetric by tier)
+- Vacuum plume — **mesh path started** (`crates/render/src/plume.rs`, lighting_mode 3, `LookdevView::LanderPad` / `lookdev_frame … pad`). Volumetric still TODO; every tier uses the mesh cone for now. Does not replace accepted `assets/lookdev/phase3_*` surface frames.
 - Earth BMNG sphere
 - NAC 5 m DTM / larger near-field extent
 - Shadow cascades / terrain self-shadow

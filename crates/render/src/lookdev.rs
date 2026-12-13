@@ -13,7 +13,8 @@ use crate::camera::{
 use crate::gpu::{GpuContext, GpuInitError};
 use crate::lander::{self, LanderLoadError};
 use crate::mesh::{GpuMesh, Vertex};
-use crate::settings::RenderSettings;
+use crate::plume;
+use crate::settings::{PlumeMode, RenderSettings};
 use crate::moon_globe::{self, GlobeLodBand, MoonGlobeError, SphereMeshOptions, MOON_RADIUS_M};
 use crate::terrain::{self, HeightfieldMeshOptions, TerrainError};
 use crate::{GraphicsBackend, QualityTier, TierSelection};
@@ -35,7 +36,7 @@ struct FrameUniforms {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct MaterialUniforms {
-    /// 0 = lunar-Lambert underlay, 1 = prelit NAC, 2 = lander Lambert
+    /// 0 = lunar-Lambert underlay, 1 = prelit NAC, 2 = lander Lambert, 3 = vacuum plume
     lighting_mode: f32,
     detail_strength: f32,
     detail_tiling: f32,
@@ -101,6 +102,19 @@ impl MaterialUniforms {
             site_lon_east_deg: 0.0,
         }
     }
+
+    fn plume() -> Self {
+        Self {
+            lighting_mode: 3.0,
+            detail_strength: 0.0,
+            detail_tiling: 0.0,
+            detail_fade_start_m: 1.0,
+            detail_fade_end_m: 2.0,
+            surround_half_extent_m: 0.0,
+            site_lat_deg: 0.0,
+            site_lon_east_deg: 0.0,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -139,6 +153,9 @@ pub enum LookdevView {
     NearField,
     /// Close approach below High Gate (~2.5 km): NAC 2 m relief fills more of the frame.
     CloseField,
+    /// Tight pad view (~35 m from lander) to verify mesh vacuum plume + lander shading.
+    /// Does **not** replace accepted surface look-dev frames.
+    LanderPad,
     /// Whole Moon displaced by preferred LOLA (LDEM_64 when chunks exist).
     Orbital,
 }
@@ -329,6 +346,31 @@ fn make_solid_detail_view(
     upload_rgba_texture(device, queue, 1, 1, &[128, 128, 128, 255], "detail-neutral")
 }
 
+
+/// Map Nova-C model metres into Moon-centered world using the body contract:
+/// `(x,y,z)_model → (x, −z, y)_body`, then body → local ENU (`+x` east, `+y` north, `+z` up).
+fn model_to_world_pad(
+    model: [f32; 3],
+    east: DVec3,
+    north: DVec3,
+    up: DVec3,
+    origin: DVec3,
+) -> [f32; 3] {
+    let x = model[0] as f64;
+    let y = model[1] as f64;
+    let z = model[2] as f64;
+    let world = origin + east * x + north * (-z) + up * y;
+    [world.x as f32, world.y as f32, world.z as f32]
+}
+
+fn model_normal_to_world(model_n: [f32; 3], east: DVec3, north: DVec3, up: DVec3) -> [f32; 3] {
+    let x = model_n[0] as f64;
+    let y = model_n[1] as f64;
+    let z = model_n[2] as f64;
+    let n = (east * x + north * (-z) + up * y).normalize();
+    [n.x as f32, n.y as f32, n.z as f32]
+}
+
 /// Render one look-dev PNG. Soft-fails with `is_no_adapter` when no Vulkan/DX12 device exists.
 pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, LookdevError> {
     let gpu = GpuContext::init(req.backend, req.tier_selection, req.manual_tier)
@@ -369,6 +411,21 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
             let sun = (face + Vec3::new(0.35, 0.18, -0.12)).normalize();
             (eye, target, 5.0_f32, 50.0_f32, sun, 0.04_f32, 1.9_f32)
+        }
+        LookdevView::LanderPad => {
+            // ~35 m from the pad so the ~4 m lander and ~25 m plume fill the frame.
+            let lat = terrain::REINER_LAT_DEG.to_radians();
+            let lon = terrain::REINER_LON_EAST_DEG.to_radians();
+            let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
+            let site_r = MOON_RADIUS_M - 1_765.0;
+            let surface = dir * site_r;
+            let east = DVec3::new(-dir.z, 0.0, dir.x).normalize();
+            let north = dir.cross(east).normalize();
+            let eye = surface + dir * 12.0 + east * 28.0 + north * 8.0;
+            let target = surface + dir * 2.0;
+            let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
+            let sun = (face + Vec3::new(0.40, 0.15, -0.10)).normalize();
+            (eye, target, 0.5_f32, 55.0_f32, sun, 0.05_f32, 1.7_f32)
         }
         LookdevView::Orbital => {
             // Face the Reiner hemisphere; pull back for a clear curved limb.
@@ -558,10 +615,30 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         let _ = std::fs::remove_file(fallback_path);
     }
 
+    // Mesh vacuum plume (Low path). Volumetric is not implemented yet — every
+    // tier uses the mesh cone so look-dev can show thrust without a new pipeline.
+    let plume_albedo_view =
+        upload_rgba_texture(device, queue, 1, 1, &[255, 220, 160, 255], "plume_albedo")?;
+    {
+        let plume_bg = make_material_bind_group(
+            device,
+            queue,
+            &tex_bgl,
+            &sampler,
+            &plume_albedo_view,
+            &detail_neutral,
+            MaterialUniforms::plume(),
+            "vacuum_plume",
+        );
+        material_bgs.insert("vacuum_plume".into(), plume_bg);
+        let _ = settings.plume_mode; // Mesh today; Volumetric later (same mesh until then).
+        let _ = PlumeMode::Mesh;
+    }
+
     let mut draws: Vec<DrawItem> = Vec::new();
 
     match req.view {
-        LookdevView::NearField | LookdevView::CloseField => {
+        LookdevView::NearField | LookdevView::CloseField | LookdevView::LanderPad => {
             let (terrain, seam) = terrain::load_nasa_reiner_heightfield_moon_centered(
                 req.assets_root,
                 HeightfieldMeshOptions {
@@ -754,20 +831,27 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 );
             }
 
-            // Lander at landing site on the sphere (tiny at mid-alt; still present).
+            // Lander + mesh vacuum plume at the pad, oriented to local ENU
+            // (model +Y → local up / body +z; plume along −up into the surface).
             let lat = terrain::REINER_LAT_DEG.to_radians();
             let lon = terrain::REINER_LON_EAST_DEG.to_radians();
-            let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
+            let up = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
+            let east = DVec3::new(-up.z, 0.0, up.x).normalize();
+            let north = up.cross(east).normalize();
             let lander_r = MOON_RADIUS_M + terrain.reference_elevation_m as f64 + terrain::NAC_ZFIGHT_BIAS_M;
-            let lander_world = dir * lander_r;
+            let lander_origin = up * lander_r;
             for cpu in &lander.meshes {
-                let positions: Vec<[f32; 3]> = cpu.vertices.iter().map(|v| v.position).collect();
-                let rel = translate_positions_camera_relative(&positions, eye_out, lander_world);
+                let world_pos: Vec<[f32; 3]> = cpu
+                    .vertices
+                    .iter()
+                    .map(|v| model_to_world_pad(v.position, east, north, up, lander_origin))
+                    .collect();
+                let rel = translate_positions_camera_relative(&world_pos, eye_out, DVec3::ZERO);
                 let mut verts = Vec::with_capacity(cpu.vertices.len());
                 for (i, v) in cpu.vertices.iter().enumerate() {
                     verts.push(Vertex {
                         position: rel[i],
-                        normal: v.normal,
+                        normal: model_normal_to_world(v.normal, east, north, up),
                         uv: v.uv,
                     });
                 }
@@ -778,6 +862,38 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     .expect("fallback")
                     .clone();
                 draws.push(DrawItem { mesh, bind_group: bg, role: DrawRole::Other });
+            }
+
+            // Mesh plume for every tier this slice (volumetric later). Does not
+            // rewrite accepted surface look-dev frames under assets/lookdev/.
+            {
+                let cpu = plume::lookdev_mesh_plume();
+                let world_pos: Vec<[f32; 3]> = cpu
+                    .vertices
+                    .iter()
+                    .map(|v| model_to_world_pad(v.position, east, north, up, lander_origin))
+                    .collect();
+                let rel = translate_positions_camera_relative(&world_pos, eye_out, DVec3::ZERO);
+                let mut verts = Vec::with_capacity(cpu.vertices.len());
+                for (i, v) in cpu.vertices.iter().enumerate() {
+                    verts.push(Vertex {
+                        position: rel[i],
+                        normal: model_normal_to_world(v.normal, east, north, up),
+                        uv: v.uv,
+                    });
+                }
+                let mesh = GpuMesh::upload(device, &verts, &cpu.indices);
+                let bg = material_bgs["vacuum_plume"].clone();
+                draws.push(DrawItem {
+                    mesh,
+                    bind_group: bg,
+                    role: DrawRole::Other,
+                });
+                eprintln!(
+                    "vacuum plume mesh mode={:?} verts={} length~25m along local -up",
+                    settings.plume_mode,
+                    cpu.vertices.len()
+                );
             }
         }
         LookdevView::Orbital => {

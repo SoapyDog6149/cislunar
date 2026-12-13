@@ -22,6 +22,7 @@ fn main() {
     let view = match mode.as_str() {
         "orbital" | "orbit" | "globe" => LookdevView::Orbital,
         "close" | "near_close" | "low" => LookdevView::CloseField,
+        "pad" | "lander" | "plume" => LookdevView::LanderPad,
         _ => LookdevView::NearField,
     };
 

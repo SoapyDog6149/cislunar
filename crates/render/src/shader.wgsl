@@ -1,7 +1,8 @@
 // Nova-C IM-3 look-dev shader (Phase 3).
 // Camera-relative f32 positions; reversed-Z depth (clear 0, GreaterEqual).
 // Alpha from albedo.a feathers the NAC patch over the LDEM underlay.
-// lighting_mode: 0 = lunar-Lambert underlay, 1 = prelit NAC orthophoto, 2 = lander Lambert.
+// lighting_mode: 0 = lunar-Lambert underlay, 1 = prelit NAC orthophoto, 2 = lander Lambert,
+// 3 = vacuum plume (emissive, UV.v fades alpha toward the tip).
 // When surround_half_extent_m > 0, detail_albedo_tex is a site-local surround
 // sampled in world east/north over WAC. Outside the square: live WAC (no clamp stretch).
 
@@ -132,7 +133,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ndotl = max(dot(n, sun), 0.0);
 
     var color: vec3<f32>;
-    if (mode > 0.5 && mode < 1.5) {
+    var alpha: f32 = tex.a;
+    if (mode > 2.5) {
+        // Vacuum plume: warm emissive core, alpha fades along UV.v (nozzle→tip).
+        let core = vec3<f32>(1.0, 0.82, 0.55);
+        let edge = vec3<f32>(0.55, 0.35, 0.18);
+        let along = saturate(in.uv.y);
+        color = mix(core, edge, along) * (1.35 * frame.exposure);
+        alpha = (1.0 - along) * (1.0 - along) * 0.55;
+    } else if (mode > 0.5 && mode < 1.5) {
         color = albedo * frame.exposure;
     } else if (mode < 0.5) {
         let view_dir = normalize(-in.cam_rel);
@@ -144,7 +153,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let lit = albedo * (frame.ambient + ndotl);
         color = lit * frame.exposure;
     }
-    return vec4<f32>(color, tex.a);
+    return vec4<f32>(color, alpha);
 }
 
 @fragment
