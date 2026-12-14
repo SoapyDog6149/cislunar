@@ -1,6 +1,7 @@
 // Nova-C IM-3 look-dev shader (Phase 3 lighting / shading / plume pass).
 // Camera-relative f32 positions; reversed-Z depth (clear 0, GreaterEqual).
 // Linear HDR lighting, then restrained filmic tonemap into an sRGB target.
+// Lander PBR: foil-safe dark met gate + white diffuse + cell toe; no dielectric expand.
 // lighting_mode:
 //   0 = lunar-Lambert / Lommel-Seeliger underlay
 //   1 = NAC / surround albedo relit with lunar photometric law (not prelit)
@@ -232,20 +233,33 @@ fn lit_lunar(albedo: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f32
     let ndotl = max(dot(n, sun), 0.0);
     let ndotv = max(dot(n, view_dir), 0.001);
     let ls = ndotl / max(ndotl + ndotv, 0.001);
+    // Mild Lambert in the LS mix for crater-wall relief. Gold IM-3 stills use mid
+    // neutral gray sunlit regolith (~110 luma), not HLS silver — keep LS dominant.
+    let photo = mix(ndotl, ls, 0.88);
     let shadow = sample_shadow(cam_rel, ndotl);
-    let lit = albedo * (frame.ambient + (1.0 - frame.ambient) * ls * shadow) * SUN_IRRADIANCE / PI;
+    // Pad exposure stays 2.70; scale lands sunlit ground near IM-3 mid-gray (~113).
+    let lit = albedo * (frame.ambient + (1.0 - frame.ambient) * photo * shadow) * (SUN_IRRADIANCE * 0.44) / PI;
     return lit;
 }
 
 fn lit_pbr(albedo: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f32>, cam_rel: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
-    let metallic = textureSample(metallic_tex, albedo_samp, uv).r;
+    let metallic_s = textureSample(metallic_tex, albedo_samp, uv).r;
     let roughness = clamp(textureSample(roughness_tex, albedo_samp, uv).r, 0.04, 1.0);
+    let albedo_lum = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+    // Foil-safe dark gate only: authored cells ~lin 0.01, foil ~0.35–0.40, white ~0.70.
+    // smoothstep(0.015, 0.10) zeros metallic on near-black cells / logo ink without
+    // touching gold foil. (Wider luma gates darkened tanks — rejected.) No albedo expand.
+    let metallic = metallic_s * smoothstep(0.015, 0.10, albedo_lum);
     let n_mapped = apply_normal_map(n, cam_rel, uv);
     let l = sun;
     let v = view_dir;
     let h = normalize(v + l);
     let ndotl = max(dot(n_mapped, l), 0.0);
     let shadow = sample_shadow(cam_rel, ndotl);
+    // White dielectric paint (M-1_B) needs strong diffuse; dark cells stay cool.
+    // Midcurve nudged so mip-beige array does not lift as hard as white panels.
+    let sun_diff = mix(SUN_IRRADIANCE * 0.09, SUN_IRRADIANCE * 0.78, smoothstep(0.07, 0.30, albedo_lum));
+    let sun_spec = SUN_IRRADIANCE * 0.78;
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     let d = distribution_ggx(n_mapped, h, roughness);
     let g = geometry_smith(n_mapped, v, l, roughness);
@@ -253,13 +267,27 @@ fn lit_pbr(albedo: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f32>,
     let specular = (d * g * f) / max(4.0 * max(dot(n_mapped, v), 0.0) * ndotl + 1e-4, 1e-4);
     let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
     let diffuse = kd * albedo / PI;
-    let direct = (diffuse + specular) * ndotl * shadow * SUN_IRRADIANCE;
-    // Lit-side only (scaled by N·L): metal/MLI still shows form when sunlit without
-    // lifting the anti-sun hemisphere (ambient stays low; shadow sides stay dark).
-    let lit_fill = f0 * (0.28 * SUN_IRRADIANCE) * ndotl * shadow;
-    let lit_sheen = albedo * (0.20 * SUN_IRRADIANCE) * ndotl * shadow * metallic;
-    let ambient_diff = albedo * frame.ambient * (1.0 - metallic);
-    return ambient_diff + lit_fill + lit_sheen + direct;
+    let direct = (diffuse * sun_diff + specular * sun_spec) * ndotl * shadow;
+    // Foil tanks + silver legs: bright specular streaks (stills). Shadow path still * ndotl.
+    let lit_fill = f0 * (0.24 * sun_spec) * ndotl * shadow;
+    let lit_sheen = albedo * (1.30 * sun_spec) * ndotl * shadow * metallic;
+    let ambient_diff = albedo * (frame.ambient + 0.016) * (1.0 - metallic);
+    var lit = ambient_diff + lit_fill + lit_sheen + direct;
+    // Soft toe on dark dielectrics so solar cells stay near-black after lighting.
+    // Metals (foil/legs) and bright paint are untouched.
+    let dark_d = (1.0 - metallic) * (1.0 - smoothstep(0.02, 0.22, albedo_lum));
+    // Solar cells are the rough dark dielectric (roughness ~1). Charcoal hull paint
+    // and logo ink are smoother (~0.31). Keep the strong toe on rough cells only,
+    // and ease it on smooth dark paint so the sunlit hull reads lighter.
+    let cell_like = smoothstep(0.55, 0.85, roughness);
+    // Logo ink and panel seams are dark texels next to bright ones; flat hull is not.
+    // Ease the toe only on flat dark paint so ink and seams keep the old darkness.
+    let edge = fwidth(albedo_lum);
+    let flat_paint = 1.0 - smoothstep(0.004, 0.020, edge);
+    let lift = flat_paint * (1.0 - cell_like);
+    let toe_mul = mix(0.22, 0.62, lift);
+    lit *= mix(1.0, toe_mul, dark_d);
+    return lit;
 }
 
 // Raymarched volumetric plume inside the bounding cone (Medium/High).
