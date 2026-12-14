@@ -109,3 +109,7 @@ Performance: Low uses one shadow and no extra reflection pass. Medium may add ch
 ## Reference images (14 Dec 2026)
 
 All supplied visual references are stored in [`docs/refs/`](refs/README.md) and indexed there. PLAN.md §24 points at the same folder. Use those files when checking lighting, shading, plume, and Earth.
+
+## Earth from lunar distance (14 Dec 2026)
+
+The Earth shading plan is PLAN.md §25: a cloud-free surface, a separate white cloud layer, and an atmosphere, drawn on the existing impostor. Phase, position, and orientation stay driven by simulated date and time. See §25 before changing Earth shading.

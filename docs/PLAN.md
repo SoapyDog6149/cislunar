@@ -795,3 +795,263 @@ The images are in [`docs/refs/`](refs/README.md). That folder index names each f
 - Cockpit HUD references are Phase 4 and are stored with the rest.
 
 Look-dev frames from this project are not reference images and are not in that folder.
+
+---
+
+## 25. Earth from lunar distance: separate surface, clouds, and atmosphere (14 Dec 2026)
+
+Recorded 14 Dec 2026. Darren asked for this refined plan to be committed, then for the work to start. Later sections override earlier ones, so this overrides the §4 and §18 wording that called the Earth limb optional. Earth is required (§24), and the limb is part of matching the references.
+
+
+Darren rejected the current Earth as looking like stock RSS, with no real shaders. He asked for a review of the RSSVE, EVE, Scatterer, and KSA code, a combined approach, and an explanation of how that helps the reference match.
+
+Target, from docs/refs/README.md: bright blue oceans and white clouds on the lit side, a clean circular edge, a dark night side, and a clean terminator. Phase, position, and orientation stay driven by simulated date and time and by the rotation of the Moon and the Earth. Nothing below changes the ephemeris.
+
+### 25.1 What we draw now
+
+Checked in the working tree on 14 Dec 2026 (uncommitted crates/render/src/earth.wgsl and earth.rs):
+
+- One colour texture on a ray-sphere impostor. The default is BMNG January 5400x2700. The 8192x4096 "blue_marble_clouds" map is used only when NOVA_EARTH_TEX is set.
+- Lighting is Lambert, smoothstep(-0.08, 0.12, N·L) * max(N·L, 0), plus a night fill of 0.035.
+- Filmic tonemap inside the Earth shader. Analytic limb coverage over about one pixel.
+- No separate cloud layer, no atmosphere, no ocean mask, no night lights.
+
+Measured texture values (sRGB 0-255, 10x10 px means):
+
+| Sample | BMNG January base 5400 | BMNG topo+bathy January 5400 | blue_marble_clouds 8192 |
+|---|---|---|---|
+| Mid-Pacific | 2, 5, 20 | 6, 13, 37 | 34, 35, 80 |
+| South Pacific | 2, 5, 20 | 8, 24, 58 | not sampled |
+| Sahara | 200, 169, 123 | 200, 169, 123 | 254, 248, 180 |
+
+So the default ocean is nearly black, and the cloudy composite has clouds baked into the colour, where they get the same Lambert shading as the ground.
+
+### 25.2 What each source actually does
+
+#### Scatterer (LGhassen/Scatterer, master c2d0b0f, 14 Sep 2025)
+
+- Licence: plugin GPL-3.0 (license.md). Readme: "This repo does not contain shaders for versions higher than 0.0772". OldShaders/readme.md.txt: the old shader files "were distributed under GPL (matching version 0.0772) and are kept here for reference. Newer shader files are distributed only in compiled form". So the shader source read here is the 0.0772 generation, not the current compiled shaders.
+- Files read:
+  - scatterer/OldShaders/scattererShaders/Assets/Shaders/Atmo/ScaledPlanetScattering.shader
+  - scatterer/OldShaders/scattererShaders/Assets/Shaders/CommonAtmosphere.cginc
+  - scatterer/OldShaders/scattererShaders/Assets/Shaders/EVE/SphereCloud.shader
+  - scatterer/OldShaders/scattererShaders/Assets/Shaders/EclipseCommon.cginc
+  - scatterer/Effects/Proland/Atmosphere/SkyNode.cs
+  - scatterer/Effects/Proland/Atmosphere/Preprocessing/AtmoPreprocessor.cs (grep only)
+- CommonAtmosphere.cginc is Bruneton's precomputed atmospheric scattering (copyright 2008 INRIA, BSD-style notice; ported to Unity by Justin Hawkins 2013). It samples _Transmittance, _Inscatter and _Irradiance tables, with Rayleigh (HR, betaR), Mie (HM, betaMSca, betaMEx, mieG), ground radius Rg and top radius Rt.
+- ScaledPlanetScattering.shader is the distant-planet path, which is what applies to Earth seen from the Moon. Two passes on the scaled planet mesh:
+  1. Extinction pass, Blend DstColor Zero (multiplies the planet already drawn): extinction = getExtinction(camera, surface point), which is the analytic transmittance along the view path through the air.
+  2. Scattering pass, Blend OneMinusDstColor One (soft additive): inscatter = InScattering2(camera, surface point, sun dir), the single-scattered light between camera and ground from the 4D inscatter table, with Rayleigh and Mie phase functions. Output hdr(inscatter, _ScatteringExposure).
+  - In scaled space the positions are multiplied by 6000. With flatScaledSpaceModel the surface point is placed on a sphere at Rg * 1.0001.
+- SkyNode.cs:
+  - Loads Scatterer/ScaledPlanetScattering and sets renderQueue 2997.
+  - Chooses scaled or local space from whether the PQS is active.
+  - TweakScaledMesh pulls scaled-mesh vertices above the planet radius down toward it by flattenScaledSpaceMesh.
+  - Precomputed tables are generated per parameter hash by AtmoPreprocessor from Rg, Rt, betaR, betaM, mieG, averageGroundReflectance, multipleScattering, and ozone.
+  - Ozone defaults: absorption (0.0003426, 0.0008298, 0.000036), peak 25 km, falloff 15 km, "From Physically Based Sky, Atmosphere & Cloud Rendering in Frostbite (2016)". multipleScattering defaults to true.
+  - InitEVEClouds switches EVE cloud materials to SCATTERER_ON.
+- Scatterer's EVE cloud shader (OldShaders/.../EVE/SphereCloud.shader), SCATTERER_ON branch, for a cloud point:
+  - inscatter = InScattering2(camera, cloud, sun): air light between camera and cloud.
+  - extinction = getExtinction(camera, cloud) * getSkyExtinction(cloud, sun): view-path air and sun-to-cloud air.
+  - terminator = getEclipseShadow(cloud, 20 * sunDir * Rg, 0, Rg, Rg), commented "just the terminator, extinction ignores ground intersection".
+  - skyE = SimpleSkyirradiance(cloud, view, sun).
+  - With PRESERVECLOUDCOLORS_OFF: hdrNoExposure(cloud * cloudColorMultiplier * extinction + inscatter * cloudScatteringMultiplier + skyE * cloudSkyIrradianceMultiplier).
+  - With PRESERVECLOUDCOLORS_ON: cloudColor = cloud * mult * (extinction + hdrNoExposure(skyE * mult)); colour = cloudColor + (1 - cloudColor) * hdrNoExposure(inscatter * mult), a soft blend.
+  - Without Scatterer, clouds use EVE lighting: SpecularColorLight * Terminator.
+- Ocean: Scatterer's ocean shaders are FFT waves, caustics and underwater effects for low altitude. Not read in detail and not relevant from lunar distance.
+
+#### EVE and EVE Redux
+
+- rbray89/EnvironmentalVisualEnhancements (0c6fdac, 16 May 2016), MIT.
+- LGhassen/EnvironmentalVisualEnhancements (4ac5793, 21 Jun 2024), a fork. Its License.txt lists MIT, copyright Ryan Bray 2013, Warwick Allison 2018, Ghassen Lahmar 2022. This is the maintained EVE line that RSSVE installs with.
+- Files read:
+  - LGhassen_EVE/Assets/Shaders/SphereCloud.shader
+  - LGhassen_EVE/Assets/Shaders/SpherePlanet.shader
+  - LGhassen_EVE/Assets/Shaders/SpherePlanetCityLights.shader
+  - LGhassen_EVE/Assets/Shaders/SpherePlanetLighting.shader
+  - LGhassen_EVE/Assets/Shaders/alphaMap.cginc
+  - rbray89_EVE/ShaderLoader/Shaders/SphereCloud.shader
+  - rbray89_EVE/ShaderLoader/Shaders/SpherePlanet.shader
+  - rbray89_EVE/ShaderLoader/Shaders/EVEUtils.cginc
+- SphereCloud (2D cloud layer):
+  - Samples the cloud map, optionally as an alpha map. alphaMap.cginc with ALPHAMAP_1 gives rgb = (1,1,1) and alpha = masked channel, so clouds are drawn white with coverage from one channel.
+  - Multiplies by a detail texture that fades with distance, and by a rim/falloff alpha term.
+  - Lights with SpecularColorLight * Terminator(light, normal), then MultiBodyShadow, then lerp toward the unlit texture by _MinLight.
+  - Alpha blend, separate from the planet surface.
+- EVEUtils.cginc Terminator: NdotL = dot(n, l); termlerp = saturate(10 * -NdotL); terminator = lerp(1, saturate(floor(1.01 + NdotL)), termlerp). On the lit side it is 1. Just past N·L = 0 it drops to 0 over a short band.
+- SpherePlanet (scaled planet surface):
+  - Colour map, optional detail.
+  - Specular whose strength is main.a when OCEAN_ON, so the colour map alpha is the ocean mask.
+  - Terminator.
+  - City overlay: city lights appear where the lit colour alpha is low, that is, on the night side.
+- SpherePlanetCityLights: the overlay pass that draws citylight detail on the dark side.
+
+#### RSSVE Earth configs (KSP-RO/RSSVE, master faa9667, v3.2.0 tag)
+
+- Files read:
+  - RSSVE/Configs/EVE_Configs/Clouds/RSSVE_Clouds_Config.cfg
+  - RSSVE/Configs/EVE_Configs/Textures/RSSVE_Textures_Config.cfg
+  - RSSVE/Configs/EVE_Configs/CityLights/RSSVE_City_Lights_Config.cfg
+  - RSSVE/Configs/Scatterer_Configs/Earth/Earth_Atmosphere.cfg
+  - RSSVE/Configs/Scatterer_Configs/Earth/Earth_Ocean.cfg
+  - RSSVE/Configs/Misc_Configs/RSSVE_Kopernicus_Config.cfg
+  - RSSVE/readme.txt and README.md
+- EarthCloudsBase: body Earth, altitude 5000 (m), speed 0,15,0.
+  - _MainTex = EarthClouds, type AlphaCubeMap, alphaMask ALPHAMAP_G. EarthClouds is a six-face cubemap (TEX_CUBE_6).
+  - Detail DetailCirrus, UV noise.
+  - layer2D shadowMaterial _ShadowFactor 0.8.
+  - layerVolume visibleRange 7500: volumetric particles only within 7.5 km, a close-up feature.
+- Earth city lights: EarthCities AlphaCubeMap, alphaMask ALPHAMAP_G.
+- Earth_Atmosphere.cfg (Scatterer):
+  - HR 9, HM 2
+  - m_betaR 0.0055, 0.0130, 0.0310
+  - BETA_MSca same as m_betaR, m_mieG 0.85
+  - useOzone True, ozoneAbsorption 0.00035, 0.00085, 0.000036, ozoneHeight 25, ozoneFalloff 15
+  - averageGroundReflectance 0.1, multipleScattering True
+  - cloudColorMultiplier 1, cloudScatteringMultiplier 0.2, cloudSkyIrradianceMultiplier 0.2, EVEIntegration_preserveCloudColors True
+  - flattenScaledSpaceMesh 0
+- Earth_Ocean.cfg: FFT wave, foam, caustics and sky reflection settings. Close-up only.
+- readme credits: "Earth cloud and city lights textures by NASA Visible Earth". The licence note still marks the cloud cubemaps All Rights Reserved.
+
+#### Kitten Space Agency
+
+- KSA renderer source is not public. No KSA shader files were found in public repos. The modding wiki says KSA compiles GLSL from Content\Core\Shaders\ at startup, and those files ship with the game.
+- Public sources used:
+  - Modding wiki, Planets page (tested with KSA 2026.10.19.5638): https://modding.kittenspaceagency.wiki/en/Planets. Earth template XML.
+  - KSA changelog 2026.5.11.4462: https://kittenspaceagency.wiki.gg/wiki/Version_2026.5.11.4462
+  - KSA changelog 2025.10.12.2547 and 2026.8.3.5117, for LUT notes.
+  - Brimfyr/RealAtmospheres (19dc37a, MIT): a KSA mod that patches copies of stock shaders. Its Payloads.cs quotes stock shader lines as patch anchors and describes stock behaviour in comments. This is indirect evidence about KSA shader internals, not the shader source itself.
+  - meow-sci/unscience scope/rings.md (grep only): names DistantSphere.frag, Planet/Planet.frag, Atmosphere/Atmosphere.comp, transmittance and atmosphere LUTs, from decompiled builds. Not read as shader source.
+- Earth template, visual atmosphere:
+  - Rayleigh coefficients 0.0058, 0.0135, 0.0331, scale height 8 km.
+  - Mie coefficients 0.001576 per channel, scale height 1.8 km, asymmetry 0.83, absorption multiplier 1.1111.
+  - Ozone coefficients 0.0004766, 0.0011545, 0.0000501, altitude 20 km, extent 10 km.
+- Earth template, clouds:
+  - OrbitTransitionStartAltitude 500 km, OrbitTransitionEndAltitude 1500 km. The wiki says these "control the swap from volumetric clouds up close to the flat texture seen from orbit".
+  - Two layers. Each has TwoDimensionalCloud Color 1,1,1, Lambertian 0.65, UseAlphaOnly true.
+  - Raymarching settings apply to the volumetric path only.
+  - A separate ocean colour texture exists. The FFT and Gerstner waves are close-up.
+- Changelog 2026.5.11.4462: "Add ambient lighting to 2d clouds", "Add normalmap support to 2d clouds", and "Make new 2d cloud textures for earth with normalMaps out of Nasa data. 2d clouds now look more realistic and the lighting on the terminator region should look more natural and less reddish."
+- LUT notes: 2025.10.12.2547 "Render an ambient atmosphere LUT to make sampling ambient in clouds and ocean cheaper". 2026.8.3.5117: smaller static atmosphere LUTs are pre-generated, and "The main scattering LUTs which depend on the current viewpoint are still rendered once per frame."
+- From RealAtmospheres Payloads.cs, quoting stock KSA lines:
+  - Stock 2D cloud line: color.rgb *= mix(1.0, lambertian, uboCloudLayer.twoDimensionalCloudLambertian);
+  - Stock skylight add: color.rgb += skyAmbientInscatter * TWO_DIMENSIONAL_CLOUD_BRIGHTNESS * 10.0;
+  - Comment: "the transmittance LUT's planet shadow is a knife edge at the layer's top".
+  - Comment: the visible atmosphere "is drawn from the sky-view LUT (SkyLut.comp)".
+  - Comment: atmosphere integration uses "transmittance LUT + MS LUT".
+  - Comment: "A 2D cloud layer's sunlit colour is its texture x its Color x 0.12 x the Sun's 9".
+  - Comment: white masks are used for Earth, Venus, Titan, Mars and Triton clouds.
+- Not established: how KSA lights the distant Earth surface, how it composites atmosphere over the distant disk, and the exact 2D cloud normal-map lighting. Those shader internals were not seen.
+
+### 25.3 What we take
+
+From RSSVE, EVE and Scatterer (techniques only; no GPL code, no ARR cubemaps):
+
+1. Clouds as a separate layer with its own coverage, drawn white (EVE AlphaCubeMap; RSSVE EarthClouds ALPHAMAP_G).
+2. Clouds lit on their own, composited over the surface by coverage (EVE SphereCloud).
+3. Distant-planet atmosphere as two operations on the already shaded disk: multiply by view-path transmittance, then add in-scattered light (Scatterer ScaledPlanetScattering extinction and scattering passes). This gives the blue limb and the slight blue veil over the disk.
+4. Air between camera and cloud, and between sun and cloud, attenuating and tinting the clouds, plus sky irradiance on the clouds (Scatterer EVE integration). RSSVE Earth uses preserveCloudColors with scattering and sky multipliers 0.2.
+5. Earth atmosphere parameters as a starting point: Rayleigh and Mie scale heights, betaR, mieG 0.85, ozone on (RSSVE Earth_Atmosphere.cfg).
+6. Ocean specular only where the surface is ocean (EVE SpherePlanet main.a mask). Optional and low priority from lunar distance.
+7. Night lights only on the night side (EVE city overlay). Optional; the references show a dark night side.
+
+From KSA:
+
+1. Use the flat 2D cloud texture at lunar distance. KSA switches to it between 500 and 1500 km, and the Moon is about 384,000 km away.
+2. White 2D clouds from an alpha-only mask, with a Lambertian blend of 0.65 instead of full Lambert. This keeps clouds bright toward the terminator.
+3. A soft terminator fade on the 2D cloud layer in place of the transmittance LUT's knife-edge planet shadow. This is described by the RealAtmospheres patch comments, not by KSA source.
+4. Ambient (sky) light on 2D clouds, per the 2026.5.11.4462 changelog.
+5. Atmosphere parameters close to Scatterer's: Rayleigh 8 km, Mie 1.8 km, ozone near 20 km.
+6. Not taken: volumetric cloud raymarching, ocean waves, and ray tracing. KSA ray tracing is documented for IVA interiors.
+
+### 25.4 Combined Earth shading model for lunar distance
+
+All in linear light, in the existing Earth impostor pass. Per pixel, with the surface hit point, normal n, view direction v, sun direction l:
+
+1. Surface. Sample a cloud-free surface map. Light it with a soft Lambert: day = smoothstep(-0.02, 0.06, N·L) * max(N·L, 0). The band is narrower than the current -0.08..0.12 so the terminator stays clean.
+2. Clouds. Sample cloud coverage c from a separate cloud map, on the same UV. Optionally offset the UV by a fixed cloud drift from simulated time; default is no drift.
+   - Cloud light = mix(1, lambert_cloud, 0.65), KSA's blend, with lambert_cloud a soft terminator sized for clouds rather than ground.
+   - Add a small sky term.
+   - Cloud colour is white, slightly attenuated by sun-path transmittance near the terminator.
+   - surface_with_clouds = mix(surface_lit, cloud_lit, c). Cloud shadows on the ground are optional and weak.
+3. Atmosphere over the disk. Compute view and sun optical depth for Rayleigh (8 km), Mie (1.8 km) and ozone analytically, in the Bruneton style, with no precomputed tables at first.
+   - colour = surface_with_clouds * T_view + inscatter.
+   - Inscatter uses Rayleigh and Mie phase functions on dot(v, l), times sun transmittance to the scattering point.
+   - This lifts dark oceans toward blue, adds a thin bright blue rim at the sunlit limb, and tints the terminator.
+4. Limb shell. Extend the impostor quad to the atmosphere top radius, about 100 km above the surface, which is about 1.6% of the radius.
+   - For rays that miss the ground but cross the shell, integrate a few steps (4 on Low, 8 on Medium/High) of single scattering.
+   - Fade to zero at the shell edge so the silhouette stays clean and circular.
+   - Keep the existing analytic coverage, applied at the shell edge.
+5. Night side. Remove the flat 0.035 night fill, or cut it to near zero. Optional night lights from NASA Black Marble, masked to the night side and kept faint. Default off until compared with the references.
+6. Tonemap. Use the scene tonemap path. Do not add bloom (consistent with §23).
+
+Ocean colour: the surface maps are dark navy in the deep ocean. If the atmosphere term does not lift oceans enough, use an ocean brightening driven by an ocean mask, derived from the surface map or from a NASA water mask. Tune it against the references, not by eye alone.
+
+### 25.5 Assets and licences
+
+NASA Images and Media Usage Guidelines (https://www.nasa.gov/nasa-brand-center/images-and-media/): NASA content, "including ... texture maps", is "generally ... not subject to copyright in the United States" and may be used for "computer graphical simulations". Credit NASA. Third-party marked material is excluded.
+
+| Role | Candidate | Resolution | Separate from surface? | Status |
+|---|---|---|---|---|
+| Surface, cloud-free | BMNG January base (current default) | 5400x2700; 21600x10800 exists and was confirmed downloadable | Yes, cloud-free, but oceans nearly black | Downloaded and measured |
+| Surface, cloud-free, lighter oceans | BMNG topography+bathymetry January | 5400x2700 and 21600x10800 | Yes | Downloaded and measured; deep ocean still dark navy |
+| Clouds, separate | NASA Blue Marble cloud map (Visible Earth 57747 per RSSVE credit and earlier notes) | Reportedly up to 21600 | Yes | Not verified: the Visible Earth pages now redirect to the Earth Observatory home, and guessed asset URLs returned 404 |
+| Clouds, derived | Coverage estimated from the 8192 cloudy composite minus the cloud-free BMNG base | 8192x4096 source | Derived | Tested offline at 4096x2048. The estimate shows plausible cloud systems. Ice and snow are confused with cloud, so it needs an ice mask. Source of the 8192 composite not recorded. |
+| Night lights | NASA Black Marble 2012 | 13500x6750 (3 km) | Yes | Downloaded; 2400x1200 Earth city lights also downloaded |
+
+Other licences:
+
+- RSSVE: CC-BY-NC-SA 4.0. Cloud cubemaps All Rights Reserved (README.md). Do not vendor.
+- RSS-Textures: CC-BY-NC-SA (README.txt). Not needed; NASA originals are preferred.
+- Scatterer: GPL-3.0. Techniques only.
+- EVE: MIT.
+- RealAtmospheres: MIT code.
+- Bruneton precomputed scattering: BSD-style notice in CommonAtmosphere.cginc. An analytic reimplementation needs no copied code.
+
+Downloaded NASA samples are in /workspace/nova-c-im3-earth/srcreview/nasa/. Nothing was added to the repo.
+
+### 25.6 What we will not do
+
+- No hardware ray tracing or path tracing for Earth.
+- No volumetric clouds at lunar distance.
+- No FFT or Gerstner ocean waves, caustics, or sky reflection.
+- No copying of Scatterer GPL shader code, RSSVE configs as shipped content, or RSSVE ARR cloud cubemaps.
+- No KSA game files or shaders.
+- No bloom or glare added to match Earth.
+- No change to ephemeris-driven phase, position, or orientation.
+
+### 25.7 Why the combination helps the reference match
+
+- Bright blue oceans: the atmosphere inscatter over a dark ocean is what makes oceans read blue from space. A gain or gamma change on a near-black ocean cannot do that without also shifting land and cloud colour.
+- White clouds: a separate white cloud layer lit with the 0.65 Lambertian blend keeps clouds bright and white, including toward the terminator. Baked clouds take the ground's Lambert falloff and the surface tint.
+- Clean circular edge: the atmosphere shell gives a thin blue rim and a soft edge. The analytic coverage moves to the shell edge, so there is no jagged or pixelated rim.
+- Dark night side and clean terminator: removing the flat night fill darkens the night side. A narrow surface terminator plus the atmosphere's terminator tint gives a clean but not stair-stepped line.
+- The two sources agree on the ingredients: separate white clouds, Rayleigh/Mie/ozone atmosphere, and a distant-disk path. Combining them is a matter of choosing parameters, not merging engines.
+
+### 25.8 Performance bounds by tier
+
+No FPS is claimed. The development computer has no discrete GPU.
+
+- Low (Surface Laptop 7, Adreno): surface + cloud textures at 5400x2700 or 4096x2048. Analytic atmosphere over the disk. 4 shell steps. No night lights.
+- Medium (RTX 3060): 8192-class maps if available. 8 shell steps. Optional night lights.
+- High (RTX 5080): 21600x10800 surface if memory allows. 8 or more shell steps. Optional precomputed LUTs only if the analytic result shows banding.
+- Cost shape: a few extra texture samples per Earth pixel and a short loop only on shell pixels. Earth covers a small part of the frame in the reference views. Measure on the target machines later.
+
+### 25.9 Verification
+
+- Render the Earth-limb look-dev view at the same epochs as the earlier frames, plus an inspection zoom (NOVA_EARTH_AIM, NOVA_EARTH_FOVY), and compare against:
+  - docs/refs/earth_crescent_limb.png
+  - docs/refs/earth_small_crescent_stars.png
+  - docs/refs/earth_half_capsule.png
+  - docs/refs/earth_apollo_earthrise.png
+  - docs/refs/earth_apollo_flag.png
+  - docs/refs/earth_apollo_lm.jpg
+- Pass only if all hold: oceans bright blue; clouds white and distinct; edge circular and smooth with a thin blue rim on the lit limb; night side dark; terminator clean; phase and orientation still follow simulated time.
+- Show intermediate frames even if they do not match, as Darren asked.
+- Record which cloud source was used and whether ice was masked.
+
+### 25.10 Open questions
+
+- The separate NASA cloud map download was not verified. Either locate it or use the derived coverage with an ice mask.
+- Whether the atmosphere term alone makes the oceans bright enough, or an ocean brightening is needed.
+- Whether night lights should be visible at all, given the dark night side in the references.
