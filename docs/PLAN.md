@@ -779,3 +779,19 @@ These two stills replace the earlier pad-ground target of bright silver regolith
 ### 23.4 Check
 
 Compare the pad view against these two stills for: black sky, sharp nearly black cast shadow, mid-gray ground with visible grain, readable logos and panel lines, dark solar cells with the red border and chevrons, foil and leg specular, and no washed highlights. Say plainly where a frame still misses.
+
+---
+
+## 24. Reference images stored in the repo (14 Dec 2026)
+
+Recorded 14 Dec 2026. Darren asked that all the reference images be put somewhere safe, in the GitHub repo, and referenced from the docs.
+
+The images are in [`docs/refs/`](refs/README.md). That folder index names each file and what it is for. Read it before judging a frame.
+
+- Scene gold standard: the four KSP-style stills, the boulder close-up, and the landed Nova-C view.
+- Lighting gold standard: the two IM-3 professional renders in §23.
+- Plume: the HLS methalox still. The Waterfall capsule still is the nested-cone method reference only. The accepted plume remains `be5a9ac`.
+- Earth from lunar vicinity: the three lunar-vicinity stills and the three Apollo photos. Earth is required. Appearance must match these. Phase, position, and orientation stay driven by simulated date and time and by the rotation of the Moon and the Earth.
+- Cockpit HUD references are Phase 4 and are stored with the rest.
+
+Look-dev frames from this project are not reference images and are not in that folder.

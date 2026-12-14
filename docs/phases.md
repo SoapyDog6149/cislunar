@@ -160,3 +160,4 @@ wins for implementation order** (cockpit is Phase 4 here).
 | `docs/settings-quality-tiers.md` | Quality tiers |
 | `docs/PLAN.md` | Full plan, including later discussed standards (§21, §22) |
 | `docs/lighting-shading-plume.md` | Lighting, shading, and plume standard; read before building those |
+| `docs/refs/` | Supplied visual reference images, indexed in `docs/refs/README.md` |

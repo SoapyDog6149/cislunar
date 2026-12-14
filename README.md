@@ -16,7 +16,7 @@ Phase status (handoff numbering, facts vs open gaps): **[`docs/phases.md`](docs/
 
 Future / post-nominal (record only): [`docs/future-roadmap.md`](docs/future-roadmap.md).
 
-Plan and visual standards (read before building): [`docs/PLAN.md`](docs/PLAN.md), [`docs/lighting-shading-plume.md`](docs/lighting-shading-plume.md).
+Plan and visual standards (read before building): [`docs/PLAN.md`](docs/PLAN.md), [`docs/lighting-shading-plume.md`](docs/lighting-shading-plume.md). Reference images: [`docs/refs/`](docs/refs/README.md).
 
 Also: `docs/phase2-gnc.md`, `docs/phase3-lookdev.md`, `docs/design-frame-torque-contracts.md`.
 

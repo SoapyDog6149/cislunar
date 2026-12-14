@@ -105,3 +105,7 @@ Apply with one directional sun, the existing shadow map, spacecraft PBR from the
 Plume stays the accepted `be5a9ac` look. HLS remains the methalox plume reference.
 
 Performance: Low uses one shadow and no extra reflection pass. Medium may add cheap contact darkening if it earns its cost. High may sharpen shadows. No FPS is claimed from software renders.
+
+## Reference images (14 Dec 2026)
+
+All supplied visual references are stored in [`docs/refs/`](refs/README.md) and indexed there. PLAN.md §24 points at the same folder. Use those files when checking lighting, shading, plume, and Earth.
