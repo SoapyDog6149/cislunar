@@ -58,3 +58,15 @@ Not current work. Kept for the later cockpit.
 | [hud_crew_dragon.png](hud_crew_dragon.png) | Crew Dragon informative panels. |
 | [hud_starship_webcast.png](hud_starship_webcast.png) | SpaceX webcast overlay. |
 | [hud_starship_flight14.png](hud_starship_flight14.png) | Starship Flight 14 webcast overlay. |
+
+## Lunar surface, 16 Dec 2026
+
+Darren attached these as the look the close and descent surface should match: smooth dusty regolith, crater shape from rims and shadows, no pixel grain, and no rectangular patch. See [`docs/lunar-surface-detail.md`](../lunar-surface-detail.md).
+
+| File | What it is |
+| --- | --- |
+| [surface_t126_limb_earth.png](surface_t126_limb_earth.png) | Distant lunar limb with continuous cratered terrain and an Earth crescent. |
+| [surface_t126_oblique_craters.png](surface_t126_oblique_craters.png) | Oblique cratered terrain with crisp natural crater forms and directional shadows. |
+| [surface_t126_apollo_panorama.png](surface_t126_apollo_panorama.png) | Apollo-style panorama: smooth dusty slopes and soft crater bowls. |
+| [surface_t126_close_rocks.png](surface_t126_close_rocks.png) | Closer surface with rocks and small craters, structured fine detail rather than grain. |
+

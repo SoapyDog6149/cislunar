@@ -1,4 +1,4 @@
-> Repo copy of the Nova-C IM-3 plan. Read this, and `docs/lighting-shading-plume.md`, before building or judging a feature. Later sections override earlier ones where they conflict. Private.
+> Repo copy of the Nova-C IM-3 plan. Read this, `docs/lighting-shading-plume.md`, and `docs/lunar-surface-detail.md`, before building or judging a feature. Later sections override earlier ones where they conflict. Private.
 
 # Nova-C IM-3 Native Simulator — Stack Research & Implementation Plan
 
@@ -1055,3 +1055,17 @@ No FPS is claimed. The development computer has no discrete GPU.
 - The separate NASA cloud map download was not verified. Either locate it or use the derived coverage with an ice mask.
 - Whether the atmosphere term alone makes the oceans bright enough, or an ocean brightening is needed.
 - Whether night lights should be visible at all, given the dark night side in the references.
+
+## 26. Lunar surface detail, baked shadows, and illegible imagery (16 Dec 2026)
+
+Darren asked for a plan covering the grainy and artificial surface, the rectangular NASA patch beside softer ground, shadows baked into the satellite imagery, and the point where magnified imagery becomes illegible. That plan is [`docs/lunar-surface-detail.md`](lunar-surface-detail.md).
+
+The four surface references from that request are in [`docs/refs/`](refs/README.md):
+
+- [`docs/refs/surface_t126_limb_earth.png`](refs/surface_t126_limb_earth.png)
+- [`docs/refs/surface_t126_oblique_craters.png`](refs/surface_t126_oblique_craters.png)
+- [`docs/refs/surface_t126_apollo_panorama.png`](refs/surface_t126_apollo_panorama.png)
+- [`docs/refs/surface_t126_close_rocks.png`](refs/surface_t126_close_rocks.png)
+
+Later notes override earlier ones. For this surface work, follow `docs/lunar-surface-detail.md`: keep the satellite imagery as large-scale reflectance, remove baked acquisition shadows so shadows follow simulated time, and put missing close detail into terrain shape lit by the simulated sun. Do not bring back the tiled residual, micro noise, or surround unsharp that made the surface grainy. Do not hide the NASA mesh to conceal the rectangle.
+
