@@ -22,7 +22,7 @@ struct FrameUniforms {
     shadow_enabled: f32,
     shadow_bias: f32,
     light_view_proj: mat4x4<f32>,
-    // >0: normal_tex is a site-local SLDEM atlas; sample via world lat/lon.
+    // >0: normal_tex is a site-local SLDEM height atlas (R16Float metres); analytical slopes.
     local_n_half_deg: f32,
     local_n_center_lat: f32,
     local_n_center_lon: f32,
@@ -74,6 +74,15 @@ struct VsOut {
 };
 
 const MOON_RADIUS_M: f32 = 1737400.0;
+
+// naga/wgpu here has no is_finite builtin — portable NaN/Inf checks.
+fn is_finite_f32(x: f32) -> bool {
+    return (x == x) && (abs(x) < 1e30);
+}
+fn is_finite_vec3(v: vec3<f32>) -> bool {
+    return is_finite_f32(v.x) && is_finite_f32(v.y) && is_finite_f32(v.z);
+}
+
 const PI: f32 = 3.141592653589793;
 // Look-dev sun scale: cancels Lambert/PI so sunlit albedo reads near the stills.
 const SUN_IRRADIANCE: f32 = 9.0;
@@ -313,6 +322,19 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
 }
 
 // Perturb geometric normal with an OpenGL-tangent normal map via screen-space TBN.
+// Guard zero-length / non-finite dpdx-dpdy tangents (grazing pad angles); fall back to geom_n.
+fn safe_normalize3(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let v2 = dot(v, v);
+    if (!is_finite_f32(v2) || v2 < 1e-12) {
+        return fallback;
+    }
+    let n = v * inverseSqrt(v2);
+    if (!is_finite_vec3(n)) {
+        return fallback;
+    }
+    return n;
+}
+
 fn apply_normal_map(geom_n: vec3<f32>, cam_rel: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
     let n_sample = textureSample(normal_tex, albedo_samp, uv).xyz * 2.0 - 1.0;
     // Flat 1x1 default is (0.5,0.5,1) → (0,0,1); skip TBN work.
@@ -323,12 +345,15 @@ fn apply_normal_map(geom_n: vec3<f32>, cam_rel: vec3<f32>, uv: vec2<f32>) -> vec
     let dp2 = dpdy(cam_rel);
     let duv1 = dpdx(uv);
     let duv2 = dpdy(uv);
-    let n = normalize(geom_n);
-    var t = normalize(dp1 * duv2.y - dp2 * duv1.y);
-    t = normalize(t - n * dot(n, t));
+    let n = safe_normalize3(geom_n, geom_n);
+    var t = safe_normalize3(dp1 * duv2.y - dp2 * duv1.y, vec3<f32>(0.0));
+    if (dot(t, t) < 1e-12) {
+        return n; // degenerate screen-space tangent → geometric normal
+    }
+    t = safe_normalize3(t - n * dot(n, t), n);
     let b = cross(n, t);
     let tbn = mat3x3<f32>(t, b, n);
-    return normalize(tbn * n_sample);
+    return safe_normalize3(tbn * n_sample, n);
 }
 
 // Globe / collar grade (material._plume_pad == 1). Orbital and Earth-limb views
@@ -454,10 +479,382 @@ fn raymarch_plume(frag_cam: vec3<f32>) -> f32 {
     return sum;
 }
 
+
+// --- Phase 2: analytical Catmull-Rom bicubic slopes from SLDEM height atlas ---
+fn catmull_rom_1d(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return 0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+}
+
+fn height_texel(coord: vec2<i32>, dims: vec2<i32>) -> f32 {
+    let c = vec2<i32>(
+        clamp(coord.x, 0, dims.x - 1),
+        clamp(coord.y, 0, dims.y - 1),
+    );
+    return textureLoad(normal_tex, c, 0).r;
+}
+
+fn sample_height_bicubic(uv: vec2<f32>) -> f32 {
+    let dims_u = textureDimensions(normal_tex);
+    let dims = vec2<i32>(i32(dims_u.x), i32(dims_u.y));
+    let xy = uv * vec2<f32>(f32(dims.x), f32(dims.y)) - vec2<f32>(0.5, 0.5);
+    let base = vec2<i32>(i32(floor(xy.x)), i32(floor(xy.y)));
+    let f = xy - vec2<f32>(f32(base.x), f32(base.y));
+    var rows: array<f32, 4>;
+    for (var j = 0; j < 4; j++) {
+        let rr = base.y + j - 1;
+        let p0 = height_texel(vec2<i32>(base.x - 1, rr), dims);
+        let p1 = height_texel(vec2<i32>(base.x + 0, rr), dims);
+        let p2 = height_texel(vec2<i32>(base.x + 1, rr), dims);
+        let p3 = height_texel(vec2<i32>(base.x + 2, rr), dims);
+        rows[j] = catmull_rom_1d(p0, p1, p2, p3, f.x);
+    }
+    return catmull_rom_1d(rows[0], rows[1], rows[2], rows[3], f.y);
+}
+
+// f32 analytical slopes from the bicubic height field; atlas texel pitch in degrees.
+fn analytical_normal_from_height_atlas(
+    uv: vec2<f32>,
+    lat_deg: f32,
+    lon_deg: f32,
+    half_deg: f32,
+) -> vec3<f32> {
+    let dims_u = textureDimensions(normal_tex);
+    let deg_per_px = (2.0 * half_deg) / f32(dims_u.x);
+    // Uniform-flow dpdx/dpdy into textureSampleGrad; clamp anisotropy ratio to 16.
+    var ddx = dpdx(uv);
+    var ddy = dpdy(uv);
+    let lx = length(ddx);
+    let ly = length(ddy);
+    if (lx >= ly) {
+        if (lx > 16.0 * max(ly, 1e-8)) {
+            ddx = ddx * ((16.0 * max(ly, 1e-8)) / lx);
+        }
+    } else {
+        if (ly > 16.0 * max(lx, 1e-8)) {
+            ddy = ddy * ((16.0 * max(lx, 1e-8)) / ly);
+        }
+    }
+    // Anisotropic height fetch (sampler anisotropy_clamp = 16); slopes use bicubic taps.
+    let _h_filt = textureSampleGrad(normal_tex, albedo_samp, uv, ddx, ddy).r;
+    let du = vec2<f32>(1.0 / f32(dims_u.x), 0.0);
+    let dv = vec2<f32>(0.0, 1.0 / f32(dims_u.y));
+    let h_e = sample_height_bicubic(uv + du);
+    let h_w = sample_height_bicubic(uv - du);
+    let h_n = sample_height_bicubic(uv - dv); // atlas v increases south
+    let h_s = sample_height_bicubic(uv + dv);
+    let cos_lat = max(cos(radians(lat_deg)), 0.02);
+    let dx_e = 2.0 * radians(deg_per_px) * MOON_RADIUS_M * cos_lat;
+    let dx_n = 2.0 * radians(deg_per_px) * MOON_RADIUS_M;
+    // Clamp extreme R16 step derivatives (quantized height jumps across one texel).
+    let slope_e = clamp((h_e - h_w) / max(dx_e, 1.0), -1.5, 1.5);
+    let slope_n = clamp((h_n - h_s) / max(dx_n, 1.0), -1.5, 1.5);
+    let la = radians(lat_deg);
+    let lo = radians(lon_deg);
+    // Analytical sphere ENU basis (pad terrain uses this path, not apply_normal_map TBN).
+    let up_sphere = vec3<f32>(cos(la) * cos(lo), sin(la), cos(la) * sin(lo));
+    let east = vec3<f32>(-sin(lo), 0.0, cos(lo));
+    let north = vec3<f32>(-sin(la) * cos(lo), cos(la), -sin(la) * sin(lo));
+    // n = up - dh_dx*east - dh_dy*north. Guard unguarded normalize() at grazing /
+    // degenerate height taps (NaN or near-zero length → black speckles).
+    var n = up_sphere - east * slope_e - north * slope_n;
+    let n2 = dot(n, n);
+    if (!is_finite_f32(n2) || n2 < 1e-12) {
+        return up_sphere;
+    }
+    n = n * inverseSqrt(n2);
+    if (!is_finite_vec3(n)) {
+        return up_sphere;
+    }
+    return n;
+}
+
+
+// --- t201 camera-centered toroidal clipmap rings ---
+// normal_tex: height pages, RING x RING aproned 264 tiles per level, levels L0..L8 stacked vertically.
+// albedo_tex: albedo pages, RING x RING tiles of 258 (256 + 1 px apron) per level, L0..L7 stacked.
+// frame._pad_local_n = cube face index loaded for the camera (0..5: +X -X +Y -Y +Z -Z).
+const TOR_RING: i32 = 8;
+
+fn tor_face_of(p: vec3<f32>) -> i32 {
+    let ax = abs(p.x);
+    let ay = abs(p.y);
+    let az = abs(p.z);
+    if (ax >= ay && ax >= az) {
+        return select(1, 0, p.x > 0.0);
+    }
+    if (ay >= ax && ay >= az) {
+        return select(3, 2, p.y > 0.0);
+    }
+    return select(5, 4, p.z > 0.0);
+}
+
+fn tor_face_uv(face: i32, p: vec3<f32>) -> vec2<f32> {
+    let ax = max(abs(p.x), 1e-6);
+    let ay = max(abs(p.y), 1e-6);
+    let az = max(abs(p.z), 1e-6);
+    var uc = 0.0;
+    var vc = 0.0;
+    switch face {
+        case 0: { uc = -p.z / ax; vc = p.y / ax; }
+        case 1: { uc = p.z / ax; vc = p.y / ax; }
+        case 2: { uc = p.x / ay; vc = -p.z / ay; }
+        case 3: { uc = p.x / ay; vc = p.z / ay; }
+        case 4: { uc = p.x / az; vc = p.y / az; }
+        default: { uc = -p.x / az; vc = p.y / az; }
+    }
+    return vec2<f32>((uc + 1.0) * 0.5, (1.0 - vc) * 0.5);
+}
+
+fn tor_origin(cam_tile: i32, n: i32) -> i32 {
+    if (n <= TOR_RING) {
+        return 0;
+    }
+    return clamp(cam_tile - TOR_RING / 2, 0, n - TOR_RING);
+}
+
+struct TorLoc {
+    ok: bool,
+    // texel coordinate inside the stored tile, relative to the tile interior origin
+    local: vec2<f32>,
+    slot: vec2<i32>,
+}
+
+// Locate a face-uv sample at a level. ok=false when the tile is outside the camera window
+// or the point lies on another cube face.
+fn tor_locate(level: i32, face: i32, uv: vec2<f32>) -> TorLoc {
+    var out: TorLoc;
+    out.ok = false;
+    out.local = vec2<f32>(0.0);
+    out.slot = vec2<i32>(0);
+    let loaded = i32(frame._pad_local_n + 0.5);
+    if (face != loaded) {
+        return out;
+    }
+    let n = i32(1u << u32(level));
+    let px = clamp(uv, vec2<f32>(0.0), vec2<f32>(0.999999)) * f32(n * 256);
+    let tile = vec2<i32>(i32(floor(px.x / 256.0)), i32(floor(px.y / 256.0)));
+    let cam = frame.camera_pos_world_f32;
+    let cuv = tor_face_uv(loaded, cam);
+    let ct = vec2<i32>(
+        clamp(i32(cuv.x * f32(n)), 0, n - 1),
+        clamp(i32(cuv.y * f32(n)), 0, n - 1),
+    );
+    let org = vec2<i32>(tor_origin(ct.x, n), tor_origin(ct.y, n));
+    let span = min(TOR_RING, n);
+    if (tile.x < org.x || tile.y < org.y || tile.x >= org.x + span || tile.y >= org.y + span) {
+        return out;
+    }
+    out.ok = true;
+    out.local = px - vec2<f32>(tile) * 256.0;
+    out.slot = vec2<i32>(tile.x % TOR_RING, tile.y % TOR_RING);
+    return out;
+}
+
+fn tor_height_texel(level: i32, slot: vec2<i32>, local_apron: vec2<i32>) -> f32 {
+    let c = vec2<i32>(
+        (level % 3) * TOR_RING * 264 + slot.x * 264 + clamp(local_apron.x, 0, 263),
+        (level / 3) * TOR_RING * 264 + slot.y * 264 + clamp(local_apron.y, 0, 263),
+    );
+    return textureLoad(normal_tex, c, 0).r;
+}
+
+fn tor_height_bicubic(level: i32, loc: TorLoc) -> f32 {
+    // stored coordinate: interior starts at apron 4
+    let xy = loc.local + vec2<f32>(4.0) - vec2<f32>(0.5);
+    let base = vec2<i32>(i32(floor(xy.x)), i32(floor(xy.y)));
+    let f = xy - vec2<f32>(base);
+    var rows: array<f32, 4>;
+    for (var j = 0; j < 4; j++) {
+        let rr = base.y + j - 1;
+        let p0 = tor_height_texel(level, loc.slot, vec2<i32>(base.x - 1, rr));
+        let p1 = tor_height_texel(level, loc.slot, vec2<i32>(base.x + 0, rr));
+        let p2 = tor_height_texel(level, loc.slot, vec2<i32>(base.x + 1, rr));
+        let p3 = tor_height_texel(level, loc.slot, vec2<i32>(base.x + 2, rr));
+        rows[j] = catmull_rom_1d(p0, p1, p2, p3, f.x);
+    }
+    return catmull_rom_1d(rows[0], rows[1], rows[2], rows[3], f.y);
+}
+
+fn tor_albedo_texel(level: i32, slot: vec2<i32>, stored: vec2<i32>) -> vec3<f32> {
+    let c = vec2<i32>(
+        (level % 3) * TOR_RING * 258 + slot.x * 258 + clamp(stored.x, 0, 257),
+        (level / 3) * TOR_RING * 258 + slot.y * 258 + clamp(stored.y, 0, 257),
+    );
+    return textureLoad(albedo_tex, c, 0).rgb;
+}
+
+fn tor_albedo_bilinear(level: i32, loc: TorLoc) -> vec3<f32> {
+    // stored coordinate: interior starts at apron 1; texel centers at +0.5
+    let xy = loc.local + vec2<f32>(1.0) - vec2<f32>(0.5);
+    let base = vec2<i32>(i32(floor(xy.x)), i32(floor(xy.y)));
+    let f = xy - vec2<f32>(base);
+    let c00 = tor_albedo_texel(level, loc.slot, base);
+    let c10 = tor_albedo_texel(level, loc.slot, base + vec2<i32>(1, 0));
+    let c01 = tor_albedo_texel(level, loc.slot, base + vec2<i32>(0, 1));
+    let c11 = tor_albedo_texel(level, loc.slot, base + vec2<i32>(1, 1));
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+// Finest resident height level at world point p, or -1.
+fn tor_height_level(p: vec3<f32>) -> i32 {
+    let face = tor_face_of(p);
+    let uv = tor_face_uv(face, p);
+    for (var l = 8; l >= 0; l--) {
+        if (tor_locate(l, face, uv).ok) {
+            return l;
+        }
+    }
+    return -1;
+}
+
+fn tor_normal(p: vec3<f32>) -> vec3<f32> {
+    let up = normalize(p);
+    let level = tor_height_level(p);
+    if (level < 0) {
+        return up;
+    }
+    let face = tor_face_of(p);
+    let uv = tor_face_uv(face, p);
+    let loc = tor_locate(level, face, uv);
+    let n_face = f32(256u << u32(level));
+    let step = 1.0 / n_face; // one texel in face uv
+    let h_e = tor_height_bicubic(level, tor_locate_offset(level, face, uv, vec2<f32>(step, 0.0)));
+    let h_w = tor_height_bicubic(level, tor_locate_offset(level, face, uv, vec2<f32>(-step, 0.0)));
+    let h_n = tor_height_bicubic(level, tor_locate_offset(level, face, uv, vec2<f32>(0.0, -step)));
+    let h_s = tor_height_bicubic(level, tor_locate_offset(level, face, uv, vec2<f32>(0.0, step)));
+    let texel_m = (3.14159265 * 0.5 * MOON_RADIUS_M) / n_face;
+    let slope_e = clamp((h_e - h_w) / max(2.0 * texel_m, 1.0), -1.5, 1.5);
+    let slope_n = clamp((h_n - h_s) / max(2.0 * texel_m, 1.0), -1.5, 1.5);
+    let r = max(length(p), 1.0);
+    let lat = asin(clamp(p.y / r, -1.0, 1.0));
+    let lon = atan2(p.z, p.x);
+    let east = vec3<f32>(-sin(lon), 0.0, cos(lon));
+    let north = vec3<f32>(-sin(lat) * cos(lon), cos(lat), -sin(lat) * sin(lon));
+    // Face u axis is not exactly east on every face; use world-space finite offsets instead.
+    let du = tor_du_world(face, uv, step);
+    let dv = tor_dv_world(face, uv, step);
+    var n = up - du * slope_e - dv * slope_n;
+    let n2 = dot(n, n);
+    if (!is_finite_f32(n2) || n2 < 1e-12) {
+        return up;
+    }
+    n = n * inverseSqrt(n2);
+    if (!is_finite_vec3(n)) {
+        return up;
+    }
+    return n;
+}
+
+fn tor_locate_offset(level: i32, face: i32, uv: vec2<f32>, d: vec2<f32>) -> TorLoc {
+    let uv2 = clamp(uv + d, vec2<f32>(0.0), vec2<f32>(0.999999));
+    var loc = tor_locate(level, face, uv2);
+    if (!loc.ok) {
+        loc = tor_locate(level, face, uv);
+    }
+    return loc;
+}
+
+// World direction of increasing face u, projected to tangent. Approximate by sampling neighbour direction.
+fn tor_uv_to_dir(face: i32, uv: vec2<f32>) -> vec3<f32> {
+    let uc = uv.x * 2.0 - 1.0;
+    let vc = 1.0 - uv.y * 2.0;
+    var d = vec3<f32>(0.0);
+    switch face {
+        case 0: { d = vec3<f32>(1.0, vc, -uc); }
+        case 1: { d = vec3<f32>(-1.0, vc, uc); }
+        case 2: { d = vec3<f32>(uc, 1.0, -vc); }
+        case 3: { d = vec3<f32>(uc, -1.0, vc); }
+        case 4: { d = vec3<f32>(uc, vc, 1.0); }
+        default: { d = vec3<f32>(-uc, vc, -1.0); }
+    }
+    return normalize(d);
+}
+
+fn tor_du_world(face: i32, uv: vec2<f32>, step: f32) -> vec3<f32> {
+    let a = tor_uv_to_dir(face, uv + vec2<f32>(step, 0.0));
+    let b = tor_uv_to_dir(face, uv - vec2<f32>(step, 0.0));
+    let d = a - b;
+    let up = tor_uv_to_dir(face, uv);
+    let t = d - up * dot(d, up);
+    let l = length(t);
+    if (l < 1e-12) {
+        return vec3<f32>(0.0);
+    }
+    // sign: increasing u. Slope is dh per metre along this direction; scale later cancels because
+    // slope was computed per 2 texels and direction length corresponds to 2 texels.
+    return t / l;
+}
+
+fn tor_dv_world(face: i32, uv: vec2<f32>, step: f32) -> vec3<f32> {
+    // v increases downward, which is decreasing vc. North is opposite v.
+    let a = tor_uv_to_dir(face, uv - vec2<f32>(0.0, step));
+    let b = tor_uv_to_dir(face, uv + vec2<f32>(0.0, step));
+    let d = a - b;
+    let up = tor_uv_to_dir(face, uv);
+    let t = d - up * dot(d, up);
+    let l = length(t);
+    if (l < 1e-12) {
+        return vec3<f32>(0.0);
+    }
+    return t / l;
+}
+
+fn tor_albedo(p: vec3<f32>) -> vec4<f32> {
+    let face = tor_face_of(p);
+    let uv = tor_face_uv(face, p);
+    for (var l = 7; l >= 0; l--) {
+        let loc = tor_locate(l, face, uv);
+        if (loc.ok) {
+            return vec4<f32>(tor_albedo_bilinear(l, loc), 1.0);
+        }
+    }
+    return vec4<f32>(0.5, 0.5, 0.5, 1.0);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let geom_n = normalize(in.normal);
-    let tex = textureSample(albedo_tex, albedo_samp, in.uv);
+    // Guard vertex normal normalize (pad DEM-off / outside atlas uses geom_n).
+    var geom_n = in.normal;
+    {
+        let g2 = dot(geom_n, geom_n);
+        if (!is_finite_f32(g2) || g2 < 1e-12) {
+            let wp = in.cam_rel + frame.camera_pos_world_f32;
+            geom_n = normalize(wp);
+        } else {
+            geom_n = geom_n * inverseSqrt(g2);
+        }
+    }
+    // Below 150 km the collar binds a site-centered atlas assembled from BC1
+    // tiles (lat/lon square, not equirect). Sample it with the same site UV as
+    // the height atlas. Outside the atlas keep the edge texel; never mesh UV,
+    // which would read the site atlas as if it were the global equirect.
+    var albedo_uv = in.uv;
+    var site_albedo = false;
+    if (frame.local_n_half_deg > 0.5 && material.lighting_mode < 0.5 && material._plume_pad > 0.5) {
+        let wp = in.cam_rel + frame.camera_pos_world_f32;
+        let rr = max(length(wp), 1.0);
+        let lat_a = degrees(asin(clamp(wp.y / rr, -1.0, 1.0)));
+        var lon_a = degrees(atan2(wp.z, wp.x));
+        if (lon_a < 0.0) { lon_a += 360.0; }
+        var dlon_a = lon_a - frame.local_n_center_lon;
+        if (dlon_a > 180.0) { dlon_a -= 360.0; } else if (dlon_a < -180.0) { dlon_a += 360.0; }
+        let half_a = frame.local_n_half_deg;
+        albedo_uv = clamp(
+            vec2<f32>((dlon_a + half_a) / (2.0 * half_a), (half_a - (lat_a - frame.local_n_center_lat)) / (2.0 * half_a)),
+            vec2<f32>(0.0), vec2<f32>(1.0));
+        site_albedo = true;
+    }
+    // t201: explicit LOD 0. Implicit-derivative textureSample can return NaN
+    // when screen-space UV derivatives are non-finite; level 0 does not use them.
+    var tex = textureSampleLevel(albedo_tex, albedo_samp, albedo_uv, 0.0);
+    if (frame.local_n_half_deg > 0.5 && material.lighting_mode < 0.5 && material._plume_pad > 0.5) {
+        tex = tor_albedo(in.cam_rel + frame.camera_pos_world_f32);
+    }
     var albedo = tex.rgb;
     let dist_m = length(in.cam_rel);
     let mode = material.lighting_mode;
@@ -476,13 +873,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sun = normalize(frame.sun_dir_world);
     let view_dir = normalize(-in.cam_rel);
 
-    // Globe / collar: _plume_pad == 1 marks a world-space DEM normal map.
-    // Phase 1: fragment-rate SLDEM normals. When local_n_half_deg > 0 the atlas
-    // is site-centered; otherwise sample with equirect mesh UVs. Vertex
-    // displacement still carries the silhouette.
+    // Globe / collar: _plume_pad == 1 enables DEM shading.
+    // Phase 2: when local_n_half_deg > 0, normal_tex is an R16Float height atlas;
+    // compute f32 Catmull-Rom bicubic slopes per pixel. Outside the atlas, keep
+    // vertex normals (no equirect UV fallback into the height atlas — that was
+    // the right-limb seam). When local_n_half_deg == 0, sample a world-space
+    // normal map (orbital / legacy) via mesh UVs.
     var lunar_n = geom_n;
     if (material._plume_pad > 0.5 && mode < 1.5) {
-        var n_uv = in.uv;
         if (frame.local_n_half_deg > 0.5) {
             let world_p = in.cam_rel + frame.camera_pos_world_f32;
             let r = max(length(world_p), 1.0);
@@ -500,14 +898,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let half = frame.local_n_half_deg;
             let u = (dlon + half) / (2.0 * half);
             let v = (half - (lat - frame.local_n_center_lat)) / (2.0 * half);
+            // Inside atlas only — do not fall back to mesh UV on the height tex.
             if (u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0) {
-                n_uv = vec2<f32>(u, v);
+                lunar_n = analytical_normal_from_height_atlas(vec2<f32>(u, v), lat, lon, half);
             }
-        }
-        let wn = textureSample(normal_tex, albedo_samp, n_uv).xyz * 2.0 - 1.0;
-        // Skip the flat (0,0,1) placeholder so callers can force vertex normals.
-        if (length(wn - vec3<f32>(0.0, 0.0, 1.0)) > 0.04 && dot(wn, wn) > 0.25) {
-            lunar_n = normalize(wn);
+            // t201: toroidal height rings replace the static site atlas.
+            lunar_n = tor_normal(world_p);
+        } else {
+            let wn = textureSample(normal_tex, albedo_samp, in.uv).xyz * 2.0 - 1.0;
+            // Skip the flat (0,0,1) placeholder so callers can force vertex normals.
+            if (length(wn - vec3<f32>(0.0, 0.0, 1.0)) > 0.04 && dot(wn, wn) > 0.25) {
+                lunar_n = normalize(wn);
+            }
         }
     }
     // Mid-alt NAC only (no surround): ease 2 m DEM normals toward the radial so
@@ -523,10 +925,100 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         lunar_n = perturb_surface_detail_normal(lunar_n, in.cam_rel, dist_m);
     }
 
+    // Grazing-horizon guard (t190): when the shading normal turns away from the
+    // view (dot(N, V) < 0.02), blend it toward smooth up so the horizon does not
+    // go black. Only on the height-tile path (local_n_half_deg > 0).
+    if (frame.local_n_half_deg > 0.5 && mode < 1.5) {
+        let ndv = dot(lunar_n, view_dir);
+        if (ndv < 0.02) {
+            let wp_g = in.cam_rel + frame.camera_pos_world_f32;
+            let up_g = normalize(wp_g);
+            let w_g = clamp((0.02 - ndv) / 0.02, 0.0, 1.0);
+            lunar_n = normalize(mix(lunar_n, up_g, w_g));
+        }
+    }
+
+    // Diagnostic: coverage (NOVA_DIAG_TERMS=5). Every terrain fragment writes magenta.
+    if (frame.diag_wireframe > 4.5 && frame.diag_wireframe < 5.5 && mode < 1.5) {
+        return vec4<f32>(1.0, 0.0, 1.0, 1.0);
+    }
+    // Diagnostic: unencoded terms (NOVA_DIAG_TERMS=6): R=N.L, G=N.V, B=shadow, raw [0,1] mapping of dots without 0.5 bias: store saturate.
+    if (frame.diag_wireframe > 5.5 && frame.diag_wireframe < 6.5 && mode < 1.5) {
+        return vec4<f32>(saturate(dot(lunar_n, sun)), saturate(dot(lunar_n, view_dir)), sample_shadow(in.cam_rel, max(dot(lunar_n, sun), 0.0)), 1.0);
+    }
+
+    // Diagnostic 7 (t196): shaded-path NaN / negative / alpha flags, evaluated before the return.
+    // R = any NaN in lit or tonemapped colour, G = any negative lit component,
+    // B = shaded output alpha (tex.a). Terrain only.
+    if (frame.diag_wireframe > 6.5 && frame.diag_wireframe < 7.5 && mode < 1.5) {
+        let lit_d = lit_lunar(albedo, lunar_n, sun, view_dir, in.cam_rel);
+        let col_d = tonemap_filmic(lit_d * frame.exposure);
+        let nan_any = !(is_finite_vec3(lit_d) && is_finite_vec3(col_d) && is_finite_f32(tex.a) && is_finite_vec3(albedo) && is_finite_vec3(lunar_n));
+        let neg_any = lit_d.r < 0.0 || lit_d.g < 0.0 || lit_d.b < 0.0 || col_d.r < 0.0 || col_d.g < 0.0 || col_d.b < 0.0;
+        return vec4<f32>(select(0.0, 1.0, nan_any), select(0.0, 1.0, neg_any), tex.a, 1.0);
+    }
+    // Diagnostic 8 (t196): shaded colour with output alpha forced to 1 (tests alpha blending).
+    if (frame.diag_wireframe > 7.5 && frame.diag_wireframe < 8.5 && mode < 1.5) {
+        let lit_o = lit_lunar(albedo, lunar_n, sun, view_dir, in.cam_rel);
+        return vec4<f32>(tonemap_filmic(lit_o * frame.exposure), 1.0);
+    }
+    // Diagnostic 9 (t196): linear HDR lit colour x4, alpha 1 (before tonemap).
+    if (frame.diag_wireframe > 8.5 && frame.diag_wireframe < 9.5 && mode < 1.5) {
+        let lit_h = lit_lunar(albedo, lunar_n, sun, view_dir, in.cam_rel);
+        return vec4<f32>(saturate(lit_h * 4.0), 1.0);
+    }
+    // Diagnostic 10 (t196): albedo as sampled (site atlas), alpha 1.
+    if (frame.diag_wireframe > 9.5 && mode < 1.5) {
+        return vec4<f32>(albedo, 1.0);
+    }
+
+    // Diagnostic 11 (t199): split non-finite sources. R = albedo not finite, G = lunar_n not finite,
+    // B = lit not finite while albedo and lunar_n are finite. Alpha 1.
+    if (frame.diag_wireframe > 10.5 && frame.diag_wireframe < 11.5 && mode < 1.5) {
+        let lit_s = lit_lunar(albedo, lunar_n, sun, view_dir, in.cam_rel);
+        let a_bad = !is_finite_vec3(albedo);
+        let n_bad = !is_finite_vec3(lunar_n);
+        let l_bad = !is_finite_vec3(lit_s) && !a_bad && !n_bad;
+        return vec4<f32>(select(0.0, 1.0, a_bad), select(0.0, 1.0, n_bad), select(0.0, 1.0, l_bad), 1.0);
+    }
+    // Diagnostic 12 (t199): split more. R = tex.a not finite, G = view_dir or sun not finite,
+    // B = raw tex.rgb not finite. Alpha 1.
+    if (frame.diag_wireframe > 11.5 && mode < 1.5) {
+        return vec4<f32>(select(0.0, 1.0, !is_finite_f32(tex.a)), select(0.0, 1.0, !(is_finite_vec3(view_dir) && is_finite_vec3(sun) && is_finite_vec3(in.cam_rel))), select(0.0, 1.0, !is_finite_vec3(tex.rgb)), 1.0);
+    }
+
+    // Diagnostic: post-normal lighting terms (NOVA_DIAG_TERMS=3).
+    // R = N.L, G = N.V, B = shadow factor, A = albedo luminance. Raw, no tonemap.
+    if (frame.diag_wireframe > 2.5 && frame.diag_wireframe < 3.5 && mode < 1.5) {
+        let ndl = dot(lunar_n, sun);
+        let ndv2 = dot(lunar_n, view_dir);
+        let sh = sample_shadow(in.cam_rel, max(ndl, 0.0));
+        let alb = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+        return vec4<f32>(ndl * 0.5 + 0.5, ndv2 * 0.5 + 0.5, sh, alb);
+    }
+    // Diagnostic: geometric terms (NOVA_DIAG_TERMS=4).
+    // R = geom face normal . V, G = up . V, B = geom face normal . L, A = final lit luminance proxy.
+    if (frame.diag_wireframe > 3.5 && mode < 1.5) {
+        var nf = normalize(cross(dpdx(in.cam_rel), dpdy(in.cam_rel)));
+        if (dot(nf, view_dir) < 0.0) { nf = -nf; }
+        let wp = in.cam_rel + frame.camera_pos_world_f32;
+        let up = normalize(wp);
+        let lit = lit_lunar(albedo, lunar_n, sun, view_dir, in.cam_rel);
+        let lum = dot(lit, vec3<f32>(0.2126, 0.7152, 0.0722));
+        return vec4<f32>(dot(nf, view_dir) * 0.5 + 0.5, dot(up, view_dir) * 0.5 + 0.5, dot(nf, sun) * 0.5 + 0.5, clamp(lum, 0.0, 1.0));
+    }
+
+    // Diagnostic: interpolated vertex normal readback (NOVA_DIAG_VERTEX_NORMAL=1).
+    // Outputs geom_n (= in.normal after finite/normalize guard) as color = n*0.5+0.5.
+    // Does not sample equirect DEM normal_tex — this is the mesh attribute only.
+    if (frame.diag_wireframe > 1.5 && mode < 1.5) {
+        return vec4<f32>(geom_n * 0.5 + 0.5, 1.0);
+    }
+
     // Diagnostic: triangle-density / LOD overlay (NOVA_DIAG_WIREFRAME=1).
     // Colours by screen-space footprint (coarse rings read warmer) and darkens
     // edges where geometric normal differs from shading normal.
-    if (frame.diag_wireframe > 0.5 && mode < 1.5) {
+    if (frame.diag_wireframe > 0.5 && frame.diag_wireframe < 1.5 && mode < 1.5) {
         let fw = fwidth(in.cam_rel);
         let tri_m = length(fw);
         let lod_t = saturate(log2(max(tri_m, 1.0)) / 8.0);

@@ -1024,10 +1024,15 @@ pub fn build_sldem_clipmap_ex(
     if positions.is_empty() {
         return Err(MoonGlobeError::Decode("clipmap produced no verts".into()));
     }
-    // Normals from finite differences on final triangle soup (area-weighted).
+    // Vertex normals: area-weighted cross products with a degeneracy guard, then
+    // replace with analytical Catmull-Rom SLDEM slopes. f32 world positions at
+    // lunar radius make skinny-triangle cross products unstable under the pad
+    // key-light (sun ~1–2° below the local horizon), which produced isolated
+    // ambient-only ground dots when DEM fragment normals were off.
     let mut normals = vec![[0.0_f32; 3]; positions.len()];
+    let mut accum_len2 = vec![0.0_f32; positions.len()];
+    let mut degenerate_tris = 0u32;
     for tri in indices.chunks_exact(6) {
-        // two tris
         for (a, b, c) in [(tri[0], tri[1], tri[2]), (tri[3], tri[4], tri[5])] {
             let pa = positions[a as usize];
             let pb = positions[b as usize];
@@ -1039,24 +1044,43 @@ pub fn build_sldem_clipmap_ex(
                 e1[2] * e2[0] - e1[0] * e2[2],
                 e1[0] * e2[1] - e1[1] * e2[0],
             ];
-            // outward vs radial
+            let nlen2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+            // Guard SLDEM-cell / T-junction degenerates: skip zero-area faces.
+            if nlen2 < 1.0e-4 {
+                degenerate_tris += 1;
+                continue;
+            }
             if n[0] * pa[0] + n[1] * pa[1] + n[2] * pa[2] < 0.0 {
                 n = [-n[0], -n[1], -n[2]];
             }
             for idx in [a, b, c] {
-                let ni = &mut normals[idx as usize];
-                ni[0] += n[0];
-                ni[1] += n[1];
-                ni[2] += n[2];
+                let i = idx as usize;
+                normals[i][0] += n[0];
+                normals[i][1] += n[1];
+                normals[i][2] += n[2];
+                accum_len2[i] += nlen2;
             }
         }
     }
-    for n in normals.iter_mut() {
-        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
-        n[0] /= len;
-        n[1] /= len;
-        n[2] /= len;
+    // Always publish analytical DEM normals on clipmap verts. Cross-product
+    // pass above only measures degeneracy for the log; f32 mesh slopes are not
+    // trusted under the pad key-light grazing geometry.
+    let mut weak_cross = 0u32;
+    for i in 0..positions.len() {
+        let lon = (uvs[i][0] as f64) * 360.0;
+        let lat = 90.0 - (uvs[i][1] as f64) * 180.0;
+        if accum_len2[i] < 1.0e-4 {
+            weak_cross += 1;
+        }
+        normals[i] = analytical_sldem_normal(dem, sldem_global, lon, lat, 1.0);
     }
+    eprintln!(
+        "clipmap normals: analytical={}/{} weak_cross_accum={} degenerate_tris_skipped={}",
+        positions.len(),
+        positions.len(),
+        weak_cross,
+        degenerate_tris
+    );
     let mut vertices = Vec::with_capacity(positions.len());
     for i in 0..positions.len() {
         vertices.push(Vertex {
@@ -1245,58 +1269,67 @@ pub fn build_sldem_world_normal_map(
     (width, height, out)
 }
 
-/// Site-centered SLDEM world-space normal map for fragment-rate clipmap lighting.
-/// Covers +/- half_extent_deg about (center_lat, center_lon_east) at size^2 texels.
-/// Baseline finite differences use one SLDEM post when possible so crater rims stay sharp.
-pub fn build_sldem_local_world_normal_map(
+/// World-space unit normal from Catmull-Rom SLDEM/LDEM heights (f64 slopes).
+/// Prefer this over f32 triangle cross-products near grazing sun angles.
+pub fn analytical_sldem_normal(
+    dem: &GlobalLdem,
+    sldem_global: Option<&GlobalSldem>,
+    lon_east_deg: f64,
+    lat_deg: f64,
+    baseline_posts: f64,
+) -> [f32; 3] {
+    let post_deg = 1.0 / 512.0;
+    let base_deg = (baseline_posts * post_deg).max(post_deg);
+    let lat_c = lat_deg.clamp(-89.9, 89.9);
+    let lon = lon_east_deg.rem_euclid(360.0);
+    let cos_lat = lat_c.to_radians().cos().max(0.02);
+    let h_e = height_m_sldem_global_or_regional(lon + base_deg, lat_c, sldem_global, None, dem) as f64;
+    let h_w = height_m_sldem_global_or_regional(lon - base_deg, lat_c, sldem_global, None, dem) as f64;
+    let lat_n = (lat_c + base_deg).min(90.0);
+    let lat_s = (lat_c - base_deg).max(-90.0);
+    let h_n = height_m_sldem_global_or_regional(lon, lat_n, sldem_global, None, dem) as f64;
+    let h_s = height_m_sldem_global_or_regional(lon, lat_s, sldem_global, None, dem) as f64;
+    let r_m = MOON_RADIUS_M;
+    let dx_e = 2.0 * base_deg.to_radians() * r_m * cos_lat;
+    let dx_n = (lat_n - lat_s).to_radians() * r_m;
+    let slope_e = (h_e - h_w) / dx_e.max(1.0);
+    let slope_n = (h_n - h_s) / dx_n.max(1.0);
+    let la = lat_c.to_radians();
+    let lo = lon.to_radians();
+    let up = [la.cos() * lo.cos(), la.sin(), la.cos() * lo.sin()];
+    let east = [-lo.sin(), 0.0, lo.cos()];
+    let north = [-la.sin() * lo.cos(), la.cos(), -la.sin() * lo.sin()];
+    let mut n = [0.0f64; 3];
+    for k in 0..3 {
+        n[k] = up[k] - east[k] * slope_e - north[k] * slope_n;
+    }
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
+    [(n[0] / len) as f32, (n[1] / len) as f32, (n[2] / len) as f32]
+}
+
+/// Site-centered SLDEM height atlas for fragment-rate analytical normals.
+/// Heights are Catmull-Rom sampled from global SLDEM2015 (±60°, LDEM poles).
+/// At size=8192 and half_extent=8° the texel pitch matches ~59 m/px (1/512°).
+pub fn build_sldem_local_height_map(
     dem: &GlobalLdem,
     sldem_global: Option<&GlobalSldem>,
     center_lat_deg: f64,
     center_lon_east_deg: f64,
     half_extent_deg: f64,
     size: u32,
-    baseline_posts: f64,
-) -> (u32, u32, Vec<u8>) {
+) -> (u32, u32, Vec<f32>) {
     let size = size.max(64);
     let half = half_extent_deg.max(0.1);
-    let post_deg = 1.0 / 512.0;
-    let base_deg = (baseline_posts * post_deg).max(post_deg);
-    let r_m = MOON_RADIUS_M;
     let lon0 = center_lon_east_deg - half;
     let lat_north = center_lat_deg + half;
     let deg_per_px = (2.0 * half) / size as f64;
-    let mut out = vec![0u8; (size * size * 4) as usize];
+    let mut out = vec![0.0f32; (size * size) as usize];
     for j in 0..size {
-        let lat = lat_north - (j as f64 + 0.5) * deg_per_px;
-        let lat_c = lat.clamp(-89.9, 89.9);
-        let cos_lat = lat_c.to_radians().cos().max(0.02);
+        let lat = (lat_north - (j as f64 + 0.5) * deg_per_px).clamp(-89.9, 89.9);
         for i in 0..size {
             let lon = (lon0 + (i as f64 + 0.5) * deg_per_px).rem_euclid(360.0);
-            let h_e = height_m_sldem_global_or_regional(lon + base_deg, lat_c, sldem_global, None, dem) as f64;
-            let h_w = height_m_sldem_global_or_regional(lon - base_deg, lat_c, sldem_global, None, dem) as f64;
-            let lat_n = (lat_c + base_deg).min(90.0);
-            let lat_s = (lat_c - base_deg).max(-90.0);
-            let h_n = height_m_sldem_global_or_regional(lon, lat_n, sldem_global, None, dem) as f64;
-            let h_s = height_m_sldem_global_or_regional(lon, lat_s, sldem_global, None, dem) as f64;
-            let dx_e = 2.0 * base_deg.to_radians() * r_m * cos_lat;
-            let dx_n = (lat_n - lat_s).to_radians() * r_m;
-            let slope_e = (h_e - h_w) / dx_e.max(1.0);
-            let slope_n = (h_n - h_s) / dx_n.max(1.0);
-            let la = lat_c.to_radians();
-            let lo = lon.to_radians();
-            let up = [la.cos() * lo.cos(), la.sin(), la.cos() * lo.sin()];
-            let east = [-lo.sin(), 0.0, lo.cos()];
-            let north = [-la.sin() * lo.cos(), la.cos(), -la.sin() * lo.sin()];
-            let mut n = [0.0f64; 3];
-            for k in 0..3 {
-                n[k] = up[k] - east[k] * slope_e - north[k] * slope_n;
-            }
-            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
-            let o = ((j * size + i) * 4) as usize;
-            for k in 0..3 {
-                out[o + k] = (((n[k] / len) * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
-            }
-            out[o + 3] = 255;
+            out[(j * size + i) as usize] =
+                height_m_sldem_global_or_regional(lon, lat, sldem_global, None, dem);
         }
     }
     (size, size, out)

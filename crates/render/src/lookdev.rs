@@ -34,7 +34,7 @@ struct FrameUniforms {
     shadow_enabled: f32,
     shadow_bias: f32,
     light_view_proj: [[f32; 4]; 4],
-    /// >0: normal_tex is a site-local SLDEM atlas (degrees half-extent).
+    /// >0: normal_tex is a site-local SLDEM height atlas (R16Float metres; degrees half-extent).
     local_n_half_deg: f32,
     local_n_center_lat: f32,
     local_n_center_lon: f32,
@@ -388,6 +388,144 @@ fn upload_rgba_texture_linear(
         size,
     );
     Ok(texture.create_view(&wgpu::TextureViewDescriptor::default()))
+}
+
+/// IEEE754 binary16 bits for height uploads (no extra crate).
+fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let mut exp = (((bits >> 23) & 0xff) as i32) - 127 + 15;
+    let mant = bits & 0x7f_ffff;
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let mant = (mant | 0x800000) >> (1 - exp);
+        let half = (mant >> 13) + if (mant & 0x1fff) != 0 { 1 } else { 0 };
+        return sign | half as u16;
+    }
+    if exp >= 0x1f {
+        return sign | 0x7c00;
+    }
+    let half_mant = (mant >> 13) + if (mant & 0x1fff) != 0 { 1 } else { 0 };
+    if half_mant > 0x3ff {
+        exp += 1;
+        if exp >= 0x1f {
+            return sign | 0x7c00;
+        }
+        return sign | ((exp as u16) << 10);
+    }
+    sign | ((exp as u16) << 10) | (half_mant as u16)
+}
+
+/// Site-local SLDEM height atlas as filterable R16Float (metres).
+fn upload_r16float_heights(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    heights_m: &[f32],
+    label: &str,
+) -> Result<wgpu::TextureView, LookdevError> {
+    if heights_m.len() != (width * height) as usize {
+        return Err(LookdevError::Image(format!(
+            "r16 height size mismatch for {label}: got {} want {}",
+            heights_m.len(),
+            width * height
+        )));
+    }
+    let mut bytes = vec![0u8; heights_m.len() * 2];
+    for (i, &h) in heights_m.iter().enumerate() {
+        let bits = f32_to_f16_bits(h);
+        bytes[i * 2] = (bits & 0xff) as u8;
+        bytes[i * 2 + 1] = (bits >> 8) as u8;
+    }
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(2 * width),
+            rows_per_image: Some(height),
+        },
+        size,
+    );
+    Ok(texture.create_view(&wgpu::TextureViewDescriptor::default()))
+}
+
+
+
+/// Load a site-centered height atlas assembled from R16Unorm clipmap tiles
+/// (assemble_height_atlas_from_tiles.py -> .f32 + .json). Heights are metres.
+fn clipmap_albedo_atlas_path() -> Option<std::path::PathBuf> {
+    let prefix = std::env::var("NOVA_ALBEDO_TILE_ATLAS")
+        .unwrap_or_else(|_| "/workspace/nova-c-im3-phase2-wac/clipmap_albedo_atlas".into());
+    let png = std::path::PathBuf::from(format!("{prefix}.png"));
+    if png.is_file() {
+        Some(png)
+    } else {
+        None
+    }
+}
+
+fn load_height_tile_atlas_view(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> Option<(wgpu::TextureView, f32, f32, f32)> {
+    let prefix = std::env::var("NOVA_HEIGHT_TILE_ATLAS")
+        .unwrap_or_else(|_| "/workspace/nova-c-im3-phase2-wac/clipmap_height_atlas".into());
+    let f32_path = std::path::PathBuf::from(format!("{prefix}.f32"));
+    let json_path = std::path::PathBuf::from(format!("{prefix}.json"));
+    if !f32_path.is_file() || !json_path.is_file() {
+        eprintln!("height-tile atlas missing at {prefix}.f32");
+        return None;
+    }
+    let meta_txt = std::fs::read_to_string(&json_path).ok()?;
+    let find_num = |key: &str| -> Option<f64> {
+        let marker = format!("\"{}\":", key);
+        let rest = meta_txt.split(&marker).nth(1)?;
+        let token = rest.split(',').next()?.split('}').next()?.trim();
+        token.parse::<f64>().ok()
+    };
+    let size = find_num("size")? as u32;
+    let half = find_num("half_deg")? as f32;
+    let lat0 = find_num("lat0")? as f32;
+    let lon0 = find_num("lon0")? as f32;
+    let bytes = std::fs::read(&f32_path).ok()?;
+    let want = (size as usize) * (size as usize) * 4;
+    if bytes.len() != want {
+        eprintln!("height-tile atlas size mismatch: file {} want {want} (size={size})", bytes.len());
+        return None;
+    }
+    let mut heights = vec![0.0f32; (size * size) as usize];
+    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+        heights[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    let view = upload_r16float_heights(device, queue, size, size, &heights, "height_tile_atlas").ok()?;
+    eprintln!(
+        "height-tile atlas bound {size}x{size} half_deg={half} center=({lat0},{lon0}) from {prefix} (bicubic slopes)"
+    );
+    Some((view, half, lat0, lon0))
 }
 
 
@@ -844,7 +982,26 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             eye_out.y as f32,
             eye_out.z as f32,
         ],
-        diag_wireframe: if std::env::var("NOVA_DIAG_WIREFRAME").as_deref() == Ok("1") {
+        diag_wireframe: if matches!(std::env::var("NOVA_DIAG_TERMS").as_deref(), Ok("7" | "8" | "9" | "10" | "11" | "12")) {
+            let v = std::env::var("NOVA_DIAG_TERMS").unwrap();
+            eprintln!("DIAG t196 mode {v}: 7=NaN/neg/alpha 8=shaded alpha1 9=HDR lit x4 10=albedo");
+            v.parse::<f32>().unwrap()
+        } else if std::env::var("NOVA_DIAG_TERMS").as_deref() == Ok("5") {
+            eprintln!("DIAG coverage (NOVA_DIAG_TERMS=5): terrain fragments magenta");
+            5.0
+        } else if std::env::var("NOVA_DIAG_TERMS").as_deref() == Ok("6") {
+            eprintln!("DIAG unencoded terms (NOVA_DIAG_TERMS=6): R=sat(N.L) G=sat(N.V) B=shadow");
+            6.0
+        } else if std::env::var("NOVA_DIAG_TERMS").as_deref() == Ok("3") {
+            eprintln!("DIAG lighting terms (NOVA_DIAG_TERMS=3): R=N.L G=N.V B=shadow A=albedo");
+            3.0
+        } else if std::env::var("NOVA_DIAG_TERMS").as_deref() == Ok("4") {
+            eprintln!("DIAG geometric terms (NOVA_DIAG_TERMS=4): R=Nface.V G=up.V B=Nface.L A=lit");
+            4.0
+        } else if std::env::var("NOVA_DIAG_VERTEX_NORMAL").as_deref() == Ok("1") {
+            eprintln!("DIAG vertex-normal readback (NOVA_DIAG_VERTEX_NORMAL=1); color = in.normal*0.5+0.5");
+            2.0
+        } else if std::env::var("NOVA_DIAG_WIREFRAME").as_deref() == Ok("1") {
             eprintln!("DIAG wireframe/LOD overlay enabled (NOVA_DIAG_WIREFRAME=1)");
             1.0
         } else {
@@ -1056,7 +1213,8 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         ],
     });
 
-    let aniso = settings.aniso_for_device(16.0);
+    // Phase 2: anisotropy_clamp = 16 for terrain height/albedo sampling.
+    let aniso = 16.0_f32;
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("albedo-sampler"),
         address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -1069,6 +1227,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         ..Default::default()
     });
     // Equirect globe/collar: U must wrap at lon 0/360. NAC/lander keep ClampToEdge.
+    // Same aniso=16 path feeds textureSampleGrad height slopes in the terrain shader.
     let globe_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("globe-equirect-sampler"),
         address_mode_u: wgpu::AddressMode::Repeat,
@@ -1335,62 +1494,51 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let site_deg = lookdev_site_deg();
             let use_local_sldem_n = matches!(lod.band, GlobeLodBand::Descent | GlobeLodBand::Near)
                 && !diag_dem_n_off;
-            // Site-local SLDEM normal atlas (~118 m/px over +/-8 deg at 4096).
-            // Fragment samples this instead of interpolated vertex normals.
-            let local_sldem_normal: Option<wgpu::TextureView> = if use_local_sldem_n {
-                let dem = moon_globe::GlobalLdem::load_preferred(req.assets_root).ok();
-                let sldem_g = moon_globe::GlobalSldem::load_optional(req.assets_root);
-                if let Some(dem) = dem.as_ref() {
-                    let half_deg = 8.0_f64;
-                    let size = 4096_u32;
-                    let t0 = std::time::Instant::now();
-                    let (w, h, px) = moon_globe::build_sldem_local_world_normal_map(
-                        dem,
-                        sldem_g.as_ref(),
-                        site_deg.0,
-                        site_deg.1,
-                        half_deg,
-                        size,
-                        1.0,
-                    );
-                    eprintln!(
-                        "clipmap fragment SLDEM normals {w}x{h} half_deg={half_deg} site=({:.3},{:.3}) in {:.2}s",
-                        site_deg.0,
-                        site_deg.1,
-                        t0.elapsed().as_secs_f64()
-                    );
-                    Some(upload_rgba_texture_linear(device, queue, w, h, &px, "sldem-local-n")?)
-                } else {
-                    eprintln!("local SLDEM normals skipped (no LDEM)");
-                    None
-                }
+            // Phase 2 (t183): below 150 km bind R16Unorm height-tile atlas for
+            // f32 Catmull-Rom bicubic slopes. Do not use the 5760x2880 equirect DEM
+            // normal map on the collar when the tile atlas is present.
+            // t201: camera-centered toroidal streaming replaces the static 4096 atlas.
+            let toroidal = if use_local_sldem_n {
+                Some(crate::toroidal::build(device, queue, [eye_out.x, eye_out.y, eye_out.z]))
             } else {
                 None
             };
+            let height_tile_atlas = toroidal
+                .as_ref()
+                .map(|t| (t.height.clone(), 1.0_f32, 0.0_f32, 0.0_f32));
+            let (local_sldem_normal, tile_half, tile_lat0, tile_lon0) = match height_tile_atlas {
+                Some((v, h, la, lo)) => (Some(v), h, la, lo),
+                None => (None, 0.0_f32, site_deg.0 as f32, site_deg.1 as f32),
+            };
+            if use_local_sldem_n && local_sldem_normal.is_none() {
+                eprintln!(
+                    "Phase2: height-tile atlas not bound; equirect DEM normals still active until tiles assemble"
+                );
+            }
             let clipmap_n_view = if diag_dem_n_off {
                 &normal_flat
+            } else if let Some(ref v) = local_sldem_normal {
+                v
             } else {
-                local_sldem_normal
-                    .as_ref()
-                    .or(globe_normal.as_ref())
-                    .unwrap_or(&normal_flat)
+                globe_normal.as_ref().unwrap_or(&normal_flat)
             };
             let globe_n_view = if diag_dem_n_off {
                 &normal_flat
             } else if matches!(lod.band, GlobeLodBand::Descent | GlobeLodBand::Near) {
-                // Prefer local atlas on the coarse globe underlay too while in descent.
                 clipmap_n_view
             } else {
                 globe_normal.as_ref().unwrap_or(&normal_flat)
             };
             // Stash local atlas params for the frame uniform rewrite below.
-            local_n_half_deg = if local_sldem_normal.is_some() && !diag_dem_n_off {
-                8.0_f32
+            if local_sldem_normal.is_some() {
+                local_n_half_deg = tile_half;
+                local_n_center_lat = tile_lat0;
+                local_n_center_lon = tile_lon0;
             } else {
-                0.0_f32
-            };
-            local_n_center_lat = site_deg.0 as f32;
-            local_n_center_lon = site_deg.1 as f32;
+                local_n_half_deg = 0.0_f32;
+                local_n_center_lat = site_deg.0 as f32;
+                local_n_center_lon = site_deg.1 as f32;
+            }
             let globe_bg = if diag_flat {
                 eprintln!("DIAG flat albedo: globe -> gray 128 (relief lighting, no globe grade)");
                 make_albedo_bind_group_rgba(
@@ -1451,6 +1599,12 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             };
             material_bgs.insert("nasa_lunar_global".into(), globe_bg);
 
+            // Phase 2 (t178): ±8° WAC100 site crop removed from the render path.
+            // Global albedo comes from the 16 ppd equirect until the full-globe
+            // KTX2 cubemap pyramid is bound.
+            let detail_wac100 = &detail_neutral;
+            let wac100_half_f = 0.0_f32;
+
             // Descent/LLO: same global WAC collar as the orbital globe (Sol/RSS one colour).
             // Close/pad (Near band): site surround over WAC for local context.
             let surround_rel = settings.surround_albedo_rel();
@@ -1461,7 +1615,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     "Descent/LLO collar: {} + {} normals",
                     if diag_flat { "flat gray" } else { "global WAC" },
                     if local_sldem_normal.is_some() && !diag_dem_n_off {
-                        "fragment-rate SLDEM"
+                        "height-tile bicubic slopes"
                     } else if diag_dem_n_off {
                         "vertex/flat (DEM n off)"
                     } else {
@@ -1501,20 +1655,45 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                         "nasa_lunar_collar_descent",
                     )?
                 } else {
-                    make_albedo_bind_group(
+                    let collar_albedo = clipmap_albedo_atlas_path()
+                        .unwrap_or_else(|| globe.albedo_path.clone());
+                    if let Some(tor) = toroidal.as_ref() {
+                        eprintln!(
+                            "Descent/LLO collar albedo: toroidal BC1 tiles L0-L7 (static atlas and 16 ppd equirect unused below 150 km)"
+                        );
+                        let (aw, ah, apix) = load_rgba8(&collar_albedo)?;
+                        let _ = (aw, ah, apix);
+                    } else if clipmap_albedo_atlas_path().is_some() {
+                        eprintln!(
+                            "Descent/LLO collar albedo: BC1 clipmap atlas (16 ppd equirect unused below 150 km)"
+                        );
+                    } else {
+                        eprintln!(
+                            "Descent/LLO collar albedo: still 16 ppd equirect (clipmap albedo atlas missing)"
+                        );
+                    }
+                    let collar_albedo_view = if let Some(tor) = toroidal.as_ref() {
+                        tor.albedo.clone()
+                    } else {
+                        let (aw, ah, apix) = load_rgba8(&collar_albedo)?;
+                        upload_rgba_texture(device, queue, aw, ah, &apix, "collar_albedo_fallback")?
+                    };
+                    make_material_bind_group(
                         device,
                         queue,
                         &tex_bgl,
                         &globe_sampler,
-                        &globe.albedo_path,
-                        &detail_neutral,
+                        &collar_albedo_view,
+                        detail_wac100,
                         &metallic_zero,
                         &surface_detail_view,
                         clipmap_n_view,
                         {
                             let mut m = MaterialUniforms::underlay(&settings);
-                            m.detail_strength = surface_detail_strength;
+                            // Keep §4.1 grain freeze; WAC100 arrives via surround, not detail multiply.
+                            m.detail_strength = 0.0;
                             m.detail_tiling = 4096.0;
+                            m.surround_half_extent_m = wac100_half_f;
                             m.site_lat_deg = local_n_center_lat;
                             m.site_lon_east_deg = local_n_center_lon;
                             // Keep collar grade when only DEM normals are disabled.
@@ -1522,7 +1701,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                             m
                         },
                         "nasa_lunar_collar_descent",
-                    )?
+                    )
                 }
             } else if surround_path.is_file() {
                 let (sw, sh, spix) = terrain::load_surround_albedo_delit(req.assets_root, surround_rel)
@@ -2320,8 +2499,12 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     uniforms.local_n_center_lat = local_n_center_lat;
     uniforms.local_n_center_lon = local_n_center_lon;
     if local_n_half_deg > 0.5 {
+        let face = crate::toroidal::face_of([eye_out.x, eye_out.y, eye_out.z]);
+        uniforms._pad_local_n = face as f32;
+    }
+    if local_n_half_deg > 0.5 {
         eprintln!(
-            "frame local SLDEM normals half_deg={local_n_half_deg} center=({local_n_center_lat},{local_n_center_lon})"
+            "frame local SLDEM heights half_deg={local_n_half_deg} center=({local_n_center_lat},{local_n_center_lon}) analytical_normals=1"
         );
     }
 

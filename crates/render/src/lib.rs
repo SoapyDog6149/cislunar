@@ -19,6 +19,7 @@ mod plume;
 mod settings;
 mod stars;
 mod terrain;
+mod toroidal;
 
 pub use camera::{look_at_camera_relative, perspective_reversed_z};
 pub use gpu::{GpuContext, GpuInitError};
