@@ -1,0 +1,271 @@
+// Earth in the lunar sky: analytic sphere impostor on a camera-facing quad.
+// PLAN.md §25: cloud-free surface, separate white cloud layer, analytic
+// Rayleigh/Mie/ozone atmosphere over the disk, thin limb shell to ~100 km.
+// Camera-relative positions (camera at origin). Reversed-Z depth written per pixel.
+// Distances inside the atmosphere code are in Earth radii (Rg = 1).
+
+struct EarthUniforms {
+    view_proj: mat4x4<f32>,
+    // xyz: camera-relative Earth centre (m)
+    centre_cam: vec4<f32>,
+    // Earth body axes in the Moon-fixed render frame.
+    axis_x: vec4<f32>,
+    axis_y: vec4<f32>,
+    axis_z: vec4<f32>,
+    // xyz: direction toward the Sun (ephemeris), w: radius (m)
+    sun_radius: vec4<f32>,
+    // x: exposure, y: sun irradiance scale, z: quad half-extent / radius,
+    // w: limb shell integration steps
+    params: vec4<f32>,
+    // Billboard basis, camera-relative world axes.
+    quad_right: vec4<f32>,
+    quad_up: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> earth: EarthUniforms;
+@group(0) @binding(1) var surface_tex: texture_2d<f32>;
+@group(0) @binding(2) var earth_samp: sampler;
+// Linear cloud coverage, 0..1.
+@group(0) @binding(3) var cloud_tex: texture_2d<f32>;
+
+struct VsIn {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) cam_rel: vec3<f32>,
+};
+
+@vertex
+fn vs_earth(in: VsIn) -> VsOut {
+    var out: VsOut;
+    let half = earth.sun_radius.w * earth.params.z;
+    let p = earth.centre_cam.xyz
+        + earth.quad_right.xyz * in.position.x * half
+        + earth.quad_up.xyz * in.position.y * half;
+    out.clip_pos = earth.view_proj * vec4<f32>(p, 1.0);
+    out.cam_rel = p;
+    return out;
+}
+
+fn tonemap_filmic(x: vec3<f32>) -> vec3<f32> {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
+}
+
+const PI: f32 = 3.141592653589793;
+
+// Atmosphere, radii in Earth radii; coefficients per Earth radius.
+const RG: f32 = 1.0;
+const RT: f32 = 1.015696; // 100 km above a 6371 km surface
+const KM: f32 = 6371.0;
+const BETA_R: vec3<f32> = vec3<f32>(0.0058, 0.0135, 0.0331) * KM; // KSA Earth, 8 km scale height
+const H_R: f32 = 8.0 / KM;
+const BETA_M: f32 = 0.001576 * 1.1111 * KM; // KSA Mie, extinction, 1.8 km scale height
+const H_M: f32 = 1.8 / KM;
+const MIE_G: f32 = 0.83;
+const BETA_O: vec3<f32> = vec3<f32>(0.0004766, 0.0011545, 0.0000501) * KM; // ozone near 20 km
+const OZONE_ALT: f32 = 20.0 / KM;
+const OZONE_HALF: f32 = 10.0 / KM; // tent half-width (extent 10 km)
+
+const VIEW_STEPS: i32 = 8;
+const SUN_STEPS: i32 = 6;
+
+// Radiance scales. Tuned on software look-dev frames against docs/refs.
+const SUN_E: f32 = 9.0;
+const ATMO_GAIN: f32 = 1.0;
+const CLOUD_ALBEDO: f32 = 0.80;
+const CLOUD_SKY: f32 = 0.03;
+const CLOUD_GAMMA: f32 = 1.35;
+const MS_AMBIENT: f32 = 0.035;
+
+struct Density {
+    r: f32,
+    m: f32,
+    o: f32,
+};
+
+fn density_at(p: vec3<f32>, c: vec3<f32>) -> Density {
+    let h = max(length(p - c) - RG, 0.0);
+    var d: Density;
+    d.r = exp(-h / H_R);
+    d.m = exp(-h / H_M);
+    d.o = max(0.0, 1.0 - abs(h - OZONE_ALT) / OZONE_HALF);
+    return d;
+}
+
+// Ray (origin 0, direction d) vs sphere centred c. Returns (t_near, t_far);
+// t_far < 0 or discriminant < 0 means miss.
+fn ray_sphere(c: vec3<f32>, d: vec3<f32>, r: f32) -> vec3<f32> {
+    let b = dot(c, d);
+    let disc = b * b - (dot(c, c) - r * r);
+    if (disc < 0.0) {
+        return vec3<f32>(0.0, -1.0, -1.0);
+    }
+    let s = sqrt(disc);
+    return vec3<f32>(1.0, b - s, b + s);
+}
+
+// True if the planet blocks the sun from p. A point on the night surface has
+// its near intersection at or behind p, so test the forward far intersection
+// together with whether the sun is below the local horizon.
+fn hits_ground(p: vec3<f32>, l: vec3<f32>, c: vec3<f32>) -> bool {
+    let s = ray_sphere(c - p, l, RG);
+    if (s.x < 0.5 || s.z <= 1e-6) {
+        return false;
+    }
+    return s.y > 1e-6 || dot(p - c, l) < 0.0;
+}
+
+// Optical depth from p toward the sun to the atmosphere top. Large if the
+// planet blocks the sun.
+fn sun_optical_depth(p: vec3<f32>, l: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
+    if (hits_ground(p, l, c)) {
+        return vec3<f32>(1e3);
+    }
+    let top = ray_sphere(c - p, l, RT);
+    let len = max(top.z, 0.0);
+    let ds = len / f32(SUN_STEPS);
+    var od = vec3<f32>(0.0);
+    for (var i = 0; i < SUN_STEPS; i = i + 1) {
+        let q = p + l * (f32(i) + 0.5) * ds;
+        let dn = density_at(q, c);
+        od += (BETA_R * dn.r + vec3<f32>(BETA_M * dn.m) + BETA_O * dn.o) * ds;
+    }
+    return od;
+}
+
+struct Scatter {
+    inscat: vec3<f32>,
+    trans: vec3<f32>,
+};
+
+fn phase_rayleigh(mu: f32) -> f32 {
+    return 3.0 / (16.0 * PI) * (1.0 + mu * mu);
+}
+
+fn phase_mie(mu: f32) -> f32 {
+    let g2 = MIE_G * MIE_G;
+    return 3.0 / (8.0 * PI) * ((1.0 - g2) * (1.0 + mu * mu)) / ((2.0 + g2) * pow(1.0 + g2 - 2.0 * MIE_G * mu, 1.5));
+}
+
+// Single scattering along the view segment [t0, t1] of the ray d.
+fn integrate(c: vec3<f32>, d: vec3<f32>, l: vec3<f32>, t0: f32, t1: f32, steps: i32) -> Scatter {
+    let ds = (t1 - t0) / f32(steps);
+    let mu = dot(d, l); // angle between view ray and sun direction
+    let pr = phase_rayleigh(mu);
+    let pm = phase_mie(mu);
+    var od_view = vec3<f32>(0.0);
+    var sum = vec3<f32>(0.0);
+    for (var i = 0; i < steps; i = i + 1) {
+        let p = d * (t0 + (f32(i) + 0.5) * ds);
+        let dn = density_at(p, c);
+        let ext = BETA_R * dn.r + vec3<f32>(BETA_M * dn.m) + BETA_O * dn.o;
+        let tv = exp(-(od_view + ext * ds * 0.5));
+        let ts = exp(-sun_optical_depth(p, l, c));
+        sum += tv * ts * (BETA_R * dn.r * pr + vec3<f32>(BETA_M * dn.m * pm)) * ds;
+        od_view += ext * ds;
+    }
+    var s: Scatter;
+    s.inscat = sum * SUN_E * ATMO_GAIN;
+    s.trans = exp(-od_view);
+    return s;
+}
+
+fn sphere_uv(n: vec3<f32>) -> vec2<f32> {
+    let bx = dot(n, earth.axis_x.xyz);
+    let by = dot(n, earth.axis_y.xyz);
+    let bz = dot(n, earth.axis_z.xyz);
+    let lon = atan2(by, bx);
+    let lat = asin(clamp(bz, -1.0, 1.0));
+    return vec2<f32>(0.5 + lon / (2.0 * PI), 0.5 - lat / PI);
+}
+
+struct FsOut {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+
+@fragment
+fn fs_earth(in: VsOut) -> FsOut {
+    let radius = earth.sun_radius.w;
+    // Work in Earth radii.
+    let c = earth.centre_cam.xyz / radius;
+    let dir = normalize(in.cam_rel);
+    let l = normalize(earth.sun_radius.xyz);
+    let exposure = earth.params.x;
+    let sun_scale = earth.params.y; // 9 / PI
+
+    let top = ray_sphere(c, dir, RT);
+    if (top.x < 0.5 || top.z <= 0.0) {
+        discard;
+    }
+    let b = dot(c, dir);
+    let perp = length(c - dir * b);
+    let w = max(fwidth(perp), 1e-6);
+    // Analytic coverage moved to the shell edge.
+    let coverage = clamp((RT - perp) / w + 0.5, 0.0, 1.0);
+
+    let ground = ray_sphere(c, dir, RG);
+    let t_enter = max(top.y, 0.0);
+    var out: FsOut;
+
+    if (ground.x > 0.5 && ground.y > 0.0 && perp < RG) {
+        // ---- Disk: surface + clouds + atmosphere in front.
+        let t = ground.y;
+        let hit = dir * t;
+        let n = normalize(hit - c);
+        var uv = sphere_uv(n);
+        var dx = dpdx(uv);
+        var dy = dpdy(uv);
+        dx.x = dx.x - round(dx.x);
+        dy.x = dy.x - round(dy.x);
+        uv.x = fract(uv.x);
+
+        let ndotl = dot(n, l);
+        // 1. Cloud-free surface, narrow terminator, no night fill.
+        let albedo = textureSampleGrad(surface_tex, earth_samp, uv, dx, dy).rgb;
+        let day = smoothstep(-0.02, 0.06, ndotl) * max(ndotl, 0.0);
+        let surface_lit = albedo * day * sun_scale * SUN_E / 9.0;
+
+        // 2. Separate white clouds, KSA 0.65 Lambertian blend + small sky term.
+        var cov = textureSampleGrad(cloud_tex, earth_samp, uv, dx, dy).r;
+        cov = pow(cov, CLOUD_GAMMA);
+        // KSA blend mix(1, lambertian, 0.65), with lambertian = N.L faded
+        // through a soft terminator that reaches 0 just past N.L = 0.
+        let cloud_term = smoothstep(-0.06, 0.04, ndotl);
+        let lambert_cloud = max(ndotl, 0.0) * cloud_term;
+        let sun_t = exp(-sun_optical_depth(hit + n * (3.0 / KM), l, c));
+        let cloud_light = mix(1.0, lambert_cloud, 0.65) * cloud_term;
+        let sky = CLOUD_SKY * smoothstep(-0.15, 0.05, ndotl);
+        let cloud_lit = vec3<f32>(CLOUD_ALBEDO) * (cloud_light * sun_t + vec3<f32>(sky)) * sun_scale;
+        let combined = mix(surface_lit, cloud_lit, cov);
+
+        // 3. Atmosphere over the disk: transmittance then in-scatter.
+        let sc = integrate(c, dir, l, t_enter, t, VIEW_STEPS);
+        // Small multiple-scattering fill, faded out on the night side.
+        let ms = BETA_R / (BETA_R + vec3<f32>(BETA_M)) * MS_AMBIENT * smoothstep(-0.3, 0.1, ndotl) * sun_scale;
+        let lit = combined * sc.trans + sc.inscat + ms * (vec3<f32>(1.0) - sc.trans);
+
+        let clip = earth.view_proj * vec4<f32>(hit * radius, 1.0);
+        out.depth = clip.z / clip.w;
+        out.color = vec4<f32>(tonemap_filmic(lit * exposure) * coverage, coverage);
+        return out;
+    }
+
+    // ---- Limb shell: rays that miss the ground but cross the atmosphere.
+    let steps = i32(earth.params.w);
+    let sc = integrate(c, dir, l, t_enter, top.z, steps);
+    let lit = sc.inscat;
+    let clip = earth.view_proj * vec4<f32>(dir * t_enter * radius, 1.0);
+    out.depth = clip.z / clip.w;
+    out.color = vec4<f32>(tonemap_filmic(lit * exposure) * coverage, coverage);
+    return out;
+}

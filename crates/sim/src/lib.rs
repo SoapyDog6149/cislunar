@@ -12,6 +12,7 @@ pub mod attitude_ctrl;
 pub mod config;
 pub mod constants;
 pub mod dynamics;
+pub mod ephemeris;
 pub mod frames;
 pub mod gravity;
 pub mod guidance;

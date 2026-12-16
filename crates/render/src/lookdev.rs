@@ -214,6 +214,9 @@ pub enum LookdevView {
     LanderPad,
     /// Whole Moon displaced by preferred LOLA (LDEM_64 when chunks exist).
     Orbital,
+    /// Look-dev camera beside the Moon aimed between the limb and Earth, so the
+    /// lunar limb and the ephemeris Earth share the frame. Sun is the ephemeris sun.
+    EarthLimb,
 }
 
 /// NearField / CloseField composite the Moon-centered NAC patch; Orbital does not.
@@ -539,6 +542,32 @@ fn model_normal_to_world(model_n: [f32; 3], east: DVec3, north: DVec3, up: DVec3
     [n.x as f32, n.y as f32, n.z as f32]
 }
 
+
+/// Global LDEM world-normal map for globe / collar shading (16 ppd, 5760x2880).
+/// Returns None if the DEM cannot be loaded; callers then keep mesh normals.
+fn load_globe_normal_view(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    assets_root: &Path,
+) -> Option<wgpu::TextureView> {
+    let dem = match moon_globe::GlobalLdem::load_preferred(assets_root) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("globe normal map skipped: {e}");
+            return None;
+        }
+    };
+    let t0 = std::time::Instant::now();
+    // 16 ppd output; baseline ~2 LDEM_64 posts keeps crater slopes without post noise.
+    let (w, h, px) = moon_globe::build_ldem_world_normal_map(&dem, 5760, 2880, 2.0);
+    eprintln!(
+        "globe DEM normal map {w}x{h} from {:?} built in {:.2}s",
+        dem.kind,
+        t0.elapsed().as_secs_f64()
+    );
+    upload_rgba_texture_linear(device, queue, w, h, &px, "ldem_world_normal").ok()
+}
+
 /// Render one look-dev PNG. Soft-fails with `is_no_adapter` when no Vulkan/DX12 device exists.
 pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, LookdevError> {
     let gpu = GpuContext::init(req.backend, req.tier_selection, req.manual_tier)
@@ -549,7 +578,38 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
 
     let lander = lander::load_lander(&req.assets_root.join("lander")).map_err(LookdevError::Lander)?;
 
+    let (sky, sky_label) = crate::earth::lookdev_sky_from_env();
+    eprintln!("sky sun_dir {:?} earth_dir {:?} earth_dist {}", sky.sun_dir, sky.earth_dir, sky.earth_distance_m);
+
     let (eye, target, z_near, fovy_deg, sun_dir, ambient, exposure) = match req.view {
+        LookdevView::EarthLimb => {
+            let e = DVec3::from_array(sky.earth_dir).normalize();
+            let mut side = DVec3::Y.cross(e);
+            if side.length() < 1e-6 {
+                side = DVec3::Z.cross(e);
+            }
+            let side = side.normalize();
+            let eye = side * (MOON_RADIUS_M * 1.08);
+            // Tilt from Earth toward the Moon centre so the horizon enters the frame.
+            let look = (e - side * 0.42).normalize();
+            // NOVA_EARTH_AIM=1 points the judgment camera at Earth itself.
+            let look = if std::env::var("NOVA_EARTH_AIM").as_deref() == Ok("1") {
+                (DVec3::from_array(sky.earth_dir) * sky.earth_distance_m - eye).normalize()
+            } else {
+                look
+            };
+            let target = eye + look * (MOON_RADIUS_M * 3.0);
+            let sun = Vec3::from_array(sky.sun_dir.map(|v| v as f32)).normalize();
+            // Judgment framing only: NOVA_EARTH_FOVY narrows the lens so the
+            // physical ~1.9 deg disk is large enough to judge. It does not change
+            // the angular diameter.
+            let fovy = std::env::var("NOVA_EARTH_FOVY")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| *v > 1.0 && *v < 120.0)
+                .unwrap_or(40.0_f32);
+            (eye, target, (MOON_RADIUS_M * 0.05) as f32, fovy, sun, 0.012_f32, 2.40_f32)
+        }
         LookdevView::NearField => {
             // Mid-altitude above Reiner Gamma (~12 km up, ~24 km east).
             let lat = terrain::REINER_LAT_DEG.to_radians();
@@ -887,6 +947,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     let metallic_zero = make_solid_rgba_view(device, queue, [0, 0, 0, 255], "metallic-zero")?;
     let roughness_half = make_solid_rgba_view(device, queue, [128, 128, 128, 255], "roughness-half")?;
     let normal_flat = make_solid_rgba_view(device, queue, [128, 128, 255, 255], "normal-flat")?;
+    let globe_normal = load_globe_normal_view(device, queue, req.assets_root);
 
     // Material bind groups — spacecraft loads base color + metallic + roughness + OpenGL normals.
     // Broken ORM maps are not used (PLAN.md §14 / §21).
@@ -1073,8 +1134,14 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 &detail_neutral,
                 &metallic_zero,
                 &roughness_half,
-                &normal_flat,
-                MaterialUniforms::underlay(&settings),
+                globe_normal.as_ref().unwrap_or(&normal_flat),
+                {
+                    let mut m = MaterialUniforms::underlay(&settings);
+                    if globe_normal.is_some() {
+                        m._plume_pad = 1.0; // sample the global DEM normal map
+                    }
+                    m
+                },
                 "nasa_lunar_global",
             )?;
             material_bgs.insert("nasa_lunar_global".into(), globe_bg);
@@ -1101,8 +1168,14 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     &surround_view,
                     &metallic_zero,
                     &roughness_half,
-                    &normal_flat,
-                    MaterialUniforms::underlay_with_surround(&settings, surround_half_m),
+                    globe_normal.as_ref().unwrap_or(&normal_flat),
+                    {
+                        let mut m = MaterialUniforms::underlay_with_surround(&settings, surround_half_m);
+                        if globe_normal.is_some() {
+                            m._plume_pad = 1.0; // sample the global DEM normal map
+                        }
+                        m
+                    },
                     "nasa_lunar_collar",
                 )?
             } else {
@@ -1238,7 +1311,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     // Cover the NAC patch so the ortho does not stamp a smaller dark square.
                     LookdevView::CloseField => 2200.0_f32,
                     LookdevView::NearField => 3200.0_f32,
-                    LookdevView::Orbital => 48.0_f32,
+                    LookdevView::Orbital | LookdevView::EarthLimb => 48.0_f32,
                 };
                 shadow_volume = Some((center_cam, half));
             }
@@ -1396,7 +1469,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 );
             }
         }
-        LookdevView::Orbital => {
+        LookdevView::Orbital | LookdevView::EarthLimb => {
             let segments = if matches!(settings.tier, crate::QualityTier::Low) {
                 SphereMeshOptions {
                     lon_segments: 360,
@@ -1424,8 +1497,14 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 &detail_neutral,
                 &metallic_zero,
                 &roughness_half,
-                &normal_flat,
-                MaterialUniforms::underlay(&settings),
+                globe_normal.as_ref().unwrap_or(&normal_flat),
+                {
+                    let mut m = MaterialUniforms::underlay(&settings);
+                    if globe_normal.is_some() {
+                        m._plume_pad = 1.0; // sample the global DEM normal map
+                    }
+                    m
+                },
                 "nasa_lunar_global",
             )?;
             material_bgs.insert("nasa_lunar_global".into(), globe_bg);
@@ -1698,6 +1777,27 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         cache: None,
     });
 
+    // Earth: drawn only when its texture is present.
+    let earth_path = req.assets_root.join(
+        std::env::var("NOVA_EARTH_TEX").unwrap_or_else(|_| crate::earth::BMNG_REL.to_string()),
+    );
+    let cloud_path = req.assets_root.join(
+        std::env::var("NOVA_EARTH_CLOUDS").unwrap_or_else(|_| crate::earth::CLOUDS_REL.to_string()),
+    );
+    let earth_pass = if earth_path.is_file() && cloud_path.is_file() {
+        // PLAN.md §25.8: limb shell 4 steps on Low, 8 on Medium/High.
+        let shell_steps = if matches!(settings.tier, crate::QualityTier::Low) { 4 } else { 8 };
+        let eu = crate::earth::EarthUniforms::build(&sky, view_proj, eye, exposure, shell_steps);
+        match crate::earth::build_earth_pass(device, queue, req.assets_root, color_format, depth_format, &eu) {
+            Ok(p) => Some(p),
+            Err(e) => return Err(LookdevError::Image(e)),
+        }
+    } else {
+        eprintln!("earth texture missing at {earth_path:?} or {cloud_path:?}; Earth not drawn");
+        None
+    };
+    eprintln!("earth sky: {sky_label}");
+
     let color_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("lookdev-color"),
         size: wgpu::Extent3d {
@@ -1864,6 +1964,15 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(draw.mesh.index_buffer.slice(..), draw.mesh.index_format);
             pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
+        }
+
+        // 5) Earth in the sky: depth-tested, so the Moon and terrain occlude it.
+        if let Some(earth) = earth_pass.as_ref() {
+            pass.set_pipeline(&earth.pipeline);
+            pass.set_bind_group(0, &earth.bind_group, &[]);
+            pass.set_vertex_buffer(0, earth.mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(earth.mesh.index_buffer.slice(..), earth.mesh.index_format);
+            pass.draw_indexed(0..earth.mesh.index_count, 0, 0..1);
         }
     }
 

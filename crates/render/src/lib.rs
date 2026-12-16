@@ -9,6 +9,7 @@
 //! Physics stays untouched. See docs/settings-quality-tiers.md.
 
 mod camera;
+mod earth;
 mod gpu;
 mod lander;
 mod lookdev;

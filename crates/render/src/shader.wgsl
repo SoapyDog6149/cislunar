@@ -229,16 +229,40 @@ fn apply_normal_map(geom_n: vec3<f32>, cam_rel: vec3<f32>, uv: vec2<f32>) -> vec
     return normalize(tbn * n_sample);
 }
 
-fn lit_lunar(albedo: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f32>, cam_rel: vec3<f32>) -> vec3<f32> {
+// Globe / collar grade (material._plume_pad == 1). Orbital and Earth-limb views
+// draw only the global WAC/LDEM globe, which read darker and flatter than the
+// gold full-disk still. NAC, surround-matched ground, and the lander are not
+// flagged, so pad and close keep their exposure and mid-gray ground.
+const GLOBE_LS_MIX: f32 = 0.55;
+const GLOBE_LIGHT_GAIN: f32 = 1.6;
+const GLOBE_CONTRAST: f32 = 1.12;
+const GLOBE_PIVOT: f32 = 0.18;
+
+fn lit_lunar(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f32>, cam_rel: vec3<f32>) -> vec3<f32> {
+    let globe = material._plume_pad > 0.5;
+    var albedo = albedo_in;
+    if (globe) {
+        // Contrast around the local mare/highland mid level, luminance only,
+        // so maria stay dark while highland and ray detail separates.
+        let lum = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let lum_c = GLOBE_PIVOT * pow(max(lum, 1e-5) / GLOBE_PIVOT, GLOBE_CONTRAST);
+        albedo = albedo * (lum_c / max(lum, 1e-5));
+    }
     let ndotl = max(dot(n, sun), 0.0);
     let ndotv = max(dot(n, view_dir), 0.001);
     let ls = ndotl / max(ndotl + ndotv, 0.001);
     // Mild Lambert in the LS mix for crater-wall relief. Gold IM-3 stills use mid
     // neutral gray sunlit regolith (~110 luma), not HLS silver — keep LS dominant.
-    let photo = mix(ndotl, ls, 0.88);
+    // Globe uses less LS so DEM slopes facing or turned from the sun read as relief.
+    let ls_mix = select(0.88, GLOBE_LS_MIX, globe);
+    let photo = mix(ndotl, ls, ls_mix);
     let shadow = sample_shadow(cam_rel, ndotl);
     // Pad exposure stays 2.70; scale lands sunlit ground near IM-3 mid-gray (~113).
-    let lit = albedo * (frame.ambient + (1.0 - frame.ambient) * photo * shadow) * (SUN_IRRADIANCE * 0.44) / PI;
+    var gain = SUN_IRRADIANCE * 0.44;
+    if (globe) {
+        gain = gain * GLOBE_LIGHT_GAIN;
+    }
+    let lit = albedo * (frame.ambient + (1.0 - frame.ambient) * photo * shadow) * gain / PI;
     return lit;
 }
 
@@ -344,6 +368,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sun = normalize(frame.sun_dir_world);
     let view_dir = normalize(-in.cam_rel);
 
+    // Globe / collar: _plume_pad == 1 marks a world-space LDEM normal map in the
+    // mesh lon/lat UV. Per-pixel DEM normals replace the coarse mesh normals so
+    // crater-scale relief is shaded. NAC keeps its own 2 m mesh normals.
+    var lunar_n = geom_n;
+    if (material._plume_pad > 0.5 && mode < 1.5) {
+        let wn = textureSample(normal_tex, albedo_samp, in.uv).xyz * 2.0 - 1.0;
+        if (dot(wn, wn) > 0.25) {
+            lunar_n = normalize(wn);
+        }
+    }
+
     // Mode 4 (engine glow) MUST be tested before mode 3 (plume). The old
     // branch order treated every mode > 2.5 as plume, so glow never ran.
     if (mode > 3.5) {
@@ -388,11 +423,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(plume_rgb * a, a);
     } else if (mode > 0.5 && mode < 1.5) {
         // NAC / surround: relight from DEM normals with lunar photometric law.
-        let lit = lit_lunar(albedo, geom_n, sun, view_dir, in.cam_rel);
+        let lit = lit_lunar(albedo, lunar_n, sun, view_dir, in.cam_rel);
         let color = tonemap_filmic(lit * frame.exposure);
         return vec4<f32>(color, tex.a);
     } else if (mode < 0.5) {
-        let lit = lit_lunar(albedo, geom_n, sun, view_dir, in.cam_rel);
+        let lit = lit_lunar(albedo, lunar_n, sun, view_dir, in.cam_rel);
         let color = tonemap_filmic(lit * frame.exposure);
         return vec4<f32>(color, tex.a);
     } else {

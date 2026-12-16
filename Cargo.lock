@@ -868,6 +868,7 @@ dependencies = [
  "pollster",
  "serde_json",
  "sha2",
+ "sim",
  "wgpu",
 ]
 

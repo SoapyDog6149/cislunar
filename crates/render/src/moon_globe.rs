@@ -586,6 +586,61 @@ pub fn load_moon_globe_with_lod(
     ))
 }
 
+/// World-space normal map of the global LDEM, equirectangular in the same UV as
+/// the globe mesh (u = lon_east / 360, v = (90 - lat) / 180).
+///
+/// The globe mesh is coarse (0.5 deg posts on Medium), so its vertex normals lose
+/// crater-scale slopes and show the lat/lon grid. Sampling this map per pixel
+/// restores DEM relief for shading without adding geometry. RGB8 encodes
+/// n * 0.5 + 0.5. Central differences use a baseline of baseline_posts LDEM
+/// posts so slopes are taken over roughly one output texel, not one noisy post.
+pub fn build_ldem_world_normal_map(
+    dem: &GlobalLdem,
+    width: u32,
+    height: u32,
+    baseline_posts: f64,
+) -> (u32, u32, Vec<u8>) {
+    let post_deg = 1.0 / dem.spec.ppd;
+    let base_deg = (baseline_posts * post_deg).max(post_deg);
+    let r_m = MOON_RADIUS_M;
+    let mut out = vec![0u8; (width * height * 4) as usize];
+    for j in 0..height {
+        let lat = 90.0 - (j as f64 + 0.5) / height as f64 * 180.0;
+        let lat_c = lat.clamp(-89.9, 89.9);
+        let cos_lat = lat_c.to_radians().cos().max(0.02);
+        for i in 0..width {
+            let lon = (i as f64 + 0.5) / width as f64 * 360.0;
+            let h_e = dem.height_m(lon + base_deg, lat_c) as f64;
+            let h_w = dem.height_m(lon - base_deg, lat_c) as f64;
+            let lat_n = (lat_c + base_deg).min(90.0);
+            let lat_s = (lat_c - base_deg).max(-90.0);
+            let h_n = dem.height_m(lon, lat_n) as f64;
+            let h_s = dem.height_m(lon, lat_s) as f64;
+            let dx_e = 2.0 * base_deg.to_radians() * r_m * cos_lat;
+            let dx_n = (lat_n - lat_s).to_radians() * r_m;
+            let slope_e = (h_e - h_w) / dx_e;
+            let slope_n = (h_n - h_s) / dx_n.max(1.0);
+
+            let la = lat.to_radians();
+            let lo = lon.to_radians();
+            let up = [la.cos() * lo.cos(), la.sin(), la.cos() * lo.sin()];
+            let east = [-lo.sin(), 0.0, lo.cos()];
+            let north = [-la.sin() * lo.cos(), la.cos(), -la.sin() * lo.sin()];
+            let mut n = [0.0f64; 3];
+            for k in 0..3 {
+                n[k] = up[k] - east[k] * slope_e - north[k] * slope_n;
+            }
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
+            let o = ((j * width + i) * 4) as usize;
+            for k in 0..3 {
+                out[o + k] = (((n[k] / len) * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+            out[o + 3] = 255;
+        }
+    }
+    (width, height, out)
+}
+
 /// DEM-displaced lat/lon sphere (not a spherical clipmap).
 pub fn build_ldem_displaced_sphere(
     dem: &GlobalLdem,
