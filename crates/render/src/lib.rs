@@ -17,6 +17,7 @@ mod mesh;
 mod moon_globe;
 mod plume;
 mod settings;
+mod stars;
 mod terrain;
 
 pub use camera::{look_at_camera_relative, perspective_reversed_z};

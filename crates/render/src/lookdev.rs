@@ -1,4 +1,4 @@
-//! Offscreen look-dev frame: black lunar sky, one sun, NASA ground, Nova-C lander.
+//! Offscreen look-dev frame: black lunar sky + real BSC5 stars, one sun, NASA ground, Nova-C lander.
 
 use std::path::{Path, PathBuf};
 
@@ -1811,6 +1811,40 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     };
     eprintln!("earth sky: {sky_label}");
 
+    // Real BSC5 starfield: inertial catalog → Moon-fixed at sky.jd_utc.
+    let star_catalog = {
+        let p = req.assets_root.join(crate::stars::BSC5_REL);
+        match crate::stars::load_bsc5(&p) {
+            Ok(c) => {
+                eprintln!(
+                    "stars: loaded {} (V <= {}) from {}",
+                    c.len(),
+                    crate::stars::MAX_VMAG,
+                    p.display()
+                );
+                c
+            }
+            Err(e) => {
+                eprintln!("stars: skipped ({e})");
+                Vec::new()
+            }
+        }
+    };
+    let star_pass = if star_catalog.is_empty() {
+        None
+    } else {
+        let instances = crate::stars::instances_at_jd(&star_catalog, sky.jd_utc);
+        eprintln!("stars: {sky_label}; instances={}", instances.len());
+        Some(crate::stars::build_star_pass(
+            device,
+            color_format,
+            depth_format,
+            view_proj,
+            [req.width as f32, req.height as f32],
+            &instances,
+        ))
+    };
+
     let color_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("lookdev-color"),
         size: wgpu::Extent3d {
@@ -1939,6 +1973,19 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         });
         pass.set_bind_group(0, active_frame_bg, &[]);
         pass.set_stencil_reference(1);
+
+        // 0) Starfield at infinity (depth ≈ 0). Opaque Moon / lander / Earth drawn
+        //    later with GreaterEqual occlude these pixels.
+        if let Some(stars) = star_pass.as_ref() {
+            pass.set_pipeline(&stars.pipeline);
+            pass.set_bind_group(0, &stars.bind_group, &[]);
+            pass.set_vertex_buffer(0, stars.mesh.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(1, stars.instance_buffer.slice(..));
+            pass.set_index_buffer(stars.mesh.index_buffer.slice(..), stars.mesh.index_format);
+            pass.draw_indexed(0..stars.mesh.index_count, 0, 0..stars.instance_count);
+            // Restore frame bind group for subsequent pipelines.
+            pass.set_bind_group(0, active_frame_bg, &[]);
+        }
 
         // 1) NAC opaque coverage -> stencil = 1, ignoring depth so NAC behind
         //    the coarse globe still marks the pixel.

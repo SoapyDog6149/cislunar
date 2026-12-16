@@ -480,6 +480,38 @@ pub fn lunar_sky(jd_utc: f64) -> LunarSky {
     }
 }
 
+
+/// Unit vector in ICRS/J2000 equatorial coordinates from right ascension and declination.
+pub fn icrs_unit(ra_rad: f64, dec_rad: f64) -> V3 {
+    [
+        dec_rad.cos() * ra_rad.cos(),
+        dec_rad.cos() * ra_rad.sin(),
+        dec_rad.sin(),
+    ]
+}
+
+/// Transform an ICRS/J2000 direction into the Moon body-fixed **render** frame
+/// (same axes as `lunar_sky`: +X lon0, +Y north, +Z lon90E).
+///
+/// Stars are fixed in inertial space. The apparent sky from the Moon is this
+/// transform applied with the IAU lunar orientation at `jd_utc` (libration included).
+pub fn moon_fixed_from_icrs(jd_utc: f64, ra_rad: f64, dec_rad: f64) -> V3 {
+    let moon_rot = inertial_to_body(&moon_orientation(jd_utc));
+    iau_to_render(apply(&moon_rot, icrs_unit(ra_rad, dec_rad)))
+}
+
+/// IAU inertial→body rows for the Moon at `jd_utc` (for batch star transforms).
+/// Use with [`moon_fixed_dir`].
+pub fn moon_iau_inertial_to_body(jd_utc: f64) -> [V3; 3] {
+    inertial_to_body(&moon_orientation(jd_utc))
+}
+
+/// `iau_to_render(apply(moon_iau_inertial_to_body, v_icrs))`.
+pub fn moon_fixed_dir(moon_rot: &[V3; 3], v_icrs: V3) -> V3 {
+    iau_to_render(apply(moon_rot, v_icrs))
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,4 +629,37 @@ mod tests {
         let c = cross(s.earth_axis_x, s.earth_axis_y);
         assert!(angle_deg(c, scale(s.earth_axis_z, -1.0)) < 1e-4);
     }
+
+    #[test]
+    fn star_dir_rotates_with_lunar_sidereal_motion() {
+        // Same ICRS star at two epochs a quarter sidereal month apart must move
+        // on the sky in the Moon-fixed frame (Moon rotates under fixed stars).
+        let ra = 0.0_f64;
+        let dec = 0.0_f64;
+        let jd0 = DEFAULT_EPOCH_JD_UTC;
+        let jd1 = jd0 + 6.0; // ~1/4 of 27.3 d sidereal month
+        let a = moon_fixed_from_icrs(jd0, ra, dec);
+        let b = moon_fixed_from_icrs(jd1, ra, dec);
+        let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        assert!(dot < 0.98, "expected noticeable sky motion, dot={dot}");
+        // Norms stay unit.
+        for v in [a, b] {
+            let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            assert!((n - 1.0).abs() < 1e-12, "n={n}");
+        }
+    }
+
+    #[test]
+    fn moon_fixed_dir_matches_from_icrs() {
+        let jd = DEFAULT_EPOCH_JD_UTC;
+        let ra = 1.2_f64;
+        let dec = -0.4_f64;
+        let rot = moon_iau_inertial_to_body(jd);
+        let a = moon_fixed_from_icrs(jd, ra, dec);
+        let b = moon_fixed_dir(&rot, icrs_unit(ra, dec));
+        for i in 0..3 {
+            assert!((a[i] - b[i]).abs() < 1e-12);
+        }
+    }
+
 }
