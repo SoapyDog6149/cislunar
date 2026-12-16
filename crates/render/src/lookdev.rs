@@ -558,8 +558,9 @@ fn load_globe_normal_view(
         }
     };
     let t0 = std::time::Instant::now();
-    // 16 ppd output; baseline ~2 LDEM_64 posts keeps crater slopes without post noise.
-    let (w, h, px) = moon_globe::build_ldem_world_normal_map(&dem, 5760, 2880, 2.0);
+    // 16 ppd output; baseline 1 LDEM_64 post (~0.016 deg) for sharper crater walls.
+    // n2 used 2.0 and slopes were too soft to read against WAC albedo.
+    let (w, h, px) = moon_globe::build_ldem_world_normal_map(&dem, 5760, 2880, 1.0);
     eprintln!(
         "globe DEM normal map {w}x{h} from {:?} built in {:.2}s",
         dem.kind,
@@ -919,6 +920,18 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         anisotropy_clamp: aniso as u16,
         ..Default::default()
     });
+    // Equirect globe/collar: U must wrap at lon 0/360. NAC/lander keep ClampToEdge.
+    let globe_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("globe-equirect-sampler"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::FilterMode::Linear,
+        anisotropy_clamp: aniso as u16,
+        ..Default::default()
+    });
 
     let detail_neutral = make_solid_detail_view(device, queue)?;
     let detail_path = req.assets_root.join("lunar/reiner-gamma/detail_albedo_512.png");
@@ -1129,7 +1142,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 device,
                 queue,
                 &tex_bgl,
-                &sampler,
+                &globe_sampler,
                 &globe.albedo_path,
                 &detail_neutral,
                 &metallic_zero,
@@ -1163,7 +1176,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     device,
                     queue,
                     &tex_bgl,
-                    &sampler,
+                    &globe_sampler,
                     &globe.albedo_path,
                     &surround_view,
                     &metallic_zero,
@@ -1492,7 +1505,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 device,
                 queue,
                 &tex_bgl,
-                &sampler,
+                &globe_sampler,
                 &globe.albedo_path,
                 &detail_neutral,
                 &metallic_zero,

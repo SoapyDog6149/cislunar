@@ -233,9 +233,11 @@ fn apply_normal_map(geom_n: vec3<f32>, cam_rel: vec3<f32>, uv: vec2<f32>) -> vec
 // draw only the global WAC/LDEM globe, which read darker and flatter than the
 // gold full-disk still. NAC, surround-matched ground, and the lander are not
 // flagged, so pad and close keep their exposure and mid-gray ground.
-const GLOBE_LS_MIX: f32 = 0.55;
-const GLOBE_LIGHT_GAIN: f32 = 1.6;
-const GLOBE_CONTRAST: f32 = 1.12;
+// n3: less LS so DEM slopes read; gain/contrast toward gold full-disk without
+// washing NAC/pad (those paths are not globe-flagged).
+const GLOBE_LS_MIX: f32 = 0.42;
+const GLOBE_LIGHT_GAIN: f32 = 1.85;
+const GLOBE_CONTRAST: f32 = 1.16;
 const GLOBE_PIVOT: f32 = 0.18;
 
 fn lit_lunar(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f32>, cam_rel: vec3<f32>) -> vec3<f32> {
