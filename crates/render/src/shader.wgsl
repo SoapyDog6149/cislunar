@@ -4,7 +4,7 @@
 // Lander PBR: foil-safe dark met gate + white diffuse + cell toe; no dielectric expand.
 // lighting_mode:
 //   0 = lunar-Lambert / Lommel-Seeliger underlay
-//   1 = NAC / surround albedo relit with lunar photometric law (not prelit)
+//   1 = NAC / surround albedo relit with lunar photometric law (NAC input is de-lit)
 //   2 = spacecraft PBR (base color + metallic + roughness + OpenGL normal)
 //   3 = vacuum methalox plume (barely visible short core)
 //   4 = engine-bell glow (emission; must be tested before mode 3)
@@ -14,14 +14,19 @@
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
     sun_dir_world: vec3<f32>,
-    _pad0: f32,
+    nac_normal_soften: f32,
     camera_pos_world_f32: vec3<f32>,
-    _pad1: f32,
+    diag_wireframe: f32,
     ambient: f32,
     exposure: f32,
     shadow_enabled: f32,
     shadow_bias: f32,
     light_view_proj: mat4x4<f32>,
+    // >0: normal_tex is a site-local SLDEM atlas; sample via world lat/lon.
+    local_n_half_deg: f32,
+    local_n_center_lat: f32,
+    local_n_center_lon: f32,
+    _pad_local_n: f32,
 };
 
 struct MaterialUniforms {
@@ -109,6 +114,93 @@ fn world_to_east_north(world: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(east_m, north_m);
 }
 
+fn mirror_repeat(x: f32) -> f32 {
+    let t = fract(x * 0.5) * 2.0;
+    return select(2.0 - t, t, t < 1.0);
+}
+
+fn sample_detail_channel(uv: vec2<f32>, channel: i32) -> f32 {
+    let u = vec2<f32>(mirror_repeat(uv.x), mirror_repeat(uv.y));
+    let s = textureSample(roughness_tex, albedo_samp, u);
+    return select(s.r, s.g, channel != 0);
+}
+
+fn sample_surface_detail_band(world: vec3<f32>, n: vec3<f32>, tile_m: f32, channel: i32) -> f32 {
+    let p = world / max(tile_m, 1.0);
+    let bw = pow(abs(normalize(n)), vec3<f32>(4.0));
+    let wsum = max(bw.x + bw.y + bw.z, 1e-4);
+    let b = bw / wsum;
+    let dx = sample_detail_channel(vec2<f32>(p.z, p.y), channel);
+    let dy = sample_detail_channel(vec2<f32>(p.x, p.z), channel);
+    let dz = sample_detail_channel(vec2<f32>(p.x, p.y), channel);
+    return dx * b.x + dy * b.y + dz * b.z;
+}
+
+// Mid (~2048 m) + micro (~256 m) residuals, centred on 0.5.
+// No hashed offsets: stochastic bombing produced large circular blotches.
+fn sample_surface_detail(world: vec3<f32>, n: vec3<f32>, tile_m: f32) -> f32 {
+    // Mid only — micro band was salt-and-pepper grain (Darren refs).
+    return sample_surface_detail_band(world, n, tile_m, 0);
+}
+
+// Full inside ~150 km of the shaded point, gone by ~600 km (orbital stays off).
+fn surface_detail_fade(dist_m: f32) -> f32 {
+    return 1.0 - smoothstep(150000.0, 600000.0, dist_m);
+}
+
+fn apply_surface_detail(base_rgb: vec3<f32>, cam_rel: vec3<f32>, n: vec3<f32>, dist_m: f32) -> vec3<f32> {
+    let strength = material.detail_strength;
+    let tile_m = material.detail_tiling;
+    if (strength < 0.001 || tile_m < 1.0) {
+        return base_rgb;
+    }
+    let fade = surface_detail_fade(dist_m);
+    if (fade <= 0.001) {
+        return base_rgb;
+    }
+    let world = cam_rel + frame.camera_pos_world_f32;
+    let detail = sample_surface_detail(world, n, tile_m);
+    // Parallax influence idea: keep large-scale satellite albedo, add HF residual.
+    // Light influence only — surround sharpen carries most of the NAC-like rim contrast.
+    let modulated = base_rgb * mix(vec3<f32>(1.0), vec3<f32>(detail * 2.0), 0.12);
+    return mix(base_rgb, modulated, strength * fade);
+}
+
+fn surface_detail_weight(dist_m: f32) -> f32 {
+    let strength = material.detail_strength;
+    let tile_m = material.detail_tiling;
+    if (strength < 0.001 || tile_m < 1.0) {
+        return 0.0;
+    }
+    return strength * surface_detail_fade(dist_m);
+}
+
+fn surface_detail_active(mode: f32) -> bool {
+    // Globe + surround collar only. NAC already has 2 m ortho + DEM normals.
+    return mode < 0.5 || material.surround_half_extent_m > 0.5;
+}
+
+// Mid-band slopes drive shading continuity with the NAC DEM look.
+// Micro is excluded from the gradient so close views do not go speckled.
+fn perturb_surface_detail_normal(n: vec3<f32>, cam_rel: vec3<f32>, dist_m: f32) -> vec3<f32> {
+    let w = surface_detail_weight(dist_m);
+    if (w <= 0.001) {
+        return n;
+    }
+    let world = cam_rel + frame.camera_pos_world_f32;
+    let tile = material.detail_tiling;
+    let e = max(tile * 0.006, 6.0);
+    let dx = sample_surface_detail_band(world + vec3<f32>(e, 0.0, 0.0), n, tile, 0)
+        - sample_surface_detail_band(world - vec3<f32>(e, 0.0, 0.0), n, tile, 0);
+    let dy = sample_surface_detail_band(world + vec3<f32>(0.0, e, 0.0), n, tile, 0)
+        - sample_surface_detail_band(world - vec3<f32>(0.0, e, 0.0), n, tile, 0);
+    let dz = sample_surface_detail_band(world + vec3<f32>(0.0, 0.0, e), n, tile, 0)
+        - sample_surface_detail_band(world - vec3<f32>(0.0, 0.0, e), n, tile, 0);
+    var grad = vec3<f32>(dx, dy, dz);
+    grad = grad - n * dot(grad, n);
+    return normalize(n - grad * (0.35 * w));
+}
+
 fn apply_detail(base_rgb: vec3<f32>, uv: vec2<f32>, dist_m: f32) -> vec3<f32> {
     let strength = material.detail_strength;
     if (strength < 0.001 || material.detail_tiling < 0.001) {
@@ -138,8 +230,10 @@ fn apply_surround(wac_rgb: vec3<f32>, cam_rel: vec3<f32>) -> vec3<f32> {
     let su = en.x / half_ext * 0.5 + 0.5;
     let sv = 0.5 - en.y / half_ext * 0.5;
     let sur = textureSample(detail_albedo_tex, albedo_samp, vec2<f32>(su, sv)).rgb;
-    let rim = saturate(min(1.0 - ax, 1.0 - ay) / 0.04);
-    return mix(wac_rgb, sur, rim);
+    // Wide soft rim (~28% of half-extent) so the surround box is not a stamp.
+    let rim = saturate(min(1.0 - ax, 1.0 - ay) / 0.28);
+    let rim_s = rim * rim * (3.0 - 2.0 * rim);
+    return mix(wac_rgb, sur, rim_s);
 }
 
 // Restrained ACES-style filmic tonemap (Narkowicz). Keeps sky black and
@@ -168,20 +262,28 @@ fn sample_shadow(cam_rel: vec3<f32>, ndotl: f32) -> f32 {
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
         return 1.0;
     }
-    let recv = max(saturate(ndc.z) - frame.shadow_bias, 0.0);
+    // Slope-scaled bias: reduce acne on grazing crater walls without lifting
+    // contact shadows to gray (constant bias stays small; see lookdev).
+    let nd = clamp(ndotl, 0.05, 1.0);
+    let tan_theta = sqrt(max(1.0 - nd * nd, 0.0)) / nd;
+    let bias = frame.shadow_bias + 0.0018 * tan_theta;
+    let recv = max(saturate(ndc.z) - bias, 0.0);
     let dims = vec2<f32>(textureDimensions(shadow_map));
     var sum = 0.0;
-    for (var yi = -1; yi <= 1; yi++) {
-        for (var xi = -1; xi <= 1; xi++) {
+    // 5x5 PCF, still nearest depth compares (hard lunar shadows, mild edge AA).
+    for (var yi = -2; yi <= 2; yi++) {
+        for (var xi = -2; xi <= 2; xi++) {
             let px = vec2<i32>(uv * dims) + vec2<i32>(xi, yi);
             let closest = textureLoad(shadow_map, px, 0);
             // Clear/far ( ~1 ) => lit. Closer occluder => shadowed.
             sum += select(0.0, 1.0, closest >= recv);
         }
     }
-    let raw = sum / 9.0;
+    let raw = sum / 25.0;
+    // Soften the ortho shadow-map square (diagnosis: gray square = shadow coverage).
+    // Fade to fully lit near the map border; do not disable shadows for the view.
     let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    let fade = smoothstep(0.0, 0.06, edge);
+    let fade = smoothstep(0.0, 0.12, edge);
     return mix(1.0, raw, fade);
 }
 
@@ -363,22 +465,76 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (material.surround_half_extent_m > 0.5) {
         albedo = apply_surround(albedo, in.cam_rel);
     }
-    if (mode > 0.5 && mode < 1.5) {
+    // Globe + surround: dual-band residual once satellite imagery softens.
+    // NAC patch keeps its own ortho + optional UV detail map.
+    if (mode < 0.5 || material.surround_half_extent_m > 0.5) {
+        albedo = apply_surface_detail(albedo, in.cam_rel, geom_n, dist_m);
+    } else if (mode > 0.5 && mode < 1.5) {
         albedo = apply_detail(albedo, in.uv, dist_m);
     }
 
     let sun = normalize(frame.sun_dir_world);
     let view_dir = normalize(-in.cam_rel);
 
-    // Globe / collar: _plume_pad == 1 marks a world-space LDEM normal map in the
-    // mesh lon/lat UV. Per-pixel DEM normals replace the coarse mesh normals so
-    // crater-scale relief is shaded. NAC keeps its own 2 m mesh normals.
+    // Globe / collar: _plume_pad == 1 marks a world-space DEM normal map.
+    // Phase 1: fragment-rate SLDEM normals. When local_n_half_deg > 0 the atlas
+    // is site-centered; otherwise sample with equirect mesh UVs. Vertex
+    // displacement still carries the silhouette.
     var lunar_n = geom_n;
     if (material._plume_pad > 0.5 && mode < 1.5) {
-        let wn = textureSample(normal_tex, albedo_samp, in.uv).xyz * 2.0 - 1.0;
-        if (dot(wn, wn) > 0.25) {
+        var n_uv = in.uv;
+        if (frame.local_n_half_deg > 0.5) {
+            let world_p = in.cam_rel + frame.camera_pos_world_f32;
+            let r = max(length(world_p), 1.0);
+            let lat = degrees(asin(clamp(world_p.y / r, -1.0, 1.0)));
+            var lon = degrees(atan2(world_p.z, world_p.x));
+            if (lon < 0.0) {
+                lon += 360.0;
+            }
+            var dlon = lon - frame.local_n_center_lon;
+            if (dlon > 180.0) {
+                dlon -= 360.0;
+            } else if (dlon < -180.0) {
+                dlon += 360.0;
+            }
+            let half = frame.local_n_half_deg;
+            let u = (dlon + half) / (2.0 * half);
+            let v = (half - (lat - frame.local_n_center_lat)) / (2.0 * half);
+            if (u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0) {
+                n_uv = vec2<f32>(u, v);
+            }
+        }
+        let wn = textureSample(normal_tex, albedo_samp, n_uv).xyz * 2.0 - 1.0;
+        // Skip the flat (0,0,1) placeholder so callers can force vertex normals.
+        if (length(wn - vec3<f32>(0.0, 0.0, 1.0)) > 0.04 && dot(wn, wn) > 0.25) {
             lunar_n = normalize(wn);
         }
+    }
+    // Mid-alt NAC only (no surround): ease 2 m DEM normals toward the radial so
+    // crater lighting does not read as an overcontrasted rectangle next to LDEM.
+    // Close/pad (dist < ~4 km) keep full NAC relief. Orbital has no NAC mesh.
+    if (mode > 0.5 && mode < 1.5 && material.surround_half_extent_m < 0.5 && frame.nac_normal_soften > 0.5) {
+        let world_p = in.cam_rel + frame.camera_pos_world_f32;
+        let radial = normalize(world_p);
+        let soften = smoothstep(2500.0, 11000.0, dist_m);
+        lunar_n = normalize(mix(lunar_n, radial, soften * 0.88));
+    }
+    if (surface_detail_active(mode)) {
+        lunar_n = perturb_surface_detail_normal(lunar_n, in.cam_rel, dist_m);
+    }
+
+    // Diagnostic: triangle-density / LOD overlay (NOVA_DIAG_WIREFRAME=1).
+    // Colours by screen-space footprint (coarse rings read warmer) and darkens
+    // edges where geometric normal differs from shading normal.
+    if (frame.diag_wireframe > 0.5 && mode < 1.5) {
+        let fw = fwidth(in.cam_rel);
+        let tri_m = length(fw);
+        let lod_t = saturate(log2(max(tri_m, 1.0)) / 8.0);
+        let lod_rgb = mix(vec3<f32>(0.15, 0.55, 1.0), vec3<f32>(1.0, 0.35, 0.08), lod_t);
+        let n_geo = normalize(cross(dpdx(in.cam_rel), dpdy(in.cam_rel)));
+        let facet = saturate(1.0 - max(dot(n_geo, lunar_n), 0.0));
+        albedo = mix(albedo, lod_rgb, 0.55);
+        albedo = mix(albedo, vec3<f32>(0.02, 0.9, 0.2), facet * 0.65);
     }
 
     // Mode 4 (engine glow) MUST be tested before mode 3 (plume). The old

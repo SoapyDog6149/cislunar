@@ -6,7 +6,7 @@
 
 struct EarthUniforms {
     view_proj: mat4x4<f32>,
-    // xyz: camera-relative Earth centre (m)
+    // xyz: camera-relative Earth centre (m); w: simulated days for clouds
     centre_cam: vec4<f32>,
     // Earth body axes in the Moon-fixed render frame.
     axis_x: vec4<f32>,
@@ -188,6 +188,51 @@ fn sphere_uv(n: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(0.5 + lon / (2.0 * PI), 0.5 - lat / PI);
 }
 
+
+fn sample_cloud_coverage(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> f32 {
+    var u = uv;
+    u.x = fract(u.x);
+    u.y = clamp(u.y, 0.0, 1.0);
+    return textureSampleGrad(cloud_tex, earth_samp, u, dx, dy).r;
+}
+
+// 2D cloud layer at lunar distance. NASA coverage stays the base.
+// Slow latitude-dependent zonal drift plus a small band-limited evolution,
+// both driven by simulated days (centre_cam.w). Identity at day 0 so the
+// epoch frame matches the static map. Not a volumetric raymarch.
+fn evolved_cloud_coverage(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> f32 {
+    let days = earth.centre_cam.w;
+    // lat_n: +1 north pole, -1 south pole.
+    let lat_n = 1.0 - 2.0 * uv.y;
+    // Nearly uniform zonal drift. A strong latitude dependence shears the
+    // NASA coverage into horizontal streaks after about a week.
+    // 0.008 UV/day is about 12 m/s at the equator.
+    let zonal_per_day = 0.0075 + 0.0010 * cos(lat_n * 3.14159265);
+    let drift_u = days * zonal_per_day;
+    let drift_v = days * 0.00035;
+
+    let uv_a = vec2<f32>(uv.x + drift_u, uv.y + drift_v);
+    let base = sample_cloud_coverage(uv_a, dx, dy);
+
+    // Second sample of the same coverage, offset by a slow oscillation.
+    // Low mix weight: large storm and band shapes stay recognizable.
+    let osc = sin(days * 0.55);
+    let uv_b = vec2<f32>(
+        uv.x + drift_u * 0.35 + 0.012 * osc,
+        uv.y - drift_v + 0.006 * cos(days * 0.37),
+    );
+    let detail = sample_cloud_coverage(uv_b, dx, dy);
+    let mix_w = 0.14 * (0.5 - 0.5 * cos(days * 0.42));
+    var cov = mix(base, detail, mix_w);
+
+    // Band-limited coverage change: low spatial frequency, slow in time.
+    let lon = uv.x * 6.2831853;
+    let evo = sin(lon * 2.0 + days * 0.31) * sin(lat_n * 2.4 - days * 0.17);
+    cov = cov * (1.0 + 0.07 * evo * sin(days * 0.23));
+    cov = clamp(cov + 0.025 * evo * (0.5 - 0.5 * cos(days * 0.19)), 0.0, 1.0);
+    return cov;
+}
+
 struct FsOut {
     @location(0) color: vec4<f32>,
     @builtin(frag_depth) depth: f32,
@@ -236,7 +281,7 @@ fn fs_earth(in: VsOut) -> FsOut {
         let surface_lit = albedo * day * sun_scale * SUN_E / 9.0;
 
         // 2. Separate white clouds, KSA 0.65 Lambertian blend + small sky term.
-        var cov = textureSampleGrad(cloud_tex, earth_samp, uv, dx, dy).r;
+        var cov = evolved_cloud_coverage(uv, dx, dy);
         cov = pow(cov, CLOUD_GAMMA);
         // KSA blend mix(1, lambertian, 0.65), with lambertian = N.L faded
         // through a soft terminator that reaches 0 just past N.L = 0.

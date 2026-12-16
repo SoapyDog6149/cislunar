@@ -38,6 +38,10 @@ pub fn lookdev_sky_from_env() -> (LunarSky, String) {
     (sky, format!("epoch {label} + {t} s"))
 }
 
+// lookdev_sun_dir_for_site (+7d silent daylit substitution) removed.
+// Default near/close/pad use fixed look-dev key lights; set NOVA_LOOKDEV_SIM_SUN=1
+// for simulated-sun time checks (see lookdev.rs).
+
 fn parse_utc(s: &str) -> Option<f64> {
     let (date, time) = s.split_once('T')?;
     let d: Vec<u32> = date
@@ -53,6 +57,20 @@ fn parse_utc(s: &str) -> Option<f64> {
     let min: u32 = t[1].parse().ok()?;
     let sec: f64 = if t.len() > 2 { t[2].parse().ok()? } else { 0.0 };
     Some(julian_day_utc(year, d[1], d[2], hour, min, sec))
+}
+
+
+/// Elapsed simulated days for the Earth cloud layer.
+/// Same clock as look-dev: NOVA_SIM_TIME_S, default 0.
+fn cloud_time_days_from_env() -> f32 {
+    if std::env::var("NOVA_CLOUD_EVOLVE").as_deref() == Ok("0") {
+        return 0.0;
+    }
+    let t: f64 = std::env::var("NOVA_SIM_TIME_S")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    (t / 86_400.0) as f32
 }
 
 #[repr(C)]
@@ -99,7 +117,14 @@ impl EarthUniforms {
         let up = fwd.cross(right).normalize_or_zero();
         Self {
             view_proj: view_proj.to_cols_array_2d(),
-            centre_cam: [centre.x as f32, centre.y as f32, centre.z as f32, 0.0],
+            // w: simulated elapsed days for cloud drift/evolution. 0 if
+            // NOVA_CLOUD_EVOLVE=0, which keeps the static coverage map.
+            centre_cam: [
+                centre.x as f32,
+                centre.y as f32,
+                centre.z as f32,
+                cloud_time_days_from_env(),
+            ],
             axis_x: v4(sky.earth_axis_x),
             axis_y: v4(sky.earth_axis_y),
             axis_z: v4(sky.earth_axis_z),

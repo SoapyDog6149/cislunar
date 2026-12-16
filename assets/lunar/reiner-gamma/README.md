@@ -17,8 +17,18 @@
 ## Albedo
 
 - **Product:** `NAC_DTM_REINER_2M_MOSAIC_2M` orthophoto (2.00 m/px)
-- **Runtime:** `nac_dtm_reiner_2m_albedo_2048.png` — same crop window as the height tile
-  (8-bit display stretch for look-dev; not a photometrically normalized WAC product)
+- **Runtime file:** `nac_dtm_reiner_2m_albedo_2048.png` — same crop window as the height tile
+  (8-bit display stretch for look-dev; not a photometrically normalized WAC product).
+  The PNG on disk keeps the reconnaissance bake. At load time the renderer de-lits it
+  (retinex + DEM/acquisition-sun shade) before gain-match/feather and photometric relight.
+
+## Surround (vicinity)
+
+- **Runtime:** surround_albedo_2048.png / surround_albedo_1024.png — site-local blend of
+  NAC browse, 20 m ROI, and 100 m WAC morphology over +/-20.48 km.
+- At load time the renderer applies a retinex vicinity de-lit (no DEM pass; no co-registered
+  2 m height over the full extent) so the NAC/surround seam matches the de-lit NAC core.
+  NOVA_SURROUND_DELIT=0 keeps the baked file.
 
 ## Credit / license
 

@@ -24,14 +24,21 @@ use crate::{GraphicsBackend, QualityTier, TierSelection};
 struct FrameUniforms {
     view_proj: [[f32; 4]; 4],
     sun_dir_world: [f32; 3],
-    _pad0: f32,
+    /// 1 = Descent mid-alt NAC normal soften toward radial; 0 = full DEM normals.
+    nac_normal_soften: f32,
     camera_pos_world_f32: [f32; 3],
-    _pad1: f32,
+    /// 1 = wireframe / LOD-density diagnostic overlay (NOVA_DIAG_WIREFRAME=1).
+    diag_wireframe: f32,
     ambient: f32,
     exposure: f32,
     shadow_enabled: f32,
     shadow_bias: f32,
     light_view_proj: [[f32; 4]; 4],
+    /// >0: normal_tex is a site-local SLDEM atlas (degrees half-extent).
+    local_n_half_deg: f32,
+    local_n_center_lat: f32,
+    local_n_center_lon: f32,
+    _pad_local_n: f32,
 }
 
 #[repr(C)]
@@ -110,6 +117,7 @@ impl MaterialUniforms {
     }
 
     fn nac_prelit(settings: &RenderSettings) -> Self {
+        // Name is historical: mode 1 relights de-lit NAC with the lunar photometric law.
         Self {
             lighting_mode: 1.0,
             detail_strength: settings.detail_strength,
@@ -207,6 +215,8 @@ impl LookdevError {
 pub enum LookdevView {
     /// Mid-altitude Reiner (~12 km): Moon-centered NAC 2 m + coarse globe + local collar.
     NearField,
+    /// Judgment-only low lunar orbit (~100 km) over Reiner, oblique. Not the accepted globe.
+    LowLunarOrbit,
     /// Close approach below High Gate (~2.5 km): NAC 2 m relief fills more of the frame.
     CloseField,
     /// Tight pad view (~35 m from lander) to verify mesh vacuum plume + lander shading.
@@ -219,9 +229,29 @@ pub enum LookdevView {
     EarthLimb,
 }
 
-/// NearField / CloseField composite the Moon-centered NAC patch; Orbital does not.
-pub fn lookdev_includes_nac_for_band(band: GlobeLodBand) -> bool {
-    !matches!(band, GlobeLodBand::Orbital)
+/// t157: the Reiner Gamma NAC 2 m patch is no longer drawn in any band. The
+/// continuous global SLDEM clipmap / globe underneath is the lunar surface.
+pub fn lookdev_includes_nac_for_band(_band: GlobeLodBand) -> bool {
+    false
+}
+
+/// Look-dev site (lat, lon_east) in degrees. Default Reiner Gamma.
+/// t157: NOVA_LOOKDEV_SITE="lat,lon_east" aims the camera and the SLDEM clipmap
+/// at another site (e.g. Copernicus "9.62,339.92").
+fn lookdev_site_deg() -> (f64, f64) {
+    if let Ok(v) = std::env::var("NOVA_LOOKDEV_SITE") {
+        let parts: Vec<&str> = v.split(',').map(str::trim).collect();
+        if parts.len() == 2 {
+            if let (Ok(lat), Ok(lon)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
+                if lat.abs() <= 89.0 {
+                    eprintln!("lookdev site override: lat={lat} lon_east={lon} (NOVA_LOOKDEV_SITE)");
+                    return (lat, lon.rem_euclid(360.0));
+                }
+            }
+        }
+        eprintln!("ignoring NOVA_LOOKDEV_SITE={v:?}; expected \"lat,lon_east\"");
+    }
+    (terrain::REINER_LAT_DEG, terrain::REINER_LON_EAST_DEG)
 }
 
 pub struct LookdevRequest<'a> {
@@ -498,6 +528,7 @@ fn sun_ortho_light_matrix(
     sun_dir: Vec3,
     center_cam: Vec3,
     half_extent_m: f32,
+    depth_slack_m: f32,
 ) -> Mat4 {
     let forward = (-sun_dir).normalize();
     let up = if forward.y.abs() > 0.9 {
@@ -505,10 +536,17 @@ fn sun_ortho_light_matrix(
     } else {
         Vec3::Y
     };
-    let eye = center_cam - forward * (half_extent_m * 1.5);
+    // Center the ortho depth range on the shadow volume rather than 0.5 .. 3*half.
+    // NAC relief is ~133 m; a multi-kilometre far plane wasted depth precision and
+    // softened crater self-shadow.
+    let depth_center = half_extent_m * 1.5;
+    let slack = depth_slack_m.max(20.0);
+    let eye = center_cam - forward * depth_center;
     let view = Mat4::look_at_rh(eye, center_cam, up);
     let h = half_extent_m;
-    let proj = Mat4::orthographic_rh(-h, h, -h, h, 0.5, half_extent_m * 3.0);
+    let near = (depth_center - slack).max(0.25);
+    let far = depth_center + slack;
+    let proj = Mat4::orthographic_rh(-h, h, -h, h, near, far);
     proj * view
 }
 
@@ -545,7 +583,25 @@ fn model_normal_to_world(model_n: [f32; 3], east: DVec3, north: DVec3, up: DVec3
 
 /// Global LDEM world-normal map for globe / collar shading (16 ppd, 5760x2880).
 /// Returns None if the DEM cannot be loaded; callers then keep mesh normals.
+
+/// When NOVA_DIAG_FLAT_ALBEDO=1, replace RGB with mid-gray so frames show
+/// terrain shape (DEM lighting) without satellite brightness cues.
+fn diag_flat_albedo_rgba(rgba: &mut [u8], label: &str) {
+    if std::env::var("NOVA_DIAG_FLAT_ALBEDO").as_deref() != Ok("1") {
+        return;
+    }
+    let g = 128_u8;
+    for i in (0..rgba.len()).step_by(4) {
+        rgba[i] = g;
+        rgba[i + 1] = g;
+        rgba[i + 2] = g;
+        // keep alpha
+    }
+    eprintln!("DIAG flat albedo: {label} RGB -> gray {g} (alpha kept; mesh/DEM unchanged)");
+}
+
 fn load_globe_normal_view(
+
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     assets_root: &Path,
@@ -557,12 +613,17 @@ fn load_globe_normal_view(
             return None;
         }
     };
+    let sldem_global = moon_globe::GlobalSldem::load_optional(assets_root);
     let t0 = std::time::Instant::now();
-    // 16 ppd output; baseline 1 LDEM_64 post (~0.016 deg) for sharper crater walls.
-    // n2 used 2.0 and slopes were too soft to read against WAC albedo.
-    let (w, h, px) = moon_globe::build_ldem_world_normal_map(&dem, 5760, 2880, 1.0);
+    let (w, h, px) = if sldem_global.is_some() {
+        // SLDEM2015 slopes ±60°; LDEM at poles. Baseline 2 SLDEM posts.
+        moon_globe::build_sldem_world_normal_map(&dem, sldem_global.as_ref(), 5760, 2880, 2.0)
+    } else {
+        moon_globe::build_ldem_world_normal_map(&dem, 5760, 2880, 1.0)
+    };
     eprintln!(
-        "globe DEM normal map {w}x{h} from {:?} built in {:.2}s",
+        "globe DEM normal map {w}x{h} sldem_global={} ldem={:?} in {:.2}s",
+        sldem_global.is_some(),
         dem.kind,
         t0.elapsed().as_secs_f64()
     );
@@ -613,8 +674,8 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         }
         LookdevView::NearField => {
             // Mid-altitude above Reiner Gamma (~12 km up, ~24 km east).
-            let lat = terrain::REINER_LAT_DEG.to_radians();
-            let lon = terrain::REINER_LON_EAST_DEG.to_radians();
+            let lat = lookdev_site_deg().0.to_radians();
+            let lon = lookdev_site_deg().1.to_radians();
             let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
             let site_r = MOON_RADIUS_M - 1_765.0;
             let surface = dir * site_r;
@@ -622,14 +683,48 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let north = dir.cross(east).normalize();
             let eye = surface + dir * 12_000.0 + east * 24_000.0 + north * 2_500.0;
             let target = surface + east * (-500.0);
+            // Default: fixed look-dev key light (judgment frames). Simulated sun
+            // only when NOVA_LOOKDEV_SIM_SUN=1 (explicit time check; may be night).
             let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
-            let sun = (face + Vec3::new(0.32, 0.20, -0.14)).normalize();
+            let sun = if std::env::var("NOVA_LOOKDEV_SIM_SUN").as_deref() == Ok("1") {
+                let s = Vec3::from_array(sky.sun_dir.map(|v| v as f32)).normalize();
+                eprintln!(
+                    "lookdev near sun: SIMULATED (NOVA_LOOKDEV_SIM_SUN=1) dir={s:?} site_dot={:.3}",
+                    s.dot(face)
+                );
+                s
+            } else {
+                eprintln!("lookdev near sun: key-light (set NOVA_LOOKDEV_SIM_SUN=1 for simulated)");
+                (face + Vec3::new(0.32, 0.20, -0.14)).normalize()
+            };
             (eye, target, 150.0_f32, 46.0_f32, sun, 0.012_f32, 2.55_f32)
+        }
+        LookdevView::LowLunarOrbit => {
+            // Judgment-only ~100 km oblique over Reiner Gamma (not accepted orbital).
+            let lat = lookdev_site_deg().0.to_radians();
+            let lon = lookdev_site_deg().1.to_radians();
+            let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
+            let site_r = MOON_RADIUS_M - 1_765.0;
+            let surface = dir * site_r;
+            let east = DVec3::new(-dir.z, 0.0, dir.x).normalize();
+            let north = dir.cross(east).normalize();
+            let eye = surface + dir * 100_000.0 + east * 80_000.0 + north * 12_000.0;
+            let target = surface + east * (-2_000.0);
+            let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
+            let sun = if std::env::var("NOVA_LOOKDEV_SIM_SUN").as_deref() == Ok("1") {
+                let s = Vec3::from_array(sky.sun_dir.map(|v| v as f32)).normalize();
+                eprintln!("lookdev llo sun: SIMULATED site_dot={:.3}", s.dot(face));
+                s
+            } else {
+                eprintln!("lookdev llo sun: key-light");
+                (face + Vec3::new(0.32, 0.20, -0.14)).normalize()
+            };
+            (eye, target, 800.0_f32, 42.0_f32, sun, 0.012_f32, 2.45_f32)
         }
         LookdevView::CloseField => {
             // Below High Gate (~2.5 km): NAC 2 m relief should clearly read.
-            let lat = terrain::REINER_LAT_DEG.to_radians();
-            let lon = terrain::REINER_LON_EAST_DEG.to_radians();
+            let lat = lookdev_site_deg().0.to_radians();
+            let lon = lookdev_site_deg().1.to_radians();
             let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
             let site_r = MOON_RADIUS_M - 1_765.0;
             let surface = dir * site_r;
@@ -638,14 +733,24 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let eye = surface + dir * 2_500.0 + east * 1_800.0 + north * 400.0;
             let target = surface + east * 200.0;
             let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
-            let sun = (face + Vec3::new(0.35, 0.18, -0.12)).normalize();
+            let sun = if std::env::var("NOVA_LOOKDEV_SIM_SUN").as_deref() == Ok("1") {
+                let s = Vec3::from_array(sky.sun_dir.map(|v| v as f32)).normalize();
+                eprintln!(
+                    "lookdev close sun: SIMULATED (NOVA_LOOKDEV_SIM_SUN=1) site_dot={:.3}",
+                    s.dot(face)
+                );
+                s
+            } else {
+                eprintln!("lookdev close sun: key-light");
+                (face + Vec3::new(0.35, 0.18, -0.12)).normalize()
+            };
             (eye, target, 5.0_f32, 50.0_f32, sun, 0.012_f32, 2.05_f32)
         }
         LookdevView::LanderPad => {
             // Whole lander in frame, large enough to read hull + bell.
             // Mesh Y: feet~0 .. top~4.4 m at origin; feet sit at PAD_HOVER_M.
-            let lat = terrain::REINER_LAT_DEG.to_radians();
-            let lon = terrain::REINER_LON_EAST_DEG.to_radians();
+            let lat = lookdev_site_deg().0.to_radians();
+            let lon = lookdev_site_deg().1.to_radians();
             let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
             let site_r = MOON_RADIUS_M - 1_765.0;
             let surface = dir * site_r;
@@ -659,9 +764,19 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
             let east_f = Vec3::new(east.x as f32, east.y as f32, east.z as f32).normalize();
             let north_f = Vec3::new(north.x as f32, north.y as f32, north.z as f32).normalize();
-            // Camera is from +east/+north: put the sun in that same hemisphere so the
-            // camera-facing hull is the sunlit side (metal goes black when N·L≈0).
-            let sun = (face * 0.45 + east_f * 0.85 + north_f * 0.40).normalize();
+            let sun = if std::env::var("NOVA_LOOKDEV_SIM_SUN").as_deref() == Ok("1") {
+                let s = Vec3::from_array(sky.sun_dir.map(|v| v as f32)).normalize();
+                eprintln!(
+                    "lookdev pad sun: SIMULATED (NOVA_LOOKDEV_SIM_SUN=1) site_dot={:.3}",
+                    s.dot(face)
+                );
+                s
+            } else {
+                // Camera is from +east/+north: key light in that hemisphere so the
+                // camera-facing hull stays lit (accepted pad presentation).
+                eprintln!("lookdev pad sun: key-light (camera hemisphere)");
+                (face * 0.45 + east_f * 0.85 + north_f * 0.40).normalize()
+            };
             (eye, target, 0.45_f32, 40.0_f32, sun, 0.012_f32, 2.70_f32)
         }
         LookdevView::Orbital => {
@@ -669,8 +784,9 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             // Key the sun near the view direction so the facing hemisphere is
             // lit (previous frame left half the disk black), with a small
             // offset so DEM normals still read as relief.
-            let lat = 7.585_f64.to_radians();
-            let lon = 301.275_f64.to_radians();
+            let (site_lat, site_lon) = lookdev_site_deg();
+            let lat = site_lat.to_radians();
+            let lon = site_lon.to_radians();
             let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
             let eye = dir * (MOON_RADIUS_M * 3.6);
             let target = DVec3::ZERO;
@@ -679,12 +795,27 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             (eye, target, (MOON_RADIUS_M * 0.05) as f32, 35.0_f32, sun, 0.012_f32, 2.40_f32)
         }
     };
+    // Diagnostic only: NOVA_DIAG_EXPOSURE overrides the view exposure for this
+    // frame. Unset leaves every view's production exposure unchanged.
+    let exposure = match std::env::var("NOVA_DIAG_EXPOSURE") {
+        Ok(v) => match v.trim().parse::<f32>() {
+            Ok(e) if e.is_finite() && e > 0.0 => {
+                eprintln!("DIAG exposure override {e} (view default {exposure}) (NOVA_DIAG_EXPOSURE)");
+                e
+            }
+            _ => {
+                eprintln!("ignoring NOVA_DIAG_EXPOSURE={v:?}; expected a positive number");
+                exposure
+            }
+        },
+        Err(_) => exposure,
+    };
     // Pad view: camera up must be the local surface normal. World +Y (lunar pole)
     // is ~82 deg from local up at Reiner Gamma, which rolled the frame so the
     // upright lander read as lying on its side and the horizon ran vertically.
     let cam_up = if matches!(req.view, LookdevView::LanderPad) {
-        let lat = terrain::REINER_LAT_DEG.to_radians();
-        let lon = terrain::REINER_LON_EAST_DEG.to_radians();
+        let lat = lookdev_site_deg().0.to_radians();
+        let lon = lookdev_site_deg().1.to_radians();
         DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin())
     } else {
         DVec3::Y
@@ -699,18 +830,35 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     let mut uniforms = FrameUniforms {
         view_proj: view_proj.to_cols_array_2d(),
         sun_dir_world: sun_dir.to_array(),
-        _pad0: 0.0,
+        // §4.5: mid-alt normal soften eases 2 m DEM toward radial so lighting does
+        // not stamp a rectangle. Close/pad distances keep full normals (shader
+        // smoothstep). NOVA_NAC_NORMAL_SOFTEN=0 for two-sun checks later.
+        nac_normal_soften: if std::env::var("NOVA_NAC_NORMAL_SOFTEN").as_deref() == Ok("1") {
+            eprintln!("NAC normal soften enabled (NOVA_NAC_NORMAL_SOFTEN=1)");
+            1.0
+        } else {
+            0.0
+        },
         camera_pos_world_f32: [
             eye_out.x as f32,
             eye_out.y as f32,
             eye_out.z as f32,
         ],
-        _pad1: 0.0,
+        diag_wireframe: if std::env::var("NOVA_DIAG_WIREFRAME").as_deref() == Ok("1") {
+            eprintln!("DIAG wireframe/LOD overlay enabled (NOVA_DIAG_WIREFRAME=1)");
+            1.0
+        } else {
+            0.0
+        },
         ambient,
         exposure,
         shadow_enabled: 0.0,
         shadow_bias: 0.002,
         light_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+        local_n_half_deg: 0.0,
+        local_n_center_lat: 0.0,
+        local_n_center_lon: 0.0,
+        _pad_local_n: 0.0,
     };
 
     let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -934,14 +1082,16 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     });
 
     let detail_neutral = make_solid_detail_view(device, queue)?;
+    // §4.1 freeze: legacy UV detail_albedo_512 multiply stays off (speckled the NAC strip).
     let detail_path = req.assets_root.join("lunar/reiner-gamma/detail_albedo_512.png");
-    let detail_nac_view = if detail_path.is_file() && settings.detail_strength > 0.0 {
+    let legacy_detail_strength = 0.0_f32;
+    let _detail_nac_view = if detail_path.is_file() && legacy_detail_strength > 0.0 {
         let (dw, dh, dpix) = load_rgba8(&detail_path)?;
         eprintln!(
             "detail albedo {}x{} strength={:.2} tiling={:.1} fade={:.0}..{:.0}m",
             dw,
             dh,
-            settings.detail_strength,
+            legacy_detail_strength,
             settings.detail_tiling,
             settings.detail_fade_start_m,
             settings.detail_fade_end_m
@@ -949,7 +1099,8 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         upload_rgba_texture(device, queue, dw, dh, &dpix, "detail_albedo_512")?
     } else {
         eprintln!(
-            "detail albedo unused (strength={:.2}, present={})",
+            "detail albedo unused (legacy_strength={:.2}, tier_strength={:.2}, present={})",
+            legacy_detail_strength,
             settings.detail_strength,
             detail_path.is_file()
         );
@@ -959,6 +1110,19 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     // Neutral PBR maps for terrain / plume (non-lander). OpenGL flat normal = (0.5,0.5,1).
     let metallic_zero = make_solid_rgba_view(device, queue, [0, 0, 0, 255], "metallic-zero")?;
     let roughness_half = make_solid_rgba_view(device, queue, [128, 128, 128, 255], "roughness-half")?;
+    // NAC-derived detail for satellite imagery outside the sharp NAC patch.
+    // Bound on the unused terrain roughness slot. NOVA_SURFACE_DETAIL=0 disables it.
+    // §4.1 freeze: tiled residual / micro / detail-normal bump stay off. Do not retune up.
+    let surface_detail_path = req
+        .assets_root
+        .join("lunar/reiner-gamma/detail_albedo_surface_512.png");
+    let surface_detail_off = true;
+    let surface_detail_view = {
+        eprintln!("surface detail off (frozen §4.1)");
+        make_solid_rgba_view(device, queue, [128, 128, 128, 255], "surface-detail-neutral")?
+    };
+    let surface_detail_strength = 0.0_f32;
+    let _ = (surface_detail_off, surface_detail_path.is_file());
     let normal_flat = make_solid_rgba_view(device, queue, [128, 128, 255, 255], "normal-flat")?;
     let globe_normal = load_globe_normal_view(device, queue, req.assets_root);
 
@@ -1010,13 +1174,13 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
 
     // Fallback 1x1 grey if a mesh material is missing a map.
     if !material_bgs.contains_key("fallback") {
+        // Keep off the frames/ output dir: concurrent runs truncated _fallback_albedo.png
+        // there ("unexpected end of file"). /tmp is private to the process.
         let fallback_path = {
-            let dir = req
-                .out_png
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."));
-            let p = dir.join("_fallback_albedo.png");
+            let p = std::env::temp_dir().join(format!(
+                "nova_c_fallback_albedo_{}.png",
+                std::process::id()
+            ));
             let img = RgbaImage::from_pixel(1, 1, image::Rgba([180, 180, 180, 255]));
             img.save(&p)
                 .map_err(|e| LookdevError::Io(format!("fallback png: {e}")))?;
@@ -1083,45 +1247,68 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     let mut draws: Vec<DrawItem> = Vec::new();
     // Camera-relative shadow volume center + half-extent (metres). Orbital stays None.
     let mut shadow_volume: Option<(Vec3, f32)> = None;
+    // Phase-1 site-local SLDEM normal atlas params (written into frame uniforms below).
+    let mut local_n_half_deg = 0.0_f32;
+    let mut local_n_center_lat = 0.0_f32;
+    let mut local_n_center_lon = 0.0_f32;
 
     match req.view {
-        LookdevView::NearField | LookdevView::CloseField | LookdevView::LanderPad => {
-            let (terrain, seam) = terrain::load_nasa_reiner_heightfield_moon_centered(
-                req.assets_root,
-                HeightfieldMeshOptions {
-                    stride: req.terrain_stride.max(1),
-                },
-            )
-            .map_err(LookdevError::Terrain)?;
-            assert!(
-                terrain.is_heightfield && terrain.moon_centered,
-                "near-field must be Moon-centered NAC heightfield"
-            );
-            for s in &seam {
-                eprintln!(
-                    "seam[{}]: nac={:.1} lola={:.1} delta={:.1} m",
-                    s.label, s.nac_height_m, s.lola_height_m, s.delta_m
-                );
-            }
-            eprintln!(
-                "terrain: moon-centered posts={}x{} spacing_m={:.3} half_extent_m={:.1} mean_r={:.1} verts={}",
-                terrain.vertex_posts_x,
-                terrain.vertex_posts_z,
-                terrain.post_spacing_m,
-                terrain.half_extent_m,
-                terrain.mean_radius_m,
-                terrain.mesh.vertices.len()
-            );
-
-            // Altitude LOD: coarse sphere (orbital budget) + local LDEM collar under descent/near.
-            let site_r = MOON_RADIUS_M + terrain.reference_elevation_m as f64;
-            let alt_m = eye.length() - site_r;
+        LookdevView::NearField | LookdevView::LowLunarOrbit | LookdevView::CloseField | LookdevView::LanderPad => {
+            // Altitude LOD first so Descent can attenuate NAC relief (self-shadow
+            // punch was the overcontrasted rectangle, not albedo alone).
+            let site_r_approx = MOON_RADIUS_M - 1_765.0;
+            let alt_m = eye.length() - site_r_approx;
             let lod = moon_globe::select_globe_lod(
                 alt_m,
                 settings.tier,
-                terrain::REINER_LAT_DEG,
-                terrain::REINER_LON_EAST_DEG,
+                lookdev_site_deg().0,
+                lookdev_site_deg().1,
             );
+            // t163: Reiner Gamma 2 m NAC elevation/orthophoto stay permanently off.
+            let terrain_nac = if lookdev_includes_nac_for_band(lod.band) {
+                let (height_feather_uv, height_relief_scale, shade_normals_from_ldem) =
+                    if matches!(lod.band, GlobeLodBand::Descent) {
+                        (terrain::NAC_FEATHER_UV, 1.0_f64, false)
+                    } else {
+                        (0.0_f64, 1.0_f64, false)
+                    };
+                let (terrain, seam) = terrain::load_nasa_reiner_heightfield_moon_centered(
+                    req.assets_root,
+                    HeightfieldMeshOptions {
+                        stride: req.terrain_stride.max(1),
+                        height_feather_uv,
+                        height_relief_scale,
+                        shade_normals_from_ldem,
+                    },
+                )
+                .map_err(LookdevError::Terrain)?;
+                assert!(
+                    terrain.is_heightfield && terrain.moon_centered,
+                    "near-field must be Moon-centered NAC heightfield"
+                );
+                for s in &seam {
+                    eprintln!(
+                        "seam[{}]: nac={:.1} lola={:.1} delta={:.1} m",
+                        s.label, s.nac_height_m, s.lola_height_m, s.delta_m
+                    );
+                }
+                eprintln!(
+                    "terrain: moon-centered posts={}x{} spacing_m={:.3} half_extent_m={:.1} mean_r={:.1} verts={}",
+                    terrain.vertex_posts_x,
+                    terrain.vertex_posts_z,
+                    terrain.post_spacing_m,
+                    terrain.half_extent_m,
+                    terrain.mean_radius_m,
+                    terrain.mesh.vertices.len()
+                );
+                Some(terrain)
+            } else {
+                eprintln!(
+                    "NAC 2 m elevation/orthophoto permanently off (lookdev_includes_nac_for_band=false); SLDEM clipmap only"
+                );
+                None
+            };
+            let _ = terrain_nac.as_ref();
             let (globe, local_collar) = moon_globe::load_moon_globe_with_lod(req.assets_root, &lod)
                 .map_err(LookdevError::Globe)?;
             let coarse_verts = globe.mesh.vertices.len();
@@ -1138,36 +1325,210 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             );
             let _ = GlobeLodBand::Descent;
 
-            let globe_bg = make_albedo_bind_group(
-                device,
-                queue,
-                &tex_bgl,
-                &globe_sampler,
-                &globe.albedo_path,
-                &detail_neutral,
-                &metallic_zero,
-                &roughness_half,
-                globe_normal.as_ref().unwrap_or(&normal_flat),
-                {
-                    let mut m = MaterialUniforms::underlay(&settings);
-                    if globe_normal.is_some() {
-                        m._plume_pad = 1.0; // sample the global DEM normal map
-                    }
-                    m
-                },
-                "nasa_lunar_global",
-            )?;
+            // Phase 1 (t163): fragment-rate SLDEM normals on the clipmap.
+            // NOVA_DIAG_DEM_NORMALS=0 forces flat/vertex normals for isolation.
+            let diag_flat = std::env::var("NOVA_DIAG_FLAT_ALBEDO").as_deref() == Ok("1");
+            let diag_dem_n_off = std::env::var("NOVA_DIAG_DEM_NORMALS").as_deref() == Ok("0");
+            if diag_dem_n_off {
+                eprintln!("DIAG DEM normals disabled (NOVA_DIAG_DEM_NORMALS=0); vertex/flat only");
+            }
+            let site_deg = lookdev_site_deg();
+            let use_local_sldem_n = matches!(lod.band, GlobeLodBand::Descent | GlobeLodBand::Near)
+                && !diag_dem_n_off;
+            // Site-local SLDEM normal atlas (~118 m/px over +/-8 deg at 4096).
+            // Fragment samples this instead of interpolated vertex normals.
+            let local_sldem_normal: Option<wgpu::TextureView> = if use_local_sldem_n {
+                let dem = moon_globe::GlobalLdem::load_preferred(req.assets_root).ok();
+                let sldem_g = moon_globe::GlobalSldem::load_optional(req.assets_root);
+                if let Some(dem) = dem.as_ref() {
+                    let half_deg = 8.0_f64;
+                    let size = 4096_u32;
+                    let t0 = std::time::Instant::now();
+                    let (w, h, px) = moon_globe::build_sldem_local_world_normal_map(
+                        dem,
+                        sldem_g.as_ref(),
+                        site_deg.0,
+                        site_deg.1,
+                        half_deg,
+                        size,
+                        1.0,
+                    );
+                    eprintln!(
+                        "clipmap fragment SLDEM normals {w}x{h} half_deg={half_deg} site=({:.3},{:.3}) in {:.2}s",
+                        site_deg.0,
+                        site_deg.1,
+                        t0.elapsed().as_secs_f64()
+                    );
+                    Some(upload_rgba_texture_linear(device, queue, w, h, &px, "sldem-local-n")?)
+                } else {
+                    eprintln!("local SLDEM normals skipped (no LDEM)");
+                    None
+                }
+            } else {
+                None
+            };
+            let clipmap_n_view = if diag_dem_n_off {
+                &normal_flat
+            } else {
+                local_sldem_normal
+                    .as_ref()
+                    .or(globe_normal.as_ref())
+                    .unwrap_or(&normal_flat)
+            };
+            let globe_n_view = if diag_dem_n_off {
+                &normal_flat
+            } else if matches!(lod.band, GlobeLodBand::Descent | GlobeLodBand::Near) {
+                // Prefer local atlas on the coarse globe underlay too while in descent.
+                clipmap_n_view
+            } else {
+                globe_normal.as_ref().unwrap_or(&normal_flat)
+            };
+            // Stash local atlas params for the frame uniform rewrite below.
+            local_n_half_deg = if local_sldem_normal.is_some() && !diag_dem_n_off {
+                8.0_f32
+            } else {
+                0.0_f32
+            };
+            local_n_center_lat = site_deg.0 as f32;
+            local_n_center_lon = site_deg.1 as f32;
+            let globe_bg = if diag_flat {
+                eprintln!("DIAG flat albedo: globe -> gray 128 (relief lighting, no globe grade)");
+                make_albedo_bind_group_rgba(
+                    device,
+                    queue,
+                    &tex_bgl,
+                    &globe_sampler,
+                    1,
+                    1,
+                    &[128, 128, 128, 255],
+                    &detail_neutral,
+                    &metallic_zero,
+                    &roughness_half,
+                    globe_n_view,
+                    {
+                        let mut m = MaterialUniforms::underlay(&settings);
+                        m.detail_strength = 0.0;
+                        m.detail_tiling = 0.0;
+                        m.site_lat_deg = local_n_center_lat;
+                        m.site_lon_east_deg = local_n_center_lon;
+                        // Flat albedo: use fragment DEM normals when bound so relief reads.
+                        // _plume_pad also selects the globe grade. DEM-normal-off keeps the
+                        // grade on; the bound flat placeholder makes the shader use vertex normals.
+                        m._plume_pad = if diag_dem_n_off {
+                            if diag_flat { 1.0 } else { 0.0 }
+                        } else if local_sldem_normal.is_some() || globe_normal.is_some() {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        m
+                    },
+                    "nasa_lunar_global",
+                )?
+            } else {
+                make_albedo_bind_group(
+                    device,
+                    queue,
+                    &tex_bgl,
+                    &globe_sampler,
+                    &globe.albedo_path,
+                    &detail_neutral,
+                    &metallic_zero,
+                    &surface_detail_view,
+                    globe_n_view,
+                    {
+                        let mut m = MaterialUniforms::underlay(&settings);
+                        m.detail_strength = surface_detail_strength;
+                        m.detail_tiling = 4096.0;
+                        m.site_lat_deg = local_n_center_lat;
+                        m.site_lon_east_deg = local_n_center_lon;
+                        // Keep globe grade when only DEM normals are disabled.
+                        m._plume_pad = 1.0;
+                        m
+                    },
+                    "nasa_lunar_global",
+                )?
+            };
             material_bgs.insert("nasa_lunar_global".into(), globe_bg);
 
-            // Site-local RGBA surround sampled in world east/north over WAC (no UV remap /
-            // clamp stretch). Texture size is tier-scaled; coverage alpha falls back to WAC.
+            // Descent/LLO: same global WAC collar as the orbital globe (Sol/RSS one colour).
+            // Close/pad (Near band): site surround over WAC for local context.
             let surround_rel = settings.surround_albedo_rel();
             let surround_path = req.assets_root.join(surround_rel);
             let surround_half_m = terrain::SurroundBounds::REINER_HALF_EXTENT_M as f32;
-            let collar_bg = if surround_path.is_file() {
-                let (sw, sh, spix) = load_rgba8(&surround_path)?;
+            let collar_bg = if matches!(lod.band, GlobeLodBand::Descent | GlobeLodBand::Near) {
                 eprintln!(
-                    "surround albedo {} {}x{} half_extent_m={:.0} (tier {} px)",
+                    "Descent/LLO collar: {} + {} normals",
+                    if diag_flat { "flat gray" } else { "global WAC" },
+                    if local_sldem_normal.is_some() && !diag_dem_n_off {
+                        "fragment-rate SLDEM"
+                    } else if diag_dem_n_off {
+                        "vertex/flat (DEM n off)"
+                    } else {
+                        "equirect DEM"
+                    }
+                );
+                if diag_flat {
+                    make_albedo_bind_group_rgba(
+                        device,
+                        queue,
+                        &tex_bgl,
+                        &globe_sampler,
+                        1,
+                        1,
+                        &[128, 128, 128, 255],
+                        &detail_neutral,
+                        &metallic_zero,
+                        &roughness_half,
+                        clipmap_n_view,
+                        {
+                            let mut m = MaterialUniforms::underlay(&settings);
+                            m.detail_strength = 0.0;
+                            m.detail_tiling = 0.0;
+                            m.site_lat_deg = local_n_center_lat;
+                            m.site_lon_east_deg = local_n_center_lon;
+                            // Flat albedo diag: keep DEM normals when available so shape reads.
+                            // DEM-normal-off keeps this grade flag; flat placeholder -> vertex normals.
+                            m._plume_pad = if diag_dem_n_off {
+                                1.0
+                            } else if local_sldem_normal.is_some() {
+                                1.0
+                            } else {
+                                0.0
+                            };
+                            m
+                        },
+                        "nasa_lunar_collar_descent",
+                    )?
+                } else {
+                    make_albedo_bind_group(
+                        device,
+                        queue,
+                        &tex_bgl,
+                        &globe_sampler,
+                        &globe.albedo_path,
+                        &detail_neutral,
+                        &metallic_zero,
+                        &surface_detail_view,
+                        clipmap_n_view,
+                        {
+                            let mut m = MaterialUniforms::underlay(&settings);
+                            m.detail_strength = surface_detail_strength;
+                            m.detail_tiling = 4096.0;
+                            m.site_lat_deg = local_n_center_lat;
+                            m.site_lon_east_deg = local_n_center_lon;
+                            // Keep collar grade when only DEM normals are disabled.
+                            m._plume_pad = 1.0;
+                            m
+                        },
+                        "nasa_lunar_collar_descent",
+                    )?
+                }
+            } else if surround_path.is_file() {
+                let (sw, sh, spix) = terrain::load_surround_albedo_delit(req.assets_root, surround_rel)
+                    .map_err(LookdevError::Terrain)?;
+                eprintln!(
+                    "surround albedo {} {}x{} half_extent_m={:.0} (tier {} px, vicinity-delit)",
                     surround_rel, sw, sh, surround_half_m, settings.surround_tex_size
                 );
                 let surround_view =
@@ -1180,10 +1541,12 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     &globe.albedo_path,
                     &surround_view,
                     &metallic_zero,
-                    &roughness_half,
+                    &surface_detail_view,
                     globe_normal.as_ref().unwrap_or(&normal_flat),
                     {
                         let mut m = MaterialUniforms::underlay_with_surround(&settings, surround_half_m);
+                        m.detail_strength = surface_detail_strength;
+                        m.detail_tiling = 4096.0;
                         if globe_normal.is_some() {
                             m._plume_pad = 1.0; // sample the global DEM normal map
                         }
@@ -1197,20 +1560,38 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             };
             material_bgs.insert("nasa_lunar_collar".into(), collar_bg);
 
-            // Mid-alt (Descent) only: lift opaque NAC vs WAC ring without the
-            // close-frame 1.70 overshoot that washed/brightened CloseField.
-            // Mild mid-alt lift only — large boosts made the NAC patch read as a torn stamp.
-            // Lift NAC toward HLS silver-gray; keep below the prior clip-white blowout.
-            let nac_gain_boost = if matches!(lod.band, GlobeLodBand::Descent) {
-                1.65
-            } else {
-                1.90
-            };
-            let (nw, nh, nac_rgba) = terrain::build_nac_albedo_matched_feathered_with_gain_boost(
+            // t163: no NAC mesh material while the patch is permanently off.
+            if lookdev_includes_nac_for_band(lod.band) {
+            // Close/pad: full NAC photo HF, feather 0.15, gain 1.70 (protect step 7).
+            let nac_gain_boost = 1.70_f64;
+            let nac_feather = 0.15_f64;
+            let (nw, nh, mut nac_rgba) = terrain::build_nac_albedo_matched_feathered_ex(
                 req.assets_root,
                 nac_gain_boost,
-            )
-            .map_err(LookdevError::Terrain)?;
+                nac_feather,
+                0,
+                false,
+                0,
+            ).map_err(LookdevError::Terrain)?;
+            if std::env::var("NOVA_DIAG_FLAT_ALBEDO").as_deref() == Ok("1") {
+                let mut mean = 0.0_f32;
+                let mut n = 0_u32;
+                for i in (0..nac_rgba.len()).step_by(4) {
+                    if nac_rgba[i + 3] > 8 {
+                        mean += nac_rgba[i] as f32;
+                        n += 1;
+                    }
+                }
+                let g = if n > 0 { (mean / n as f32).round().clamp(32.0, 220.0) as u8 } else { 128 };
+                for i in (0..nac_rgba.len()).step_by(4) {
+                    nac_rgba[i] = g;
+                    nac_rgba[i + 1] = g;
+                    nac_rgba[i + 2] = g;
+                }
+                eprintln!(
+                    "DIAG flat albedo: NASA RGB -> gray {g} (alpha/feather kept; mesh/DEM unchanged)"
+                );
+            }
             let nasa_bg = make_albedo_bind_group_rgba(
                 device,
                 queue,
@@ -1219,14 +1600,20 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 nw,
                 nh,
                 &nac_rgba,
-                &detail_nac_view,
+                &detail_neutral,
                 &metallic_zero,
                 &roughness_half,
                 &normal_flat,
-                MaterialUniforms::nac_prelit(&settings),
+                {
+                    let mut m = MaterialUniforms::nac_prelit(&settings);
+                    m.detail_strength = 0.0;
+                    m.detail_tiling = 0.0;
+                    m
+                },
                 "nasa_lunar_matched",
             )?;
             material_bgs.insert("nasa_lunar".into(), nasa_bg);
+            }
 
             let upload_cpu = |cpu: &crate::mesh::CpuMesh, bg: &wgpu::BindGroup| -> DrawItem {
                 let positions: Vec<[f32; 3]> = cpu.vertices.iter().map(|v| v.position).collect();
@@ -1268,16 +1655,17 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 collar_draw.role = DrawRole::Underlay;
                 draws.push(collar_draw);
                 eprintln!(
-                    "collar drawn intact verts={} indices={} wac_uv+world_surround (stencil masks opaque NAC core)",
+                    "collar drawn intact verts={} indices={} (stencil marks only if NAC opaque texels exist)",
                     collar.vertices.len(),
                     collar.indices.len()
                 );
             } else {
-                eprintln!("no local collar; globe intact (stencil masks opaque NAC core)");
+                eprintln!("no local collar; globe intact");
             }
             // Feathered / gain-matched NAC orthophoto on Moon-centered 2 m mesh
             // for mid-alt (Descent) and close (Near) bands — not Orbital.
             if lookdev_includes_nac_for_band(lod.band) {
+                let terrain = terrain_nac.as_ref().expect("NAC band requires heightfield");
                 // True NAC elevation + tiny z-fight bias only (not a height slab).
                 let bias = terrain::NAC_ZFIGHT_BIAS_M;
                 let mut nac_mesh = terrain.mesh.clone();
@@ -1302,12 +1690,27 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
 
             // Lander + mesh vacuum plume at the pad, oriented to local ENU
             // (model +Y → local up / body +z; plume along −up into the surface).
-            let lat = terrain::REINER_LAT_DEG.to_radians();
-            let lon = terrain::REINER_LON_EAST_DEG.to_radians();
+            let site = lookdev_site_deg();
+            let lat = site.0.to_radians();
+            let lon = site.1.to_radians();
             let up = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
             let east = DVec3::new(-up.z, 0.0, up.x).normalize();
             let north = up.cross(east).normalize();
-            let lander_r = MOON_RADIUS_M + terrain.reference_elevation_m as f64 + terrain::NAC_ZFIGHT_BIAS_M;
+            // t157: NAC patch removed; sit the lander on the SLDEM surface now drawn.
+            let ground_h_m = moon_globe::GlobalSldem::load_optional(req.assets_root)
+                .and_then(|g| g.try_height_m(site.1, site.0).map(|h| h as f64))
+                .or_else(|| terrain_nac.as_ref().map(|t| t.reference_elevation_m as f64))
+                .unwrap_or(-1_765.0);
+            eprintln!(
+                "lander ground: sldem_h={ground_h_m:.1} m site=({:.3},{:.3}) nac_ref={}",
+                site.0,
+                site.1,
+                terrain_nac
+                    .as_ref()
+                    .map(|t| format!("{:.1}", t.reference_elevation_m))
+                    .unwrap_or_else(|| "off".into())
+            );
+            let lander_r = MOON_RADIUS_M + ground_h_m + terrain::NAC_ZFIGHT_BIAS_M;
             // Pad look-dev: hover so the mesh plume below the engine is above
             // the surface instead of buried in the terrain (depth-occluded).
             let hover_m = if matches!(req.view, LookdevView::LanderPad) {
@@ -1320,10 +1723,13 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 let c = lander_origin - eye_out;
                 let center_cam = Vec3::new(c.x as f32, c.y as f32, c.z as f32);
                 let half = match req.view {
-                    LookdevView::LanderPad => 28.0_f32,
+                    // Wider than the craft so nearby NAC crater rims can cast onto the pad.
+                    LookdevView::LanderPad => 56.0_f32,
                     // Cover the NAC patch so the ortho does not stamp a smaller dark square.
                     LookdevView::CloseField => 2200.0_f32,
-                    LookdevView::NearField => 3200.0_f32,
+                    // Near/LLO: ortho must cover the visible ground; a tight box reads as a gray square.
+                    LookdevView::NearField => 9000.0_f32,
+                    LookdevView::LowLunarOrbit => 28000.0_f32,
                     LookdevView::Orbital | LookdevView::EarthLimb => 48.0_f32,
                 };
                 shadow_volume = Some((center_cam, half));
@@ -1501,25 +1907,54 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 globe.height_max_m,
                 globe.dem_path.display()
             );
-            let globe_bg = make_albedo_bind_group(
-                device,
-                queue,
-                &tex_bgl,
-                &globe_sampler,
-                &globe.albedo_path,
-                &detail_neutral,
-                &metallic_zero,
-                &roughness_half,
-                globe_normal.as_ref().unwrap_or(&normal_flat),
-                {
-                    let mut m = MaterialUniforms::underlay(&settings);
-                    if globe_normal.is_some() {
-                        m._plume_pad = 1.0; // sample the global DEM normal map
-                    }
-                    m
-                },
-                "nasa_lunar_global",
-            )?;
+            let diag_flat = std::env::var("NOVA_DIAG_FLAT_ALBEDO").as_deref() == Ok("1");
+            let globe_bg = if diag_flat {
+                eprintln!("DIAG flat albedo: orbital globe -> gray 128 (DEM normals)");
+                make_albedo_bind_group_rgba(
+                    device,
+                    queue,
+                    &tex_bgl,
+                    &globe_sampler,
+                    1,
+                    1,
+                    &[128, 128, 128, 255],
+                    &detail_neutral,
+                    &metallic_zero,
+                    &roughness_half,
+                    globe_normal.as_ref().unwrap_or(&normal_flat),
+                    {
+                        let mut m = MaterialUniforms::underlay(&settings);
+                        m.detail_strength = 0.0;
+                        m.detail_tiling = 0.0;
+                        // Keep DEM normal map sampling for orbital crater shading.
+                        m._plume_pad = if globe_normal.is_some() { 1.0 } else { 0.0 };
+                        m
+                    },
+                    "nasa_lunar_global",
+                )?
+            } else {
+                make_albedo_bind_group(
+                    device,
+                    queue,
+                    &tex_bgl,
+                    &globe_sampler,
+                    &globe.albedo_path,
+                    &detail_neutral,
+                    &metallic_zero,
+                    &surface_detail_view,
+                    globe_normal.as_ref().unwrap_or(&normal_flat),
+                    {
+                        let mut m = MaterialUniforms::underlay(&settings);
+                        m.detail_strength = surface_detail_strength;
+                        m.detail_tiling = 4096.0;
+                        if globe_normal.is_some() {
+                            m._plume_pad = 1.0;
+                        }
+                        m
+                    },
+                    "nasa_lunar_global",
+                )?
+            };
             material_bgs.insert("nasa_lunar_global".into(), globe_bg);
 
             // Moon-centered: positions already world metres; camera-relative translate.
@@ -1878,23 +2313,46 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     let depth_view = depth_tex.create_view(&Default::default());
 
     // Enable sun shadows for descent views; orbital keeps lighting without a local map.
-    let shadows_wanted = std::env::var("NOVA_SHADOWS")
-        .map(|v| v != "0")
-        .unwrap_or(true);
+    // Plan step 6: diagnosis showed the gray square inside the patch is the local
+    // shadow map volume. Keep shadows for close/pad; default them off for near/LLO.
+    // Default ON for all views (Sol/RSS crater self-shadow). Set NOVA_SHADOWS=0 only to diagnose.
+    uniforms.local_n_half_deg = local_n_half_deg;
+    uniforms.local_n_center_lat = local_n_center_lat;
+    uniforms.local_n_center_lon = local_n_center_lon;
+    if local_n_half_deg > 0.5 {
+        eprintln!(
+            "frame local SLDEM normals half_deg={local_n_half_deg} center=({local_n_center_lat},{local_n_center_lon})"
+        );
+    }
+
+    let shadows_wanted = match std::env::var("NOVA_SHADOWS") {
+        Ok(v) => v != "0",
+        Err(_) => true,
+    };
     let active_frame_bg = if shadows_wanted {
         if let Some((center, half)) = shadow_volume {
-        let light_vp = sun_ortho_light_matrix(sun_dir, center, half);
+        // Depth slack: pad needs lander+nearby craters; close/near need NAC relief
+        // (~133 m) plus margin for sun-oblique paths through the volume.
+        let depth_slack = match req.view {
+            LookdevView::LanderPad => 48.0_f32,
+            LookdevView::CloseField => 280.0_f32,
+            LookdevView::NearField => 420.0_f32,
+            LookdevView::LowLunarOrbit => 900.0_f32,
+            LookdevView::Orbital | LookdevView::EarthLimb => 80.0_f32,
+        };
+        let light_vp = sun_ortho_light_matrix(sun_dir, center, half, depth_slack);
         uniforms.light_view_proj = light_vp.to_cols_array_2d();
         uniforms.shadow_enabled = 1.0;
+        // Constant bias kept modest; slope-scale lives in sample_shadow (WGSL).
         uniforms.shadow_bias = match (req.view, settings.tier) {
-            (LookdevView::LanderPad, _) => 0.004,
-            (_, crate::QualityTier::Low) => 0.003,
-            _ => 0.002,
+            (LookdevView::LanderPad, _) => 0.0025,
+            (_, crate::QualityTier::Low) => 0.0025,
+            _ => 0.0015,
         };
         queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         eprintln!(
-            "shadow map {}x{} half_extent_m={:.0} enabled=1",
-            shadow_res, shadow_res, half
+            "shadow map {}x{} half_extent_m={:.0} depth_slack_m={:.0} enabled=1",
+            shadow_res, shadow_res, half, depth_slack
         );
         &frame_bg
     } else {
@@ -1905,7 +2363,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     } else {
         uniforms.shadow_enabled = 0.0;
         queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-        eprintln!("shadow map disabled (NOVA_SHADOWS=0)");
+        eprintln!("shadow map disabled (NOVA_SHADOWS=0 or unwanted)");
         &frame_bg_no_shadow
     };
 
