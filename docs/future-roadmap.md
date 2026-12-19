@@ -1,35 +1,35 @@
 # Future roadmap (post-nominal)
 
 **Status:** record only. Do **not** implement these until the current phases
-(Phase 0–3 look-dev, plant/GNC, Windows x64+ARM64) and any explicitly resumed
-surface work are complete and stable.
+(Phase 0–3, `docs/PLAN.md` Steps 3–10, plant/GNC, Windows x64+ARM64) are
+complete and stable.
 
 This file captures Darren’s handoff of modular extensions that build on the
 existing `crates/sim` plant, `ActuatorCommand` / sensor update boundary, and
-tier-scaled rendering. Physics stays **200 Hz bit-identical**; quality tiers
-**never** gate physics correctness. Targets remain Surface Laptop 7 / RTX 3060 /
-RTX 5080, Windows x64 + ARM64.
+tier-scaled rendering. Physics stays **200 Hz bit-identical** (plus the Step 6
+`400 Hz` sub-stepped contact solver); quality tiers **never** gate physics
+correctness. Targets remain Surface Laptop 7 / RTX 3060 / RTX 5080, Windows x64
++ ARM64.
 
-On **13 Dec 2026** Darren accepted the current Reiner Gamma close/mid-alt look
-as a checkpoint so other Phase 3 work can continue. Items in **Deferred surface
-(Phase 3 later)** below are **not** implemented now.
+## Superseded 13 Dec deferred surface notes (now in active `PLAN.md`)
 
-## Deferred surface (Phase 3 later — not implemented now)
+On **13 Dec 2026**, the earlier Reiner Gamma NAC 2 m + `LDEM_64` + site-local
+surround look was accepted as a temporary checkpoint so other Phase 3 work
+could proceed. On **16 Dec 2026**, live toroidal cube-sphere clipmap
+streaming (`L0–L8` `R16` height / `L0–L7` `BC1` albedo) landed in `4217f81`,
+and on **19 Dec 2026** [`docs/PLAN.md`](PLAN.md) §5 and §7 replaced those
+legacy deferred items with the active sequence:
 
-Recorded after the accepted look-dev checkpoint (`docs/phases.md`):
-
-- More extensive close- and mid-alt **surround quality** (remove remaining
-  blocky/bright close margins, right-edge streaking, mid-alt hard strip edge,
-  limb-side streaking / contrast gap).
-- **Whole-Moon LOD** beyond the current coarse sphere + local LDEM collar
-  (clipmap / quadtree style as in the handoff).
-- **Procedural** KSA / KSP RSS-style close-up texturing and detail — only after
-  real NASA data paths are settled; not started.
-- Optional wider / higher-tier site tiles and radiometric seam work beyond the
-  frozen surround bake.
-
-Do **not** treat these as open must-fix blockers for plume, Earth, stars,
-shadows, or packaging prep.
+- Pre-Step-3 shader polish (`BC1` Rec.709 desaturation, multi-face frustum
+  streaming, finite clamped explicit LOD)
+- Step 3 lunar photometry, EV exposure, filmic tonemap
+- Step 4 `< 18 km` distance-filtered fBm micro-detail & GPU-instanced 3D rocks
+- Step 5 lossless `delta-R16` + `zstd` `.pak` archives & streaming presets
+- Step 6 shared `terrain_eval`, `1–50 m` crater bowls, `400 Hz` contact solver
+- Step 7 clipmap geomorphing, `textureSampleGrad`, conditional lossless `R8` albedo
+- Step 8 sparse `L4–L7` DEM horizon self-shadow map
+- Step 9 texel-snapped 2-cascade CSM, SMAA/TAA, `be5a9ac` plume lock, dust VFX, auto-exposure starfield
+- Step 10 live `100 km → touchdown` verification on RTX 3060 / 5080 / SL7
 
 ## Architecture constraints (unchanged)
 
@@ -48,7 +48,7 @@ shadows, or packaging prep.
 
 ## Post-landing and surface ops
 
-- Contact / soil models, tip-over, dust, thermal soak.
+- Contact / soil models beyond Step 6, tip-over, dust, thermal soak.
 - Instrument deployment and surface operations.
 
 ## Avionics, buses, firmware
@@ -92,9 +92,9 @@ shadows, or packaging prep.
 
 ## Rendering extras (future / polish)
 
-Beyond the deferred surface list: cinematic shadow packs, mesh vs volumetric
-plume as product polish, etc. Prefer finishing handoff Phase 3 core visuals
-(plume, Earth/stars, terrain shadow, BRDF) before these.
+Cinematic shadow packs, optional night lights on Earth (default off until
+matched against references in `PLAN.md` §15), etc. Prefer finishing `PLAN.md`
+Steps 3–10 first. Keep the accepted `be5a9ac` plume lock.
 
 ## Open Phase 2 gaps (non-blocking)
 
