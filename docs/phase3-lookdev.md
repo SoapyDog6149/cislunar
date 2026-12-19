@@ -1,3 +1,5 @@
+> **Historical log (9–13 Dec 2026):** This file records the earlier NAC 2 m + `LDEM_64` + local collar look-dev slices. It has since been **superseded** as the active graphical architecture by the Dec 16 commits (`0c5e6b0` Earth shading, `7d50cdf` accepted `n3` lunar globe lighting, `68988ec` BSC5 starfield, `340caa3` Phase 1 global SLDEM checkpoint, `4217f81` toroidal `L0–L8` / `L0–L7` clipmap streaming) and **[`docs/PLAN.md`](PLAN.md)** (updated 19 Dec 2026, Steps 3–10). See [`docs/phases.md`](phases.md) for current status.
+
 # Phase 3 — first look-dev slice (9 Dec 2026)
 
 ## Landed
@@ -20,16 +22,16 @@
 
 Raw browse GeoTIFF (~99.7 MB) is kept out of git; only the PNG crop is committed.
 
-## Still Phase 3
+## Still Phase 3 (as of 9–13 Dec 2026)
 
-- Spherical clipmap / LOD around the lander (coarse globe + NAC patch is interim)
+- Spherical clipmap / LOD around the lander (superseded by toroidal `L0–L8` / `L0–L7` streaming in `4217f81`)
 - Soft NAC↔LDEM blend / bias if seam grows with larger crops
-- Lunar photometric BRDF (Lommel–Seeliger / lunar-Lambert)
-- Vacuum plume — **mesh path started** (`crates/render/src/plume.rs`, lighting_mode 3, `LookdevView::LanderPad` / `lookdev_frame … pad`). Volumetric still TODO; every tier uses the mesh cone for now. Does not replace accepted `assets/lookdev/phase3_*` surface frames.
-- Earth BMNG sphere
-- NAC 5 m DTM / larger near-field extent
-- Shadow cascades / terrain self-shadow
-- Tier validation on real GPUs (RTX 3060 / 5080 / SL7 Adreno)
+- Lunar photometric BRDF (scheduled in `PLAN.md` Step 3)
+- Vacuum plume — accepted `be5a9ac` faint methalox plume lock (`PLAN.md` §13–§14)
+- Earth BMNG sphere (initial shading landed in `0c5e6b0`; full spec in `PLAN.md` §15)
+- NAC 5 m DTM / larger near-field extent (superseded by global SLDEM2015 `L0–L8` cube-sphere in `PLAN.md` §5)
+- Shadow cascades / terrain self-shadow (scheduled in `PLAN.md` Steps 8–9)
+- Tier validation on real GPUs (RTX 3060 / 5080 / SL7 Adreno — `PLAN.md` Step 10)
 - GRAIL harmonics in gravity (physics; separate from this graphics slice)
 
 ## GNC proof gaps (unchanged)
