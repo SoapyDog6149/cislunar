@@ -125,7 +125,9 @@ crates/
   - Two-layer geometry: global lunar sphere for orbital curvature + camera-centered landing collar driven by live toroidal streaming (no static 4096 atlas below 150 km).
   - Explicit `textureSampleLevel(..., 0.0)` resolves the derivative-`NaN` trap at low altitude (`4217f81`).
   - Accepted `n3` lunar globe lighting (`7d50cdf`): sharper DEM globe normals, less Lommel–Seeliger flattening, and longitude wrap on globe albedo.
-- **Earth (`earth.rs`, `earth.wgsl`):** Surface, cloud, and atmosphere shading pass (`0c5e6b0`) placed by simulated date/time via `sim::ephemeris`; further alignment to the six `docs/refs/earth_*` stills is specified in [`docs/PLAN.md`](docs/PLAN.md) §15.
+- **Earth (`earth.rs`, `earth.wgsl`, `sim::ephemeris`):**
+  - **Implemented (`0c5e6b0`):** Analytic sphere impostor on a camera-facing billboard (`RT = 1.015696`, ~100 km atmosphere top) with per-pixel reversed-Z depth and `fwidth`-antialiased shell edge. Default maps: `earth/bmng_topo_bathy_jan_5400.jpg` (5400×2700 sRGB, linear-light mips) and `earth/earth_clouds_8192x4096.png` (linear R-channel coverage, mips), overridable via `NOVA_EARTH_TEX` / `NOVA_EARTH_CLOUDS`. Includes narrow surface terminator (`smoothstep(-0.02, 0.06, ndotl) * max(ndotl, 0.0)`), KSA-style 2D cloud shading with simulated-time zonal drift/evolution (`NOVA_CLOUD_EVOLVE=0` disables), single-scattering Rayleigh/Mie/ozone atmosphere (`SUN_STEPS = 6`, disk `VIEW_STEPS = 8`, tier-switched limb `shell_steps = 4` Low / `8` Medium+High), night-faded `MS_AMBIENT = 0.035`, and in-shader `tonemap_filmic` (no bloom). Position, phase, and orientation come from `sim::ephemeris` (Meeus ch. 47/25 + IAU 2009 `pck00011.tpc`).
+  - **Still planned (`docs/PLAN.md` §15):** Tier-switched BMNG map resolutions (`8k` Medium / up to `21k` High), `8+` High-tier steps, optional ocean mask brightening, optional Black Marble night lights (default off), and full removal of `MS_AMBIENT = 0.035`.
 - **Starfield (`stars.rs`, `stars.wgsl`):** Yale Bright Star Catalogue (`BSC5`) placed from inertial coordinates into the Moon-fixed frame by simulated time (`68988ec`), drawn behind the Moon, Earth, and lander.
 - **Lander & plume (`lander.rs`, `plume.rs`):** Loads Nova-C GLB/glTF, skips `Moon_Moon_0`, and never imports `Moon_Surface_*` or broken ORM maps. Plume remains locked to the accepted **`be5a9ac`** faint vacuum methalox look.
 
@@ -149,10 +151,10 @@ assets/
 │   │   └── README.md, README.json
 │   └── reiner-gamma/              # Legacy 13 Dec checkpoint NAC 2 m & surround assets (kept in repo, not the active clipmap plan)
 ├── earth/
-│   ├── blue_marble_clouds_8192x4096.jpg
-│   ├── bmng_january_5400x2700.jpg
-│   ├── bmng_topo_bathy_jan_5400.jpg
-│   └── earth_clouds_8192x4096.png
+│   ├── bmng_topo_bathy_jan_5400.jpg     # Default surface map (5400×2700)
+│   ├── earth_clouds_8192x4096.png       # Default cloud coverage map (8192×4096)
+│   ├── bmng_january_5400x2700.jpg       # Alternate BMNG map (not default)
+│   └── blue_marble_clouds_8192x4096.jpg # Alternate cloudy Blue Marble map (not default)
 ├── stars/
 │   ├── bsc5.dat.gz, bsc5.readme, README.md
 ├── lookdev/
@@ -189,7 +191,7 @@ cargo test -p render --locked --offline
 
 ### Render an offscreen look-dev frame
 
-`crates/render/src/bin/lookdev_frame.rs` renders a `1280×720` PNG using positional arguments `[out_png] [assets_dir] [view] [stride]` and an optional `NOVA_LOOKDEV_TIER` environment variable (`low` | `medium` | `high`; defaults to `medium`):
+`crates/render/src/bin/lookdev_frame.rs` renders a `1280×720` PNG using positional arguments `[out_png] [assets_dir] [view] [stride]` and optional environment variables:
 
 ```bash
 cargo run -p render --bin lookdev_frame -- [out_png] [assets_dir] [view] [stride]
@@ -206,6 +208,12 @@ Supported `view` values:
 - `pad` | `lander` | `plume` → `LanderPad`
 - `llo` | `low_orbit` | `lowlunar` → `LowLunarOrbit`
 
+Environment overrides inspected in `crates/render/src/`:
+
+- `NOVA_LOOKDEV_TIER` (`low` | `medium` | `high`; defaults to `medium`)
+- `NOVA_EPOCH_UTC` (`YYYY-MM-DDTHH:MM[:SS]`; default `2026-01-01T00:00Z`), `NOVA_SIM_TIME_S` (seconds; default `0`)
+- `NOVA_EARTH_TEX`, `NOVA_EARTH_CLOUDS`, `NOVA_CLOUD_EVOLVE` (`0` disables cloud drift/evolution), `NOVA_EARTH_AIM` (`1` aims directly at Earth), `NOVA_EARTH_FOVY`
+
 ### CI (`.github/workflows/ci.yml`)
 
 Triggered on every `push` and `pull_request` (`fail-fast: false`), running `cargo test --workspace --locked --target ${{ matrix.target }}` on:
@@ -221,9 +229,9 @@ Triggered on every `push` and `pull_request` (`fail-fast: false`), running `carg
 | --- | --- |
 | [`docs/PLAN.md`](docs/PLAN.md) | **Authoritative active plan** (19 Dec 2026): toroidal clipmap, Pre-Step-3 polish, Steps 3–10, IM-3 lighting/plume lock, Earth §15, lunar detail §16 |
 | [`docs/phases.md`](docs/phases.md) | Handoff phase status, Dec 16 rendering commits, historical 13 Dec checkpoint, and open gaps |
-| [`docs/lighting-shading-plume.md`](docs/lighting-shading-plume.md) | IM-3 lighting gold standard, accepted `be5a9ac` plume lock, and Earth reference notes |
+| [`docs/lighting-shading-plume.md`](docs/lighting-shading-plume.md) | IM-3 lighting gold standard, accepted `be5a9ac` plume lock, and Earth implementation vs. plan |
 | [`docs/lunar-surface-detail.md`](docs/lunar-surface-detail.md) | 16 Dec lunar surface detail analysis & reference notes (overridden by `PLAN.md` §16 where they conflict) |
-| [`docs/settings-quality-tiers.md`](docs/settings-quality-tiers.md) | Quality-tier presets and settings schema notes aligned with `PLAN.md` §4 |
+| [`docs/settings-quality-tiers.md`](docs/settings-quality-tiers.md) | Quality-tier presets and settings schema notes aligned with `PLAN.md` §4 and §15 |
 | [`docs/future-roadmap.md`](docs/future-roadmap.md) | Post-nominal extensions (record only) |
 | [`docs/phase2-gnc.md`](docs/phase2-gnc.md) | Phase 2 GNC flight software, guidance laws, DOI, MEKF, and toggles |
 | [`docs/phase3-lookdev.md`](docs/phase3-lookdev.md) | Historical 9–13 Dec Phase 3 look-dev slice log |
