@@ -1,6 +1,6 @@
 # Reference images
 
-Visual references Darren supplied for this private simulator. Stored here so they stay with the repo. Later notes override earlier ones. The index is also linked from [`docs/PLAN.md`](../PLAN.md) §24, [`docs/lighting-shading-plume.md`](../lighting-shading-plume.md), and the root [`README.md`](../../README.md).
+Visual references Darren supplied for this private simulator. Stored here so they stay with the repo. Later notes override earlier ones. The index is also linked from [`docs/PLAN.md`](../PLAN.md) §14, [`docs/lighting-shading-plume.md`](../lighting-shading-plume.md), and the root [`README.md`](../../README.md).
 
 These files are look references only. They are not runtime textures. The zip lunar ground is not a surface source.
 
@@ -19,7 +19,7 @@ The four KSP-style stills from planning, plus the boulder close-up and a landed 
 
 ## Lighting
 
-The two professional IM-3 renders are the lighting gold standard for the spacecraft and the surface (PLAN.md §23). Sunlit ground in them is mid neutral gray. Do not add bloom to match them. Do not wash out logos or panel detail.
+The two professional IM-3 renders are the lighting gold standard for the spacecraft and the surface ([`docs/PLAN.md`](../PLAN.md) §14). Sunlit ground in them is mid neutral gray. Do not add bloom to match them. Do not wash out logos or panel detail.
 
 | File | What it is |
 | --- | --- |
@@ -37,7 +37,7 @@ The accepted plume is the one at `be5a9ac`.
 
 ## Earth from lunar vicinity
 
-Earth is required, not optional. Phase, position, and orientation come from the simulated date and time and the rotation of the Moon and the Earth. Match these photos for appearance: bright blue oceans and white clouds on the lit side, a clean circular edge, a dark night side, and a clean terminator. A purple exhaust in `earth_crescent_limb.png` is not a plume target.
+Earth is required, not optional (see [`docs/PLAN.md`](../PLAN.md) §15). Phase, position, and orientation come from the simulated date and time and the rotation of the Moon and the Earth. Match these photos for appearance: bright blue oceans and white clouds on the lit side, a clean circular edge, a dark night side, and a clean terminator. A purple exhaust in `earth_crescent_limb.png` is not a plume target.
 
 | File | What it is |
 | --- | --- |
@@ -61,7 +61,7 @@ Not current work. Kept for the later cockpit.
 
 ## Lunar surface, 16 Dec 2026
 
-Darren attached these as the look the close and descent surface should match: smooth dusty regolith, crater shape from rims and shadows, no pixel grain, and no rectangular patch. See [`docs/lunar-surface-detail.md`](../lunar-surface-detail.md).
+Darren attached these as the look the close and descent surface should match: smooth dusty regolith, crater shape from rims and shadows, no pixel grain, and no rectangular patch. See [`docs/lunar-surface-detail.md`](../lunar-surface-detail.md) and [`docs/PLAN.md`](../PLAN.md) §16.
 
 | File | What it is |
 | --- | --- |
@@ -69,4 +69,3 @@ Darren attached these as the look the close and descent surface should match: sm
 | [surface_t126_oblique_craters.png](surface_t126_oblique_craters.png) | Oblique cratered terrain with crisp natural crater forms and directional shadows. |
 | [surface_t126_apollo_panorama.png](surface_t126_apollo_panorama.png) | Apollo-style panorama: smooth dusty slopes and soft crater bowls. |
 | [surface_t126_close_rocks.png](surface_t126_close_rocks.png) | Closer surface with rocks and small craters, structured fine detail rather than grain. |
-
