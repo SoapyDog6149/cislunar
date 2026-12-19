@@ -76,9 +76,17 @@ by **[`docs/PLAN.md`](PLAN.md)** (updated 19 Dec 2026).
   Laptop 7 Adreno, Medium ≈ RTX 3060 default, High ≈ RTX 5080. Physics step is
   never taken from these knobs.
 - Camera-relative `f32` + reversed-Z `Depth32Float`.
-- **Earth shading (`0c5e6b0`, 16 Dec 2026):** surface, cloud, and atmosphere pass
-  (`crates/render/src/earth.rs`, `earth.wgsl`, `crates/sim/src/ephemeris.rs`,
-  `assets/earth/`).
+- **Earth shading (`0c5e6b0`, 16 Dec 2026):** analytic sphere impostor
+  (`crates/render/src/earth.rs`, `earth.wgsl`, `crates/sim/src/ephemeris.rs`),
+  defaulting to `earth/bmng_topo_bathy_jan_5400.jpg` + `earth/earth_clouds_8192x4096.png`
+  with CPU mip chains, narrow terminator, simulated-time cloud drift/evolution
+  (`NOVA_CLOUD_EVOLVE=0` disables), single-scattering Rayleigh/Mie/ozone atmosphere
+  (`RT = 1.015696`, ~100 km), `SUN_STEPS = 6`, hardcoded disk `VIEW_STEPS = 8`,
+  tier-switched limb `shell_steps` (`4` Low, `8` Medium/High), night-faded
+  `MS_AMBIENT = 0.035`, and in-shader `tonemap_filmic`. *Still planned in
+  `PLAN.md` §15:* tier-switched BMNG map resolutions (`8k`/`21k`), `8+` High-tier
+  steps, optional ocean mask brightening, optional Black Marble night lights, and
+  full removal of `MS_AMBIENT`.
 - **Accepted `n3` lunar globe lighting (`7d50cdf`, 16 Dec 2026):** sharper DEM
   globe normals, less Lommel–Seeliger flattening, longitude wrap on globe albedo.
 - **BSC5 starfield (`68988ec`, 16 Dec 2026):** Yale Bright Star Catalogue placed
@@ -162,7 +170,7 @@ wins for implementation order** (cockpit is Phase 4 here).
 | `docs/phase3-lookdev.md` | Historical 9–13 Dec Phase 3 look-dev log |
 | `docs/future-roadmap.md` | Post-nominal extensions (record only) |
 | `docs/design-frame-torque-contracts.md` | Frames / torque |
-| `docs/settings-quality-tiers.md` | Quality tiers aligned with `PLAN.md` §4 |
+| `docs/settings-quality-tiers.md` | Quality tiers aligned with `PLAN.md` §4 and §15 |
 | `docs/lighting-shading-plume.md` | Lighting, shading, and plume standard |
 | `docs/lunar-surface-detail.md` | 16 Dec lunar surface detail analysis (overridden by `PLAN.md` §16 where conflicting) |
 | `docs/refs/` | Supplied visual reference images, indexed in `docs/refs/README.md` |
