@@ -1,3 +1,5 @@
+> **Superseded architecture note (19 Dec 2026):** The visual targets and four reference images below remain in force, but where earlier sections reference the legacy NAC 2 m patch, site-local surround, or `LDEM_64` pipeline, **[`docs/PLAN.md`](PLAN.md) (updated 19 Dec 2026) §5, §7 (Pre-Step-3, Steps 3–8), and §16 override them** with the global 6-face cube-sphere toroidal clipmap (`L0–L8` `R16` height `~59 m/px`, `L0–L7` albedo `~100 m/px`, landed in `4217f81`), `< 18 km` distance-filtered fBm + instanced rocks (Step 4), lossless `.pak` packaging (Step 5), shared `terrain_eval` + `1–50 m` crater bowls (Step 6), geomorphing + `textureSampleGrad` (Step 7), and sparse `L4–L7` horizon self-shadowing (Step 8).
+
 # Lunar surface: continuous detail, baked shadows, and illegible imagery
 
 Written 16 Dec 2026 (Asia/Hong_Kong), from Darren's requests to form a plan for the grainy surface, to address shadows baked into the satellite imagery, and to explain how the surface should stay realistic once that imagery no longer reads.
@@ -26,7 +28,7 @@ Required reading:
 - Generated detail appears only once the camera is close enough that the satellite imagery stops reading clearly. It stays off while that imagery is still legible, including from orbit.
 - Shadows in the imagery must not stay locked to the acquisition sun. New shadows follow the simulated sun and simulated time.
 
-## 2. What is wrong now
+## 2. What is wrong now (16 Dec snapshot, legacy NAC/surround pipeline)
 
 Three separate defects, plus the baked-shadow problem and the resolution problem.
 
@@ -103,7 +105,7 @@ Adapt the idea, not the mechanism, and do not copy their textures. Displace clip
 
 PLAN §18.1 item 21 still applies: synthesize only the missing spatial-frequency band, and do not add procedural craters that contradict the measured elevation model.
 
-## 4. Plan
+## 4. Plan (16 Dec snapshot — superseded by `docs/PLAN.md` §5, §7, §16)
 
 Do these in order. Do not start a new noise overlay.
 
@@ -179,10 +181,9 @@ Software renders on this computer are not an RTX 3060 frame-rate check. Do not i
 - Do not add bloom to match the IM-3 stills.
 - Do not regress accepted Earth shading.
 - Lunar surface textures do not come from the discarded zip ground.
-- Procedural rocks stay later unless they are required for the close-up look after the surface is continuous. The close rock reference shows structured rocks, but earlier direction deferred rocks until the present surface work is right.
 - Physics stays 200 Hz and independent of graphics tier.
 - Frame rate must stay reasonable. Density of the near mesh scales by tier: Low on the Surface Laptop 7, Medium on the RTX 3060, High on the RTX 5080.
 
 ## 6. Status
 
-Plan only, at the time of writing. The uncommitted renderer still contains terrain de-lighting, cloud evolution, and the surface-detail experiments. Those are not part of this documentation commit.
+Historical 16 Dec 2026 design note. Live toroidal `L0–L8` / `L0–L7` clipmap streaming has since landed in `4217f81`, and active implementation order (including `< 18 km` procedural micro-detail + GPU-instanced 3D rocks in Step 4, lossless `.pak` in Step 5, shared `terrain_eval` + `1–50 m` craters in Step 6, geomorphing + `textureSampleGrad` in Step 7, and sparse `L4–L7` horizon self-shadowing in Step 8) is defined in [`docs/PLAN.md`](PLAN.md) §5, §7, and §16.
