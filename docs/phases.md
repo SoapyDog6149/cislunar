@@ -66,75 +66,79 @@ Detail: `docs/phase2-gnc.md`.
 
 ## Phase 3 — Photoreal lunar graphics
 
-**Status: in progress.** Surface look at Reiner Gamma is an **accepted checkpoint**
-(Darren, 13 Dec 2026, Asia/Hong_Kong): continue other Phase 3 items; defer more
-extensive surface polish to later (see `docs/future-roadmap.md`).
+**Status: in progress.** Active graphical architecture and sequencing are governed
+by **[`docs/PLAN.md`](PLAN.md)** (updated 19 Dec 2026).
 
-### Landed (facts)
+### Landed on `main` (facts)
 
-- wgpu look-dev (DX12 preferred on Windows; Vulkan / lavapipe on this Linux box).
+- wgpu 24 look-dev (DX12 forced on Windows; Vulkan / lavapipe on Linux).
 - Quality tiers → render settings (`crates/render/src/settings.rs`): Low ≈ Surface
   Laptop 7 Adreno, Medium ≈ RTX 3060 default, High ≈ RTX 5080. Physics step is
   never taken from these knobs.
-- Camera-relative f32 + reversed-Z.
-- Moon-centered **NASA / LROC NAC 2 m** height + albedo patch at Reiner Gamma
-  (`assets/lunar/reiner-gamma/`), true elevation with **+2 m** z-fight bias only
-  (no +130 m slab).
-- Whole-Moon **LOLA LDEM_64** displaced sphere + global WAC albedo; coarse
-  orbital segment budget is **not** densified for close-up (extra detail is a
-  local LDEM collar + site textures only).
-- Altitude LOD bands (Orbital / Descent / Near) with tier-scaled local collar
-  spacing/extent (`select_globe_lod`).
-- NAC↔underlay composite: thin UV feather, gain match, **stencil coverage
-  prepass** (one NAC coverage draw; underlay skips marked pixels). No globe AABB
-  triangle punch.
-- Site-local surround albedo (tier 1024 Low / 2048 Med+High) from real NASA
-  sources: NAC 2 m browse mosaic, NAC ROI 20 m, and a regional crop of the
-  LROC WAC Global Morphology Mosaic 100 m (USGS June 2013). World-space
-  sampling over WAC underlay; no procedural KSA/KSP-style detail in this
-  checkpoint.
-- Look-dev frames: `assets/lookdev/phase3_near_frame.png` (CloseField),
-  `phase3_midalt_frame.png` (NearField / mid-alt), `phase3_orbital_frame.png`.
+- Camera-relative `f32` + reversed-Z `Depth32Float`.
+- **Earth shading (`0c5e6b0`, 16 Dec 2026):** surface, cloud, and atmosphere pass
+  (`crates/render/src/earth.rs`, `earth.wgsl`, `crates/sim/src/ephemeris.rs`,
+  `assets/earth/`).
+- **Accepted `n3` lunar globe lighting (`7d50cdf`, 16 Dec 2026):** sharper DEM
+  globe normals, less Lommel–Seeliger flattening, longitude wrap on globe albedo.
+- **BSC5 starfield (`68988ec`, 16 Dec 2026):** Yale Bright Star Catalogue placed
+  by simulated time and IAU lunar orientation (`crates/render/src/stars.rs`,
+  `stars.wgsl`, `assets/stars/`), drawn behind the Moon, Earth, and lander.
+- **Phase 1 global SLDEM surface checkpoint (`340caa3`, 16 Dec 2026):** lunar
+  clipmap, look-dev views, and diagnostic toggles.
+- **Toroidal lunar clipmap streaming (`4217f81`, 16 Dec 2026):** replaces the
+  static 4096 atlas below 150 km with camera-centered toroidal `L0–L8` `R16`
+  height (`~59 m/px`) and `L0–L7` `BC1` albedo (`~100 m/px`) tiles
+  (`crates/render/src/toroidal.rs`), and samples collar albedo with explicit
+  `textureSampleLevel(..., 0.0)` to resolve low-altitude derivative-`NaN`
+  speckles/bleed-through.
+- **Accepted plume:** `be5a9ac` faint vacuum methalox plume (locked).
 - Zip / discarded lunar ground is not used as terrain.
-- Parent run: `cargo test -p render --locked --offline` → **19 passed, 0 failed**,
-  with unused-code warnings for `NacHoleTest` and
+- Earlier parent run on the 13 Dec checkpoint: `cargo test -p render --locked --offline`
+  → **19 passed, 0 failed**, with unused-code warnings for `NacHoleTest` and
   `exclude_triangles_inside_nac_footprint`. **No frame rate was measured** on
   this box (no discrete GPU; lavapipe only).
 
-### Accepted checkpoint timestamps (Asia/Hong_Kong, 13 Dec 2026)
+### Active remaining Phase 3 sequence (`docs/PLAN.md` §7)
+
+- **Pre-Step-3 shader polish:** Rec.709 desaturation of `BC1` albedo at low
+  altitude; multi-face frustum streaming across cube-face seams; finite clamped
+  explicit LOD in `textureSampleLevel`.
+- **Step 3:** Physically based lunar lighting, `~120:1` direct-to-ambient
+  contrast, EV exposure & filmic tone-mapping, grounded lander shadow parity.
+- **Step 4:** `< 18 km` procedural regolith micro-detail (3–4 octave fBm) and
+  deterministic GPU-instanced 3D basalt rock scatter (`0–400 m`).
+- **Step 5:** Lossless `delta-R16` + `zstd` `.pak` archives (`~54.8 GB → ~16–20 GB`),
+  parallel background decompression, configurable streaming presets per tier.
+- **Step 6:** Shared Rust ↔ WGSL `terrain_eval` height contract, deterministic
+  `1–50 m` crater bowls, `400 Hz` sub-stepped footpad/hull contact solver,
+  analytic boulder colliders (`> 0.20 m`), `< 1 cm` parity & 4 drop tests.
+- **Step 7:** Clipmap ring-margin geomorphing, `textureSampleGrad` anisotropic
+  filtering, conditional lossless `R8` + `zstd` albedo upgrade.
+- **Step 8:** Sparse `L4–L7` DEM horizon map for long-range terrain self-shadowing.
+- **Step 9:** Texel-snapped 2-cascade CSM, SMAA/TAA, IM-3 exposure discipline
+  (no heavy bloom), `be5a9ac` plume lock, spacecraft PBR/earthshine parity,
+  physics-driven blast-zone/dust VFX, auto-exposure starfield.
+- **Step 10:** Live `100 km → 12 km → 50 m → touchdown` descent verification on
+  RTX 3060, RTX 5080, and Surface Laptop 7 (**never `llvmpipe`**).
+
+### Historical checkpoint (13 Dec 2026, Asia/Hong_Kong — superseded as active terrain plan)
+
+Darren accepted the earlier **NAC 2 m + LDEM_64 + site-local NASA surround**
+close/mid-alt look as a temporary checkpoint on 13 Dec 2026 so other Phase 3 work
+could proceed:
 
 | Asset | mtime (HKT) | Note |
 |---|---|---|
-| `phase3_midalt_frame.png` | 20:32 | Mid-alt look-dev |
-| `phase3_orbital_frame.png` | 20:32 | Orbital look-dev |
-| `phase3_near_frame.png` | 20:33 | Close look-dev (one minute after mid; same shader/asset generation as the freeze) |
-| `surround_albedo_2048.png` (+ 1024 + json) | 20:33 | Site-local surround used by the freeze |
-| `detail_albedo_512.png` / `detail_normal_512.png` | 19:52 | Optional NAC-derived detail maps |
+| `phase3_midalt_frame.png` | 20:32 | Mid-alt look-dev (legacy NAC/surround) |
+| `phase3_orbital_frame.png` | 20:32 | Orbital look-dev (legacy `LDEM_64`) |
+| `phase3_near_frame.png` | 20:33 | Close look-dev (legacy NAC/surround) |
+| `surround_albedo_2048.png` (+ 1024 + json) | 20:33 | Legacy site-local surround |
+| `detail_albedo_512.png` / `detail_normal_512.png` | 19:52 | Legacy optional NAC-derived detail maps |
 
-Darren accepted the **current** close and mid-alt look for now on **13 Dec 2026**.
-Further close/mid surround polish is deferred (not a blocker to continue other
-Phase 3 work).
-
-### Remaining visible surface issues (record only — do not treat as open must-fix now)
-
-- Close: left bright blocky patch; right streaking / torn speckled edge.
-- Mid-alt: hard vertical edge on the detailed strip; limb-side streaking and
-  lower contrast vs the NAC strip.
-- Later surface work (deferred): more extensive LOD/texturing, whole-Moon LOD,
-  optional procedural KSA/KSP RSS-style close-up detail.
-
-### Still Phase 3 (not started or incomplete — continue after this checkpoint)
-
-Examples from handoff/plan that are **not** the deferred surface polish:
-
-- Vacuum plume — **mesh path started** (`plume.rs`, pad look-dev view). Volumetric later by tier; not done.
-- Earth (optional thin limb / BMNG — visual choice).
-- Stars / black lunar sky polish beyond the current clear color.
-- Terrain self-shadow / shadow cascades.
-- Fuller lunar photometric BRDF beyond the current prelit NAC + underlay path.
-- Tier validation on real GPUs (RTX 3060 / 5080 / SL7 Adreno).
-
-Detail history: `docs/phase3-lookdev.md`.
+That legacy checkpoint has since been superseded by the toroidal `L0–L8` / `L0–L7`
+clipmap pipeline (`4217f81` and `docs/PLAN.md`, 19 Dec 2026). Historical detail:
+`docs/phase3-lookdev.md`.
 
 ---
 
@@ -152,12 +156,13 @@ wins for implementation order** (cockpit is Phase 4 here).
 
 | Doc | Role |
 |---|---|
-| `docs/handoff-vs-plan.md` | Handoff vs plan numbering and gaps |
+| `docs/PLAN.md` | Authoritative active plan (toroidal clipmap, Steps 3–10, §14–§16) |
+| `docs/handoff-vs-plan.md` | Historical Phase 0 handoff vs. plan numbering and gaps |
 | `docs/phase2-gnc.md` | Phase 2 GNC detail |
-| `docs/phase3-lookdev.md` | Phase 3 look-dev history |
-| `docs/future-roadmap.md` | Post-nominal + deferred surface (record only) |
+| `docs/phase3-lookdev.md` | Historical 9–13 Dec Phase 3 look-dev log |
+| `docs/future-roadmap.md` | Post-nominal extensions (record only) |
 | `docs/design-frame-torque-contracts.md` | Frames / torque |
-| `docs/settings-quality-tiers.md` | Quality tiers |
-| `docs/PLAN.md` | Full plan, including later discussed standards (§21, §22) |
-| `docs/lighting-shading-plume.md` | Lighting, shading, and plume standard; read before building those |
+| `docs/settings-quality-tiers.md` | Quality tiers aligned with `PLAN.md` §4 |
+| `docs/lighting-shading-plume.md` | Lighting, shading, and plume standard |
+| `docs/lunar-surface-detail.md` | 16 Dec lunar surface detail analysis (overridden by `PLAN.md` §16 where conflicting) |
 | `docs/refs/` | Supplied visual reference images, indexed in `docs/refs/README.md` |
