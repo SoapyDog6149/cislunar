@@ -2,20 +2,20 @@
 
 Private native Windows rebuild of the browser WebGL2 `index.html` **Nova-C IM-3 6-DOF lunar descent and 3D Primer Vector Guidance (PVG)** prototype, targeting **Reiner Gamma** (CLPS CP-11 / PRISM-1 reference: ~`7.585° N, 58.725° W`).
 
-- **Stack:** Rust (`edition = "2024"`, Cargo workspace resolver `3`) + `wgpu` 24 (DirectX 12 preferred on Windows; Vulkan elsewhere, e.g. lavapipe on Linux) + `egui`/`eframe` cockpit UI (planned for Phase 4).
-- **Physics core:** Hand-rolled fixed-timestep **200 Hz RK4** 6-DOF plant in `f64`, Moon-centered frame.
+- **Stack:** Rust (`edition = "2024"`, Cargo workspace resolver `3`) + `wgpu` 24 (DirectX 12 forced on Windows; Vulkan optional debug on NVIDIA / lavapipe on Linux) + `egui`/`eframe` cockpit UI (planned for Phase 4).
+- **Physics core:** Hand-rolled fixed-timestep **200 Hz RK4** 6-DOF plant in `f64`, Moon-centered frame (plus a planned `400 Hz` sub-stepped surface/boulder contact solver in `PLAN.md` Step 6).
 - **Hardware targets:**
   - **Low:** Surface Laptop 7 (Snapdragon X, Qualcomm Adreno, Windows-on-ARM) — DX12 preferred to avoid Compatibility-Pack Vulkan/Dzn issues.
   - **Medium (default):** RTX 3060 laptop.
   - **High:** RTX 5080 desktop.
 
-> **Determinism rule:** `quality_tier` affects **rendering only**. Physics, guidance, coordinate frames, and the lunar photometric law are never gated on tier.
+> **Determinism rule:** `quality_tier` affects **rendering only**. Physics, guidance, coordinate frames, the lunar photometric law, the accepted `be5a9ac` plume, and `terrain_eval` collision heights are never gated on tier.
 
 ---
 
 ## Project Status
 
-Implementation follows **handoff numbering** (see [`docs/phases.md`](docs/phases.md) and [`docs/handoff-vs-plan.md`](docs/handoff-vs-plan.md) for the reconciliation against `docs/PLAN.md`).
+Implementation follows **handoff numbering** (see [`docs/phases.md`](docs/phases.md) and [`docs/handoff-vs-plan.md`](docs/handoff-vs-plan.md) for the historical reconciliation against the original plan). The active graphical architecture and implementation sequence are defined in [`docs/PLAN.md`](docs/PLAN.md) (updated 19 Dec 2026).
 
 | Phase | Scope | Status | Notes |
 | --- | --- | --- | --- |
@@ -23,17 +23,19 @@ Implementation follows **handoff numbering** (see [`docs/phases.md`](docs/phases
 | **Plan Stage 0** | Tooling & contracts | **Done** | Workspace skeleton, frame/torque contracts, quality-tier schema, CI matrix notes. |
 | **Phase 1** | 6-DOF core | **Done** | 200 Hz RK4 plant, locked pitch/yaw mapping, approximate 4-quad RCS, lander assets. |
 | **Phase 2** | GNC flight software (headless) | **Done** *(2 open proof gaps)* | 3D PVG, 2D bilinear tangent baseline, ZEM/ZEV + HDA gate interface, 15-state MEKF, closed-loop DOI, presets/toggles. Cockpit UI is **not** Phase 2 under handoff numbering. |
-| **Phase 3** | Photoreal lunar graphics | **In progress** | Reiner Gamma surface look accepted as a **checkpoint** (13 Dec 2026, Asia/Hong_Kong). Deferred surface polish is recorded in [`docs/future-roadmap.md`](docs/future-roadmap.md); other Phase 3 items continue. |
-| **Phase 4** | Cockpit HUD, verification, packaging | **Not started** | `egui`/`eframe` HUD, Monte Carlo dispersion, verification, Windows x64 + ARM64 portable packaging. |
+| **Phase 3** | Photoreal lunar graphics | **In progress** | Toroidal `L0–L8` / `L0–L7` clipmap streaming (`4217f81`), `n3` lunar globe lighting (`7d50cdf`), Earth shading (`0c5e6b0`), BSC5 starfield (`68988ec`), and accepted `be5a9ac` plume are on `main`. Pre-Step-3 shader polish through Step 10 are scheduled in [`docs/PLAN.md`](docs/PLAN.md) §7. |
+| **Phase 4** | Cockpit HUD, verification, packaging | **Not started** | Liquid-glass `egui`/`eframe` HUD, Monte Carlo dispersion, verification, Windows x64 + ARM64 portable zips (`NovaC-IM3-x64.zip`, `NovaC-IM3-arm64.zip`). |
 
-### Accepted Phase 3 Surface Checkpoint (13 Dec 2026, HKT)
+### Recent Rendering Milestones on `main`
 
-- `assets/lookdev/phase3_near_frame.png` (20:33) — CloseField (~2.5 km AGL)
-- `assets/lookdev/phase3_midalt_frame.png` (20:32) — NearField / mid-altitude
-- `assets/lookdev/phase3_orbital_frame.png` (20:32) — Orbital full-disk (`LDEM_64` preferred path)
-- `assets/lunar/reiner-gamma/surround_albedo_2048.png` (+ `1024` + `.json`, 20:33) and `detail_albedo_512.png` / `detail_normal_512.png` (19:52)
+- **`0c5e6b0` (16 Dec 2026):** Earth surface, cloud, and atmosphere shading pass (`crates/render/src/earth.rs`, `earth.wgsl`, `crates/sim/src/ephemeris.rs`, `assets/earth/`).
+- **`7d50cdf` (16 Dec 2026):** Accepted `n3` lunar globe lighting (sharper DEM globe normals, less Lommel–Seeliger flattening, longitude wrap on globe albedo).
+- **`68988ec` (16 Dec 2026):** Yale Bright Star Catalogue (`BSC5`) starfield transformed from inertial space into the Moon-fixed frame by simulated time (`crates/render/src/stars.rs`, `stars.wgsl`, `assets/stars/`).
+- **`340caa3` (16 Dec 2026):** Checkpoint Phase 1 global SLDEM surface and diagnostic toggles.
+- **`4217f81` (16 Dec 2026):** Camera-centered toroidal lunar clipmap streaming (`crates/render/src/toroidal.rs`), replacing the static 4096 atlas below 150 km with `L0–L8` `R16` height and `L0–L7` `BC1` albedo tiles and switching collar albedo sampling to explicit `textureSampleLevel(..., 0.0)`.
+- **`d9628c0` (19 Dec 2026):** Updated [`docs/PLAN.md`](docs/PLAN.md) with the toroidal clipmap plan, lossless Step 5 `.pak` packaging, and Steps 6–10.
 
-Recorded parent test run (`docs/phases.md`): `cargo test -p render --locked --offline` → **19 passed, 0 failed** (with unused-code warnings for `NacHoleTest` and `exclude_triangles_inside_nac_footprint`; no frame rate measured on Linux/lavapipe).
+*(The earlier 13 Dec 2026 Reiner Gamma NAC 2 m + `LDEM_64` + `surround_albedo_2048` checkpoint is kept for history in `docs/phases.md` and `docs/phase3-lookdev.md`; it has been superseded as the active terrain architecture by the toroidal clipmap pipeline.)*
 
 ---
 
@@ -43,9 +45,9 @@ The root `Cargo.toml` defines a four-crate workspace (`version = "0.1.0"`, `publ
 
 | Crate | Path | Purpose & Key Modules |
 | --- | --- | --- |
-| `sim` | `crates/sim/` | Headless 200 Hz 6-DOF plant, coordinate frames, gravity, actuators, guidance, MEKF, telemetry logging, and tests. Zero external crate dependencies. |
-| `render` | `crates/render/` | `wgpu` 24 renderer, tier/backend selection, camera-relative reversed-Z camera, lander loader, lunar terrain/globe LOD, plume/Earth/stars modules, and the `lookdev_frame` CLI binary. Depends on `sim`, `bytemuck`, `glam`, `gltf`, `image` (`png`, `jpeg`), `flate2`, `pollster`, `serde_json`, `sha2`, `wgpu`, `memmap2`. |
-| `ui` | `crates/ui/` | Placeholder (`src/lib.rs`) for the future Phase 4 `egui`/`eframe` cockpit UI. Reads simulation state only; never owns physics or frame conversions. |
+| `sim` | `crates/sim/` | Headless 200 Hz 6-DOF plant, coordinate frames, gravity, ephemeris, actuators, guidance, MEKF, telemetry logging, and tests. Zero external crate dependencies. |
+| `render` | `crates/render/` | `wgpu` 24 renderer, tier/backend selection, camera-relative reversed-Z camera, lander loader, toroidal clipmap streaming, lunar globe, plume, Earth shading, BSC5 starfield, and the `lookdev_frame` CLI binary. Depends on `sim`, `bytemuck`, `glam`, `gltf`, `image` (`png`, `jpeg`), `flate2`, `pollster`, `serde_json`, `sha2`, `wgpu`, `memmap2`. |
+| `ui` | `crates/ui/` | Placeholder (`src/lib.rs`) for the future Phase 4 liquid-glass `egui`/`eframe` cockpit UI. Reads simulation state only; never owns physics or frame conversions. |
 | `assets-tooling` | `crates/assets-tooling/` | Placeholder (`src/lib.rs`) for future offline asset baking/model prep and asset policy notes. |
 
 ### Directory Structure (Source)
@@ -59,7 +61,7 @@ crates/
 │   ├── config.rs          # AssumptionToggles, GravityMode, GuidanceLawKind, PresetKind, RunConfig
 │   ├── constants.rs       # PHYSICS_DT_S (200 Hz) and core constants
 │   ├── dynamics.rs        # RK4 step, VehicleState, ActuatorCommand, mass properties
-│   ├── ephemeris.rs       # Ephemeris helpers
+│   ├── ephemeris.rs       # Epoch, lunar orientation, Earth/Sun placement
 │   ├── frames.rs          # MoonCentered, Lvlh, Body, Position, Velocity, Force, Torque, Attitude
 │   ├── gravity.rs         # Point-mass & GRAIL GRGM1200A low-degree harmonics
 │   ├── log.rs             # BurnLog telemetry recording
@@ -81,18 +83,18 @@ crates/
 │   ├── bin/
 │   │   └── lookdev_frame.rs  # Offscreen look-dev PNG renderer
 │   ├── camera.rs          # Camera-relative look-at & reversed-Z projection
-│   ├── earth.rs / .wgsl   # Earth rendering & shader
+│   ├── earth.rs / .wgsl   # Earth surface, clouds, and atmosphere shading
 │   ├── gpu.rs             # GPU adapter initialization & auto tier detection
 │   ├── lander.rs          # GLB/glTF Nova-C loader (skips Moon_Moon_0)
 │   ├── lookdev.rs         # LookdevView / LookdevRequest / render_lookdev_png
 │   ├── mesh.rs            # Mesh helpers
-│   ├── moon_globe.rs      # LOLA LDEM_64/16 globe + altitude LOD + local collar
-│   ├── plume.rs           # Nested mesh plume, engine glow quads, volumetric bounds cone
+│   ├── moon_globe.rs      # Global lunar sphere + landing collar LOD
+│   ├── plume.rs           # Accepted be5a9ac vacuum plume / glow helpers
 │   ├── settings.rs        # RenderSettings & PlumeMode per QualityTier
-│   ├── shader.wgsl        # Core surface/lander shader
-│   ├── stars.rs / .wgsl   # Starfield rendering & shader
-│   ├── terrain.rs         # Moon-centered NAC 2 m heightfield & feathered albedo
-│   └── toroidal.rs        # Toroidal helper module
+│   ├── shader.wgsl        # Core lunar terrain, clipmap, and lander shader
+│   ├── stars.rs / .wgsl   # BSC5 starfield placed by simulated time
+│   ├── terrain.rs         # Terrain helpers & legacy NAC Reiner Gamma patch loaders
+│   └── toroidal.rs        # Camera-centered toroidal L0–L8 / L0–L7 clipmap streamer
 ├── ui/src/lib.rs
 └── assets-tooling/src/lib.rs
 ```
@@ -117,14 +119,15 @@ crates/
 ### Rendering (`crates/render`)
 
 - **Precision & depth:** Camera-relative `f32` transforms with reversed-Z `Depth32Float` (clear `0.0`, `GreaterEqual`).
-- **Backend & quality tiers:** Defaults to `GraphicsBackend::Dx12` (resolves to Vulkan off Windows); `gpu.rs` auto-selects `Low` for Adreno and software adapters (`llvmpipe`) and uses heuristics for `Medium`/`High`.
-- **Reiner Gamma near-field (`terrain.rs`):** Moon-centered **NASA / LROC NAC 2 m** DTM heightfield + albedo (~4 km patch, relief about `−1871.93 m` to `−1738.58 m`), true elevation with `+2 m` z-fight bias only, composited with thin UV feathering, gain match, and a **stencil coverage prepass**.
-- **Whole-Moon globe & altitude LOD (`moon_globe.rs`):** Prefers **LOLA `LDEM_64`** (chunks under `assets/lunar/global/ldem_64/`) with fallback to `ldem_16.img`, textured with **LROC WAC** 16 ppd global albedo (`0–360°`).
-  - **Orbital (`≥ 150 km`):** Coarse sphere (~720×360 Medium; ~360×180 Low), no local collar.
-  - **Descent / mid-alt (`5 km .. 150 km`):** Denser sphere (Medium ~1440×720) + local LDEM collar (~0.02–0.03° posts, ±2–3°).
-  - **Near / High Gate (`< 5 km`):** Denser sphere + tighter local collar + feathered gain-matched NAC 2 m mesh.
-- **Lander (`lander.rs`):** Loads Nova-C GLB/glTF, skips `Moon_Moon_0`, and never imports `Moon_Surface_*` textures.
-- **Plume, Earth, stars:** Mesh vacuum plume path started in `plume.rs` (`nested_mesh_plume`, `engine_glow_quads`, `volumetric_bounds_cone`; volumetric rendering by tier is still TODO). `earth.rs`/`.wgsl`, `stars.rs`/`.wgsl`, and `toroidal.rs` are also present in `crates/render/src/`.
+- **Backend & quality tiers:** `GraphicsBackend::Dx12` forced on Windows (resolves to Vulkan off Windows); `gpu.rs` auto-selects `Low` for Adreno and software adapters (`llvmpipe`) and uses heuristics for `Medium`/`High`.
+- **Global toroidal cube-sphere clipmap (`toroidal.rs`, `moon_globe.rs`, `shader.wgsl`):**
+  - 6-face cube-sphere (`±X`, `±Y`, `±Z`) built from **SLDEM2015** (`L0–L8`, `393,216` tiles, `264×264` `R16` with 4-px overlap, `~59 m/px`) and **LROC WAC** (`L0–L7`, `131,070` tiles, `256×256` `BC1`, `~100 m/px`).
+  - Two-layer geometry: global lunar sphere for orbital curvature + camera-centered landing collar driven by live toroidal streaming (no static 4096 atlas below 150 km).
+  - Explicit `textureSampleLevel(..., 0.0)` resolves the derivative-`NaN` trap at low altitude (`4217f81`).
+  - Accepted `n3` lunar globe lighting (`7d50cdf`): sharper DEM globe normals, less Lommel–Seeliger flattening, and longitude wrap on globe albedo.
+- **Earth (`earth.rs`, `earth.wgsl`):** Surface, cloud, and atmosphere shading pass (`0c5e6b0`) placed by simulated date/time via `sim::ephemeris`; further alignment to the six `docs/refs/earth_*` stills is specified in [`docs/PLAN.md`](docs/PLAN.md) §15.
+- **Starfield (`stars.rs`, `stars.wgsl`):** Yale Bright Star Catalogue (`BSC5`) placed from inertial coordinates into the Moon-fixed frame by simulated time (`68988ec`), drawn behind the Moon, Earth, and lander.
+- **Lander & plume (`lander.rs`, `plume.rs`):** Loads Nova-C GLB/glTF, skips `Moon_Moon_0`, and never imports `Moon_Surface_*` or broken ORM maps. Plume remains locked to the accepted **`be5a9ac`** faint vacuum methalox look.
 
 ---
 
@@ -137,19 +140,14 @@ assets/
 ├── lander/
 │   ├── Nova-C_Lunar_IM-1_MISSION.glb
 │   ├── model.gltf, model.bin, info.json, README.md
-│   └── textures/                  # M-1_A_* and M-1_B_* PBR maps (Base_color, Metallic, Mixed_AO, Normal_OpenGL, ORM, Roughness)
+│   └── textures/                  # M-1_A_* and M-1_B_* PBR maps (Base_color, Metallic, Mixed_AO, Normal_OpenGL, ORM*, Roughness)
 ├── lunar/
 │   ├── global/
 │   │   ├── ldem_64/               # Chunked LOLA LDEM_64 global DEM (+ ldem_64.lbl, ldem_64.manifest.json)
 │   │   ├── ldem_16.img, ldem_16.lbl
 │   │   ├── wac_global_16ppd_0_360.png
 │   │   └── README.md, README.json
-│   └── reiner-gamma/
-│       ├── nac_dtm_reiner_2m_albedo_2048.png
-│       ├── nac_dtm_reiner_2m_height_2048.png, nac_dtm_reiner_2m_height_2048.json
-│       ├── surround_albedo_1024.png, surround_albedo_2048.png, surround_albedo_2048.json
-│       ├── detail_albedo_512.png, detail_normal_512.png
-│       └── README.md
+│   └── reiner-gamma/              # Legacy 13 Dec checkpoint NAC 2 m & surround assets (kept in repo, not the active clipmap plan)
 ├── earth/
 │   ├── blue_marble_clouds_8192x4096.jpg
 │   ├── bmng_january_5400x2700.jpg
@@ -167,19 +165,13 @@ assets/
 └── discarded-zip-lunar-ground/    # Archived zip ground textures — NOT used as terrain
 ```
 
-Raw source GeoTIFFs (~99.7 MB browse mosaic, ~418 MB DTM) and the original model zip (~111 MB) are kept out of git.
+*\*`M-1_A_ORM` and `M-1_B_ORM` are unused/discarded per `docs/PLAN.md` §11.*
+
+Multi-GB SLDEM2015 / WAC tile pyramids (planned for lossless `delta-R16` + `zstd` `.pak` archives in `PLAN.md` Step 5), raw GeoTIFFs, and the original model zip (~111 MB) stay out of git.
 
 ### `config/settings.example.toml`
 
-`config/settings.example.toml` (`schema_version = 1`) is currently a **draft schema** and is **not read by any code yet**. It documents:
-
-- **`[graphics]`:** `tier_selection` (`"auto"` / `"manual"`), `quality_tier` (`"low"` / `"medium"` / `"high"`), `backend` (`"dx12"` / `"vulkan_debug_only"`), `vsync`, `fps_cap`.
-- **`[graphics.tier_overrides]`:** optional commented overrides (`clipmap_levels`, `shadow_cascades`, `plume`).
-- **`[physics]`:** recorded non-tunable contract (`fixed_rate_hz = 200`, `state_precision = "f64"`, `state_frame = "moon_centered"`).
-- **`[render_precision]`:** `camera_relative = true`, `transform_precision = "f32"`, `depth = "reversed_z_depth32float"`.
-- **`[assets]`:** `asset_dir = "assets"`, `lunar_surface_source = "nasa"`.
-
-Schema notes: [`docs/settings-quality-tiers.md`](docs/settings-quality-tiers.md).
+`config/settings.example.toml` (`schema_version = 1`) is currently a **draft schema** and is **not read by any code yet**. It documents `[graphics]` (`tier_selection`, `quality_tier`, `backend`, `vsync`, `fps_cap`), `[graphics.tier_overrides]`, `[physics]` (`fixed_rate_hz = 200`, `state_precision = "f64"`, `state_frame = "moon_centered"`), `[render_precision]` (`camera_relative = true`, `transform_precision = "f32"`, `depth = "reversed_z_depth32float"`), and `[assets]` (`asset_dir`, `lunar_surface_source`). See [`docs/settings-quality-tiers.md`](docs/settings-quality-tiers.md).
 
 ---
 
@@ -227,34 +219,41 @@ Triggered on every `push` and `pull_request` (`fail-fast: false`), running `carg
 
 | Document | Contents |
 | --- | --- |
-| [`docs/phases.md`](docs/phases.md) | Authoritative handoff phase status, checkpoint timestamps, and open gaps |
-| [`docs/PLAN.md`](docs/PLAN.md) | Full stack research, architecture plan, and later standards (§21–§23) |
-| [`docs/handoff-vs-plan.md`](docs/handoff-vs-plan.md) | Reconciliation of handoff vs. plan phase numbering |
+| [`docs/PLAN.md`](docs/PLAN.md) | **Authoritative active plan** (19 Dec 2026): toroidal clipmap, Pre-Step-3 polish, Steps 3–10, IM-3 lighting/plume lock, Earth §15, lunar detail §16 |
+| [`docs/phases.md`](docs/phases.md) | Handoff phase status, Dec 16 rendering commits, historical 13 Dec checkpoint, and open gaps |
+| [`docs/lighting-shading-plume.md`](docs/lighting-shading-plume.md) | IM-3 lighting gold standard, accepted `be5a9ac` plume lock, and Earth reference notes |
+| [`docs/lunar-surface-detail.md`](docs/lunar-surface-detail.md) | 16 Dec lunar surface detail analysis & reference notes (overridden by `PLAN.md` §16 where they conflict) |
+| [`docs/settings-quality-tiers.md`](docs/settings-quality-tiers.md) | Quality-tier presets and settings schema notes aligned with `PLAN.md` §4 |
+| [`docs/future-roadmap.md`](docs/future-roadmap.md) | Post-nominal extensions (record only) |
 | [`docs/phase2-gnc.md`](docs/phase2-gnc.md) | Phase 2 GNC flight software, guidance laws, DOI, MEKF, and toggles |
-| [`docs/phase3-lookdev.md`](docs/phase3-lookdev.md) | Phase 3 look-dev history, texture provenance, and altitude LOD table |
-| [`docs/future-roadmap.md`](docs/future-roadmap.md) | Post-nominal extensions and deferred surface polish (record only) |
+| [`docs/phase3-lookdev.md`](docs/phase3-lookdev.md) | Historical 9–13 Dec Phase 3 look-dev slice log |
+| [`docs/handoff-vs-plan.md`](docs/handoff-vs-plan.md) | Historical Phase 0 reconciliation of handoff vs. original plan numbering |
 | [`docs/design-frame-torque-contracts.md`](docs/design-frame-torque-contracts.md) | Coordinate frame and torque sign contracts |
-| [`docs/settings-quality-tiers.md`](docs/settings-quality-tiers.md) | Quality-tier settings schema notes |
-| [`docs/lighting-shading-plume.md`](docs/lighting-shading-plume.md) | Lighting, shading, and plume standards |
-| [`docs/lunar-surface-detail.md`](docs/lunar-surface-detail.md) | Lunar surface detail standards |
-| [`docs/ci-matrix-plan.md`](docs/ci-matrix-plan.md) | Windows x64 + ARM64 CI matrix notes |
-| [`docs/arm64-build-smoke.md`](docs/arm64-build-smoke.md) | Windows-on-ARM build smoke notes |
+| [`docs/ci-matrix-plan.md`](docs/ci-matrix-plan.md) | Windows x64 + ARM64 CI matrix plan |
+| [`docs/arm64-build-smoke.md`](docs/arm64-build-smoke.md) | Phase 0 Windows-on-ARM build smoke record |
 | [`docs/refs/README.md`](docs/refs/README.md) | Visual reference image index |
 
 ---
 
-## Known Gaps & Roadmap
+## Active Roadmap & Known Gaps
+
+### Active Phase 3 sequence ([`docs/PLAN.md`](docs/PLAN.md) §7)
+
+- **Pre-Step-3 shader polish:** Rec.709 desaturation of sampled `BC1` albedo to remove low-altitude `RGB565` chroma splotches; multi-face frustum streaming across cube-face seams; finite clamped explicit LOD in `textureSampleLevel`.
+- **Step 3 — Lunar photometry, EV exposure & filmic tone-mapping:** Lommel–Seeliger–Lambert / Hapke regolith model, `~120:1` direct-to-ambient contrast, filmic shoulder curve, grounded lander shadow parity.
+- **Step 4 — `< 18 km` procedural micro-detail & 3D rock scatter:** Distance-filtered 3–4 octave fBm normal/micro-albedo and deterministic GPU-instanced basalt rocks (`0–400 m`).
+- **Step 5 — Lossless `.pak` archives & streaming presets:** Delta-encoded lossless `R16` + `zstd` `.pak` packing (`~54.8 GB → ~16–20 GB`), background CPU decompression, configurable `ring_grid_size` / `max_resident_faces` / `max_tile_uploads_per_frame`.
+- **Step 6 — Shared `terrain_eval` & physics collisions:** CPU LRU cache over Step 5 `.pak` tiles, deterministic `1–50 m` crater bowls (CPU + GPU), `400 Hz` sub-stepped footpad/hull contact solver, analytic boulder colliders (`> 0.20 m`), `< 1 cm` parity check, and 4 scripted drop tests.
+- **Step 7 — Motion continuity & grazing filtering:** Clipmap ring-margin geomorphing, `textureSampleGrad` with finite clamped derivatives + `4×–16×` aniso, conditional lossless `R8` + `zstd` albedo upgrade.
+- **Step 8 — Long-range terrain self-shadowing:** Sparse `L4–L7` DEM horizon map with incremental updates.
+- **Step 9 — Lander integration, AA & touchdown VFX:** Texel-snapped 2-cascade CSM, SMAA/TAA, IM-3 exposure discipline (no heavy bloom), accepted `be5a9ac` plume untouched, spacecraft PBR/earthshine parity, physics-driven blast scour/dust VFX, auto-exposure starfield.
+- **Step 10 — Integrated descent verification:** Live `100 km → 12 km → 50 m → touchdown` capture on real RTX 3060, RTX 5080, and Surface Laptop 7 hardware (**never `llvmpipe`**).
 
 ### Open Phase 2 gaps (non-blocking)
 
 - **Proof gaps:** `pvg3d_newton_converges_on_uniform_g_truth` does not assert the full `H(tf) = 0` solve; `bilinear2d_stays_planar` discards the `solve_planar_gate` result.
 - **Unmodeled / assumed items:** slosh pendulum dynamics, mascon point masses, 9-point HDA LiDAR scan geometry, full MEKF `F P Fᵀ` propagation test, NDL beam geometry, optical TRN map-match, Monte Carlo tuning, and flight-derived sensor noise sigmas.
 
-### Phase 3 remaining & deferred items
-
-- **Remaining Phase 3 core work:** volumetric plume by tier, terrain self-shadow / shadow cascades, fuller lunar photometric BRDF beyond the prelit NAC + underlay path, and tier validation on real GPUs (RTX 3060, RTX 5080, Surface Laptop 7 Adreno).
-- **Deferred surface polish (accepted checkpoint caveats):** close-view left bright blocky patch and right streaking/speckled edge; mid-alt hard vertical strip edge, limb-side streaking, and lower contrast vs. the NAC strip; whole-Moon clipmap/quadtree LOD; optional procedural close-up detail after real NASA data paths settle.
-
-### Post-nominal roadmap (`docs/future-roadmap.md`)
+### Post-nominal roadmap ([`docs/future-roadmap.md`](docs/future-roadmap.md))
 
 Record only — not scheduled until Phases 0–3 are stable: variable landing sites, multi-vehicle modules (Chang'e, Apollo LM, Starship HLS, Blue Ghost, Blue Moon), post-landing soil/tip-over/thermal soak and surface ops, avionics/bus/firmware emulation, higher-fidelity sensors and VR900 propulsion/valve modeling, thermal/electrical/structural/comms models, USB controller/yoke input for `PilotMode::Manual`, deterministic replay/checkpoints, and lightweight Monte Carlo verification.
