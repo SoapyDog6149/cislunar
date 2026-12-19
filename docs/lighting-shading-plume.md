@@ -1,10 +1,10 @@
 # Lighting, shading, and plume standard
 
-Recorded 13 Dec 2026 (Asia/Hong_Kong). This is the standard to re-read before building or judging lighting, shading, or the plume.
+Recorded 13 Dec 2026 (Asia/Hong_Kong); updated 19 Dec 2026 to match the revised [`docs/PLAN.md`](PLAN.md). Re-read before building or judging lighting, shading, or the plume.
 
-Full plan: [`docs/PLAN.md`](PLAN.md), especially §14, §18, §21, and §22.
+Full plan: [`docs/PLAN.md`](PLAN.md), especially **§13** (technical decisions), **§14** (IM-3 lighting & `be5a9ac` plume lock), **§15** (Earth), and **§16** (lunar surface detail).
 
-**Status:** IM-3 professional renders recorded as the lighting gold standard (13 Dec 2026, 23:18 HKT). See §23 of PLAN.md and the section below. Implementation of that match is next. Not gold-standard yet.
+**Status:** IM-3 professional renders are the lighting gold standard (13 Dec 2026, 23:18 HKT). On `main`, Earth shading (`0c5e6b0`), accepted `n3` lunar globe lighting (`7d50cdf`), BSC5 starfield (`68988ec`), and toroidal clipmap streaming (`4217f81`) have landed. Lunar photometry/EV/filmic tonemap (Step 3), long-range `L4–L7` horizon self-shadowing (Step 8), and texel-snapped CSM / SMAA-TAA / dust VFX / auto-exposure stars (Step 9) remain scheduled in `PLAN.md` §7.
 
 ## Reference set
 
@@ -24,67 +24,62 @@ HUD photos (SpaceX webcast, Crew Dragon, KSP navball) stay Phase 4.
 
 ## Plume corrections, latest wins
 
-1. Original plan: vacuum, Prandtl–Meyer shape, methalox faint and translucent, no Mach diamonds, no smoke. Low uses nested translucent cones. Medium/High use one raymarched volume.
-2. Waterfall was named as a benchmark. It remains the nested-cone method on Low, not the orange color. Do not vendor Waterfall assets.
+1. Original plan: vacuum, Prandtl–Meyer shape, methalox faint and translucent, no Mach diamonds, no smoke.
+2. Waterfall was named as a benchmark (nested-cone method only, not the orange color). Do not vendor Waterfall assets.
 3. Later correction: the plume should be technically not very visible, and the engine should be glowing. The HLS still is methalox.
+4. **Locked state (`PLAN.md` §13–§14):** keep the accepted **`be5a9ac`** faint vacuum methalox plume (no visible cone, no orange exhaust, no rejected bell emission). Faint cold-gas helium RCS jets remain visible when firing.
 
 ## Current renderer, lighting iteration (13 Dec 2026)
 
-- Focus: HLS-style environmental lighting and a readable pad lander. Terrain-band deferred (Darren).
+- Focus: HLS-style environmental lighting and a readable pad lander.
 - Pad camera aims at mid-body (`PAD_HOVER_M + 2.2`) from ~18 m out. An earlier closer camera looked under the feet and dropped the craft from the frame.
 - Black pad silhouette was the craft itself (not a cast shadow). Cause: sun/camera mismatch plus dark MLI/metal with near-zero ambient — not self-shadow (`NOVA_SHADOWS=0` matched). Sun is now in the camera hemisphere; lit-side metal sheen added; ambient stays low.
-- `SUN_IRRADIANCE` 9.0, pad exposure ~2.7, mild NAC gain boost. Target: bright silver sunlit regolith with contrast, hard dark shadows, black sky — not clipped white, not lifted gray shadows.
-- Lander PBR from base/metallic/roughness/OpenGL normals. Plume short core; mode 4 glow before mode 3.
-- Still short of HLS: pad ground p90 below HLS ~222; main-body MLI stays dark by albedo; close can look washed with a tile pattern (not chased this pass).
-
+- `SUN_IRRADIANCE` 9.0, pad exposure ~2.7. Lander PBR from base/metallic/roughness/OpenGL normals (never the broken ORM maps).
+- Later `main` commits: `0c5e6b0` (Earth surface/cloud/atmosphere pass), `7d50cdf` (accepted `n3` lunar globe lighting), `68988ec` (BSC5 starfield by simulated time), `4217f81` (toroidal `L0–L8` / `L0–L7` clipmap streaming + explicit LOD 0 collar sampling).
 
 ## Lighting
 
 1. One directional sun for terrain, lander, and shadows.
 2. Linear HDR, then one restrained filmic tonemap. Sky stays black. Sunlit regolith keeps contrast. Metal and bell highlights may be bright without lifting shadows to gray.
-3. Shadows are part of the lighting. Medium and High: shadow maps for terrain self-shadow, lander self-shadow, and lander shadow on the ground. Low: one cheaper shadow, same sun, same contrast target.
-4. Ambient stays very low. Shadow sides go dark, as in the boulder and HLS stills.
-5. Prelit NAC stays only where its baked illumination matches the scene sun. Otherwise relight from DEM normals with the lunar photometric law.
+3. Shadows are part of the lighting: local lander/mid-range texel-snapped 2-cascade CSM (`PLAN.md` Step 9: `~50 m` / `~250–500 m`) plus sparse `L4–L7` horizon self-shadow map (Step 8). Low tier uses 1 shadow map/cascade and a coarser horizon map.
+4. Ambient stays very low (`~120:1` direct-to-ambient contrast target in `PLAN.md` Step 3). Shadow sides go dark, as in the boulder and HLS stills.
+5. Time-accurate shadows only: eliminate baked acquisition shadows from albedo so crater rims and ridges cast shadows strictly from the simulated sun direction (`PLAN.md` §16).
 
 ## Shading
 
-1. Spacecraft PBR from base color, metallic, roughness, and OpenGL normals. Do not use the broken ORM maps.
-2. Regolith keeps the lunar photometric law. Do not switch terrain to spacecraft PBR.
-3. Neutral lunar gray with the contrast of the stills. Not a blue-gray wash, and not a lifted gray plain.
-4. New surface textures, boulder meshes, whole-Moon LOD, and procedural close-up detail stay later, unless a lighting check shows the remaining flatness is only shading.
+1. Spacecraft PBR from base color, metallic, roughness, and OpenGL normals. Do not use the broken ORM maps (`M-1_A_ORM`, `M-1_B_ORM`).
+2. Regolith keeps the lunar photometric law (Lommel–Seeliger–Lambert / Hapke with bounded opposition surge and suppressed grazing specular sheen). Do not switch terrain to spacecraft PBR.
+3. Neutral lunar gray with the contrast of the stills. Neutralize low-altitude `BC1` `RGB565` chroma drift via Rec.709 desaturation (Pre-Step-3 polish) or conditional lossless `R8` (Step 7).
+4. Sub-`59 m` surface micro-detail and 3D basalt rocks are scheduled in `PLAN.md` Step 4 (`< 18 km`, distance-filtered fBm + instanced rocks); deterministic `1–50 m` crater bowls in Step 6.
 
 ## Plume and engine
 
 1. Methalox plume is technically not very visible. No orange flame, no wide gray fan, no smoke, no Mach diamonds.
-2. Prandtl–Meyer sets the expansion bound, not opacity. Any visible gas is a short faint core at the nozzle, not a 12 m cone.
-3. The bell glows while thrusting: bright, near-white, scaled by throttle, off at zero throttle. Emission on the bell, not a sprite that reads as exhaust.
-4. Fix the mode test so glow is not classified as plume, before judging the glow.
-5. Low nested mesh and Medium/High volumetric must meet the same visibility target.
-6. Faint cold-gas RCS jets only while a jet is firing.
-7. Nozzle Mach, γ, and the 12 m length are assumptions until a VR900 value is sourced.
+2. Prandtl–Meyer sets the expansion bound, not opacity. Keep the accepted **`be5a9ac`** plume untouched.
+3. Do not re-introduce rejected engine-bell emission.
+4. Faint cold-gas helium RCS jets only while a jet is firing.
+5. Nozzle Mach, γ, and length remain assumptions until a VR900 value is sourced.
 
-## Order after acceptance
+## Active sequence (`docs/PLAN.md` §7)
 
-1. HDR tonemap and exposure lock, one sun.
-2. Spacecraft PBR from the existing maps.
-3. Shadows, and stop using prelit NAC as if it were the lighting.
-4. Plume visibility down, bell glow on, mode-4 branch reachable.
-5. Compare pad, close, mid-altitude, and orbital frames against the reference photos.
+1. Pre-Step-3 shader polish (`BC1` desaturation, multi-face frustum streaming, finite clamped explicit LOD).
+2. Step 3: lunar photometry, `~120:1` contrast, physical EV exposure & filmic tonemap, grounded lander shadow parity.
+3. Step 8: sparse `L4–L7` DEM horizon map for long-range terrain self-shadowing.
+4. Step 9: texel-snapped 2-cascade CSM, SMAA/TAA, IM-3 exposure discipline (no heavy bloom), `be5a9ac` plume lock, spacecraft PBR/earthshine parity, physics-driven blast scour/dust VFX, auto-exposure starfield.
+5. Step 10: live `100 km → touchdown` verification on RTX 3060, RTX 5080, and Surface Laptop 7.
 
 ## Pass criteria
 
 - Sky black.
 - Shadow sides dark.
-- Lander shows metal and panel contrast.
-- Bell glows while thrusting.
-- Main plume is not a visible cone.
-- Frame rate stays reasonable and within spec. No FPS is claimed from software renders on the development computer.
-- Do not start Phase 4 from this pass.
-
+- Lander shows metal and panel contrast, with readable NASA / Intuitive Machines logos.
+- Main plume stays the accepted `be5a9ac` look (not a visible cone).
+- Frame rate stays reasonable and within spec. No FPS is claimed from software renders (`llvmpipe`).
+- Do not start Phase 4 from lighting passes.
 
 ## IM-3 professional renders (13 Dec 2026, 23:18 HKT)
 
-Darren: these professional IM-3 renders are the gold standard of lighting. Match them, and keep performance reasonable. Full write-up: [`docs/PLAN.md`](PLAN.md) §23. Later sections override earlier ones.
+Darren: these professional IM-3 renders are the gold standard of lighting. Match them, and keep performance reasonable. Full write-up: [`docs/PLAN.md`](PLAN.md) §14. Later sections override earlier ones.
 
 - [`docs/refs/im3_gold_front.png`](refs/im3_gold_front.png)
 - [`docs/refs/im3_gold_side.png`](refs/im3_gold_side.png)
@@ -108,8 +103,8 @@ Performance: Low uses one shadow and no extra reflection pass. Medium may add ch
 
 ## Reference images (14 Dec 2026)
 
-All supplied visual references are stored in [`docs/refs/`](refs/README.md) and indexed there. PLAN.md §24 points at the same folder. Use those files when checking lighting, shading, plume, and Earth.
+All supplied visual references are stored in [`docs/refs/`](refs/README.md) and indexed there. [`docs/PLAN.md`](PLAN.md) §14 points at the same folder. Use those files when checking lighting, shading, plume, and Earth.
 
-## Earth from lunar distance (14 Dec 2026)
+## Earth from lunar distance
 
-The Earth shading plan is PLAN.md §25: a cloud-free surface, a separate white cloud layer, and an atmosphere, drawn on the existing impostor. Phase, position, and orientation stay driven by simulated date and time. See §25 before changing Earth shading.
+The Earth shading plan is [`docs/PLAN.md`](PLAN.md) §15: a cloud-free BMNG surface, a separate white cloud layer, and an analytic Rayleigh/Mie/ozone atmosphere with a limb shell, drawn on the Earth impostor. Initial Earth shading landed in `0c5e6b0` (`crates/render/src/earth.rs`, `earth.wgsl`). Phase, position, and orientation stay driven by simulated date and time.
