@@ -349,6 +349,7 @@ fn apply_euler(
     s.attitude.renormalize();
     s.omega_body = AngularRate(s.omega_body.0 + at.alpha.scale(h));
     s.main_prop_kg = (s.main_prop_kg - mdot * h).max(0.0);
+    s.t_s += h;
 }
 
 /// Inertial angular momentum `R(q) (I ω)` in MCI.
