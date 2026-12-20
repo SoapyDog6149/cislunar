@@ -117,7 +117,7 @@ fn detect_tier(info: &wgpu::AdapterInfo) -> QualityTier {
     if name.contains("5080") || name.contains("5090") || name.contains("4090") {
         return QualityTier::High;
     }
-    // Software adapters stay Medium for settings, but expect Low MSAA in practice.
+    // Software adapters default to Low tier to keep CPU rendering tractable.
     if name.contains("llvmpipe") || name.contains("lavapipe") || name.contains("swiftshader") {
         return QualityTier::Low;
     }
