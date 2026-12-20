@@ -1591,12 +1591,11 @@ mod tests {
     }
 
     #[test]
-    fn mid_alt_descent_includes_nac_elevation_mesh() {
-        assert!(
-            crate::lookdev_includes_nac_for_band(GlobeLodBand::Descent),
-            "descent/LLO keeps NAC elevation mesh (WAC colour, not orthophoto)"
-        );
-        assert!(crate::lookdev_includes_nac_for_band(GlobeLodBand::Near));
+    fn lookdev_nac_patch_disabled_in_all_bands() {
+        // 340caa3 / t157: Reiner Gamma NAC 2 m is no longer drawn. The continuous
+        // SLDEM clipmap / globe is the lunar surface in every LOD band.
+        assert!(!crate::lookdev_includes_nac_for_band(GlobeLodBand::Descent));
+        assert!(!crate::lookdev_includes_nac_for_band(GlobeLodBand::Near));
         assert!(!crate::lookdev_includes_nac_for_band(GlobeLodBand::Orbital));
     }
 

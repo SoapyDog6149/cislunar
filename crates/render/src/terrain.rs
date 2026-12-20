@@ -2098,15 +2098,39 @@ mod tests {
             }
         }
         let frac = opaque as f64 / total as f64;
+        // NAC_FEATHER_UV=0.36 dissolves ~1.3 km on each side of the 4 km crop.
+        // The old >0.45 bar matched the earlier 0.15 thin feather; with the
+        // current wide dissolve the opaque core is the smoothstep interior.
+        let mut expected_opaque = 0u64;
+        for y in (0..h).step_by(8) {
+            let v = y as f64 / (h - 1) as f64;
+            for x in (0..w).step_by(8) {
+                let u = x as f64 / (w - 1) as f64;
+                let edge = (u.min(1.0 - u).min(v).min(1.0 - v) / NAC_FEATHER_UV).clamp(0.0, 1.0);
+                let a = edge * edge * (3.0 - 2.0 * edge);
+                if (a * 255.0).clamp(0.0, 255.0).round() as u8 >= 250 {
+                    expected_opaque += 1;
+                }
+            }
+        }
+        assert_eq!(
+            opaque, expected_opaque,
+            "opaque NAC core should follow feather_uv={NAC_FEATHER_UV}, got frac={frac:.3} opaque={opaque}/{total} expected={expected_opaque}"
+        );
         assert!(
-            frac > 0.45,
-            "expected large opaque NAC core after thin feather, got frac={frac:.3} opaque={opaque}/{total}"
+            opaque > 0,
+            "expected a remaining opaque NAC core after the wide feather, got frac={frac:.3} opaque={opaque}/{total}"
         );
         // Center texel must be fully opaque with NAC detail (not flat WAC).
         let cx = w / 2;
         let cy = h / 2;
         let i = ((cy * w + cx) * 4) as usize;
         assert_eq!(rgba[i + 3], 255, "center alpha");
+        // Crop corners sit in the dissolve band and must not stay opaque.
+        for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+            let a = rgba[((y * w + x) * 4 + 3) as usize];
+            assert_eq!(a, 0, "corner ({x},{y}) alpha");
+        }
     }
 
     #[test]
