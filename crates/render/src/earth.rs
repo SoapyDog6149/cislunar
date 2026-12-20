@@ -310,6 +310,12 @@ pub struct EarthPass {
     pub _uniform: wgpu::Buffer,
 }
 
+impl EarthPass {
+    pub fn update_uniforms(&self, queue: &wgpu::Queue, uniforms: &EarthUniforms) {
+        queue.write_buffer(&self._uniform, 0, bytemuck::bytes_of(uniforms));
+    }
+}
+
 pub fn build_earth_pass(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -334,7 +340,7 @@ pub fn build_earth_pass(
         &wgpu::util::BufferInitDescriptor {
             label: Some("earth-uniforms"),
             contents: bytemuck::bytes_of(uniforms),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         },
     );
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
