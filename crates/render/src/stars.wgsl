@@ -37,11 +37,17 @@ fn vs_star(in: VsIn) -> VsOut {
     // Pixel half-extent from magnitude: brighter → slightly larger, still restrained.
     // mag -1.5 → ~2.6 px radius; mag 6 → ~1.1 px. Sparse points, no bloom.
     let size_px = clamp(2.4 - 0.16 * in.vmag, 1.05, 2.8);
-    let inv_w = 1.0 / max(clip_c.w, 1e-6);
-    let ndc_c = clip_c.xy * inv_w;
-    let dx = (size_px * in.corner.x) * (2.0 / u.params.x);
-    let dy = (size_px * in.corner.y) * (2.0 / u.params.y);
     var out: VsOut;
+    if (clip_c.w <= 1e-6) {
+        out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        out.uv = vec2<f32>(0.0);
+        out.color = vec3<f32>(0.0);
+        return out;
+    }
+    let ndc_c = clip_c.xy / clip_c.w;
+    let vp = max(u.params.xy, vec2<f32>(1.0));
+    let dx = (size_px * in.corner.x) * (2.0 / vp.x);
+    let dy = (size_px * in.corner.y) * (2.0 / vp.y);
     out.clip = vec4<f32>(
         (ndc_c.x + dx) * clip_c.w,
         (ndc_c.y + dy) * clip_c.w,
