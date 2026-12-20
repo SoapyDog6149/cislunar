@@ -39,14 +39,19 @@ impl Default for NozzleAssumptions {
 
 /// Prandtl-Meyer function nu(M), radians.
 pub fn prandtl_meyer_nu(mach: f64, gamma: f64) -> f64 {
-    let a = ((gamma + 1.0) / (gamma - 1.0)).sqrt();
-    a * (((gamma - 1.0) / (gamma + 1.0)) * (mach * mach - 1.0)).sqrt().atan()
-        - (mach * mach - 1.0).sqrt().atan()
+    debug_assert!(gamma > 1.0, "gamma must be > 1.0, got {gamma}");
+    let g = gamma.max(1.0 + 1e-6);
+    let m2_minus_1 = (mach * mach - 1.0).max(0.0);
+    let a = ((g + 1.0) / (g - 1.0)).sqrt();
+    a * (((g - 1.0) / (g + 1.0)) * m2_minus_1).sqrt().atan()
+        - m2_minus_1.sqrt().atan()
 }
 
 /// nu_inf = (sqrt((gamma+1)/(gamma-1)) - 1) * pi/2, radians.
 pub fn prandtl_meyer_nu_inf(gamma: f64) -> f64 {
-    (((gamma + 1.0) / (gamma - 1.0)).sqrt() - 1.0) * std::f64::consts::FRAC_PI_2
+    debug_assert!(gamma > 1.0, "gamma must be > 1.0, got {gamma}");
+    let g = gamma.max(1.0 + 1e-6);
+    (((g + 1.0) / (g - 1.0)).sqrt() - 1.0) * std::f64::consts::FRAC_PI_2
 }
 
 /// Vacuum jet-boundary turning angle theta = nu_inf - nu(M_exit), radians.
