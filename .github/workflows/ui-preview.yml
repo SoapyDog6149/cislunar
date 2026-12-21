@@ -7,6 +7,7 @@ on:
       - feat/phase4-ui-prototype
     paths:
       - "crates/ui/**"
+      - "assets/splash/**"
       - ".github/workflows/ui-preview.yml"
 
 concurrency:
@@ -45,32 +46,67 @@ jobs:
             libssl-dev \
             pkg-config
 
+      - name: Fetch curated NASA Apollo splash images
+        run: |
+          set -euo pipefail
+          mkdir -p assets/splash
+
+          fetch() {
+            local dest="assets/splash/$1"
+            local url="$2"
+            if [ ! -s "$dest" ]; then
+              curl -fsSL --retry 3 --retry-delay 2 -A "cislunar-ui-preview/1.0" -o "$dest" "$url"
+            fi
+          }
+
+          fetch "AS08-14-2383.jpg"  "https://images-assets.nasa.gov/image/as08-14-2383/as08-14-2383~large.jpg"
+          fetch "AS11-44-6642.jpg"  "https://images-assets.nasa.gov/image/as11-44-6642/as11-44-6642~large.jpg"
+          fetch "AS12-48-7133.jpg"  "https://images-assets.nasa.gov/image/AS12-48-7133/AS12-48-7133~large.jpg"
+          fetch "AS14-66-9277.jpg"  "https://images-assets.nasa.gov/image/as14-66-09277/as14-66-09277~large.jpg"
+          fetch "AS15-86-11603.jpg" "https://images-assets.nasa.gov/image/as15-86-11603/as15-86-11603~large.jpg"
+          fetch "AS16-107-17446.jpg" "https://eol.jsc.nasa.gov/DatabaseImages/ISD/highres/AS16/AS16-107-17446.JPG"
+          fetch "AS17-140-21496.jpg" "https://images-assets.nasa.gov/image/as17-140-21496/as17-140-21496~large.jpg"
+          fetch "AS17-148-22727.jpg" "https://images-assets.nasa.gov/image/as17-148-22727/as17-148-22727~large.jpg"
+
+          ls -lh assets/splash/
+          file assets/splash/*.jpg
+
       - name: Build cislunar-ui-preview
         run: |
           rustc --version
           cargo --version
           cargo build -p ui --bin cislunar-ui-preview
 
-      - name: Capture boot splash and scenario loading screenshots
+      - name: Capture splash intro, archival slide, and scenario loading screenshots
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           BIN: "./target/debug/cislunar-ui-preview"
         run: |
           set -euo pipefail
-          rm -f splash.png loading.png splash.log loading.log
+          rm -f splash_intro.png splash_archival.png loading.png splash.log loading.log
 
           xvfb-run -a -s "-screen 0 1280x720x24" bash -c '
             set -euo pipefail
             "$BIN" > splash.log 2>&1 &
             APP_PID=$!
             trap "kill -TERM $APP_PID 2>/dev/null || true; wait $APP_PID 2>/dev/null || true" EXIT
-            sleep 5
+
+            sleep 2.5
             if ! kill -0 "$APP_PID" 2>/dev/null; then
-              echo "App exited early during boot splash:"
+              echo "App exited early during splash intro:"
               cat splash.log || true
               exit 1
             fi
-            scrot splash.png
+            scrot splash_intro.png
+
+            sleep 7
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              echo "App exited early during splash archival:"
+              cat splash.log || true
+              exit 1
+            fi
+            scrot splash_archival.png
+
             kill -TERM "$APP_PID" 2>/dev/null || true
             wait "$APP_PID" 2>/dev/null || true
             trap - EXIT
@@ -81,6 +117,7 @@ jobs:
             "$BIN" --scenario-loading > loading.log 2>&1 &
             APP_PID=$!
             trap "kill -TERM $APP_PID 2>/dev/null || true; wait $APP_PID 2>/dev/null || true" EXIT
+
             sleep 4
             if ! kill -0 "$APP_PID" 2>/dev/null; then
               echo "App exited early during scenario loading:"
@@ -88,19 +125,21 @@ jobs:
               exit 1
             fi
             scrot loading.png
+
             kill -TERM "$APP_PID" 2>/dev/null || true
             wait "$APP_PID" 2>/dev/null || true
             trap - EXIT
           '
 
-          file splash.png loading.png
-          ls -lh splash.png loading.png
+          file splash_intro.png splash_archival.png loading.png
+          ls -lh splash_intro.png splash_archival.png loading.png
 
       - name: Upload screenshots artifact
         uses: actions/upload-artifact@v4
         with:
           name: cislunar-ui-preview
           path: |
-            splash.png
+            splash_intro.png
+            splash_archival.png
             loading.png
           if-no-files-found: error
