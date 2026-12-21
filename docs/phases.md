@@ -156,7 +156,7 @@ clipmap pipeline (`4217f81` and `docs/PLAN.md`, 19 Dec 2026). Historical detail:
 
 Handoff Phase 4: cockpit HUD, verification, Windows x64 + ARM64 packaging,
 Monte Carlo dispersion. Plan places cockpit UI earlier; **handoff numbering
-wins for implementation order** (cockpit is Phase 4 here).
+wins for implementation order** (cockpit is Phase 4 here). Rough UI/flow plan (`AppState` machine, splash, menu, settings tabs, HUD, build order): [`docs/phase4-ui-and-flow.md`](phase4-ui-and-flow.md).
 
 ---
 
@@ -168,6 +168,7 @@ wins for implementation order** (cockpit is Phase 4 here).
 | `docs/handoff-vs-plan.md` | Historical Phase 0 handoff vs. plan numbering and gaps |
 | `docs/phase2-gnc.md` | Phase 2 GNC detail |
 | `docs/phase3-lookdev.md` | Historical 9–13 Dec Phase 3 look-dev log |
+| `docs/phase4-ui-and-flow.md` | Approved rough Phase 4 UI, flow, and `AppState` plan for Cislunar |
 | `docs/future-roadmap.md` | Post-nominal extensions (record only) |
 | `docs/design-frame-torque-contracts.md` | Frames / torque |
 | `docs/settings-quality-tiers.md` | Quality tiers aligned with `PLAN.md` §4 and §15 |
