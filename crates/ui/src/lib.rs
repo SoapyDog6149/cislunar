@@ -71,8 +71,8 @@ impl eframe::App for CislunarUiApp {
         let now = Instant::now();
         let dt_s = self
             .last_frame
-            .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.0, 0.1))
-            .unwrap_or(1.0 / 60.0);
+            .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.0_f32, 0.1_f32))
+            .unwrap_or(1.0_f32 / 60.0_f32);
         self.last_frame = Some(now);
 
         // Keep animations and mock loaders smooth.
@@ -85,7 +85,7 @@ impl eframe::App for CislunarUiApp {
                     self.boot_splash.tick(dt_s);
                     self.boot_loader.tick(dt_s);
                     let progress = self.boot_loader.progress();
-                    if screens::boot::show(ui, &self.boot_splash, &progress)
+                    if screens::boot::show(ui, &mut self.boot_splash, &progress)
                         == BootAction::ContinueToMenu
                     {
                         self.state = AppState::MainMenu;
