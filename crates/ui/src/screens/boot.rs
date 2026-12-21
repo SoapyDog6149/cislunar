@@ -5,7 +5,8 @@
 use std::path::PathBuf;
 
 use egui::{
-    Align2, Color32, ColorImage, FontId, Key, Pos2, Rect, TextureHandle, TextureOptions, Ui, Vec2,
+    Align2, Color32, ColorImage, FontId, Key, Mesh, Pos2, Rect, Shape, TextureHandle,
+    TextureOptions, Ui, Vec2,
 };
 
 use crate::contracts::{LoaderProgress, SplashSlide};
@@ -103,15 +104,26 @@ pub fn show(ui: &mut Ui, state: &mut BootSplashState, progress: &LoaderProgress)
             None
         };
 
+        let cur_focus_y = slide_focus_y(&state.slides[idx]);
+        let next_focus_y = slide_focus_y(&state.slides[next_idx]);
+
         paint_slide_layer(
             &painter,
             rect,
             cur_tex.as_ref(),
             kb_cur,
+            cur_focus_y,
             1.0_f32 - fade_out,
         );
         if fade_out > 0.0_f32 {
-            paint_slide_layer(&painter, rect, next_tex.as_ref(), 0.0_f32, fade_out);
+            paint_slide_layer(
+                &painter,
+                rect,
+                next_tex.as_ref(),
+                0.0_f32,
+                next_focus_y,
+                fade_out,
+            );
         }
 
         let credit_slide = if fade_out > 0.5_f32 {
@@ -124,17 +136,36 @@ pub fn show(ui: &mut Ui, state: &mut BootSplashState, progress: &LoaderProgress)
         paint_fallback_space(&painter, rect, 1.0_f32);
     }
 
-    // Subtle smooth dark gradient vignettes at top and bottom for legibility.
+    // Smooth vertex-colored top and bottom dark vignettes (zero banding/seams).
     paint_vertical_vignette(&painter, rect);
 
-    // Centered minimalist white wordmark (gentle fade-in over first 0.7s).
-    let wordmark_alpha = ((state.elapsed_s / 0.7_f32).clamp(0.0_f32, 1.0_f32) * 255.0_f32) as u8;
+    // Centered minimalist white wordmark with soft dark shadow for legibility
+    // over bright clouds or sunlit lunar terrain.
+    let wordmark_alpha = (state.elapsed_s / 0.7_f32).clamp(0.0_f32, 1.0_f32);
+    let font = FontId::proportional(54.0_f32);
+    let center = rect.center();
+    let shadow_soft = Color32::from_rgba_unmultiplied(0, 0, 0, (wordmark_alpha * 64.0_f32) as u8);
+    let shadow_core = Color32::from_rgba_unmultiplied(0, 0, 0, (wordmark_alpha * 110.0_f32) as u8);
+    for (dx, dy, color) in [
+        (0.0_f32, 3.0_f32, shadow_soft),
+        (-1.5_f32, 1.5_f32, shadow_soft),
+        (1.5_f32, 1.5_f32, shadow_soft),
+        (0.0_f32, 1.5_f32, shadow_core),
+    ] {
+        painter.text(
+            Pos2::new(center.x + dx, center.y + dy),
+            Align2::CENTER_CENTER,
+            "C I S L U N A R",
+            font.clone(),
+            color,
+        );
+    }
     painter.text(
-        rect.center(),
+        center,
         Align2::CENTER_CENTER,
         "C I S L U N A R",
-        FontId::proportional(54.0_f32),
-        Color32::from_rgba_unmultiplied(255, 255, 255, wordmark_alpha),
+        font,
+        Color32::from_rgba_unmultiplied(255, 255, 255, (wordmark_alpha * 255.0_f32) as u8),
     );
 
     // Sleek ultra-thin translucent progress bar centered near bottom edge.
@@ -200,6 +231,17 @@ pub fn show(ui: &mut Ui, state: &mut BootSplashState, progress: &LoaderProgress)
     }
 }
 
+/// Per-photo vertical framing bias in `[0.0, 1.0]`.
+/// Higher values shift the crop window down toward the bottom of the source photo
+/// so upper subjects (like Earth in `AS08-14-2383`) rise above the wordmark while
+/// revealing more of the lunar horizon below.
+fn slide_focus_y(slide: &SplashSlide) -> f32 {
+    match slide.photo_id.as_str() {
+        "AS08-14-2383" => 0.80_f32,
+        _ => 0.5_f32,
+    }
+}
+
 fn format_credit(slide: &SplashSlide) -> String {
     let mission_short = slide
         .mission
@@ -215,6 +257,7 @@ fn paint_slide_layer(
     rect: Rect,
     texture: Option<&TextureHandle>,
     kb_progress: f32,
+    focus_y: f32,
     alpha: f32,
 ) {
     let clamped = alpha.clamp(0.0_f32, 1.0_f32);
@@ -224,7 +267,12 @@ fn paint_slide_layer(
 
     if let Some(tex) = texture {
         let img_size = tex.size_vec2();
-        let uv = cover_fit_uv(rect.size(), img_size, 1.0_f32 + kb_progress * 0.04_f32);
+        let uv = cover_fit_uv(
+            rect.size(),
+            img_size,
+            1.0_f32 + kb_progress * 0.04_f32,
+            focus_y,
+        );
         let tint = Color32::from_rgba_unmultiplied(255, 255, 255, (clamped * 255.0_f32) as u8);
         painter.image(tex.id(), rect, uv, tint);
     } else {
@@ -233,7 +281,7 @@ fn paint_slide_layer(
 }
 
 /// Compute a cover-fit (aspect-fill) UV rect so full-bleed photos never stretch.
-fn cover_fit_uv(viewport: Vec2, image: Vec2, zoom: f32) -> Rect {
+fn cover_fit_uv(viewport: Vec2, image: Vec2, zoom: f32, focus_y: f32) -> Rect {
     if viewport.x <= 0.0_f32 || viewport.y <= 0.0_f32 || image.x <= 0.0_f32 || image.y <= 0.0_f32
     {
         return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0_f32, 1.0_f32));
@@ -252,30 +300,16 @@ fn cover_fit_uv(viewport: Vec2, image: Vec2, zoom: f32) -> Rect {
     v_span /= safe_zoom;
 
     let u0 = (1.0_f32 - u_span) * 0.5_f32;
-    let v0 = (1.0_f32 - v_span) * 0.5_f32;
+    let v0 = (1.0_f32 - v_span) * focus_y.clamp(0.0_f32, 1.0_f32);
     Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u0 + u_span, v0 + v_span))
 }
 
 /// Sleek dark space gradient + subtle horizon glow when local photo files are absent.
 fn paint_fallback_space(painter: &egui::Painter, rect: Rect, alpha: f32) {
-    let steps: usize = 24;
-    let strip_h = rect.height() / steps as f32;
-    for i in 0..steps {
-        let t = i as f32 / (steps - 1) as f32;
-        // Deep charcoal-black zenith transitioning softly to muted slate near horizon.
-        let r = (5.0_f32 + t * 9.0_f32) as u8;
-        let g = (7.0_f32 + t * 11.0_f32) as u8;
-        let b = (11.0_f32 + t * 17.0_f32) as u8;
-        let strip = Rect::from_min_size(
-            Pos2::new(rect.left(), rect.top() + i as f32 * strip_h),
-            Vec2::new(rect.width(), strip_h + 1.0_f32),
-        );
-        painter.rect_filled(
-            strip,
-            0.0_f32,
-            Color32::from_rgba_unmultiplied(r, g, b, (alpha * 255.0_f32) as u8),
-        );
-    }
+    let a = (alpha.clamp(0.0_f32, 1.0_f32) * 255.0_f32) as u8;
+    let top = Color32::from_rgba_unmultiplied(5, 7, 11, a);
+    let bottom = Color32::from_rgba_unmultiplied(14, 18, 28, a);
+    add_vertical_gradient(painter, rect, top, bottom);
 
     // Quiet lunar-limb hairline arc near the bottom for visual depth.
     let arc_center = Pos2::new(rect.center().x, rect.bottom() + rect.height() * 1.12_f32);
@@ -295,33 +329,46 @@ fn paint_fallback_space(painter: &egui::Painter, rect: Rect, alpha: f32) {
     );
 }
 
-/// Multi-band smooth top and bottom dark vignettes for crisp wordmark & bar contrast.
+/// Smooth vertex-colored top and bottom dark vignettes for crisp wordmark & bar contrast.
 fn paint_vertical_vignette(painter: &egui::Painter, rect: Rect) {
     let top_h = (rect.height() * 0.22_f32).min(180.0_f32);
     let bot_h = (rect.height() * 0.28_f32).min(220.0_f32);
-    let bands: usize = 16;
 
-    let top_step = top_h / bands as f32;
-    for i in 0..bands {
-        let t = 1.0_f32 - (i as f32 / bands as f32);
-        let a = (t * t * 145.0_f32) as u8;
-        let strip = Rect::from_min_size(
-            Pos2::new(rect.left(), rect.top() + i as f32 * top_step),
-            Vec2::new(rect.width(), top_step + 1.0_f32),
-        );
-        painter.rect_filled(strip, 0.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, a));
-    }
+    let top_rect = Rect::from_min_max(rect.left_top(), Pos2::new(rect.right(), rect.top() + top_h));
+    add_vertical_gradient(
+        painter,
+        top_rect,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 145),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 0),
+    );
 
-    let bot_step = bot_h / bands as f32;
-    for i in 0..bands {
-        let t = (i + 1) as f32 / bands as f32;
-        let a = (t * t * 185.0_f32) as u8;
-        let strip = Rect::from_min_size(
-            Pos2::new(rect.left(), rect.bottom() - bot_h + i as f32 * bot_step),
-            Vec2::new(rect.width(), bot_step + 1.0_f32),
-        );
-        painter.rect_filled(strip, 0.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, a));
-    }
+    let bot_rect = Rect::from_min_max(
+        Pos2::new(rect.left(), rect.bottom() - bot_h),
+        rect.right_bottom(),
+    );
+    add_vertical_gradient(
+        painter,
+        bot_rect,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 0),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 190),
+    );
+}
+
+fn add_vertical_gradient(
+    painter: &egui::Painter,
+    rect: Rect,
+    top_color: Color32,
+    bottom_color: Color32,
+) {
+    let mut mesh = Mesh::default();
+    let idx = mesh.vertices.len() as u32;
+    mesh.colored_vertex(rect.left_top(), top_color);
+    mesh.colored_vertex(rect.right_top(), top_color);
+    mesh.colored_vertex(rect.right_bottom(), bottom_color);
+    mesh.colored_vertex(rect.left_bottom(), bottom_color);
+    mesh.add_triangle(idx, idx + 1, idx + 2);
+    mesh.add_triangle(idx, idx + 2, idx + 3);
+    painter.add(Shape::mesh(mesh));
 }
 
 fn load_slide_texture(ctx: &egui::Context, slide: &SplashSlide) -> Option<TextureHandle> {
