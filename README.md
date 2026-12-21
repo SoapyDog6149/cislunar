@@ -232,6 +232,7 @@ Triggered on every `push` and `pull_request` (`fail-fast: false`), running `carg
 | [`docs/lighting-shading-plume.md`](docs/lighting-shading-plume.md) | IM-3 lighting gold standard, accepted `be5a9ac` plume lock, and Earth implementation vs. plan |
 | [`docs/lunar-surface-detail.md`](docs/lunar-surface-detail.md) | 16 Dec lunar surface detail analysis & reference notes (overridden by `PLAN.md` §16 where they conflict) |
 | [`docs/settings-quality-tiers.md`](docs/settings-quality-tiers.md) | Quality-tier presets and settings schema notes aligned with `PLAN.md` §4 and §15 |
+| [`docs/phase4-ui-and-flow.md`](docs/phase4-ui-and-flow.md) | Approved rough Phase 4 UI, flow, and `AppState` plan for Cislunar |
 | [`docs/future-roadmap.md`](docs/future-roadmap.md) | Post-nominal extensions (record only) |
 | [`docs/phase2-gnc.md`](docs/phase2-gnc.md) | Phase 2 GNC flight software, guidance laws, DOI, MEKF, and toggles |
 | [`docs/phase3-lookdev.md`](docs/phase3-lookdev.md) | Historical 9–13 Dec Phase 3 look-dev slice log |
