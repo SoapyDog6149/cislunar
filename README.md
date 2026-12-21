@@ -1,4 +1,4 @@
-# Nova-C IM-3 Native Simulator
+# Cislunar — Nova-C IM-3 Descent Simulator
 
 Private native Windows rebuild of the browser WebGL2 `index.html` **Nova-C IM-3 6-DOF lunar descent and 3D Primer Vector Guidance (PVG)** prototype, targeting **Reiner Gamma** (CLPS CP-11 / PRISM-1 reference: ~`7.585° N, 58.725° W`).
 
