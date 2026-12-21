@@ -1,0 +1,98 @@
+name: ui-preview
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/phase4-ui-prototype
+    paths:
+      - "crates/ui/**"
+      - ".github/workflows/ui-preview.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  capture:
+    name: Capture UI Preview Screenshots
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GUI and software rendering dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb \
+            scrot \
+            libxkbcommon-dev \
+            libx11-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libwayland-dev \
+            libgl1-mesa-dev \
+            mesa-vulkan-drivers \
+            libssl-dev \
+            pkg-config
+
+      - name: Build cislunar-ui-preview
+        run: |
+          rustc --version
+          cargo --version
+          cargo build -p ui --bin cislunar-ui-preview
+
+      - name: Capture boot splash and scenario loading screenshots
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          BIN: "./target/debug/cislunar-ui-preview"
+        run: |
+          set -euo pipefail
+          rm -f splash.png loading.png splash.log loading.log
+
+          xvfb-run -a -s "-screen 0 1280x720x24" bash -c '
+            set -euo pipefail
+            "$BIN" > splash.log 2>&1 &
+            APP_PID=$!
+            trap "kill -TERM $APP_PID 2>/dev/null || true; wait $APP_PID 2>/dev/null || true" EXIT
+            sleep 5
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              echo "App exited early during boot splash:"
+              cat splash.log || true
+              exit 1
+            fi
+            scrot splash.png
+            kill -TERM "$APP_PID" 2>/dev/null || true
+            wait "$APP_PID" 2>/dev/null || true
+            trap - EXIT
+          '
+
+          xvfb-run -a -s "-screen 0 1280x720x24" bash -c '
+            set -euo pipefail
+            "$BIN" --scenario-loading > loading.log 2>&1 &
+            APP_PID=$!
+            trap "kill -TERM $APP_PID 2>/dev/null || true; wait $APP_PID 2>/dev/null || true" EXIT
+            sleep 4
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              echo "App exited early during scenario loading:"
+              cat loading.log || true
+              exit 1
+            fi
+            scrot loading.png
+            kill -TERM "$APP_PID" 2>/dev/null || true
+            wait "$APP_PID" 2>/dev/null || true
+            trap - EXIT
+          '
+
+          file splash.png loading.png
+          ls -lh splash.png loading.png
+
+      - name: Upload screenshots artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cislunar-ui-preview
+          path: |
+            splash.png
+            loading.png
+          if-no-files-found: error
