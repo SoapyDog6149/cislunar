@@ -1,0 +1,83 @@
+# Cislunar — Asset & Splash Imagery Attribution
+#
+# All Apollo-era photographs curated for the Cislunar boot splash slideshow are
+# works of the United States Government (NASA) and are in the public domain in
+# the United States. Raw multi-megabyte image binaries are NOT committed to git;
+# fetch high-resolution originals locally from the official NASA URLs below.
+#
+# See docs/splash-photos.md for full curation notes and local placement paths.
+
+--------------------------------------------------------------------------------
+[01] Apollo 8 — AS08-14-2383 ("Earthrise")
+Mission:      Apollo 8 (December 1968)
+Photo ID:     AS08-14-2383 (also 68-HC-870)
+Description:  Earth rising roughly 5 degrees above the eastern lunar limb; the
+              sunset terminator crosses Africa.
+Credit:       NASA / Johnson Space Center (Public Domain)
+Official URL: https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS08&roll=14&frame=2383
+Gallery URL:  https://nssdc.gsfc.nasa.gov/photo_gallery/photogallery-earthmoon.html
+Resolution:   4400 x 4600 px JPEG (JSC EOL) / 15 MB TIFF (NSSDCA)
+
+[02] Apollo 11 — AS11-44-6642 ("Eagle's Return")
+Mission:      Apollo 11 (21 July 1969)
+Photo ID:     AS11-44-6642
+Description:  Lunar Module Eagle ascent stage approaching the Command and
+              Service Modules over Smyth's Sea with Earth above the horizon.
+              Photographed by Michael Collins.
+Credit:       NASA / Johnson Space Center (Public Domain)
+Official URL: https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS11&roll=44&frame=6642
+Feature URL:  https://science.nasa.gov/resource/eagles-return/
+Resolution:   4400 x 4600 px JPEG (JSC EOL)
+
+[03] Apollo 12 — AS12-48-7133 ("Surveyor 3 & Intrepid")
+Mission:      Apollo 12 (November 1969)
+Photo ID:     AS12-48-7133
+Description:  Uncrewed Surveyor 3 lander (April 1967) in the foreground with
+              Apollo 12 LM Intrepid parked roughly 600 ft behind it.
+Credit:       NASA / Goddard Space Flight Center (Public Domain)
+Official URL: https://starchild.gsfc.nasa.gov/docs/StarChild/space_level2/surveyor3.html
+Feature URL:  https://science.nasa.gov/image-article/apod-2024-november-15-apollo-12-and-surveyor-3/
+
+[04] Apollo 14 — AS14-66-9277 ("LM Antares at Fra Mauro")
+Mission:      Apollo 14 (5 February 1971)
+Photo ID:     AS14-66-9277
+Description:  Apollo 14 Lunar Module Antares on the lunar surface at the
+              Fra Mauro highland landing site.
+Credit:       NASA (Public Domain)
+Official URL: https://www.nasa.gov/gallery/apollo-14/
+
+[05] Apollo 15 — AS15-86-11603 ("First Lunar Roving Vehicle")
+Mission:      Apollo 15 (July–August 1971)
+Photo ID:     AS15-86-11603
+Description:  Astronaut James Irwin deploying the first Lunar Roving Vehicle
+              (LRV) at the Hadley-Apennine landing site.
+Credit:       NASA / NSSDCA (Public Domain)
+Official URL: https://starchild.gsfc.nasa.gov/docs/StarChild/space_level2/apollo15_rover.html
+Gallery URL:  https://nssdc.gsfc.nasa.gov/photo_gallery/photogallery-spacecraft.html
+
+[06] Apollo 16 — AS16-107-17446 ("Gnomon & LRV at Descartes")
+Mission:      Apollo 16 (April 1972)
+Photo ID:     AS16-107-17446
+Description:  Charles Duke near the LRV with the calibration gnomon in the
+              foreground and rays from South Ray Crater visible at upper left.
+Credit:       NASA / Johnson Space Center (Public Domain)
+Official URL: https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS16&roll=107&frame=17446
+Resolution:   4400 x 4600 px JPEG (JSC EOL)
+
+[07] Apollo 17 — AS17-140-21496 ("Schmitt at Taurus-Littrow Boulder")
+Mission:      Apollo 17 (December 1972)
+Photo ID:     AS17-140-21496
+Description:  Scientist-astronaut Harrison Schmitt standing beside a massive
+              boulder during EVA-3 in the Taurus-Littrow valley.
+Credit:       NASA / NSSDCA (Public Domain)
+Official URL: https://nssdc.gsfc.nasa.gov/photo_gallery/photogallery-moon.html
+
+[08] Apollo 17 — AS17-148-22727 ("The Blue Marble")
+Mission:      Apollo 17 (7 December 1972)
+Photo ID:     AS17-148-22727
+Description:  Full-disk Earth viewed during translunar coast from the
+              Mediterranean to the Antarctic south polar ice cap.
+Credit:       NASA / Johnson Space Center (Public Domain)
+Official URL: https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS17&roll=148&frame=22727
+Downloads:    https://eol.jsc.nasa.gov/Collections/EarthFromSpace/images.pl?photo=AS17-148-22727
+Resolution:   4400 x 4600 px JPEG / 2330 x 2527 px TIFF (JSC EOL)
