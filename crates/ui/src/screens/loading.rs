@@ -23,14 +23,14 @@ pub fn show(
     let rect = ui.max_rect();
     let painter = ui.painter_at(rect);
 
-    painter.rect_filled(rect, 0.0, Color32::from_rgb(8, 11, 18));
+    painter.rect_filled(rect, 0.0_f32, Color32::from_rgb(8, 11, 18));
 
     // Subtle decorative orbital arc on the right edge.
-    let arc_center = Pos2::new(rect.right() + rect.width() * 0.12, rect.center().y + 40.0);
+    let arc_center = Pos2::new(rect.right() + rect.width() * 0.12_f32, rect.center().y + 40.0_f32);
     painter.circle_stroke(
         arc_center,
-        rect.height() * 0.72,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(92, 138, 198, 52)),
+        rect.height() * 0.72_f32,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(92, 138, 198, 52)),
     );
 
     let mut action = LoadingAction::None;
@@ -42,7 +42,7 @@ pub fn show(
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("CISLUNAR")
-                        .size(18.0)
+                        .size(18.0_f32)
                         .strong()
                         .color(Color32::from_rgb(235, 242, 255)),
                 );
@@ -50,32 +50,32 @@ pub fn show(
                 ui.label(
                     RichText::new("SCENARIO BRIEFING & LOAD")
                         .monospace()
-                        .size(12.0)
+                        .size(12.0_f32)
                         .color(Color32::from_rgb(140, 168, 212)),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("← Back to Menu").clicked() {
+                    if ui.button("< Back to Menu").clicked() {
                         action = LoadingAction::BackToMenu;
                     }
                 });
             });
 
-            ui.add_space(28.0);
+            ui.add_space(28.0_f32);
 
             // Title.
             ui.label(
                 RichText::new(&scenario.display_name)
-                    .size(30.0)
+                    .size(30.0_f32)
                     .strong()
                     .color(Color32::from_rgb(242, 246, 252)),
             );
             ui.label(
                 RichText::new(&scenario.target_site)
-                    .size(15.0)
+                    .size(15.0_f32)
                     .color(Color32::from_rgb(174, 190, 214)),
             );
 
-            ui.add_space(24.0);
+            ui.add_space(24.0_f32);
 
             // Two-column briefing cards + stage checklist.
             ui.columns(2, |cols| {
@@ -84,28 +84,28 @@ pub fn show(
                     ui.label(
                         RichText::new("VEHICLE")
                             .monospace()
-                            .size(11.5)
+                            .size(11.5_f32)
                             .color(Color32::from_rgb(122, 166, 224)),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(4.0_f32);
                     ui.label(
                         RichText::new(format!(
                             "{}  ({})",
                             vehicle.display_name, vehicle.agency_or_operator
                         ))
-                        .size(18.0)
+                        .size(18.0_f32)
                         .strong()
                         .color(Color32::from_rgb(240, 244, 252)),
                     );
                     ui.label(
                         RichText::new(&vehicle.summary)
-                            .size(13.0)
+                            .size(13.0_f32)
                             .color(Color32::from_rgb(190, 200, 216)),
                     );
-                    ui.add_space(8.0);
+                    ui.add_space(8.0_f32);
                     egui::Grid::new("vehicle_spec_grid")
                         .num_columns(2)
-                        .spacing([20.0, 4.0])
+                        .spacing([20.0_f32, 4.0_f32])
                         .show(ui, |ui| {
                             ui.label("Dry mass");
                             ui.monospace(format!("{:.0} kg", vehicle.dry_mass_kg));
@@ -125,20 +125,20 @@ pub fn show(
                         });
                 });
 
-                cols[0].add_space(16.0);
+                cols[0].add_space(16.0_f32);
 
                 cols[0].group(|ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(
                         RichText::new("EPOCH & LIGHTING")
                             .monospace()
-                            .size(11.5)
+                            .size(11.5_f32)
                             .color(Color32::from_rgb(122, 166, 224)),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(6.0_f32);
                     egui::Grid::new("scenario_meta_grid")
                         .num_columns(2)
-                        .spacing([20.0, 4.0])
+                        .spacing([20.0_f32, 4.0_f32])
                         .show(ui, |ui| {
                             ui.label("Coordinates");
                             ui.monospace(format!(
@@ -164,10 +164,10 @@ pub fn show(
                     ui.label(
                         RichText::new("INITIALIZATION CHECKLIST")
                             .monospace()
-                            .size(11.5)
+                            .size(11.5_f32)
                             .color(Color32::from_rgb(122, 166, 224)),
                     );
-                    ui.add_space(8.0);
+                    ui.add_space(8.0_f32);
 
                     for stage in &progress.stages {
                         let (badge, color) = if stage.completed {
@@ -188,50 +188,53 @@ pub fn show(
                             };
                             ui.label(RichText::new(&stage.label).color(text_color));
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(4.0_f32);
                     }
                 });
             });
 
             // Bottom progress bar and ready button.
-            ui.add_space(28.0);
-            let pct = (progress.fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
+            ui.add_space(28.0_f32);
+            let pct = (progress.fraction.clamp(0.0_f32, 1.0_f32) * 100.0_f32).round() as u32;
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!("{} ({pct}%)", progress.stage_caption))
                         .monospace()
-                        .size(12.0)
+                        .size(12.0_f32)
                         .color(Color32::from_rgb(196, 208, 228)),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let btn_label = if progress.finished {
-                        "Launch Descent HUD →"
+                        "Launch Descent HUD >"
                     } else {
-                        "Skip Load →"
+                        "Skip Load >"
                     };
                     if ui.button(btn_label).clicked() {
                         action = LoadingAction::EnterInGame;
                     }
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(6.0_f32);
 
-            let desired = Vec2::new(ui.available_width(), 8.0);
+            let desired = Vec2::new(ui.available_width(), 8.0_f32);
             let (bar_rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
             let bp = ui.painter_at(bar_rect);
-            bp.rect_filled(bar_rect, 4.0, Color32::from_rgb(28, 34, 48));
+            bp.rect_filled(bar_rect, 4.0_f32, Color32::from_rgb(28, 34, 48));
             let fill = Rect::from_min_size(
                 bar_rect.min,
-                Vec2::new(bar_rect.width() * progress.fraction.clamp(0.0, 1.0), bar_rect.height()),
+                Vec2::new(
+                    bar_rect.width() * progress.fraction.clamp(0.0_f32, 1.0_f32),
+                    bar_rect.height(),
+                ),
             );
-            bp.rect_filled(fill, 4.0, Color32::from_rgb(98, 168, 244));
+            bp.rect_filled(fill, 4.0_f32, Color32::from_rgb(98, 168, 244));
 
             if progress.finished {
                 bp.text(
-                    Pos2::new(bar_rect.right(), bar_rect.top() - 10.0),
+                    Pos2::new(bar_rect.right(), bar_rect.top() - 10.0_f32),
                     Align2::RIGHT_BOTTOM,
                     "READY",
-                    FontId::monospace(10.5),
+                    FontId::monospace(10.5_f32),
                     Color32::from_rgb(98, 204, 138),
                 );
             }
