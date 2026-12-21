@@ -91,21 +91,46 @@ jobs:
             APP_PID=$!
             trap "kill -TERM $APP_PID 2>/dev/null || true; wait $APP_PID 2>/dev/null || true" EXIT
 
-            sleep 2.5
-            if ! kill -0 "$APP_PID" 2>/dev/null; then
-              echo "App exited early during splash intro:"
+            START_S=$(date +%s)
+            READY=0
+            for i in $(seq 1 25); do
+              sleep 1
+              if ! kill -0 "$APP_PID" 2>/dev/null; then
+                echo "App exited early during splash startup:"
+                cat splash.log || true
+                exit 1
+              fi
+              rm -f splash_intro.png
+              scrot splash_intro.png
+              SZ=$(stat -c%s splash_intro.png)
+              echo "poll $i: t=$(( $(date +%s) - START_S ))s size=${SZ}B"
+              if [ "$SZ" -gt 15000 ]; then
+                READY=1
+                break
+              fi
+            done
+            if [ "$READY" -ne 1 ]; then
+              echo "Timed out waiting for non-black splash_intro.png"
               cat splash.log || true
               exit 1
             fi
-            scrot splash_intro.png
 
-            sleep 7
+            # Give the wordmark fade-in (0.7s) time to reach full opacity on Earthrise.
+            sleep 1.2
+            rm -f splash_intro.png
+            scrot splash_intro.png
+            echo "captured splash_intro.png at t=$(( $(date +%s) - START_S ))s ($(stat -c%s splash_intro.png)B)"
+
+            # Wait for INITIAL_HOLD_S (5.5s) + cross-fade into AS11-44-6642 (Apollo 11).
+            sleep 9
             if ! kill -0 "$APP_PID" 2>/dev/null; then
               echo "App exited early during splash archival:"
               cat splash.log || true
               exit 1
             fi
+            rm -f splash_archival.png
             scrot splash_archival.png
+            echo "captured splash_archival.png at t=$(( $(date +%s) - START_S ))s ($(stat -c%s splash_archival.png)B)"
 
             kill -TERM "$APP_PID" 2>/dev/null || true
             wait "$APP_PID" 2>/dev/null || true
@@ -118,13 +143,20 @@ jobs:
             APP_PID=$!
             trap "kill -TERM $APP_PID 2>/dev/null || true; wait $APP_PID 2>/dev/null || true" EXIT
 
-            sleep 4
+            sleep 5
             if ! kill -0 "$APP_PID" 2>/dev/null; then
               echo "App exited early during scenario loading:"
               cat loading.log || true
               exit 1
             fi
+            rm -f loading.png
             scrot loading.png
+            SZ=$(stat -c%s loading.png)
+            if [ "$SZ" -le 15000 ]; then
+              echo "loading.png appears blank (${SZ}B)"
+              cat loading.log || true
+              exit 1
+            fi
 
             kill -TERM "$APP_PID" 2>/dev/null || true
             wait "$APP_PID" 2>/dev/null || true
