@@ -27,12 +27,20 @@ jobs:
             xvfb \
             scrot \
             libxkbcommon-dev \
+            libxkbcommon-x11-0 \
+            libxkbcommon-x11-dev \
             libx11-dev \
             libxcb-render0-dev \
             libxcb-shape0-dev \
             libxcb-xfixes0-dev \
+            libxcursor1 \
+            libxi6 \
+            libxrandr2 \
             libwayland-dev \
             libgl1-mesa-dev \
+            libgl1-mesa-dri \
+            libglx-mesa0 \
+            libegl1 \
             mesa-vulkan-drivers \
             libssl-dev \
             pkg-config
