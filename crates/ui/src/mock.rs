@@ -5,7 +5,7 @@ use crate::contracts::{
     LoaderHandle, LoaderProgress, LoaderStage, ScenarioManifest, SplashSlide, VehicleManifest,
 };
 
-/// Curated 11-photo full-color orbital & cislunar splash sequence matching
+/// Curated 16-photo full-color orbital & cislunar splash sequence matching
 /// `docs/splash-photos.md` and `assets/ATTRIBUTION.txt`.
 pub fn curated_apollo_slides() -> Vec<SplashSlide> {
     vec![
@@ -140,6 +140,66 @@ pub fn curated_apollo_slides() -> Vec<SplashSlide> {
             local_path: "assets/splash/AS17-145-22257.jpg".to_owned(),
             backdrop_rgb: [8, 10, 16],
             accent_rgb: [184, 180, 168],
+        },
+        // 11 — Apollo 8
+        SplashSlide {
+            photo_id: "AS08-14-2384".to_owned(),
+            mission: "Apollo 8 · Dec 1968".to_owned(),
+            title: "Earthrise (Second Frame)".to_owned(),
+            description: "Apollo 8 second color Earthrise frame over the lunar horizon.".to_owned(),
+            credit: "NASA / JSC · Public Domain".to_owned(),
+            official_url: "https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS08&roll=14&frame=2384".to_owned(),
+            local_path: "assets/splash/AS08-14-2384.jpg".to_owned(),
+            backdrop_rgb: [10, 18, 34],
+            accent_rgb: [72, 134, 214],
+        },
+        // 12 — Apollo 11
+        SplashSlide {
+            photo_id: "AS11-44-6548".to_owned(),
+            mission: "Apollo 11 · Jul 1969".to_owned(),
+            title: "Earthrise Above Lunar Horizon".to_owned(),
+            description: "Apollo 11 Earthrise above the lunar horizon over Mare Smythii.".to_owned(),
+            credit: "NASA / JSC · Public Domain".to_owned(),
+            official_url: "https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS11&roll=44&frame=6548".to_owned(),
+            local_path: "assets/splash/AS11-44-6548.jpg".to_owned(),
+            backdrop_rgb: [10, 14, 24],
+            accent_rgb: [108, 150, 212],
+        },
+        // 13 — Apollo 13
+        SplashSlide {
+            photo_id: "AS13-59-8500".to_owned(),
+            mission: "Apollo 13 · Apr 1970".to_owned(),
+            title: "Damaged Service Module".to_owned(),
+            description: "Apollo 13 damaged Service Module drifting with the distant Moon.".to_owned(),
+            credit: "NASA / JSC · Public Domain".to_owned(),
+            official_url: "https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS13&roll=59&frame=8500".to_owned(),
+            local_path: "assets/splash/AS13-59-8500.jpg".to_owned(),
+            backdrop_rgb: [8, 10, 14],
+            accent_rgb: [190, 182, 166],
+        },
+        // 14 — Apollo 15
+        SplashSlide {
+            photo_id: "AS15-88-11963".to_owned(),
+            mission: "Apollo 15 · Jul 1971".to_owned(),
+            title: "CSM SIM Bay in Lunar Orbit".to_owned(),
+            description: "Apollo 15 Command/Service Module SIM bay viewed in lunar orbit.".to_owned(),
+            credit: "NASA / JSC · Public Domain".to_owned(),
+            official_url: "https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS15&roll=88&frame=11963".to_owned(),
+            local_path: "assets/splash/AS15-88-11963.jpg".to_owned(),
+            backdrop_rgb: [10, 12, 18],
+            accent_rgb: [182, 178, 170],
+        },
+        // 15 — Apollo 17
+        SplashSlide {
+            photo_id: "AS17-152-23311".to_owned(),
+            mission: "Apollo 17 · Dec 1972".to_owned(),
+            title: "Full Lunar Disc".to_owned(),
+            description: "Apollo 17 full lunar disc during trans-Earth coast.".to_owned(),
+            credit: "NASA / JSC · Public Domain".to_owned(),
+            official_url: "https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS17&roll=152&frame=23311".to_owned(),
+            local_path: "assets/splash/AS17-152-23311.jpg".to_owned(),
+            backdrop_rgb: [8, 10, 14],
+            accent_rgb: [174, 176, 182],
         },
     ]
 }

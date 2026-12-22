@@ -1,10 +1,10 @@
 # Curated Splash Screen Photographs (Color Orbital & Cislunar)
 
-The **Cislunar** boot splash slideshow (`BootLoading`) rotates through **11 verified, full-color orbital and cislunar spaceflight photographs** — stark black sky, curved lunar and Earth horizons, and spacecraft in orbit. All black-and-white/grayscale and surface-only rover/boulder scenes have been removed for a cohesive look.
+The **Cislunar** boot splash slideshow (`BootLoading`) rotates through **16 verified, full-color orbital and cislunar spaceflight photographs** — stark black sky, curved lunar and Earth horizons, and spacecraft in orbit. All black-and-white/grayscale and surface-only rover/boulder scenes have been removed for a cohesive look.
 
 > **Repository policy:** High-resolution raw image binaries are intentionally **not** committed to git. Download originals locally into `assets/splash/` using the suggested filenames (`<photo_id>.jpg`). Licensing mirrors [`assets/ATTRIBUTION.txt`](../assets/ATTRIBUTION.txt).
 
-## Full Slide Index (`0..=10`)
+## Full Slide Index (`0..=15`)
 
 Render any individual slide deterministically for CI/look-dev with:
 
@@ -25,3 +25,8 @@ cargo run -p ui --bin cislunar-ui-preview -- --slide <index>
 | 8 | Apollo 10 | `AS10-27-3908` | **Central Bay & Bruce Crater** — Lunar nearside looking westward across Central Bay and Bruce crater at low sun angle. | NASA / JSC (Public Domain) | [JSC EOL](https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS10&roll=27&frame=3908) · [Apollo Journals](https://apollojournals.org/afj/ap10fj/photos/27-n.html) | `assets/splash/AS10-27-3908.jpg` |
 | 9 | Apollo 16 | `AS16-120-19242` | **Bullialdus Crater** — 70mm orbital view featuring Bullialdus Crater (120 km altitude, 12° sun elevation). | NASA / JSC (Public Domain) | [JSC EOL](https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS16&roll=120&frame=19242) | `assets/splash/AS16-120-19242.jpg` |
 | 10 | Apollo 17 | `AS17-145-22257` | **CSM SIM Bay Inspection** — Command/Service Module in lunar orbit viewed from LM during SIM bay inspection. | NASA / JSC (Public Domain) | [JSC EOL](https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS17&roll=145&frame=22257) · [LPI Atlas](https://www.lpi.usra.edu/resources/apollo/frame/?AS17-145-22257) | `assets/splash/AS17-145-22257.jpg` |
+| 11 | Apollo 8 | `AS08-14-2384` | **Earthrise (Second Frame)** — Apollo 8 second color Earthrise frame over the lunar horizon (24 Dec 1968). | NASA / JSC (Public Domain) | [JSC EOL](https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS08&roll=14&frame=2384) | `assets/splash/AS08-14-2384.jpg` |
+| 12 | Apollo 11 | `AS11-44-6548` | **Earthrise Above Lunar Horizon** — Earthrise above the lunar horizon over Mare Smythii (20 Jul 1969). | NASA / JSC (Public Domain) | [JSC EOL](https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS11&roll=44&frame=6548) | `assets/splash/AS11-44-6548.jpg` |
+| 13 | Apollo 13 | `AS13-59-8500` | **Damaged Service Module** — Apollo 13 damaged Service Module drifting after jettison (17 Apr 1970). | NASA / JSC (Public Domain) | [JSC EOL](https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS13&roll=59&frame=8500) | `assets/splash/AS13-59-8500.jpg` |
+| 14 | Apollo 15 | `AS15-88-11963` | **CSM SIM Bay in Lunar Orbit** — Apollo 15 Command/Service Module SIM bay viewed from the Lunar Module. | NASA / JSC (Public Domain) | [JSC EOL](https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS15&roll=88&frame=11963) · [LPI Atlas](https://www.lpi.usra.edu/resources/apollo/frame/?AS15-88-11963) | `assets/splash/AS15-88-11963.jpg` |
+| 15 | Apollo 17 | `AS17-152-23311` | **Full Lunar Disc** — Apollo 17 full lunar disc photographed during trans-Earth coast (Dec 1972). | NASA / JSC (Public Domain) | [JSC EOL](https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS17&roll=152&frame=23311) · [DVIDS](https://www.dvidshub.net/image/855226/photo-as17-152-23311) | `assets/splash/AS17-152-23311.jpg` |
