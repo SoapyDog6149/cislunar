@@ -229,7 +229,7 @@ jobs:
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           BIN: "./target/debug/cislunar-ui-preview"
-          DEMO_SECONDS: "38"
+          DEMO_SECONDS: "104"
         run: |
           set -euo pipefail
           rm -f demo.mp4 demo.log xvfb.log
@@ -249,7 +249,7 @@ jobs:
           DISPLAY=:99 "$BIN" --demo-tour > demo.log 2>&1 &
           APP_PID=$!
 
-          # Record scripted 38s demo tour (boot finish -> MainMenu 5s -> Config -> Configure -> Wide/Site map -> Orbit + Sun sweep)
+          # Record scripted 104s demo tour (all 19 slides -> MainMenu 5s -> vehicles -> Configure -> sites -> 2D/3D map -> right-click & pin -> orbit & UTC -> ScenarioLoading 10s)
           ffmpeg -y -f x11grab -draw_mouse 0 -video_size 1280x720 -framerate 15 \
             -i :99.0 -t "$DEMO_SECONDS" \
             -c:v libx264 -preset veryfast -pix_fmt yuv420p -movflags +faststart \
