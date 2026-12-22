@@ -1,6 +1,6 @@
 //! X-Plane 12-inspired `MissionConfig` (scenario selection) screen:
-//! slim top bar, two-column desktop layout (`~60%` VEHICLE grid or `Configure`
-//! sub-view left, `~40%` scrollable LANDING SITE / START SITUATION /
+//! slim top bar, two-column desktop layout (`~62%` VEHICLE grid or `Configure`
+//! sub-view left, `~38%` scrollable LANDING SITE / START SITUATION /
 //! ILLUMINATION / EPOCH cards right), and a single flat `#1E7BB8`
 //! `Launch Mission` button at bottom-right.
 
@@ -49,7 +49,7 @@ impl SiteSort {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapZoomMode {
-    Macro,
+    Wide,
     Site,
 }
 
@@ -224,13 +224,18 @@ pub struct MissionConfigState {
     pub sites: Vec<LandingSiteEntry>,
     pub presets: Vec<EpochPreset>,
     pub selected_vehicle_idx: usize,
-    /// `None` means no landing site is preloaded into the guidance computer.
+    /// `None` means no preset landing site is selected.
     pub selected_site_idx: Option<usize>,
+    /// Whether the pin is currently visible on the 2D lunar map.
+    pub manual_pin_active: bool,
     /// Manual or site-linked selenographic latitude (`-90..=90°`).
     pub manual_lat_deg: f64,
     /// Manual or site-linked selenographic longitude (`-180..=180°`).
     pub manual_lon_deg: f64,
     pub map_mode: MapZoomMode,
+    pub map_center_lat: f64,
+    pub map_center_lon: f64,
+    map_ctx_coords: Option<(f64, f64)>,
 
     pub start_phase: StartPhase,
     pub orbital: OrbitalElements,
@@ -313,9 +318,13 @@ impl MissionConfigState {
             presets,
             selected_vehicle_idx: 0,
             selected_site_idx: Some(0), // Reiner Gamma
+            manual_pin_active: true,
             manual_lat_deg: lat,
             manual_lon_deg: lon,
-            map_mode: MapZoomMode::Macro,
+            map_mode: MapZoomMode::Wide,
+            map_center_lat: 0.0,
+            map_center_lon: 0.0,
+            map_ctx_coords: None,
             start_phase: StartPhase::Pdi15km,
             orbital: OrbitalElements::default(),
             orbital_advanced_open: false,
@@ -507,7 +516,11 @@ impl MissionConfigState {
             }
             _ => (
                 "free-flight".to_owned(),
-                "No Target".to_owned(),
+                if self.manual_pin_active {
+                    "Custom Target".to_owned()
+                } else {
+                    "No Target".to_owned()
+                },
                 format!(
                     "{:.4}°{} {:.4}°{}",
                     self.manual_lat_deg.abs(),
@@ -560,6 +573,15 @@ impl MissionConfigState {
     fn poll_vehicle_thumb(&mut self, ctx: &egui::Context, idx: usize) -> Option<TextureHandle> {
         self.vehicle_thumbs.get_mut(idx)?.poll(ctx)
     }
+}
+
+/// Wrap any longitude in degrees to `[-180, 180]`.
+fn wrap_lon_180(lon: f64) -> f64 {
+    let mut w = (lon + 180.0).rem_euclid(360.0) - 180.0;
+    if w <= -180.0 {
+        w += 360.0;
+    }
+    w
 }
 
 /// Convert civil UTC date/time to Julian Date (valid for Gregorian dates).
@@ -1357,7 +1379,7 @@ fn draw_site_card(
             .max_height(104.0_f32)
             .show(ui, |ui| {
                 // `None` row
-                let none_selected = state.selected_site_idx.is_none();
+                let none_selected = state.selected_site_idx.is_none() && !state.manual_pin_active;
                 let (nr, nresp) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0_f32), Sense::click());
                 let np = ui.painter_at(nr);
@@ -1381,6 +1403,7 @@ fn draw_site_card(
                 );
                 if nresp.clicked() {
                     state.selected_site_idx = None;
+                    state.manual_pin_active = false;
                 }
 
                 for (row_i, &idx) in indices.iter().enumerate() {
@@ -1440,8 +1463,13 @@ fn draw_site_card(
 
                     if resp.clicked() {
                         state.selected_site_idx = Some(idx);
+                        state.manual_pin_active = true;
                         state.manual_lat_deg = s.latitude_deg;
                         state.manual_lon_deg = s.longitude_deg;
+                        if state.map_mode == MapZoomMode::Site {
+                            state.map_center_lat = s.latitude_deg;
+                            state.map_center_lon = s.longitude_deg;
+                        }
                         state.recompute_solar_elevation();
                     }
                 }
@@ -1479,61 +1507,136 @@ fn draw_site_card(
 
         ui.add_space(6.0_f32);
 
-        // Compact 2D equirectangular lunar surface map with Site/Macro toggle
+        // Compact 2D equirectangular lunar surface map:
+        // drag to pan, double-click to drop/move pin, right-click for context menu, Site/Wide toggle.
         let map_w = ui.available_width().max(60.0_f32);
         let map_h = (map_w * 0.36_f32).clamp(92.0_f32, 132.0_f32);
         let (map_rect, map_resp) =
             ui.allocate_exact_size(Vec2::new(map_w, map_h), Sense::click_and_drag());
-
-        let (lon_min, lon_max, lat_min, lat_max) = map_view_bounds(
-            state.map_mode,
-            state.manual_lat_deg,
-            state.manual_lon_deg,
-        );
 
         let toggle_rect = Rect::from_min_size(
             Pos2::new(map_rect.right() - 88.0_f32, map_rect.top() + 6.0_f32),
             Vec2::new(82.0_f32, 18.0_f32),
         );
         let site_btn = Rect::from_min_size(toggle_rect.min, Vec2::new(41.0_f32, 18.0_f32));
-        let macro_btn = Rect::from_min_size(
+        let wide_btn = Rect::from_min_size(
             Pos2::new(toggle_rect.left() + 41.0_f32, toggle_rect.top()),
             Vec2::new(41.0_f32, 18.0_f32),
         );
 
         let site_resp = ui.interact(site_btn, ui.id().with("map_mode_site"), Sense::click());
-        let macro_resp = ui.interact(macro_btn, ui.id().with("map_mode_macro"), Sense::click());
-        let toggle_clicked = site_resp.clicked() || macro_resp.clicked();
+        let wide_resp = ui.interact(wide_btn, ui.id().with("map_mode_wide"), Sense::click());
+        let toggle_clicked = site_resp.clicked() || wide_resp.clicked();
         if site_resp.clicked() {
             state.map_mode = MapZoomMode::Site;
-        } else if macro_resp.clicked() {
-            state.map_mode = MapZoomMode::Macro;
+            state.map_center_lat = state.manual_lat_deg;
+            state.map_center_lon = state.manual_lon_deg;
+        } else if wide_resp.clicked() {
+            state.map_mode = MapZoomMode::Wide;
+            state.map_center_lat = 0.0;
+            state.map_center_lon = 0.0;
         }
 
+        let (lon_min, lon_max, lat_min, lat_max) = map_view_bounds(
+            state.map_mode,
+            state.map_center_lat,
+            state.map_center_lon,
+        );
+        let lon_span = (lon_max - lon_min).max(1e-6);
+        let lat_span = (lat_max - lat_min).max(1e-6);
+
+        // Drag to pan map view without moving the guidance pin.
         if !toggle_clicked
-            && (map_resp.clicked() || map_resp.dragged())
-            && state.selected_site_idx.is_some()
+            && map_resp.dragged()
+            && map_rect.width() > 0.0_f32
+            && map_rect.height() > 0.0_f32
+        {
+            let delta = map_resp.drag_delta();
+            let d_lon = -(delta.x as f64 / map_rect.width() as f64) * lon_span;
+            state.map_center_lon = wrap_lon_180(state.map_center_lon + d_lon);
+            if state.map_mode == MapZoomMode::Site {
+                let d_lat = (delta.y as f64 / map_rect.height() as f64) * lat_span;
+                state.map_center_lat = (state.map_center_lat + d_lat).clamp(-90.0, 90.0);
+            }
+        }
+
+        // Double-click to drop or move the guidance pin.
+        if !toggle_clicked
+            && map_resp.double_clicked()
             && map_rect.width() > 0.0_f32
             && map_rect.height() > 0.0_f32
         {
             if let Some(pos) = map_resp.interact_pointer_pos() {
                 let u = ((pos.x - map_rect.left()) / map_rect.width()).clamp(0.0_f32, 1.0_f32) as f64;
                 let v = ((pos.y - map_rect.top()) / map_rect.height()).clamp(0.0_f32, 1.0_f32) as f64;
-                state.manual_lon_deg = (lon_min + u * (lon_max - lon_min)).clamp(-180.0, 180.0);
-                state.manual_lat_deg = (lat_max - v * (lat_max - lat_min)).clamp(-90.0, 90.0);
+                state.manual_lon_deg = wrap_lon_180(lon_min + u * lon_span);
+                state.manual_lat_deg = (lat_max - v * lat_span).clamp(-90.0, 90.0);
+                state.manual_pin_active = true;
                 coords_changed = true;
             }
         }
+
+        // Capture coordinates at right-click for `Drop Pin Here`.
+        if map_resp.secondary_clicked()
+            && map_rect.width() > 0.0_f32
+            && map_rect.height() > 0.0_f32
+        {
+            if let Some(pos) = map_resp.interact_pointer_pos() {
+                let u = ((pos.x - map_rect.left()) / map_rect.width()).clamp(0.0_f32, 1.0_f32) as f64;
+                let v = ((pos.y - map_rect.top()) / map_rect.height()).clamp(0.0_f32, 1.0_f32) as f64;
+                state.map_ctx_coords = Some((
+                    (lat_max - v * lat_span).clamp(-90.0, 90.0),
+                    wrap_lon_180(lon_min + u * lon_span),
+                ));
+            }
+        }
+
+        map_resp.context_menu(|ui| {
+            if ui.button("Drop Pin Here").clicked() {
+                if let Some((lat, lon)) = state.map_ctx_coords {
+                    state.manual_lat_deg = lat;
+                    state.manual_lon_deg = lon;
+                    state.manual_pin_active = true;
+                    coords_changed = true;
+                }
+                ui.close_menu();
+            }
+            if ui.button("Center on Pin").clicked() {
+                state.map_center_lat = state.manual_lat_deg;
+                state.map_center_lon = state.manual_lon_deg;
+                ui.close_menu();
+            }
+            if ui.button("Reset View").clicked() {
+                state.map_mode = MapZoomMode::Wide;
+                state.map_center_lat = 0.0;
+                state.map_center_lon = 0.0;
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Clear Pin (None)").clicked() {
+                state.selected_site_idx = None;
+                state.manual_pin_active = false;
+                ui.close_menu();
+            }
+        });
+
         if coords_changed {
             state.recompute_solar_elevation();
         }
+
+        // Recompute bounds in case pan or menu updated center/mode this frame.
+        let (lon_min, lon_max, lat_min, lat_max) = map_view_bounds(
+            state.map_mode,
+            state.map_center_lat,
+            state.map_center_lon,
+        );
 
         let mp = ui.painter_at(map_rect);
         paint_lunar_map(
             &mp,
             map_rect,
             lunar_map_tex,
-            state.selected_site_idx.is_some(),
+            state.manual_pin_active,
             state.manual_lat_deg,
             state.manual_lon_deg,
             lon_min,
@@ -1542,12 +1645,12 @@ fn draw_site_card(
             lat_max,
         );
 
-        // Paint crisp `Site | Macro` toggle overlay
+        // Paint crisp `Site | Wide` toggle overlay
         mp.rect_filled(toggle_rect, RADIUS, Color32::from_rgba_unmultiplied(11, 15, 20, 224));
         mp.rect_stroke(toggle_rect, RADIUS, Stroke::new(1.0_f32, HAIRLINE_STRONG), StrokeKind::Inside);
         let active_rect = match state.map_mode {
             MapZoomMode::Site => site_btn,
-            MapZoomMode::Macro => macro_btn,
+            MapZoomMode::Wide => wide_btn,
         };
         mp.rect_filled(active_rect, RADIUS, ACCENT);
         mp.text(
@@ -1558,31 +1661,22 @@ fn draw_site_card(
             if state.map_mode == MapZoomMode::Site { TEXT_PRIMARY } else { TEXT_MUTED },
         );
         mp.text(
-            macro_btn.center(),
+            wide_btn.center(),
             Align2::CENTER_CENTER,
-            "Macro",
+            "Wide",
             FontId::monospace(9.0_f32),
-            if state.map_mode == MapZoomMode::Macro { TEXT_PRIMARY } else { TEXT_MUTED },
+            if state.map_mode == MapZoomMode::Wide { TEXT_PRIMARY } else { TEXT_MUTED },
         );
     });
 }
 
-fn map_view_bounds(mode: MapZoomMode, lat_deg: f64, lon_deg: f64) -> (f64, f64, f64, f64) {
+fn map_view_bounds(mode: MapZoomMode, center_lat: f64, center_lon: f64) -> (f64, f64, f64, f64) {
     match mode {
-        MapZoomMode::Macro => (-180.0, 180.0, -90.0, 90.0),
+        MapZoomMode::Wide => (center_lon - 180.0, center_lon + 180.0, -90.0, 90.0),
         MapZoomMode::Site => {
             const HALF_SPAN: f64 = 15.0;
-            let mut lon_min = lon_deg - HALF_SPAN;
-            let mut lon_max = lon_deg + HALF_SPAN;
-            if lon_min < -180.0 {
-                lon_min = -180.0;
-                lon_max = -180.0 + HALF_SPAN * 2.0;
-            } else if lon_max > 180.0 {
-                lon_max = 180.0;
-                lon_min = 180.0 - HALF_SPAN * 2.0;
-            }
-            let mut lat_min = lat_deg - HALF_SPAN;
-            let mut lat_max = lat_deg + HALF_SPAN;
+            let mut lat_min = center_lat - HALF_SPAN;
+            let mut lat_max = center_lat + HALF_SPAN;
             if lat_min < -90.0 {
                 lat_min = -90.0;
                 lat_max = -90.0 + HALF_SPAN * 2.0;
@@ -1590,7 +1684,7 @@ fn map_view_bounds(mode: MapZoomMode, lat_deg: f64, lon_deg: f64) -> (f64, f64, 
                 lat_max = 90.0;
                 lat_min = 90.0 - HALF_SPAN * 2.0;
             }
-            (lon_min, lon_max, lat_min, lat_max)
+            (center_lon - HALF_SPAN, center_lon + HALF_SPAN, lat_min, lat_max)
         }
     }
 }
@@ -1920,7 +2014,7 @@ fn draw_epoch_card(ui: &mut Ui, state: &mut MissionConfigState) {
     });
 }
 
-/// Paint an equirectangular lunar map (`lon_min..lon_max`, `lat_min..lat_max`) with pin.
+/// Paint an equirectangular lunar map (`lon_min..lon_max`, `lat_min..lat_max`) with wrapping & pin.
 #[allow(clippy::too_many_arguments)]
 fn paint_lunar_map(
     painter: &egui::Painter,
@@ -1942,43 +2036,27 @@ fn paint_lunar_map(
     let v1 = ((90.0 - lat_min) / 180.0).clamp(0.0, 1.0) as f32;
 
     if let Some(tex) = texture {
-        // `wac_global_16ppd_0_360.png` spans 0°..360°E; handle prime-meridian seam cleanly.
+        // `wac_global_16ppd_0_360.png` spans 0°..360°E; tile across any wrapped seam seamlessly.
         let tint = Color32::from_rgb(205, 210, 218);
-        if lon_min < 0.0 && lon_max > 0.0 {
-            let split_frac = ((-lon_min) / lon_span).clamp(0.0, 1.0) as f32;
-            let split_x = rect.left() + split_frac * rect.width();
-            let left_rect = Rect::from_min_max(rect.min, Pos2::new(split_x, rect.bottom()));
-            let right_rect = Rect::from_min_max(Pos2::new(split_x, rect.top()), rect.max);
+        let mut cursor = lon_min;
+        while cursor < lon_max - 1e-6 {
+            let tex_l0 = cursor.rem_euclid(360.0);
+            let seg_max = (cursor + (360.0 - tex_l0)).min(lon_max);
+            let tex_l1 = tex_l0 + (seg_max - cursor);
 
-            let u0_l = ((lon_min + 360.0) / 360.0).clamp(0.0, 1.0) as f32;
+            let x0 = rect.left() + ((cursor - lon_min) / lon_span) as f32 * rect.width();
+            let x1 = rect.left() + ((seg_max - lon_min) / lon_span) as f32 * rect.width();
+            let seg_rect = Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom()));
+
+            let u0 = (tex_l0 / 360.0).clamp(0.0, 1.0) as f32;
+            let u1 = (tex_l1 / 360.0).clamp(0.0, 1.0) as f32;
             painter.image(
                 tex.id(),
-                left_rect,
-                Rect::from_min_max(Pos2::new(u0_l, v0), Pos2::new(1.0, v1)),
+                seg_rect,
+                Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1.max(u0 + 0.0005), v1)),
                 tint,
             );
-            let u1_r = (lon_max / 360.0).clamp(0.0, 1.0) as f32;
-            painter.image(
-                tex.id(),
-                right_rect,
-                Rect::from_min_max(Pos2::new(0.0, v0), Pos2::new(u1_r, v1)),
-                tint,
-            );
-        } else {
-            let tex_lon0 = lon_min.rem_euclid(360.0);
-            let tex_lon1 = if (lon_max - lon_min) >= 359.9 {
-                360.0
-            } else {
-                lon_max.rem_euclid(360.0)
-            };
-            let u0 = (tex_lon0 / 360.0).clamp(0.0, 1.0) as f32;
-            let u1 = (tex_lon1 / 360.0).clamp(0.0, 1.0) as f32;
-            painter.image(
-                tex.id(),
-                rect,
-                Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1.max(u0 + 0.001), v1)),
-                tint,
-            );
+            cursor = seg_max;
         }
     } else {
         // Stylized lunar highland/maria fallback canvas.
@@ -1992,20 +2070,23 @@ fn paint_lunar_map(
             (59.0, 17.0, 12.0, 12.0),
             (-22.0, -21.0, 20.0, 16.0),
         ] {
-            let cx = rect.left() + ((lon - lon_min) / lon_span) as f32 * rect.width();
-            let cy = rect.top() + ((lat_max - lat) / lat_span) as f32 * rect.height();
-            let erx = (rx / lon_span) as f32 * rect.width();
-            let ery = (ry / lat_span) as f32 * rect.height();
-            if cx + erx >= rect.left()
-                && cx - erx <= rect.right()
-                && cy + ery >= rect.top()
-                && cy - ery <= rect.bottom()
-            {
-                painter.add(egui::epaint::EllipseShape::filled(
-                    Pos2::new(cx, cy),
-                    Vec2::new(erx, ery),
-                    mare_color,
-                ));
+            for wrap in [-360.0_f64, 0.0_f64, 360.0_f64] {
+                let wlon = lon + wrap;
+                let cx = rect.left() + ((wlon - lon_min) / lon_span) as f32 * rect.width();
+                let cy = rect.top() + ((lat_max - lat) / lat_span) as f32 * rect.height();
+                let erx = (rx / lon_span) as f32 * rect.width();
+                let ery = (ry / lat_span) as f32 * rect.height();
+                if cx + erx >= rect.left()
+                    && cx - erx <= rect.right()
+                    && cy + ery >= rect.top()
+                    && cy - ery <= rect.bottom()
+                {
+                    painter.add(egui::epaint::EllipseShape::filled(
+                        Pos2::new(cx, cy),
+                        Vec2::new(erx, ery),
+                        mare_color,
+                    ));
+                }
             }
         }
     }
@@ -2027,16 +2108,25 @@ fn paint_lunar_map(
         g_lat += lstep;
     }
 
-    // Active pin marker.
+    // Active pin marker (draw if within current wrapped view window).
     if show_pin {
-        let u = ((lon_deg - lon_min) / lon_span).clamp(0.0, 1.0) as f32;
-        let v = ((lat_max - lat_deg) / lat_span).clamp(0.0, 1.0) as f32;
-        let p = Pos2::new(rect.left() + u * rect.width(), rect.top() + v * rect.height());
-        let crosshair = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(38, 140, 206, 175));
-        painter.line_segment([Pos2::new(p.x - 9.0, p.y), Pos2::new(p.x + 9.0, p.y)], crosshair);
-        painter.line_segment([Pos2::new(p.x, p.y - 9.0), Pos2::new(p.x, p.y + 9.0)], crosshair);
-        painter.circle_filled(p, 3.5_f32, ACCENT_HOVER);
-        painter.circle_stroke(p, 3.5_f32, Stroke::new(1.0_f32, TEXT_PRIMARY));
+        let mut pin_lon = lon_deg;
+        while pin_lon < lon_min {
+            pin_lon += 360.0;
+        }
+        while pin_lon > lon_max {
+            pin_lon -= 360.0;
+        }
+        if pin_lon >= lon_min && pin_lon <= lon_max && lat_deg >= lat_min && lat_deg <= lat_max {
+            let u = ((pin_lon - lon_min) / lon_span).clamp(0.0, 1.0) as f32;
+            let v = ((lat_max - lat_deg) / lat_span).clamp(0.0, 1.0) as f32;
+            let p = Pos2::new(rect.left() + u * rect.width(), rect.top() + v * rect.height());
+            let crosshair = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(38, 140, 206, 175));
+            painter.line_segment([Pos2::new(p.x - 9.0, p.y), Pos2::new(p.x + 9.0, p.y)], crosshair);
+            painter.line_segment([Pos2::new(p.x, p.y - 9.0), Pos2::new(p.x, p.y + 9.0)], crosshair);
+            painter.circle_filled(p, 3.5_f32, ACCENT_HOVER);
+            painter.circle_stroke(p, 3.5_f32, Stroke::new(1.0_f32, TEXT_PRIMARY));
+        }
     }
 
     painter.rect_stroke(rect, RADIUS, Stroke::new(1.0_f32, HAIRLINE), StrokeKind::Inside);

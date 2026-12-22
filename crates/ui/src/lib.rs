@@ -193,14 +193,18 @@ impl CislunarUiApp {
                 }
             }
         } else if t >= 20.0_f32 && t < 26.0_f32 {
-            // 20.0..26.0 s: Close Configure and toggle Macro <-> Site map.
+            // 20.0..26.0 s: Close Configure and toggle Wide <-> Site map.
             self.state = AppState::MissionConfig;
             self.config_state.customize_open = false;
-            self.config_state.map_mode = if t < 23.0_f32 {
-                MapZoomMode::Macro
+            if t < 23.0_f32 {
+                self.config_state.map_mode = MapZoomMode::Wide;
+                self.config_state.map_center_lat = 0.0;
+                self.config_state.map_center_lon = 0.0;
             } else {
-                MapZoomMode::Site
-            };
+                self.config_state.map_mode = MapZoomMode::Site;
+                self.config_state.map_center_lat = self.config_state.manual_lat_deg;
+                self.config_state.map_center_lon = self.config_state.manual_lon_deg;
+            }
         } else if t >= 26.0_f32 {
             // 26.0..38.0 s: Spawn in Orbit + Advanced open + solar elevation sweep.
             self.state = AppState::MissionConfig;
