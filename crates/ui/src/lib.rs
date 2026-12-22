@@ -52,6 +52,8 @@ pub struct CislunarUiApp {
     pub scenario_loader: MockLoader,
     boot_finish_dwell_s: f32,
     demo_tour_active: bool,
+    demo_tour_start: Option<Instant>,
+    demo_tour_last_s: f32,
     demo_tour_elapsed_s: f32,
     demo_launched_loading: bool,
     theme_applied: bool,
@@ -83,6 +85,8 @@ impl CislunarUiApp {
             scenario_loader: MockLoader::scenario_default(),
             boot_finish_dwell_s: 0.0_f32,
             demo_tour_active: false,
+            demo_tour_start: None,
+            demo_tour_last_s: 0.0_f32,
             demo_tour_elapsed_s: 0.0_f32,
             demo_launched_loading: false,
             theme_applied: false,
@@ -104,10 +108,9 @@ impl CislunarUiApp {
         app
     }
 
-    /// Start directly on `MissionConfig` (`--mission-config`), preloading map & thumbnails synchronously.
+    /// Start directly on `MissionConfig` (`--mission-config`) with non-blocking background preload.
     pub fn start_at_mission_config() -> Self {
         let mut app = Self::new();
-        app.config_state.preload_blocking();
         app.state = AppState::MissionConfig;
         app
     }
@@ -115,7 +118,6 @@ impl CislunarUiApp {
     /// Start directly on `MissionConfig` with `Spawn in Orbit` + `Advanced` expanded (`--config-orbit`).
     pub fn start_at_config_orbit() -> Self {
         let mut app = Self::new();
-        app.config_state.preload_blocking();
         app.config_state.start_phase = StartPhase::SpawnInOrbit;
         app.config_state.orbital_advanced_open = true;
         app.state = AppState::MissionConfig;
@@ -125,7 +127,6 @@ impl CislunarUiApp {
     /// Start directly on `MissionConfig` with `Configure` open on Nova-C (`--config-customize`).
     pub fn start_at_config_customize() -> Self {
         let mut app = Self::new();
-        app.config_state.preload_blocking();
         app.config_state.select_vehicle(0);
         app.config_state.customize_open = true;
         app.config_state.customize_tab = CustomizeTab::Overview;
@@ -147,6 +148,8 @@ impl CislunarUiApp {
     pub fn start_demo_tour() -> Self {
         let mut app = Self::new();
         app.demo_tour_active = true;
+        app.demo_tour_start = None;
+        app.demo_tour_last_s = 0.0_f32;
         app.demo_tour_elapsed_s = 0.0_f32;
         app.demo_launched_loading = false;
         app
@@ -157,20 +160,23 @@ impl CislunarUiApp {
         self.scenario = self.config_state.build_scenario_manifest();
     }
 
-    fn update_demo_tour(&mut self, dt_s: f32) -> f32 {
+    fn update_demo_tour(&mut self, now: Instant, dt_s: f32) -> f32 {
         if !self.demo_tour_active {
             return dt_s;
         }
-        self.demo_tour_elapsed_s += dt_s;
-        let t = self.demo_tour_elapsed_s;
+        let start = *self.demo_tour_start.get_or_insert(now);
+        let t = now.duration_since(start).as_secs_f32();
+        let wall_dt_s = (t - self.demo_tour_last_s).max(0.0_f32);
+        self.demo_tour_last_s = t;
+        self.demo_tour_elapsed_s = t;
 
-        // 0.0..40.5 s: BootLoading plays ALL 19 slides (0..=18) smoothly, preloading assets in background,
-        //              hits 100%, settles 0.5 s, and auto-advances to MainMenu.
+        // 0.0..40.5 s: BootLoading plays ALL 19 slides (0..=18) smoothly on wall-clock schedule,
+        //              preloading assets in background, hits 100%, and advances to MainMenu at 40.5 s.
         let boot_total = screens::boot::total_slideshow_duration_s(curated_apollo_slides().len());
         let boot_speed = (boot_total / DEMO_BOOT_SLIDES_S).max(1.0_f32);
         if t < 40.5_f32 {
             self.state = AppState::BootLoading;
-            return dt_s * boot_speed;
+            return wall_dt_s * boot_speed;
         }
 
         // 40.5..45.5 s (5.0 s): Hold MainMenu.
@@ -305,7 +311,7 @@ impl eframe::App for CislunarUiApp {
         // Continuously poll background preloads so assets upload immediately during BootLoading.
         self.config_state.poll_preload(ctx);
 
-        let boot_dt_s = self.update_demo_tour(raw_dt_s);
+        let boot_dt_s = self.update_demo_tour(now, raw_dt_s);
 
         ctx.request_repaint();
 
@@ -326,7 +332,10 @@ impl eframe::App for CislunarUiApp {
                     if skip {
                         self.boot_finish_dwell_s = 0.0_f32;
                         self.state = AppState::MainMenu;
-                    } else if self.boot_splash.locked_slide.is_none() && progress.finished {
+                    } else if !self.demo_tour_active
+                        && self.boot_splash.locked_slide.is_none()
+                        && progress.finished
+                    {
                         self.boot_finish_dwell_s += raw_dt_s;
                         if self.boot_finish_dwell_s >= BOOT_AUTO_ADVANCE_DELAY_S {
                             self.boot_finish_dwell_s = 0.0_f32;

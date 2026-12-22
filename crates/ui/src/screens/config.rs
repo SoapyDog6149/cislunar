@@ -1556,20 +1556,45 @@ fn draw_customize_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState)
                         let col_thresh = 104.0_f32;
                         let col_name = (full_w - col_arm - col_trig - col_thresh - 24.0_f32).max(140.0_f32);
 
-                        // Header row
+                        // Header row (indented to match framed row inner margin + left-aligned)
                         ui.horizontal(|ui| {
-                            ui.add_sized([col_arm, 18.0_f32], egui::Label::new(
-                                egui::RichText::new("ARM").monospace().size(9.5_f32).color(TEXT_MUTED),
-                            ));
-                            ui.add_sized([col_name, 18.0_f32], egui::Label::new(
-                                egui::RichText::new("FAULT").monospace().size(9.5_f32).color(TEXT_MUTED),
-                            ));
-                            ui.add_sized([col_trig, 18.0_f32], egui::Label::new(
-                                egui::RichText::new("TRIGGER").monospace().size(9.5_f32).color(TEXT_MUTED),
-                            ));
-                            ui.add_sized([col_thresh, 18.0_f32], egui::Label::new(
-                                egui::RichText::new("THRESHOLD").monospace().size(9.5_f32).color(TEXT_MUTED),
-                            ));
+                            ui.add_space(6.0_f32);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(col_arm - 6.0_f32, 18.0_f32),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new("ARM").monospace().size(9.5_f32).color(TEXT_MUTED),
+                                    );
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(col_name, 18.0_f32),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new("FAULT").monospace().size(9.5_f32).color(TEXT_MUTED),
+                                    );
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(col_trig, 18.0_f32),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new("TRIGGER").monospace().size(9.5_f32).color(TEXT_MUTED),
+                                    );
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(col_thresh, 18.0_f32),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new("THRESHOLD").monospace().size(9.5_f32).color(TEXT_MUTED),
+                                    );
+                                },
+                            );
                         });
                         ui.add_space(4.0_f32);
 
@@ -1596,13 +1621,16 @@ fn draw_customize_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState)
                                         [col_arm - 6.0_f32, 20.0_f32],
                                         egui::Checkbox::without_text(&mut fault.enabled),
                                     );
-                                    ui.add_sized(
-                                        [col_name, 20.0_f32],
-                                        egui::Label::new(
-                                            egui::RichText::new(fault.name)
-                                                .size(11.5_f32)
-                                                .color(if fault.enabled { TEXT_PRIMARY } else { TEXT_MUTED }),
-                                        ),
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(col_name, 20.0_f32),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(fault.name)
+                                                    .size(11.5_f32)
+                                                    .color(if fault.enabled { TEXT_PRIMARY } else { TEXT_MUTED }),
+                                            );
+                                        },
                                     );
                                     ComboBox::from_id_salt(("cfg_fail_trig", fi))
                                         .selected_text(fault.trigger.label())
@@ -1767,7 +1795,7 @@ fn draw_site_card(ui: &mut Ui, state: &mut MissionConfigState) {
         // Uniform neutral background for unselected rows (NO zebra striping).
         ScrollArea::vertical()
             .id_salt("cfg_site_scroll")
-            .max_height(104.0_f32)
+            .max_height(132.0_f32)
             .show(ui, |ui| {
                 let none_selected = state.selected_site_idx.is_none() && !state.manual_pin_active;
                 let (nr, nresp) =
@@ -2299,7 +2327,7 @@ fn render_3d_moon_globe(
                 0.62 - 0.25 * mare
             };
 
-            // Lambert + subtle Lommel-Seeliger-lite photometric response + tiny earthshine.
+            // Lambert + Lommel-Seeliger-lite photometric response + readable earthshine floor.
             let ndl = (wx * sx + wy * sy + wz * sz).max(0.0);
             let ndv = nz.max(0.05);
             let ls = if ndl > 0.0 {
@@ -2307,7 +2335,7 @@ fn render_3d_moon_globe(
             } else {
                 0.0
             };
-            let lit = 0.06 + 0.62 * ndl + 0.42 * ls;
+            let lit = 0.22 + 0.56 * ndl + 0.34 * ls;
             let val = (base * lit).clamp(0.0, 1.0);
             let r_c = (val * 242.0) as u8;
             let g_c = (val * 244.0) as u8;
@@ -2391,14 +2419,29 @@ fn paint_lunar_globe_3d(
         Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(180, 195, 214, 48)),
     );
 
-    // Projected cartographic labels for major visible near-side landmarks.
+    // Reserve clearance around toggle overlay and active pin marker so labels never crowd them.
     let mut placed: Vec<Rect> = vec![avoid_rect.expand(4.0_f32)];
+    let pin_screen = if show_pin {
+        let (nx, ny, nz) = selenographic_to_cam(pin_lat_deg, pin_lon_deg, view_lat_deg, view_lon_deg);
+        if nz > 0.02 {
+            let p = Pos2::new(center.x + nx as f32 * radius, center.y - ny as f32 * radius);
+            placed.push(Rect::from_center_size(p, Vec2::new(28.0_f32, 22.0_f32)));
+            Some(p)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Projected cartographic labels strictly inside the visible Moon disc (`radius * 0.92`).
+    let label_disc = Some((center, radius * 0.92_f32));
     for lm in LUNAR_LANDMARKS {
         if lm.priority > 2 {
             continue;
         }
         let (nx, ny, nz) = selenographic_to_cam(lm.lat_deg, lm.lon_deg, view_lat_deg, view_lon_deg);
-        let min_z = if lm.priority == 0 { 0.22 } else { 0.35 };
+        let min_z = if lm.priority == 0 { 0.30 } else { 0.42 };
         if nz < min_z {
             continue;
         }
@@ -2412,20 +2455,26 @@ fn paint_lunar_globe_3d(
         } else {
             Color32::from_rgba_unmultiplied(190, 200, 214, 185)
         };
-        draw_halo_label(painter, p, lm.name, lm.is_point, font_size, fg, rect, &mut placed);
+        draw_halo_label(
+            painter,
+            p,
+            lm.name,
+            lm.is_point,
+            font_size,
+            fg,
+            rect,
+            label_disc,
+            &mut placed,
+        );
     }
 
     // Active pin marker projected onto the visible hemisphere.
-    if show_pin {
-        let (nx, ny, nz) = selenographic_to_cam(pin_lat_deg, pin_lon_deg, view_lat_deg, view_lon_deg);
-        if nz > 0.02 {
-            let p = Pos2::new(center.x + nx as f32 * radius, center.y - ny as f32 * radius);
-            let crosshair = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(38, 140, 206, 200));
-            painter.line_segment([Pos2::new(p.x - 9.0, p.y), Pos2::new(p.x + 9.0, p.y)], crosshair);
-            painter.line_segment([Pos2::new(p.x, p.y - 9.0), Pos2::new(p.x, p.y + 9.0)], crosshair);
-            painter.circle_filled(p, 3.8_f32, ACCENT_HOVER);
-            painter.circle_stroke(p, 3.8_f32, Stroke::new(1.1_f32, TEXT_PRIMARY));
-        }
+    if let Some(p) = pin_screen {
+        let crosshair = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(38, 140, 206, 200));
+        painter.line_segment([Pos2::new(p.x - 9.0, p.y), Pos2::new(p.x + 9.0, p.y)], crosshair);
+        painter.line_segment([Pos2::new(p.x, p.y - 9.0), Pos2::new(p.x, p.y + 9.0)], crosshair);
+        painter.circle_filled(p, 3.8_f32, ACCENT_HOVER);
+        painter.circle_stroke(p, 3.8_f32, Stroke::new(1.1_f32, TEXT_PRIMARY));
     }
 
     painter.rect_stroke(rect, RADIUS, Stroke::new(1.0_f32, HAIRLINE), StrokeKind::Inside);
@@ -2510,7 +2559,7 @@ fn paint_lunar_map_2d(
         let v = ((lat_max - lm.lat_deg) / lat_span) as f32;
         let p = Pos2::new(rect.left() + u * rect.width(), rect.top() + v * rect.height());
         let fg = Color32::from_rgba_unmultiplied(218, 224, 234, 215);
-        draw_halo_label(painter, p, lm.name, lm.is_point, 9.0_f32, fg, rect, &mut placed);
+        draw_halo_label(painter, p, lm.name, lm.is_point, 9.0_f32, fg, rect, None, &mut placed);
     }
 
     // Active pin marker.
@@ -2546,6 +2595,7 @@ fn draw_halo_label(
     font_size: f32,
     color: Color32,
     bounds: Rect,
+    disc: Option<(Pos2, f32)>,
     placed: &mut Vec<Rect>,
 ) {
     let font = FontId::proportional(font_size);
@@ -2559,6 +2609,17 @@ fn draw_halo_label(
     let box_rect = Rect::from_min_size(label_pos, size).expand2(Vec2::new(2.5_f32, 1.0_f32));
     if !bounds.contains(box_rect.min) || !bounds.contains(box_rect.max) {
         return;
+    }
+    if let Some((disc_center, disc_r)) = disc {
+        let corners = [
+            box_rect.left_top(),
+            box_rect.right_top(),
+            box_rect.left_bottom(),
+            box_rect.right_bottom(),
+        ];
+        if corners.iter().any(|c| (*c - disc_center).length() > disc_r) {
+            return;
+        }
     }
     if placed.iter().any(|r| r.intersects(box_rect)) {
         return;
