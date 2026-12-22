@@ -44,32 +44,68 @@ jobs:
             libegl1 \
             mesa-vulkan-drivers \
             libssl-dev \
-            pkg-config
+            pkg-config \
+            imagemagick
 
-      - name: Fetch curated NASA Apollo splash images
+      - name: Fetch all 18 curated splash images
         run: |
           set -euo pipefail
           mkdir -p assets/splash
 
           fetch() {
-            local dest="assets/splash/$1"
+            local id="$1"
             local url="$2"
-            if [ ! -s "$dest" ]; then
-              curl -fsSL --retry 3 --retry-delay 2 -A "cislunar-ui-preview/1.0" -o "$dest" "$url"
+            local dest="assets/splash/${id}.jpg"
+            if [ -s "$dest" ]; then
+              echo "Already present: $dest"
+              return 0
+            fi
+            echo "Fetching $id from $url"
+            if curl -fsSL --retry 3 --retry-delay 2 -A "cislunar-ui-preview/1.0" -o "$dest" "$url"; then
+              # Resize huge raw scans to ~1920px wide JPEG for fast loading
+              if command -v convert >/dev/null; then
+                local width
+                width=$(identify -format "%w" "$dest" 2>/dev/null || echo 0)
+                if [ "$width" -gt 2200 ]; then
+                  echo "Resizing $id from ${width}px wide to 1920px"
+                  convert "$dest" -resize 1920x -quality 85 "$dest.tmp.jpg" && mv "$dest.tmp.jpg" "$dest"
+                fi
+              fi
+              echo "OK: $dest ($(stat -c%s "$dest") bytes)"
+            else
+              echo "WARN: Failed to fetch $id from $url (non-NASA mirror or block?); will fall back to dark space gradient"
+              rm -f "$dest"
+              return 1
             fi
           }
 
-          fetch "AS08-14-2383.jpg"  "https://images-assets.nasa.gov/image/as08-14-2383/as08-14-2383~large.jpg"
-          fetch "AS11-44-6642.jpg"  "https://images-assets.nasa.gov/image/as11-44-6642/as11-44-6642~large.jpg"
-          fetch "AS12-48-7133.jpg"  "https://images-assets.nasa.gov/image/AS12-48-7133/AS12-48-7133~large.jpg"
-          fetch "AS14-66-9277.jpg"  "https://images-assets.nasa.gov/image/as14-66-09277/as14-66-09277~large.jpg"
-          fetch "AS15-86-11603.jpg" "https://images-assets.nasa.gov/image/as15-86-11603/as15-86-11603~large.jpg"
-          fetch "AS16-107-17446.jpg" "https://eol.jsc.nasa.gov/DatabaseImages/ISD/highres/AS16/AS16-107-17446.JPG"
-          fetch "AS17-140-21496.jpg" "https://images-assets.nasa.gov/image/as17-140-21496/as17-140-21496~large.jpg"
-          fetch "AS17-148-22727.jpg" "https://images-assets.nasa.gov/image/as17-148-22727/as17-148-22727~large.jpg"
+          # Apollo / NASA public domain (prefer images-assets.nasa.gov ~large.jpg)
+          fetch "AS08-14-2383"  "https://images-assets.nasa.gov/image/as08-14-2383/as08-14-2383~large.jpg" || true
+          fetch "AS11-44-6642"  "https://images-assets.nasa.gov/image/as11-44-6642/as11-44-6642~large.jpg" || true
+          fetch "AS11-44-6551"  "https://images-assets.nasa.gov/image/as11-44-6551/as11-44-6551~large.jpg" || true
+          fetch "AS12-48-7133"  "https://images-assets.nasa.gov/image/AS12-48-7133/AS12-48-7133~large.jpg" || true
+          fetch "AS14-66-9277"  "https://images-assets.nasa.gov/image/as14-66-09277/as14-66-09277~large.jpg" || true
+          fetch "AS15-86-11603" "https://images-assets.nasa.gov/image/as15-86-11603/as15-86-11603~large.jpg" || true
+          fetch "AS16-107-17446" "https://eol.jsc.nasa.gov/DatabaseImages/ISD/highres/AS16/AS16-107-17446.JPG" || true
+          fetch "AS16-113-18339" "https://images-assets.nasa.gov/image/as16-113-18339/as16-113-18339~large.jpg" || true
+          fetch "AS17-134-20384" "https://images-assets.nasa.gov/image/as17-134-20384/as17-134-20384~large.jpg" || true
+          fetch "AS17-140-21496" "https://images-assets.nasa.gov/image/as17-140-21496/as17-140-21496~large.jpg" || true
+          fetch "AS17-148-22727" "https://images-assets.nasa.gov/image/as17-148-22727/as17-148-22727~large.jpg" || true
 
-          ls -lh assets/splash/
-          file assets/splash/*.jpg
+          # Modern NASA / LRO / Artemis (public domain)
+          fetch "ARTEMIS-I-ORION-MOON" "https://www.nasa.gov/wp-content/uploads/2023/03/52530824918_0f808fa548_4k.jpg" || true
+          fetch "LRO-EARTHRISE-2015" "https://assets.science.nasa.gov/dynamicimage/assets/science/psd/solar/2023/09/e/EarthRise1000w.jpg" || true
+          fetch "LROC-REINER-GAMMA" "https://science.nasa.gov/wp-content/uploads/2023/09/lunar-swirl-reiner-gamma.jpg" || true
+
+          # Non-NASA (ISRO / CNSA / JAXA / commercial) — skip if blocked
+          fetch "CH3-VIKRAM-NAVCAM" "https://www.isro.gov.in/media_isro/image/index/ch3_navcam_vikram_pragyan.jpg" || true
+          fetch "CE4-VON-KARMAN" "https://www.cnsa.gov.cn/n6758823/n6758838/c6805231/part/6805235.jpg" || true
+          fetch "SLIM-LEV2-SELFIE" "https://www.jaxa.jp/press/2024/01/20240125-1_j_files/img01.jpg" || true
+          fetch "IM1-ODYSSEUS-SURFACE" "https://www.nasa.gov/wp-content/uploads/2024/02/im1-odysseus-surface-view.jpg" || true
+
+          echo "=== Splash assets after fetch ==="
+          ls -lh assets/splash/ || true
+          file assets/splash/*.jpg 2>/dev/null || true
 
       - name: Build cislunar-ui-preview
         run: |
@@ -77,66 +113,64 @@ jobs:
           cargo --version
           cargo build -p ui --bin cislunar-ui-preview
 
-      - name: Capture splash intro, archival slide, and scenario loading screenshots
+      - name: Capture all 18 slides and loading screen
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           BIN: "./target/debug/cislunar-ui-preview"
         run: |
           set -euo pipefail
-          rm -f splash_intro.png splash_archival.png loading.png splash.log loading.log
+          rm -f slide_*.png loading.png *.log
 
-          xvfb-run -a -s "-screen 0 1280x720x24" bash -c '
-            set -euo pipefail
-            "$BIN" > splash.log 2>&1 &
-            APP_PID=$!
-            trap "kill -TERM $APP_PID 2>/dev/null || true; wait $APP_PID 2>/dev/null || true" EXIT
+          capture_slide() {
+            local i="$1"
+            local out="slide_${i}.png"
+            local log="slide_${i}.log"
+            echo "=== Capturing slide $i ==="
+            xvfb-run -a -s "-screen 0 1280x720x24" bash -c "
+              set -euo pipefail
+              \"\$BIN\" --slide $i > $log 2>&1 &
+              APP_PID=\$!
+              trap \"kill -TERM \$APP_PID 2>/dev/null || true; wait \$APP_PID 2>/dev/null || true\" EXIT
 
-            START_S=$(date +%s)
-            READY=0
-            for i in $(seq 1 25); do
-              sleep 1
-              if ! kill -0 "$APP_PID" 2>/dev/null; then
-                echo "App exited early during splash startup:"
-                cat splash.log || true
+              START_S=\$(date +%s)
+              READY=0
+              for poll in \$(seq 1 30); do
+                sleep 1
+                if ! kill -0 \"\$APP_PID\" 2>/dev/null; then
+                  echo \"App exited early on slide $i:\"
+                  cat $log || true
+                  exit 1
+                fi
+                rm -f $out
+                scrot $out
+                SZ=\$(stat -c%s $out)
+                echo \"slide $i poll \$poll: t=\$(( \$(date +%s) - START_S ))s size=\${SZ}B\"
+                if [ \"\$SZ\" -gt 15000 ]; then
+                  READY=1
+                  break
+                fi
+              done
+              if [ \"\$READY\" -ne 1 ]; then
+                echo \"Timed out waiting for non-black frame on slide $i\"
+                cat $log || true
                 exit 1
               fi
-              rm -f splash_intro.png
-              scrot splash_intro.png
-              SZ=$(stat -c%s splash_intro.png)
-              echo "poll $i: t=$(( $(date +%s) - START_S ))s size=${SZ}B"
-              if [ "$SZ" -gt 15000 ]; then
-                READY=1
-                break
-              fi
-            done
-            if [ "$READY" -ne 1 ]; then
-              echo "Timed out waiting for non-black splash_intro.png"
-              cat splash.log || true
-              exit 1
-            fi
+              # Extra ~1s for wordmark fade-in / framing to settle
+              sleep 1
+              rm -f $out
+              scrot $out
+              echo \"captured $out at t=\$(( \$(date +%s) - START_S ))s (\$(stat -c%s $out)B)\"
+              kill -TERM \"\$APP_PID\" 2>/dev/null || true
+              wait \"\$APP_PID\" 2>/dev/null || true
+              trap - EXIT
+            "
+          }
 
-            # Give the wordmark fade-in (0.7s) time to reach full opacity on Earthrise.
-            sleep 1.2
-            rm -f splash_intro.png
-            scrot splash_intro.png
-            echo "captured splash_intro.png at t=$(( $(date +%s) - START_S ))s ($(stat -c%s splash_intro.png)B)"
+          for i in $(seq 0 17); do
+            capture_slide "$i" || echo "WARN: failed to capture slide $i (continuing)"
+          done
 
-            # Wait for INITIAL_HOLD_S (5.5s) + cross-fade into AS11-44-6642 (Apollo 11).
-            sleep 9
-            if ! kill -0 "$APP_PID" 2>/dev/null; then
-              echo "App exited early during splash archival:"
-              cat splash.log || true
-              exit 1
-            fi
-            rm -f splash_archival.png
-            scrot splash_archival.png
-            echo "captured splash_archival.png at t=$(( $(date +%s) - START_S ))s ($(stat -c%s splash_archival.png)B)"
-
-            kill -TERM "$APP_PID" 2>/dev/null || true
-            wait "$APP_PID" 2>/dev/null || true
-            trap - EXIT
-          '
-
+          echo "=== Capturing loading scenario ==="
           xvfb-run -a -s "-screen 0 1280x720x24" bash -c '
             set -euo pipefail
             "$BIN" --scenario-loading > loading.log 2>&1 &
@@ -157,21 +191,21 @@ jobs:
               cat loading.log || true
               exit 1
             fi
-
+            echo "captured loading.png ($(stat -c%s loading.png)B)"
             kill -TERM "$APP_PID" 2>/dev/null || true
             wait "$APP_PID" 2>/dev/null || true
             trap - EXIT
           '
 
-          file splash_intro.png splash_archival.png loading.png
-          ls -lh splash_intro.png splash_archival.png loading.png
+          echo "=== Captured files ==="
+          ls -lh slide_*.png loading.png 2>/dev/null || true
+          file slide_*.png loading.png 2>/dev/null || true
 
       - name: Upload screenshots artifact
         uses: actions/upload-artifact@v4
         with:
           name: cislunar-ui-preview
           path: |
-            splash_intro.png
-            splash_archival.png
+            slide_*.png
             loading.png
           if-no-files-found: error
