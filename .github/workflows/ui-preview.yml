@@ -47,7 +47,7 @@ jobs:
             pkg-config \
             imagemagick
 
-      - name: Fetch all 18 curated splash images
+      - name: Fetch all 11 curated splash images
         run: |
           set -euo pipefail
           mkdir -p assets/splash
@@ -79,29 +79,20 @@ jobs:
             fi
           }
 
-          # Apollo / NASA public domain (prefer images-assets.nasa.gov ~large.jpg)
-          fetch "AS08-14-2383"  "https://images-assets.nasa.gov/image/as08-14-2383/as08-14-2383~large.jpg" || true
-          fetch "AS11-44-6642"  "https://images-assets.nasa.gov/image/as11-44-6642/as11-44-6642~large.jpg" || true
-          fetch "AS11-44-6551"  "https://images-assets.nasa.gov/image/as11-44-6551/as11-44-6551~large.jpg" || true
-          fetch "AS12-48-7133"  "https://images-assets.nasa.gov/image/AS12-48-7133/AS12-48-7133~large.jpg" || true
-          fetch "AS14-66-9277"  "https://images-assets.nasa.gov/image/as14-66-09277/as14-66-09277~large.jpg" || true
-          fetch "AS15-86-11603" "https://images-assets.nasa.gov/image/as15-86-11603/as15-86-11603~large.jpg" || true
-          fetch "AS16-107-17446" "https://eol.jsc.nasa.gov/DatabaseImages/ISD/highres/AS16/AS16-107-17446.JPG" || true
-          fetch "AS16-113-18339" "https://images-assets.nasa.gov/image/as16-113-18339/as16-113-18339~large.jpg" || true
-          fetch "AS17-134-20384" "https://images-assets.nasa.gov/image/as17-134-20384/as17-134-20384~large.jpg" || true
-          fetch "AS17-140-21496" "https://images-assets.nasa.gov/image/as17-140-21496/as17-140-21496~large.jpg" || true
+          # 0–6: Apollo orbital / cislunar (NASA public domain)
+          fetch "AS08-14-2383"   "https://images-assets.nasa.gov/image/as08-14-2383/as08-14-2383~large.jpg" || true
+          fetch "AS10-34-5162"   "https://images-assets.nasa.gov/image/as10-34-5162/as10-34-5162~large.jpg" || true
+          fetch "AS11-44-6642"   "https://images-assets.nasa.gov/image/as11-44-6642/as11-44-6642~large.jpg" || true
+          fetch "AS11-44-6551"   "https://images-assets.nasa.gov/image/as11-44-6551/as11-44-6551~large.jpg" || true
+          fetch "AS12-51-7507"   "https://images-assets.nasa.gov/image/as12-51-7507/as12-51-7507~large.jpg" || true
+          fetch "AS16-120-19187" "https://images-assets.nasa.gov/image/as16-120-19187/as16-120-19187~large.jpg" || true
           fetch "AS17-148-22727" "https://images-assets.nasa.gov/image/as17-148-22727/as17-148-22727~large.jpg" || true
 
-          # Modern NASA / LRO / Artemis (public domain)
+          # 7–10: Modern orbital / cislunar
+          fetch "CE5T1-MOON-EARTH"     "https://apod.nasa.gov/apod/image/1411/MoonEarth_change5T1CNSA_960.jpg" || true
+          fetch "DSCOVR-EPIC-MOON-2015" "https://svs.gsfc.nasa.gov/vis/a010000/a011900/a011924/c-1280.jpg" || true
+          fetch "LRO-EARTHRISE-2015"   "https://assets.science.nasa.gov/dynamicimage/assets/science/psd/solar/2023/09/e/EarthRise1000w.jpg" || true
           fetch "ARTEMIS-I-ORION-MOON" "https://www.nasa.gov/wp-content/uploads/2023/03/52530824918_0f808fa548_4k.jpg" || true
-          fetch "LRO-EARTHRISE-2015" "https://assets.science.nasa.gov/dynamicimage/assets/science/psd/solar/2023/09/e/EarthRise1000w.jpg" || true
-          fetch "LROC-REINER-GAMMA" "https://science.nasa.gov/wp-content/uploads/2023/09/lunar-swirl-reiner-gamma.jpg" || true
-
-          # Non-NASA (ISRO / CNSA / JAXA / commercial) — skip if blocked
-          fetch "CH3-VIKRAM-NAVCAM" "https://www.isro.gov.in/media_isro/image/index/ch3_navcam_vikram_pragyan.jpg" || true
-          fetch "CE4-VON-KARMAN" "https://www.cnsa.gov.cn/n6758823/n6758838/c6805231/part/6805235.jpg" || true
-          fetch "SLIM-LEV2-SELFIE" "https://www.jaxa.jp/press/2024/01/20240125-1_j_files/img01.jpg" || true
-          fetch "IM1-ODYSSEUS-SURFACE" "https://www.nasa.gov/wp-content/uploads/2024/02/im1-odysseus-surface-view.jpg" || true
 
           echo "=== Splash assets after fetch ==="
           ls -lh assets/splash/ || true
@@ -113,7 +104,7 @@ jobs:
           cargo --version
           cargo build -p ui --bin cislunar-ui-preview
 
-      - name: Capture all 18 slides and loading screen
+      - name: Capture all 11 slides and loading screen
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           BIN: "./target/debug/cislunar-ui-preview"
@@ -166,7 +157,7 @@ jobs:
             "
           }
 
-          for i in $(seq 0 17); do
+          for i in $(seq 0 10); do
             capture_slide "$i" || echo "WARN: failed to capture slide $i (continuing)"
           done
 
