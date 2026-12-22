@@ -4,6 +4,7 @@
 use crate::contracts::{
     LoaderHandle, LoaderProgress, LoaderStage, ScenarioManifest, SplashSlide, VehicleManifest,
 };
+use crate::screens::boot::total_slideshow_duration_s;
 
 /// Curated 19-photo full-color orbital & cislunar splash sequence matching
 /// `docs/splash-photos.md` and `assets/ATTRIBUTION.txt`.
@@ -541,14 +542,20 @@ pub struct MockLoader {
 
 impl MockLoader {
     pub fn boot_default() -> Self {
+        let slide_count = curated_apollo_slides().len();
         Self {
             elapsed_s: 0.0,
-            total_duration_s: 14.0,
+            total_duration_s: total_slideshow_duration_s(slide_count),
             stage_names: vec![
                 "Detecting display capabilities...".to_owned(),
-                "Loading preferences...".to_owned(),
-                "Loading mission catalog...".to_owned(),
-                "Preparing visual systems...".to_owned(),
+                "Initializing graphics pipelines...".to_owned(),
+                "Loading preferences & keybindings...".to_owned(),
+                "Scanning vehicle catalog...".to_owned(),
+                "Indexing lunar landing sites...".to_owned(),
+                "Loading planetary ephemeris...".to_owned(),
+                "Calibrating lighting & atmosphere shaders...".to_owned(),
+                "Preparing flight dynamics kernels...".to_owned(),
+                "Building UI shell & fonts...".to_owned(),
                 "Starting Cislunar...".to_owned(),
             ],
         }

@@ -11,9 +11,22 @@ use egui::{
 
 use crate::contracts::{LoaderProgress, SplashSlide};
 
-const INITIAL_HOLD_S: f32 = 5.5_f32;
-const SLIDE_HOLD_S: f32 = 6.0_f32;
-const CROSSFADE_S: f32 = 1.4_f32;
+/// Dwell duration for slide 0 (Apollo 8 Earthrise) before cross-fading.
+pub const INITIAL_HOLD_S: f32 = 5.0_f32;
+/// Dwell duration for each subsequent slide (`1..=18`).
+pub const SLIDE_HOLD_S: f32 = 3.7_f32;
+/// Smooth cross-fade overlap at the end of each slide.
+const CROSSFADE_S: f32 = 1.0_f32;
+
+/// Total duration for a single full pass through `slide_count` slides
+/// (`INITIAL_HOLD_S` on slide 0 + `SLIDE_HOLD_S` on each remaining slide).
+pub fn total_slideshow_duration_s(slide_count: usize) -> f32 {
+    if slide_count == 0 {
+        0.0_f32
+    } else {
+        INITIAL_HOLD_S + (slide_count.saturating_sub(1) as f32) * SLIDE_HOLD_S
+    }
+}
 
 /// Per-slide cover-fit framing parameters in normalized UV space.
 #[derive(Debug, Clone, Copy)]
@@ -125,10 +138,16 @@ pub fn show(ui: &mut Ui, state: &mut BootSplashState, progress: &LoaderProgress)
             (0_usize, 1_usize % count, fade, kb)
         } else {
             let loop_t = state.elapsed_s - INITIAL_HOLD_S;
-            let idx = (1_usize + (loop_t / SLIDE_HOLD_S).floor() as usize) % count;
-            let next_idx = (idx + 1_usize) % count;
-            let local_t = loop_t % SLIDE_HOLD_S;
-            let fade = if count > 1 && local_t > SLIDE_HOLD_S - CROSSFADE_S {
+            let raw_idx = 1_usize + (loop_t / SLIDE_HOLD_S).floor() as usize;
+            let idx = raw_idx.min(count - 1);
+            let is_last = idx == count - 1;
+            let local_t = if is_last {
+                (loop_t - (idx - 1) as f32 * SLIDE_HOLD_S).clamp(0.0_f32, SLIDE_HOLD_S)
+            } else {
+                loop_t % SLIDE_HOLD_S
+            };
+            let next_idx = if is_last { idx } else { idx + 1_usize };
+            let fade = if !is_last && local_t > SLIDE_HOLD_S - CROSSFADE_S {
                 ((local_t - (SLIDE_HOLD_S - CROSSFADE_S)) / CROSSFADE_S).clamp(0.0_f32, 1.0_f32)
             } else {
                 0.0_f32
@@ -239,7 +258,7 @@ pub fn show(ui: &mut Ui, state: &mut BootSplashState, progress: &LoaderProgress)
     // Tiny muted monospace status line centered directly above the progress bar.
     let pct = (progress.fraction.clamp(0.0_f32, 1.0_f32) * 100.0_f32).round() as u32;
     let status_text = if progress.finished {
-        "Ready — press Space or click to continue".to_owned()
+        "Starting Cislunar... (100%)".to_owned()
     } else {
         format!("{} ({pct}%)", progress.stage_caption)
     };

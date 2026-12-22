@@ -19,6 +19,9 @@ use screens::hud::HudAction;
 use screens::loading::{LoadingAction, ScenarioLoadingState};
 use screens::menu::{MainMenuState, MenuAction};
 
+/// Brief settle period at 100% before `BootLoading` auto-advances to `MainMenu`.
+const BOOT_AUTO_ADVANCE_DELAY_S: f32 = 0.5_f32;
+
 /// Top-level UI shell state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppState {
@@ -41,6 +44,7 @@ pub struct CislunarUiApp {
     pub loading_state: ScenarioLoadingState,
     pub boot_loader: MockLoader,
     pub scenario_loader: MockLoader,
+    boot_finish_dwell_s: f32,
     theme_applied: bool,
     last_frame: Option<Instant>,
 }
@@ -64,6 +68,7 @@ impl CislunarUiApp {
             loading_state: ScenarioLoadingState::default(),
             boot_loader: MockLoader::boot_default(),
             scenario_loader: MockLoader::scenario_default(),
+            boot_finish_dwell_s: 0.0_f32,
             theme_applied: false,
             last_frame: None,
         }
@@ -129,10 +134,21 @@ impl eframe::App for CislunarUiApp {
                     self.boot_splash.tick(dt_s);
                     self.boot_loader.tick(dt_s);
                     let progress = self.boot_loader.progress();
-                    if screens::boot::show(ui, &mut self.boot_splash, &progress)
-                        == BootAction::ContinueToMenu
-                    {
+                    let skip =
+                        screens::boot::show(ui, &mut self.boot_splash, &progress)
+                            == BootAction::ContinueToMenu;
+
+                    if skip {
+                        self.boot_finish_dwell_s = 0.0_f32;
                         self.state = AppState::MainMenu;
+                    } else if self.boot_splash.locked_slide.is_none() && progress.finished {
+                        self.boot_finish_dwell_s += dt_s;
+                        if self.boot_finish_dwell_s >= BOOT_AUTO_ADVANCE_DELAY_S {
+                            self.boot_finish_dwell_s = 0.0_f32;
+                            self.state = AppState::MainMenu;
+                        }
+                    } else {
+                        self.boot_finish_dwell_s = 0.0_f32;
                     }
                 }
                 AppState::MainMenu => {
