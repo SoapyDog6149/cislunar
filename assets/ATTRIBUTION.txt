@@ -1,36 +1,45 @@
 # Cislunar — Asset & Splash Imagery Attribution
 #
-# Apollo-era, Artemis I, and LRO photographs are works of the United States
-# Government (NASA) and are in the public domain in the United States.
-# International and commercial mission entries (ISRO, CNSA/CLEP, JAXA,
-# Intuitive Machines) carry their respective agency/partner credits and terms.
-# Raw multi-megabyte image binaries are NOT committed to git; fetch originals
-# locally from the verified official URLs below.
+# Strict curation policy for the Cislunar boot splash slideshow:
+#   - FULL COLOR ONLY (no black-and-white / grayscale imagery)
+#   - ORBITAL & CISLUNAR SPACE views only (no surface rover/boulder scenes)
 #
-# See docs/splash-photos.md for full curation notes and local placement paths.
+# Apollo, DSCOVR EPIC, LRO, and Artemis I photographs are works of the United
+# States Government (NASA / NOAA) and are in the public domain in the U.S.
+# Chang'e 5-T1 imagery retains CNSA / CLEP credit.
+# Raw multi-megabyte image binaries are NOT committed to git; download locally
+# into assets/splash/<photo_id>.jpg from the verified official URLs below.
+#
+# See docs/splash-photos.md for the indexed table and --slide preview syntax.
 
---------------------------------------------------------------------------------
-APOLLO ERA (NASA Public Domain)
 --------------------------------------------------------------------------------
 [00] Apollo 8 — AS08-14-2383 ("Earthrise")
 Mission:      Apollo 8 (December 1968)
 Photo ID:     AS08-14-2383 (also 68-HC-870)
-Description:  Earth rising roughly 5 degrees above the eastern lunar limb; the
-              sunset terminator crosses Africa.
+Description:  Earth rising ~5 degrees above the eastern lunar limb; sunset
+              terminator crosses Africa.
 Credit:       NASA / JSC (Public Domain)
 Official URL: https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS08&roll=14&frame=2383
 Gallery URL:  https://nssdc.gsfc.nasa.gov/photo_gallery/photogallery-earthmoon.html
 
-[01] Apollo 11 — AS11-44-6642 ("Eagle's Return")
+[01] Apollo 10 — AS10-34-5162 ("Color Earthrise")
+Mission:      Apollo 10 (May 1969)
+Photo ID:     AS10-34-5162
+Description:  Color Earthrise photographed from lunar orbit during the Apollo 10
+              dress-rehearsal mission.
+Credit:       NASA / NTRS (Public Domain)
+Official URL: https://ntrs.nasa.gov/api/citations/19710018395/downloads/19710018395.pdf
+
+[02] Apollo 11 — AS11-44-6642 ("Eagle's Return")
 Mission:      Apollo 11 (21 July 1969)
 Photo ID:     AS11-44-6642
-Description:  Lunar Module Eagle ascent stage approaching the Command and
-              Service Modules over Smyth's Sea with Earth above the horizon.
+Description:  LM Eagle ascent stage approaching the CSM over Smyth's Sea with
+              Earth suspended above the lunar horizon.
 Credit:       NASA / JSC (Public Domain)
 Official URL: https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS11&roll=44&frame=6642
 Feature URL:  https://science.nasa.gov/resource/eagles-return/
 
-[02] Apollo 11 — AS11-44-6551 ("Lunar Limb Earthrise")
+[03] Apollo 11 — AS11-44-6551 ("Lunar Limb Earthrise")
 Mission:      Apollo 11 (July 1969)
 Photo ID:     AS11-44-6551
 Description:  Earth rising above the stark lunar limb seen from Apollo 11 in
@@ -39,65 +48,24 @@ Credit:       NASA / JSC (Public Domain)
 Official URL: https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS11&roll=44&frame=6551
 Archive URL:  https://www.nasa.gov/wp-content/uploads/static/history/alsj/a11/images11.html
 
-[03] Apollo 12 — AS12-48-7133 ("Surveyor 3 & Intrepid")
-Mission:      Apollo 12 (November 1969)
-Photo ID:     AS12-48-7133
-Description:  Uncrewed Surveyor 3 lander (April 1967) in the foreground with
-              Apollo 12 LM Intrepid parked roughly 600 ft behind it.
-Credit:       NASA / GSFC (Public Domain)
-Official URL: https://starchild.gsfc.nasa.gov/docs/StarChild/space_level2/surveyor3.html
-Feature URL:  https://science.nasa.gov/image-article/apod-2024-november-15-apollo-12-and-surveyor-3/
-
-[04] Apollo 14 — AS14-66-9277 ("LM Antares at Fra Mauro")
-Mission:      Apollo 14 (5 February 1971)
-Photo ID:     AS14-66-9277
-Description:  Apollo 14 Lunar Module Antares on the lunar surface at the
-              Fra Mauro highland landing site.
+[04] Apollo 12 — AS12-51-7507 ("LM Intrepid in Lunar Orbit")
+Mission:      Apollo 12 (19 November 1969)
+Photo ID:     AS12-51-7507
+Description:  Apollo 12 Lunar Module Intrepid in landing configuration
+              photographed in lunar orbit from the Command Module.
 Credit:       NASA (Public Domain)
-Official URL: https://www.nasa.gov/gallery/apollo-14/
+Official URL: https://www.nasa.gov/gallery/apollo-12/
 
-[05] Apollo 15 — AS15-86-11603 ("First Lunar Roving Vehicle")
-Mission:      Apollo 15 (July–August 1971)
-Photo ID:     AS15-86-11603
-Description:  Astronaut James Irwin deploying the first Lunar Roving Vehicle
-              (LRV) at the Hadley-Apennine landing site.
-Credit:       NASA / NSSDCA (Public Domain)
-Official URL: https://starchild.gsfc.nasa.gov/docs/StarChild/space_level2/apollo15_rover.html
-Gallery URL:  https://nssdc.gsfc.nasa.gov/photo_gallery/photogallery-spacecraft.html
-
-[06] Apollo 16 — AS16-107-17446 ("Gnomon & LRV at Descartes")
-Mission:      Apollo 16 (April 1972)
-Photo ID:     AS16-107-17446
-Description:  Charles Duke near the LRV with the calibration gnomon in the
-              foreground and rays from South Ray Crater visible at upper left.
+[05] Apollo 16 — AS16-120-19187 ("Apollo 16 Earthrise")
+Mission:      Apollo 16 (19 April 1972)
+Photo ID:     AS16-120-19187
+Description:  Handheld Hasselblad color Earthrise captured from Apollo 16 in
+              lunar orbit.
 Credit:       NASA / JSC (Public Domain)
-Official URL: https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS16&roll=107&frame=17446
+Official URL: https://eol.jsc.nasa.gov/SearchPhotos/PhotoIdSets/PhotoIdSets.pl?set=EarthDisc&view=1
+Gallery URL:  https://www.nasa.gov/gallery/apollo-16/
 
-[07] Apollo 16 — AS16-113-18339 ("Orion & Stone Mountain")
-Mission:      Apollo 16 (April 1972)
-Photo ID:     AS16-113-18339
-Description:  Commander John Young leaping in salute beside the U.S. flag,
-              LM Orion, and the LRV with Stone Mountain rising behind.
-Credit:       NASA / JSC (Public Domain)
-Official URL: https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS16&roll=113&frame=18339
-
-[08] Apollo 17 — AS17-134-20384 ("Flag, Earth & Taurus-Littrow")
-Mission:      Apollo 17 (December 1972)
-Photo ID:     AS17-134-20384
-Description:  Harrison Schmitt beside the U.S. flag at Taurus-Littrow with
-              Earth suspended in the sky above the flag.
-Credit:       NASA / JSC (Public Domain)
-Official URL: https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS17&roll=134&frame=20384
-
-[09] Apollo 17 — AS17-140-21496 ("Schmitt at Taurus-Littrow Boulder")
-Mission:      Apollo 17 (December 1972)
-Photo ID:     AS17-140-21496
-Description:  Scientist-astronaut Harrison Schmitt standing beside a massive
-              boulder during EVA-3 in the Taurus-Littrow valley.
-Credit:       NASA / NSSDCA (Public Domain)
-Official URL: https://nssdc.gsfc.nasa.gov/photo_gallery/photogallery-moon.html
-
-[10] Apollo 17 — AS17-148-22727 ("The Blue Marble")
+[06] Apollo 17 — AS17-148-22727 ("The Blue Marble")
 Mission:      Apollo 17 (7 December 1972)
 Photo ID:     AS17-148-22727
 Description:  Full-disk Earth viewed during translunar coast from the
@@ -106,63 +74,36 @@ Credit:       NASA / JSC (Public Domain)
 Official URL: https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS17&roll=148&frame=22727
 Downloads:    https://eol.jsc.nasa.gov/Collections/EarthFromSpace/images.pl?photo=AS17-148-22727
 
---------------------------------------------------------------------------------
-MODERN LUNAR SPACEFLIGHT (NASA Public Domain & Credited Agency Sources)
---------------------------------------------------------------------------------
-[11] Artemis I — ARTEMIS-I-ORION-MOON ("Orion & the Moon")
+[07] Chang'e 5-T1 — CE5T1-MOON-EARTH ("Far Side & Earth")
+Mission:      Chang'e 5-T1 (October 2014)
+Photo ID:     CE5T1-MOON-EARTH
+Description:  Color cislunar portrait showing the illuminated lunar far side in
+              the foreground with Earth suspended behind it.
+Credit:       CNSA / CLEP (credit required)
+Official URL: https://science.nasa.gov/image-article/apod-2014-november-4-moon-and-earth-from-chang-e-5-t1/
+
+[08] DSCOVR EPIC — DSCOVR-EPIC-MOON-2015 ("Lunar Transit")
+Mission:      DSCOVR EPIC (16 July 2015)
+Photo ID:     DSCOVR-EPIC-MOON-2015
+Description:  Fully illuminated far side of the Moon crossing in front of the
+              sunlit face of Earth as seen from L1.
+Credit:       NASA / NOAA DSCOVR EPIC Team (Public Domain)
+Official URL: https://science.nasa.gov/earth/earth-observatory/the-dark-side-and-the-bright-side-86353/
+Feature URL:  https://www.nasa.gov/solar-system/from-a-million-miles-away-nasa-camera-shows-moon-crossing-face-of-earth/
+
+[09] LRO — LRO-EARTHRISE-2015 ("Earthrise over Compton Crater")
+Mission:      Lunar Reconnaissance Orbiter (12 October 2015)
+Photo ID:     LRO-EARTHRISE-2015
+Description:  High-resolution color Earthrise composite captured 134 km above
+              farside crater Compton.
+Credit:       NASA / GSFC / Arizona State University (Public Domain)
+Official URL: https://www.nasa.gov/image-article/nasa-releases-new-high-resolution-earthrise-image-2/
+Feature URL:  https://science.nasa.gov/earth/earth-observatory/earthrise-reimagined-87233/
+
+[10] Artemis I — ARTEMIS-I-ORION-MOON ("Orion & the Moon")
 Mission:      Artemis I (20 November 2022)
 Photo ID:     ARTEMIS-I-ORION-MOON
 Description:  Orion spacecraft captured by a solar-array wing camera with the
               Moon beyond on flight day 5.
 Credit:       NASA (Public Domain)
 Official URL: https://www.nasa.gov/mission/artemis-i/
-
-[12] LRO — LRO-EARTHRISE-2015 ("Earthrise over Compton Crater")
-Mission:      Lunar Reconnaissance Orbiter (12 October 2015)
-Photo ID:     LRO-EARTHRISE-2015
-Description:  High-resolution Earthrise composite captured 134 km above
-              farside crater Compton.
-Credit:       NASA / GSFC / Arizona State University (Public Domain)
-Official URL: https://www.nasa.gov/image-article/nasa-releases-new-high-resolution-earthrise-image-2/
-Feature URL:  https://science.nasa.gov/earth/earth-observatory/earthrise-reimagined-87233/
-
-[13] LRO — LROC-REINER-GAMMA ("Reiner Gamma Lunar Swirl")
-Mission:      Lunar Reconnaissance Orbiter (LROC)
-Photo ID:     LROC-REINER-GAMMA
-Description:  Bright sinuous albedo swirl of Reiner Gamma in Oceanus
-              Procellarum — Cislunar's primary IM-3 target site.
-Credit:       NASA / GSFC / Arizona State University (Public Domain)
-Official URL: https://science.nasa.gov/resource/lunar-swirl-reiner-gamma/
-Gallery URL:  http://lroc.sese.asu.edu/images/925
-
-[14] Chandrayaan-3 — CH3-VIKRAM-NAVCAM ("Vikram & Pragyan Site")
-Mission:      Chandrayaan-3 (2023)
-Photo ID:     CH3-VIKRAM-NAVCAM
-Description:  Lunar south-polar highland terrain imaged around Vikram lander
-              and Pragyan rover inside a buried crater.
-Credit:       © ISRO (Indian Space Research Organisation — credit required)
-Official URL: https://www.isro.gov.in/ch3_Discovery_of_a_buried_crater_on_the_moon.html
-
-[15] Chang'e 4 — CE4-VON-KARMAN ("Far-Side Panorama")
-Mission:      Chang'e 4 (January 2019)
-Photo ID:     CE4-VON-KARMAN
-Description:  First soft-landing surface panorama from Von Karman Crater in
-              the South Pole-Aitken Basin on the lunar far side.
-Credit:       CNSA / CLEP (credit required)
-Official URL: https://www.cnsa.gov.cn/english/n6465652/n6465653/c6805231/content.html
-
-[16] SLIM — SLIM-LEV2-SELFIE ("LEV-2 Lunar Portrait")
-Mission:      SLIM (January 2024)
-Photo ID:     SLIM-LEV2-SELFIE
-Description:  Precision lander SLIM on the lunar surface photographed by the
-              palm-sized deployable rover LEV-2 (SORA-Q).
-Credit:       JAXA / TOMY / Sony Group Corp. / Doshisha Univ. (credit required)
-Official URL: https://www.ihub-tansa.jaxa.jp/english/LEV2_en.html
-
-[17] Intuitive Machines IM-1 — IM1-ODYSSEUS-SURFACE ("Odysseus Surface View")
-Mission:      CLPS IM-1 Odysseus (February 2024)
-Photo ID:     IM1-ODYSSEUS-SURFACE
-Description:  Surface imagery from Intuitive Machines' Nova-C lander Odysseus
-              in the south polar region.
-Credit:       Intuitive Machines / NASA (credit required)
-Official URL: https://www.nasa.gov/blogs/clps/2024/02/28/nasa-intuitive-machines-share-images-from-the-moon-provide-science-updates/
