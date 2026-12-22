@@ -1,5 +1,5 @@
 //! Mock loaders, curated full-color orbital & cislunar splash metadata, and
-//! default vehicle/scenario manifests for standalone UI preview.
+//! default vehicle/scenario catalogs for standalone UI preview.
 
 use crate::contracts::{
     LoaderHandle, LoaderProgress, LoaderStage, ScenarioManifest, SplashSlide, VehicleManifest,
@@ -240,6 +240,268 @@ pub fn curated_apollo_slides() -> Vec<SplashSlide> {
     ]
 }
 
+/// Schematic silhouette type used in the Mission Configuration vehicle grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VehicleSilhouette {
+    NovaC,
+    ApolloLm,
+    BlueMoon,
+    Griffin,
+    HakutoR,
+    Slim,
+}
+
+/// Extended vehicle entry for the Mission Configuration catalog grid.
+#[derive(Debug, Clone)]
+pub struct VehicleCatalogEntry {
+    pub manifest: VehicleManifest,
+    pub vehicle_class: &'static str,
+    pub propulsion: &'static str,
+    pub program: &'static str,
+    pub status_badge: &'static str,
+    pub active: bool,
+    pub silhouette: VehicleSilhouette,
+}
+
+/// Catalog of lunar landers shown on the Mission Configuration screen.
+pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
+    vec![
+        VehicleCatalogEntry {
+            manifest: default_vehicle(),
+            vehicle_class: "Commercial Lander",
+            propulsion: "Methalox",
+            program: "CLPS",
+            status_badge: "IM-3 · Active",
+            active: true,
+            silhouette: VehicleSilhouette::NovaC,
+        },
+        VehicleCatalogEntry {
+            manifest: VehicleManifest {
+                id: "apollo-lm-descent".to_owned(),
+                display_name: "Apollo LM (Descent)".to_owned(),
+                agency_or_operator: "NASA / Grumman".to_owned(),
+                dry_mass_kg: 4280.0,
+                propellant_mass_kg: 10820.0,
+                payload_mass_kg: 210.0,
+                main_engine_thrust_n: 45040.0,
+                nozzle_isp_s: 311.0,
+                summary: "Crewed two-stage lunar module descent configuration.".to_owned(),
+            },
+            vehicle_class: "Crewed Lander",
+            propulsion: "Hypergolic",
+            program: "Apollo",
+            status_badge: "Planned",
+            active: false,
+            silhouette: VehicleSilhouette::ApolloLm,
+        },
+        VehicleCatalogEntry {
+            manifest: VehicleManifest {
+                id: "blue-moon-mk1".to_owned(),
+                display_name: "Blue Moon Mk1".to_owned(),
+                agency_or_operator: "Blue Origin".to_owned(),
+                dry_mass_kg: 4500.0,
+                propellant_mass_kg: 16500.0,
+                payload_mass_kg: 3000.0,
+                main_engine_thrust_n: 45000.0,
+                nozzle_isp_s: 450.0,
+                summary: "High-capacity uncrewed hydrolox cargo lander.".to_owned(),
+            },
+            vehicle_class: "Cargo Lander",
+            propulsion: "Hydrolox",
+            program: "CLPS",
+            status_badge: "Planned",
+            active: false,
+            silhouette: VehicleSilhouette::BlueMoon,
+        },
+        VehicleCatalogEntry {
+            manifest: VehicleManifest {
+                id: "astrobotic-griffin".to_owned(),
+                display_name: "Griffin".to_owned(),
+                agency_or_operator: "Astrobotic".to_owned(),
+                dry_mass_kg: 1850.0,
+                propellant_mass_kg: 3900.0,
+                payload_mass_kg: 625.0,
+                main_engine_thrust_n: 15500.0,
+                nozzle_isp_s: 318.0,
+                summary: "Medium-class hypergolic rover delivery lander.".to_owned(),
+            },
+            vehicle_class: "Cargo Lander",
+            propulsion: "Hypergolic",
+            program: "CLPS",
+            status_badge: "Planned",
+            active: false,
+            silhouette: VehicleSilhouette::Griffin,
+        },
+        VehicleCatalogEntry {
+            manifest: VehicleManifest {
+                id: "hakuto-r-m1".to_owned(),
+                display_name: "Hakuto-R M1".to_owned(),
+                agency_or_operator: "ispace".to_owned(),
+                dry_mass_kg: 340.0,
+                propellant_mass_kg: 660.0,
+                payload_mass_kg: 30.0,
+                main_engine_thrust_n: 400.0,
+                nozzle_isp_s: 315.0,
+                summary: "Compact commercial micro-lander for polar and mare payloads.".to_owned(),
+            },
+            vehicle_class: "Micro Lander",
+            propulsion: "Hypergolic",
+            program: "Commercial",
+            status_badge: "Planned",
+            active: false,
+            silhouette: VehicleSilhouette::HakutoR,
+        },
+        VehicleCatalogEntry {
+            manifest: VehicleManifest {
+                id: "jaxa-slim".to_owned(),
+                display_name: "SLIM".to_owned(),
+                agency_or_operator: "JAXA".to_owned(),
+                dry_mass_kg: 210.0,
+                propellant_mass_kg: 520.0,
+                payload_mass_kg: 15.0,
+                main_engine_thrust_n: 1000.0,
+                nozzle_isp_s: 320.0,
+                summary: "Precision pinpoint demonstrator with vision-based navigation.".to_owned(),
+            },
+            vehicle_class: "Precision Lander",
+            propulsion: "Hypergolic",
+            program: "JAXA",
+            status_badge: "Planned",
+            active: false,
+            silhouette: VehicleSilhouette::Slim,
+        },
+    ]
+}
+
+/// Landing site catalog entry for Mission Configuration.
+#[derive(Debug, Clone)]
+pub struct LandingSiteEntry {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub region: &'static str,
+    pub latitude_deg: f64,
+    pub longitude_deg: f64,
+    pub terrain_class: &'static str,
+    pub backdrop_photo_path: &'static str,
+    pub short_coords: &'static str,
+}
+
+/// Curated lunar landing sites matching the Mission Configuration specification.
+pub fn catalog_sites() -> Vec<LandingSiteEntry> {
+    vec![
+        LandingSiteEntry {
+            id: "RG-01",
+            name: "Reiner Gamma",
+            region: "Oceanus Procellarum",
+            latitude_deg: 7.59,
+            longitude_deg: -58.73,
+            terrain_class: "Swirl / Mare",
+            backdrop_photo_path: "assets/splash/AS10-27-3908.jpg",
+            short_coords: "7.59°N 58.73°W",
+        },
+        LandingSiteEntry {
+            id: "MM-01",
+            name: "Malapert Massif",
+            region: "South Pole Highland",
+            latitude_deg: -84.90,
+            longitude_deg: 0.00,
+            terrain_class: "Polar Ridge",
+            backdrop_photo_path: "assets/splash/AS16-120-19242.jpg",
+            short_coords: "84.90°S 0.00°E",
+        },
+        LandingSiteEntry {
+            id: "SR-01",
+            name: "Shackleton Rim",
+            region: "South Pole Rim",
+            latitude_deg: -89.67,
+            longitude_deg: 0.00,
+            terrain_class: "Crater Rim",
+            backdrop_photo_path: "assets/splash/AS11-44-6551.jpg",
+            short_coords: "89.67°S 0.00°E",
+        },
+        LandingSiteEntry {
+            id: "MT-01",
+            name: "Mare Tranquillitatis",
+            region: "Equatorial Mare",
+            latitude_deg: 0.67,
+            longitude_deg: 23.47,
+            terrain_class: "Flat Mare",
+            backdrop_photo_path: "assets/splash/AS11-44-6665.jpg",
+            short_coords: "0.67°N 23.47°E",
+        },
+        LandingSiteEntry {
+            id: "TC-01",
+            name: "Tycho Crater",
+            region: "Southern Highlands",
+            latitude_deg: -43.31,
+            longitude_deg: -11.36,
+            terrain_class: "Central Peak",
+            backdrop_photo_path: "assets/splash/AS16-120-19242.jpg",
+            short_coords: "43.31°S 11.36°W",
+        },
+        LandingSiteEntry {
+            id: "SB-01",
+            name: "Schrödinger Basin",
+            region: "Far-Side Basin",
+            latitude_deg: -75.00,
+            longitude_deg: 132.40,
+            terrain_class: "Impact Basin",
+            backdrop_photo_path: "assets/splash/AS11-44-6548.jpg",
+            short_coords: "75.00°S 132.40°E",
+        },
+    ]
+}
+
+/// Selectable starting mission phase in Mission Configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartPhase {
+    Poi120km,
+    Pdi15km,
+    HighGate,
+    LowGate,
+    TerminalHover,
+}
+
+impl StartPhase {
+    pub const ALL: [StartPhase; 5] = [
+        StartPhase::Poi120km,
+        StartPhase::Pdi15km,
+        StartPhase::HighGate,
+        StartPhase::LowGate,
+        StartPhase::TerminalHover,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StartPhase::Poi120km => "POI 120 km Orbit",
+            StartPhase::Pdi15km => "PDI 15 km Approach",
+            StartPhase::HighGate => "High Gate 2.5 km",
+            StartPhase::LowGate => "Low Gate 150 m",
+            StartPhase::TerminalHover => "Terminal Hover 50 m",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            StartPhase::Poi120km => "POI 120 km",
+            StartPhase::Pdi15km => "PDI 15 km",
+            StartPhase::HighGate => "High Gate 2.5 km",
+            StartPhase::LowGate => "Low Gate 150 m",
+            StartPhase::TerminalHover => "Hover 50 m",
+        }
+    }
+
+    pub fn altitude_km(self) -> f64 {
+        match self {
+            StartPhase::Poi120km => 120.0,
+            StartPhase::Pdi15km => 15.0,
+            StartPhase::HighGate => 2.5,
+            StartPhase::LowGate => 0.15,
+            StartPhase::TerminalHover => 0.05,
+        }
+    }
+}
+
 /// Default vehicle manifest used in the standalone UI preview.
 pub fn default_vehicle() -> VehicleManifest {
     VehicleManifest {
@@ -260,12 +522,12 @@ pub fn default_scenario() -> ScenarioManifest {
     ScenarioManifest {
         id: "reiner-gamma-pdi".to_owned(),
         display_name: "Reiner Gamma Powered Descent".to_owned(),
-        target_site: "Reiner Gamma Swirl (Oceanus Procellarum)".to_owned(),
-        latitude_deg: 7.5,
-        longitude_deg: -59.0,
-        epoch_utc: "2026-04-12T18:40:00Z".to_owned(),
-        starting_altitude_km: 15.2,
-        lighting_summary: "Low morning Sun · 11° elevation · long crater shadows".to_owned(),
+        target_site: "Reiner Gamma (Oceanus Procellarum)".to_owned(),
+        latitude_deg: 7.59,
+        longitude_deg: -58.73,
+        epoch_utc: "2026-03-14 04:12 UTC".to_owned(),
+        starting_altitude_km: 15.0,
+        lighting_summary: "Low Sun · 8.4° Grazing".to_owned(),
     }
 }
 
@@ -297,11 +559,11 @@ impl MockLoader {
             elapsed_s: 0.0,
             total_duration_s: 8.0,
             stage_names: vec![
-                "Preparing vehicle & landing site...".to_owned(),
-                "Preparing lunar terrain...".to_owned(),
-                "Loading surface textures...".to_owned(),
-                "Setting up Earth, Sun & stars...".to_owned(),
-                "Initializing flight computer...".to_owned(),
+                "Building lunar terrain clipmaps...".to_owned(),
+                "Initializing spacecraft dynamics...".to_owned(),
+                "Loading ephemeris & solar lighting...".to_owned(),
+                "Setting up Earth, Sun & starfield...".to_owned(),
+                "Starting flight computer...".to_owned(),
                 "Finalizing cockpit display...".to_owned(),
             ],
         }
@@ -339,7 +601,7 @@ impl LoaderHandle for MockLoader {
             .collect();
 
         let stage_caption = if finished {
-            "Ready for launch".to_owned()
+            "Ready — entering descent view".to_owned()
         } else {
             self.stage_names[active_idx].clone()
         };

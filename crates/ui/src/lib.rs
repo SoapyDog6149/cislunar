@@ -1,40 +1,47 @@
 //! Cislunar Phase 4 UI shell prototype (decoupled from `sim` and `render`).
 //!
-//! Focuses on the `BootLoading` Apollo splash slideshow and `ScenarioLoading`
-//! briefing/progress screens while providing minimal `MainMenu` and `InGame`
-//! stubs so the 4-state `AppState` machine runs end-to-end.
+//! Drives the 5-state `AppState` machine (`BootLoading`, `MainMenu`,
+//! `MissionConfig`, `ScenarioLoading`, `InGame`) with an X-Plane 12-inspired
+//! utilitarian aerospace design system.
 
 pub mod contracts;
 pub mod mock;
 pub mod screens;
+pub mod theme;
 
 use std::time::Instant;
 
 use contracts::{LoaderHandle, ScenarioManifest, Settings, VehicleManifest};
 use mock::{MockLoader, curated_apollo_slides, default_scenario, default_vehicle};
 use screens::boot::{BootAction, BootSplashState};
+use screens::config::{ConfigAction, MissionConfigState};
 use screens::hud::HudAction;
-use screens::loading::LoadingAction;
-use screens::menu::MenuAction;
+use screens::loading::{LoadingAction, ScenarioLoadingState};
+use screens::menu::{MainMenuState, MenuAction};
 
-/// Top-level 4-state UI shell machine planned in `docs/phase4-ui-and-flow.md`.
+/// Top-level UI shell state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppState {
     BootLoading,
     MainMenu,
+    MissionConfig,
     ScenarioLoading,
     InGame,
 }
 
-/// Standalone `eframe::App` driving the Phase 4 splash & loading prototype.
+/// Standalone `eframe::App` driving the Phase 4 UI prototype.
 pub struct CislunarUiApp {
     pub state: AppState,
     pub settings: Settings,
     pub vehicle: VehicleManifest,
     pub scenario: ScenarioManifest,
     pub boot_splash: BootSplashState,
+    pub menu_state: MainMenuState,
+    pub config_state: MissionConfigState,
+    pub loading_state: ScenarioLoadingState,
     pub boot_loader: MockLoader,
     pub scenario_loader: MockLoader,
+    theme_applied: bool,
     last_frame: Option<Instant>,
 }
 
@@ -52,30 +59,60 @@ impl CislunarUiApp {
             vehicle: default_vehicle(),
             scenario: default_scenario(),
             boot_splash: BootSplashState::new(curated_apollo_slides()),
+            menu_state: MainMenuState::default(),
+            config_state: MissionConfigState::new(),
+            loading_state: ScenarioLoadingState::default(),
             boot_loader: MockLoader::boot_default(),
             scenario_loader: MockLoader::scenario_default(),
+            theme_applied: false,
             last_frame: None,
         }
     }
 
-    /// Start in `BootLoading` locked directly onto a single slide index with
-    /// the wordmark visible (`--slide <index>`).
+    /// Start in `BootLoading` locked directly onto a single slide index (`--slide <index>`).
     pub fn start_at_slide(index: usize) -> Self {
         let mut app = Self::new();
         app.boot_splash = BootSplashState::new(curated_apollo_slides()).with_locked_slide(index);
         app
     }
 
-    /// Start in `ScenarioLoading` for quick previewing of the secondary loader.
+    /// Start directly on the X-Plane 12-inspired `MainMenu` (`--main-menu`).
+    pub fn start_at_main_menu() -> Self {
+        let mut app = Self::new();
+        app.state = AppState::MainMenu;
+        app
+    }
+
+    /// Start directly on `MissionConfig` (`--mission-config`).
+    pub fn start_at_mission_config() -> Self {
+        let mut app = Self::new();
+        app.state = AppState::MissionConfig;
+        app
+    }
+
+    /// Start in `ScenarioLoading` (`--scenario-loading`).
     pub fn start_at_scenario_loading() -> Self {
         let mut app = Self::new();
+        app.vehicle = app.config_state.selected_vehicle();
+        app.scenario = app.config_state.build_scenario_manifest();
+        app.scenario_loader.tick(2.8_f32);
         app.state = AppState::ScenarioLoading;
         app
+    }
+
+    fn sync_from_config(&mut self) {
+        self.vehicle = self.config_state.selected_vehicle();
+        self.scenario = self.config_state.build_scenario_manifest();
     }
 }
 
 impl eframe::App for CislunarUiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.theme_applied {
+            theme::apply_theme(ctx);
+            self.theme_applied = true;
+        }
+
         let now = Instant::now();
         let dt_s = self
             .last_frame
@@ -83,7 +120,6 @@ impl eframe::App for CislunarUiApp {
             .unwrap_or(1.0_f32 / 60.0_f32);
         self.last_frame = Some(now);
 
-        // Keep animations and mock loaders smooth.
         ctx.request_repaint();
 
         egui::CentralPanel::default()
@@ -99,23 +135,50 @@ impl eframe::App for CislunarUiApp {
                         self.state = AppState::MainMenu;
                     }
                 }
-                AppState::MainMenu => match screens::menu::show(ui, &self.vehicle, &self.scenario) {
-                    MenuAction::LaunchScenario => {
+                AppState::MainMenu => {
+                    match screens::menu::show(ui, &mut self.menu_state, &self.vehicle, &self.scenario) {
+                        MenuAction::ResumeLastMission => {
+                            self.scenario_loader.reset();
+                            self.state = AppState::ScenarioLoading;
+                        }
+                        MenuAction::NewMission => {
+                            self.state = AppState::MissionConfig;
+                        }
+                        MenuAction::LoadSavedState
+                        | MenuAction::GuidedTutorials
+                        | MenuAction::Settings => {
+                            self.state = AppState::MissionConfig;
+                        }
+                        MenuAction::Quit => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        MenuAction::None => {}
+                    }
+                }
+                AppState::MissionConfig => match screens::config::show(ui, &mut self.config_state) {
+                    ConfigAction::BackToMenu => {
+                        self.state = AppState::MainMenu;
+                    }
+                    ConfigAction::LaunchMission => {
+                        self.sync_from_config();
                         self.scenario_loader.reset();
                         self.state = AppState::ScenarioLoading;
                     }
-                    MenuAction::ReplaySplash => {
-                        self.boot_splash.reset();
-                        self.boot_loader.reset();
-                        self.state = AppState::BootLoading;
-                    }
-                    MenuAction::None => {}
+                    ConfigAction::None => {}
                 },
                 AppState::ScenarioLoading => {
                     self.scenario_loader.tick(dt_s);
                     let progress = self.scenario_loader.progress();
-                    match screens::loading::show(ui, &self.vehicle, &self.scenario, &progress) {
-                        LoadingAction::BackToMenu => self.state = AppState::MainMenu,
+                    let backdrop_path = self.config_state.selected_site().backdrop_photo_path;
+                    match screens::loading::show(
+                        ui,
+                        &mut self.loading_state,
+                        backdrop_path,
+                        &self.vehicle,
+                        &self.scenario,
+                        &progress,
+                    ) {
+                        LoadingAction::BackToMenu => self.state = AppState::MissionConfig,
                         LoadingAction::EnterInGame => self.state = AppState::InGame,
                         LoadingAction::None => {}
                     }

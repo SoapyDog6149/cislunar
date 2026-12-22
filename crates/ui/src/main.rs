@@ -1,8 +1,10 @@
-//! Standalone preview binary for the Cislunar Phase 4 splash & loading screens.
+//! Standalone preview binary for the Cislunar Phase 4 UI prototype.
 //!
 //! Run with:
 //! `cargo run -p ui --bin cislunar-ui-preview`
 //! `cargo run -p ui --bin cislunar-ui-preview -- --slide 0`
+//! `cargo run -p ui --bin cislunar-ui-preview -- --main-menu`
+//! `cargo run -p ui --bin cislunar-ui-preview -- --mission-config`
 //! `cargo run -p ui --bin cislunar-ui-preview -- --scenario-loading`
 
 use ui::CislunarUiApp;
@@ -35,6 +37,8 @@ fn main() -> eframe::Result<()> {
     };
 
     let args: Vec<String> = std::env::args().collect();
+    let start_main_menu = args.iter().any(|arg| arg == "--main-menu");
+    let start_mission_config = args.iter().any(|arg| arg == "--mission-config");
     let start_loading = args.iter().any(|arg| arg == "--scenario-loading");
     let slide_index = parse_slide_arg(&args);
 
@@ -44,6 +48,10 @@ fn main() -> eframe::Result<()> {
         Box::new(move |_cc| {
             let app = if start_loading {
                 CislunarUiApp::start_at_scenario_loading()
+            } else if start_mission_config {
+                CislunarUiApp::start_at_mission_config()
+            } else if start_main_menu {
+                CislunarUiApp::start_at_main_menu()
             } else if let Some(idx) = slide_index {
                 CislunarUiApp::start_at_slide(idx)
             } else {
