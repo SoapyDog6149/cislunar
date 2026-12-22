@@ -309,12 +309,6 @@ fn slide_framing(slide: &SplashSlide) -> SlideFraming {
             focus_y: 0.60_f32,
             base_zoom: 1.0_f32,
         },
-        // LRO Earthrise over Compton Crater: keep Earth above the cratered horizon.
-        "LRO-EARTHRISE-2015" => SlideFraming {
-            focus_x: 0.5_f32,
-            focus_y: 0.62_f32,
-            base_zoom: 1.0_f32,
-        },
         _ => SlideFraming::default(),
     }
 }
