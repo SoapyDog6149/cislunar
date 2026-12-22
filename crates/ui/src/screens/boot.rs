@@ -15,6 +15,27 @@ const INITIAL_HOLD_S: f32 = 5.5_f32;
 const SLIDE_HOLD_S: f32 = 6.0_f32;
 const CROSSFADE_S: f32 = 1.4_f32;
 
+/// Per-slide cover-fit framing parameters in normalized UV space.
+#[derive(Debug, Clone, Copy)]
+struct SlideFraming {
+    /// Horizontal crop bias in `[0.0, 1.0]` (`< 0.5` shifts image right on screen).
+    focus_x: f32,
+    /// Vertical crop bias in `[0.0, 1.0]` (`> 0.5` shifts image up on screen).
+    focus_y: f32,
+    /// Base overscan/zoom factor applied before subtle Ken Burns motion.
+    base_zoom: f32,
+}
+
+impl Default for SlideFraming {
+    fn default() -> Self {
+        Self {
+            focus_x: 0.5_f32,
+            focus_y: 0.5_f32,
+            base_zoom: 1.0_f32,
+        }
+    }
+}
+
 /// Visual state and lazy texture cache for the boot splash slideshow.
 pub struct BootSplashState {
     pub elapsed_s: f32,
@@ -104,15 +125,15 @@ pub fn show(ui: &mut Ui, state: &mut BootSplashState, progress: &LoaderProgress)
             None
         };
 
-        let cur_focus_y = slide_focus_y(&state.slides[idx]);
-        let next_focus_y = slide_focus_y(&state.slides[next_idx]);
+        let cur_framing = slide_framing(&state.slides[idx]);
+        let next_framing = slide_framing(&state.slides[next_idx]);
 
         paint_slide_layer(
             &painter,
             rect,
             cur_tex.as_ref(),
             kb_cur,
-            cur_focus_y,
+            cur_framing,
             1.0_f32 - fade_out,
         );
         if fade_out > 0.0_f32 {
@@ -121,7 +142,7 @@ pub fn show(ui: &mut Ui, state: &mut BootSplashState, progress: &LoaderProgress)
                 rect,
                 next_tex.as_ref(),
                 0.0_f32,
-                next_focus_y,
+                next_framing,
                 fade_out,
             );
         }
@@ -231,14 +252,18 @@ pub fn show(ui: &mut Ui, state: &mut BootSplashState, progress: &LoaderProgress)
     }
 }
 
-/// Per-photo vertical framing bias in `[0.0, 1.0]`.
-/// Higher values shift the crop window down toward the bottom of the source photo
-/// so upper subjects (like Earth in `AS08-14-2383`) rise above the wordmark while
-/// revealing more of the lunar horizon below.
-fn slide_focus_y(slide: &SplashSlide) -> f32 {
+/// Per-photo cover-fit framing bias.
+/// For `AS08-14-2383` (square Apollo 8 Earthrise), slight overscan (`1.18x`) plus
+/// `focus_x = 0.05` and `focus_y = 0.76` shifts Earth cleanly up and right away
+/// from the centered `C I S L U N A R` wordmark while revealing the lunar limb.
+fn slide_framing(slide: &SplashSlide) -> SlideFraming {
     match slide.photo_id.as_str() {
-        "AS08-14-2383" => 0.80_f32,
-        _ => 0.5_f32,
+        "AS08-14-2383" => SlideFraming {
+            focus_x: 0.05_f32,
+            focus_y: 0.76_f32,
+            base_zoom: 1.18_f32,
+        },
+        _ => SlideFraming::default(),
     }
 }
 
@@ -257,7 +282,7 @@ fn paint_slide_layer(
     rect: Rect,
     texture: Option<&TextureHandle>,
     kb_progress: f32,
-    focus_y: f32,
+    framing: SlideFraming,
     alpha: f32,
 ) {
     let clamped = alpha.clamp(0.0_f32, 1.0_f32);
@@ -267,12 +292,8 @@ fn paint_slide_layer(
 
     if let Some(tex) = texture {
         let img_size = tex.size_vec2();
-        let uv = cover_fit_uv(
-            rect.size(),
-            img_size,
-            1.0_f32 + kb_progress * 0.04_f32,
-            focus_y,
-        );
+        let zoom = framing.base_zoom * (1.0_f32 + kb_progress * 0.04_f32);
+        let uv = cover_fit_uv(rect.size(), img_size, zoom, framing.focus_x, framing.focus_y);
         let tint = Color32::from_rgba_unmultiplied(255, 255, 255, (clamped * 255.0_f32) as u8);
         painter.image(tex.id(), rect, uv, tint);
     } else {
@@ -281,7 +302,7 @@ fn paint_slide_layer(
 }
 
 /// Compute a cover-fit (aspect-fill) UV rect so full-bleed photos never stretch.
-fn cover_fit_uv(viewport: Vec2, image: Vec2, zoom: f32, focus_y: f32) -> Rect {
+fn cover_fit_uv(viewport: Vec2, image: Vec2, zoom: f32, focus_x: f32, focus_y: f32) -> Rect {
     if viewport.x <= 0.0_f32 || viewport.y <= 0.0_f32 || image.x <= 0.0_f32 || image.y <= 0.0_f32
     {
         return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0_f32, 1.0_f32));
@@ -299,7 +320,7 @@ fn cover_fit_uv(viewport: Vec2, image: Vec2, zoom: f32, focus_y: f32) -> Rect {
     u_span /= safe_zoom;
     v_span /= safe_zoom;
 
-    let u0 = (1.0_f32 - u_span) * 0.5_f32;
+    let u0 = (1.0_f32 - u_span) * focus_x.clamp(0.0_f32, 1.0_f32);
     let v0 = (1.0_f32 - v_span) * focus_y.clamp(0.0_f32, 1.0_f32);
     Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u0 + u_span, v0 + v_span))
 }
