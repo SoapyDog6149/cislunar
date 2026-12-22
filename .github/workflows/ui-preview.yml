@@ -27,6 +27,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             xvfb \
             scrot \
+            ffmpeg \
             libxkbcommon-dev \
             libxkbcommon-x11-0 \
             libxkbcommon-x11-dev \
@@ -47,7 +48,7 @@ jobs:
             pkg-config \
             imagemagick
 
-      - name: Fetch all 16 curated Apollo splash images
+      - name: Fetch all 19 curated splash images
         run: |
           set -euo pipefail
           mkdir -p assets/splash
@@ -79,27 +80,28 @@ jobs:
             fi
           }
 
-          # 0–5: Apollo orbital / cislunar (NASA public domain)
+          # 0–15: Apollo orbital / cislunar (NASA public domain)
           fetch "AS08-14-2383"   "https://images-assets.nasa.gov/image/as08-14-2383/as08-14-2383~large.jpg" || true
           fetch "AS10-34-5162"   "https://images-assets.nasa.gov/image/as10-34-5162/as10-34-5162~large.jpg" || true
           fetch "AS11-44-6642"   "https://images-assets.nasa.gov/image/as11-44-6642/as11-44-6642~large.jpg" || true
           fetch "AS11-44-6551"   "https://images-assets.nasa.gov/image/as11-44-6551/as11-44-6551~large.jpg" || true
           fetch "AS12-51-7507"   "https://images-assets.nasa.gov/image/as12-51-7507/as12-51-7507~large.jpg" || true
           fetch "AS16-120-19187" "https://images-assets.nasa.gov/image/as16-120-19187/as16-120-19187~large.jpg" || true
-
-          # 6–10: Apollo orbital / cislunar replacements (NASA public domain)
           fetch "AS10-34-5112"   "https://images-assets.nasa.gov/image/as10-34-5112/as10-34-5112~large.jpg" || true
           fetch "AS11-44-6665"   "https://images-assets.nasa.gov/image/as11-44-6665/as11-44-6665~large.jpg" || true
           fetch "AS10-27-3908"   "https://images-assets.nasa.gov/image/as10-27-3908/as10-27-3908~large.jpg" || true
           fetch "AS16-120-19242" "https://images-assets.nasa.gov/image/as16-120-19242/as16-120-19242~large.jpg" || true
-          fetch "AS17-145-22257" "https://images-assets.nasa.gov/image/as17-145-22257/as17-145-22257~large.jpg" || true
-
-          # 11–15: Additional Apollo orbital / cislunar (NASA public domain)
+          fetch "AS17-145-22257" "https://eol.jsc.nasa.gov/DatabaseImages/ISD/highres/AS17/AS17-145-22257.JPG" || true
           fetch "AS08-14-2384"   "https://images-assets.nasa.gov/image/as08-14-2384/as08-14-2384~large.jpg" || true
           fetch "AS11-44-6548"   "https://images-assets.nasa.gov/image/as11-44-6548/as11-44-6548~large.jpg" || true
-          fetch "AS13-59-8500"   "https://images-assets.nasa.gov/image/as13-59-8500/as13-59-8500~large.jpg" || true
-          fetch "AS15-88-11963"  "https://images-assets.nasa.gov/image/as15-88-11963/as15-88-11963~large.jpg" || true
-          fetch "AS17-152-23311" "https://images-assets.nasa.gov/image/as17-152-23311/as17-152-23311~large.jpg" || true
+          fetch "AS15-88-11963"  "https://eol.jsc.nasa.gov/DatabaseImages/ISD/highres/AS15/AS15-88-11963.JPG" || true
+          fetch "AS17-145-22254" "https://images-assets.nasa.gov/image/as17-145-22254/as17-145-22254~orig.jpg" || true
+          fetch "AS16-113-18294" "https://upload.wikimedia.org/wikipedia/commons/4/4b/AS16-113-18294.jpg" || true
+
+          # 16–18: Modern orbital / cislunar
+          fetch "ARTEMIS-I-EARTHSET"    "https://planetary.s3.amazonaws.com/web/assets/pictures/artemis-1-earthset.jpg" || true
+          fetch "art002e009288"         "https://images-assets.nasa.gov/image/art002e009288/art002e009288~orig.jpg" || true
+          fetch "HAKUTO-R-M1-EARTHRISE" "https://cdn.mos.cms.futurecdn.net/v2/t:0,l:203,cw:1218,ch:914,q:80,w:1218/ePG6JakXoGxFpZmuvgN5wY.jpg" || true
 
           echo "=== Splash assets after fetch ==="
           ls -lh assets/splash/ || true
@@ -111,7 +113,7 @@ jobs:
           cargo --version
           cargo build -p ui --bin cislunar-ui-preview
 
-      - name: Capture all 16 slides and loading screen
+      - name: Capture all 19 slides and loading screen
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           BIN: "./target/debug/cislunar-ui-preview"
@@ -164,7 +166,7 @@ jobs:
             "
           }
 
-          for i in $(seq 0 15); do
+          for i in $(seq 0 18); do
             capture_slide "$i" || echo "WARN: failed to capture slide $i (continuing)"
           done
 
@@ -199,11 +201,49 @@ jobs:
           ls -lh slide_*.png loading.png 2>/dev/null || true
           file slide_*.png loading.png 2>/dev/null || true
 
-      - name: Upload screenshots artifact
+      - name: Record live demo video (demo.mp4)
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          BIN: "./target/debug/cislunar-ui-preview"
+          DEMO_SECONDS: "45"
+        run: |
+          set -euo pipefail
+          rm -f demo.mp4 demo.log xvfb.log
+
+          Xvfb :99 -screen 0 1280x720x24 -nolisten tcp > xvfb.log 2>&1 &
+          XVFB_PID=$!
+          APP_PID=""
+          cleanup() {
+            [ -n "$APP_PID" ] && kill -TERM "$APP_PID" 2>/dev/null || true
+            [ -n "$APP_PID" ] && wait "$APP_PID" 2>/dev/null || true
+            kill -TERM "$XVFB_PID" 2>/dev/null || true
+            wait "$XVFB_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          sleep 1
+
+          DISPLAY=:99 "$BIN" > demo.log 2>&1 &
+          APP_PID=$!
+
+          # Record real app output (boot splash, progress bar, cross-fades)
+          ffmpeg -y -f x11grab -video_size 1280x720 -framerate 15 \
+            -i :99.0 -t "$DEMO_SECONDS" \
+            -c:v libx264 -preset veryfast -pix_fmt yuv420p -movflags +faststart \
+            demo.mp4 || {
+              echo "ffmpeg recording failed:"
+              cat demo.log || true
+              exit 1
+            }
+
+          ls -lh demo.mp4
+          file demo.mp4
+
+      - name: Upload screenshots and demo video artifact
         uses: actions/upload-artifact@v4
         with:
           name: cislunar-ui-preview
           path: |
             slide_*.png
             loading.png
+            demo.mp4
           if-no-files-found: error
