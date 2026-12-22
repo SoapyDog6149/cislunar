@@ -119,7 +119,7 @@ jobs:
           BIN: "./target/debug/cislunar-ui-preview"
         run: |
           set -euo pipefail
-          rm -f slide_*.png loading.png menu.png config.png *.log
+          rm -f slide_*.png loading.png menu.png config.png config_orbit.png config_customize.png *.log
 
           capture_slide() {
             local i="$1"
@@ -197,7 +197,7 @@ jobs:
             trap - EXIT
           '
 
-          for spec in "menu:--main-menu" "config:--mission-config"; do
+          for spec in "menu:--main-menu" "config:--mission-config" "config_orbit:--config-orbit" "config_customize:--config-customize"; do
             name="${spec%%:*}"
             flag="${spec#*:}"
             echo "=== Capturing ${name}.png (${flag}) ==="
@@ -222,14 +222,14 @@ jobs:
           done
 
           echo "=== Captured files ==="
-          ls -lh slide_*.png loading.png menu.png config.png 2>/dev/null || true
-          file slide_*.png loading.png menu.png config.png 2>/dev/null || true
+          ls -lh slide_*.png loading.png menu.png config.png config_orbit.png config_customize.png 2>/dev/null || true
+          file slide_*.png loading.png menu.png config.png config_orbit.png config_customize.png 2>/dev/null || true
 
       - name: Record live demo video (demo.mp4)
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           BIN: "./target/debug/cislunar-ui-preview"
-          DEMO_SECONDS: "80"
+          DEMO_SECONDS: "38"
         run: |
           set -euo pipefail
           rm -f demo.mp4 demo.log xvfb.log
@@ -246,10 +246,10 @@ jobs:
           trap cleanup EXIT
           sleep 1
 
-          DISPLAY=:99 "$BIN" > demo.log 2>&1 &
+          DISPLAY=:99 "$BIN" --demo-tour > demo.log 2>&1 &
           APP_PID=$!
 
-          # Record all 19 slides + automatic jump into MainMenu (72.1s) without X11 cursor
+          # Record scripted 38s demo tour (boot finish -> MainMenu 5s -> Config -> Configure -> Wide/Site map -> Orbit + Sun sweep)
           ffmpeg -y -f x11grab -draw_mouse 0 -video_size 1280x720 -framerate 15 \
             -i :99.0 -t "$DEMO_SECONDS" \
             -c:v libx264 -preset veryfast -pix_fmt yuv420p -movflags +faststart \
@@ -271,5 +271,7 @@ jobs:
             loading.png
             menu.png
             config.png
+            config_orbit.png
+            config_customize.png
             demo.mp4
           if-no-files-found: error
