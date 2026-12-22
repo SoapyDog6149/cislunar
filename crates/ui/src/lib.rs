@@ -135,7 +135,8 @@ impl CislunarUiApp {
     pub fn start_demo_tour() -> Self {
         let mut app = Self::new();
         // Fast-forward boot splash to the final 2.5 s (+0.5 s settle = 3.0 s before MainMenu).
-        let fast_fwd = (app.boot_loader.total_duration_s - 2.5_f32).max(0.0_f32);
+        let total_s = screens::boot::total_slideshow_duration_s(curated_apollo_slides().len());
+        let fast_fwd = (total_s - 2.5_f32).max(0.0_f32);
         app.boot_loader.tick(fast_fwd);
         app.boot_splash.tick(fast_fwd);
         app.demo_tour_active = true;
