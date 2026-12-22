@@ -1,17 +1,16 @@
 //! `ScenarioLoading` screen: full-bleed real lunar photography matching the
 //! selected mission/site (preserving the minimalist boot-splash flair), quiet
-//! top-left title, monospace flight readout strip, ultra-thin `3 px` bottom
-//! progress bar, and subtle `< Back` / `Skip >` ghost links.
+//! top-left title, compact icon-labeled flight metadata strip, and an
+//! ultra-thin `3 px` bottom progress bar.
 
-use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, TextureHandle, Ui, Vec2};
+use egui::{Align2, Color32, FontId, Pos2, Rect, Shape, Stroke, StrokeKind, TextureHandle, Ui, Vec2};
 
 use crate::contracts::{LoaderProgress, ScenarioManifest, VehicleManifest};
-use crate::theme::{self, ACCENT, TEXT_MUTED, TEXT_PRIMARY};
+use crate::theme::{self, ACCENT, RADIUS, TEXT_MUTED, TEXT_PRIMARY};
 
 /// Optional action emitted by the scenario loading screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadingAction {
-    None,
     BackToMenu,
     EnterInGame,
 }
@@ -30,6 +29,15 @@ impl ScenarioLoadingState {
         }
         self.texture.as_ref()
     }
+}
+
+#[derive(Clone, Copy)]
+enum MetaIcon {
+    Vehicle,
+    Target,
+    Orbit,
+    Illumination,
+    Epoch,
 }
 
 /// Render the full-bleed scenario loading screen without a central modal box.
@@ -87,7 +95,7 @@ pub fn show(
         TEXT_PRIMARY,
     );
 
-    // 4. Bottom-left flight readout strip + human-readable loading status line.
+    // 4. Bottom-left icon-labeled flight metadata strip + loading status line.
     let side_pad = 36.0_f32;
     let bar_y = rect.bottom() - 48.0_f32;
     let bar_rect = Rect::from_min_size(
@@ -97,23 +105,50 @@ pub fn show(
 
     let lat_dir = if scenario.latitude_deg >= 0.0 { "N" } else { "S" };
     let lon_dir = if scenario.longitude_deg >= 0.0 { "E" } else { "W" };
-    let readout = format!(
-        "{} | {:.2}°{lat_dir} {:.2}°{lon_dir} | {:.1} km | {} | {}",
-        vehicle.display_name,
+    let coords_text = format!(
+        "{:.2}°{lat_dir} {:.2}°{lon_dir}",
         scenario.latitude_deg.abs(),
         scenario.longitude_deg.abs(),
-        scenario.starting_altitude_km,
-        scenario.lighting_summary,
-        scenario.epoch_utc
     );
+    let alt_text = format!("{:.1} km", scenario.starting_altitude_km);
 
-    painter.text(
-        Pos2::new(bar_rect.left(), bar_rect.top() - 28.0_f32),
-        Align2::LEFT_BOTTOM,
-        readout,
-        FontId::monospace(10.5_f32),
-        TEXT_MUTED,
-    );
+    let meta_items = [
+        (MetaIcon::Vehicle, vehicle.display_name.as_str()),
+        (MetaIcon::Target, coords_text.as_str()),
+        (MetaIcon::Orbit, alt_text.as_str()),
+        (MetaIcon::Illumination, scenario.lighting_summary.as_str()),
+        (MetaIcon::Epoch, scenario.epoch_utc.as_str()),
+    ];
+
+    let row_cy = bar_rect.top() - 36.0_f32;
+    let mut x = bar_rect.left();
+    let max_x = bar_rect.right();
+    let meta_font = FontId::monospace(10.5_f32);
+    let icon_size = 13.0_f32;
+    let icon_stroke = Stroke::new(1.25_f32, Color32::from_rgba_unmultiplied(186, 198, 212, 220));
+    let item_gap = 18.0_f32;
+
+    for (icon, text) in meta_items {
+        let galley = painter.layout_no_wrap(text.to_owned(), meta_font.clone(), TEXT_MUTED);
+        let text_w = galley.size().x;
+        let text_h = galley.size().y;
+        let item_w = icon_size + 6.0_f32 + text_w;
+        if x + item_w > max_x && x > bar_rect.left() {
+            break;
+        }
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(x + icon_size * 0.5_f32, row_cy),
+            Vec2::splat(icon_size),
+        );
+        paint_meta_icon(&painter, icon_rect, icon, icon_stroke);
+        painter.galley(
+            Pos2::new(icon_rect.right() + 6.0_f32, row_cy - text_h * 0.5_f32),
+            galley,
+            TEXT_MUTED,
+        );
+        x += item_w + item_gap;
+    }
+
     painter.text(
         Pos2::new(bar_rect.left(), bar_rect.top() - 10.0_f32),
         Align2::LEFT_BOTTOM,
@@ -144,42 +179,100 @@ pub fn show(
         TEXT_PRIMARY,
     );
 
-    // 6. Quiet bottom-right `< Back` and `Skip >` ghost links.
-    let mut action = LoadingAction::None;
-
-    let skip_label = if progress.finished { "Continue >" } else { "Skip >" };
-    let skip_rect = Rect::from_min_size(
-        Pos2::new(bar_rect.right() - 78.0_f32, bar_rect.bottom() + 10.0_f32),
-        Vec2::new(78.0_f32, 22.0_f32),
-    );
-    let back_rect = Rect::from_min_size(
-        Pos2::new(skip_rect.left() - 74.0_f32, bar_rect.bottom() + 10.0_f32),
-        Vec2::new(66.0_f32, 22.0_f32),
-    );
-
-    let back_resp = ui.interact(back_rect, ui.id().with("load_back_ghost"), Sense::click());
-    painter.text(
-        back_rect.center(),
-        Align2::CENTER_CENTER,
-        "< Back",
-        FontId::monospace(10.5_f32),
-        if back_resp.hovered() { TEXT_PRIMARY } else { TEXT_MUTED },
-    );
-    if back_resp.clicked() {
-        action = LoadingAction::BackToMenu;
+    if progress.finished {
+        LoadingAction::EnterInGame
+    } else {
+        LoadingAction::None
     }
+}
 
-    let skip_resp = ui.interact(skip_rect, ui.id().with("load_skip_ghost"), Sense::click());
-    painter.text(
-        skip_rect.center(),
-        Align2::CENTER_CENTER,
-        skip_label,
-        FontId::monospace(10.5_f32),
-        if skip_resp.hovered() { TEXT_PRIMARY } else { TEXT_MUTED },
-    );
-    if skip_resp.clicked() {
-        action = LoadingAction::EnterInGame;
+/// Draw crisp flat geometric vector icons (1.2–1.5 px strokes, no emojis).
+fn paint_meta_icon(painter: &egui::Painter, rect: Rect, icon: MetaIcon, stroke: Stroke) {
+    let c = rect.center();
+    let r = rect.width() * 0.42_f32;
+    match icon {
+        MetaIcon::Vehicle => {
+            // Minimal Apollo LM / lander glyph
+            let asc = Rect::from_center_size(
+                Pos2::new(c.x, c.y - 2.4_f32),
+                Vec2::new(5.6_f32, 4.0_f32),
+            );
+            painter.rect_stroke(asc, RADIUS, stroke, StrokeKind::Middle);
+            painter.line_segment(
+                [Pos2::new(c.x - 4.0_f32, c.y + 0.6_f32), Pos2::new(c.x + 4.0_f32, c.y + 0.6_f32)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - 3.2_f32, c.y + 0.6_f32), Pos2::new(c.x - 5.2_f32, c.y + 4.8_f32)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + 3.2_f32, c.y + 0.6_f32), Pos2::new(c.x + 5.2_f32, c.y + 4.8_f32)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - 6.2_f32, c.y + 4.8_f32), Pos2::new(c.x - 4.2_f32, c.y + 4.8_f32)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + 4.2_f32, c.y + 4.8_f32), Pos2::new(c.x + 6.2_f32, c.y + 4.8_f32)],
+                stroke,
+            );
+        }
+        MetaIcon::Target => {
+            // Guidance target reticle
+            painter.circle_stroke(c, r * 0.78_f32, stroke);
+            painter.circle_filled(c, 1.1_f32, stroke.color);
+            for (dx, dy) in [(1.0_f32, 0.0_f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                let p0 = Pos2::new(c.x + dx * r * 0.55_f32, c.y + dy * r * 0.55_f32);
+                let p1 = Pos2::new(c.x + dx * r * 1.12_f32, c.y + dy * r * 1.12_f32);
+                painter.line_segment([p0, p1], stroke);
+            }
+        }
+        MetaIcon::Orbit => {
+            // Elliptical orbit arc with small orbital node
+            let mut pts = Vec::with_capacity(13);
+            let tilt = -0.45_f32;
+            let (st, ct) = tilt.sin_cos();
+            for i in 0..=12 {
+                let t = (i as f32 / 12.0_f32) * std::f32::consts::TAU;
+                let ex = t.cos() * r * 1.08_f32;
+                let ey = t.sin() * r * 0.56_f32;
+                pts.push(Pos2::new(c.x + ex * ct - ey * st, c.y + ex * st + ey * ct));
+            }
+            painter.add(Shape::line(pts, stroke));
+            let node_angle = 0.7_f32;
+            let nx = node_angle.cos() * r * 1.08_f32;
+            let ny = node_angle.sin() * r * 0.56_f32;
+            painter.circle_filled(
+                Pos2::new(c.x + nx * ct - ny * st, c.y + nx * st + ny * ct),
+                1.6_f32,
+                stroke.color,
+            );
+        }
+        MetaIcon::Illumination => {
+            // Horizon line + low sun arc + short rays
+            let hy = c.y + 3.2_f32;
+            painter.line_segment([Pos2::new(c.x - 5.8_f32, hy), Pos2::new(c.x + 5.8_f32, hy)], stroke);
+            let mut arc = Vec::with_capacity(9);
+            let sr = 3.0_f32;
+            for i in 0..=8 {
+                let a = std::f32::consts::PI + (i as f32 / 8.0_f32) * std::f32::consts::PI;
+                arc.push(Pos2::new(c.x + a.cos() * sr, hy + a.sin() * sr));
+            }
+            painter.add(Shape::line(arc, stroke));
+            for a_deg in [-135.0_f32, -90.0_f32, -45.0_f32] {
+                let a = a_deg.to_radians();
+                let p0 = Pos2::new(c.x + a.cos() * 4.5_f32, hy + a.sin() * 4.5_f32);
+                let p1 = Pos2::new(c.x + a.cos() * 6.5_f32, hy + a.sin() * 6.5_f32);
+                painter.line_segment([p0, p1], stroke);
+            }
+        }
+        MetaIcon::Epoch => {
+            // Minimal clock circle with hands
+            painter.circle_stroke(c, r * 0.92_f32, stroke);
+            painter.line_segment([c, Pos2::new(c.x, c.y - r * 0.56_f32)], stroke);
+            painter.line_segment([c, Pos2::new(c.x + r * 0.44_f32, c.y + r * 0.14_f32)], stroke);
+        }
     }
-
-    action
 }

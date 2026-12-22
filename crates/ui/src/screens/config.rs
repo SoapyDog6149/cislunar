@@ -3,9 +3,12 @@
 //! `~40%` scrollable LANDING SITE / START SITUATION / ILLUMINATION / EPOCH cards right),
 //! and a single flat `#1E7BB8` `Launch Mission` button at bottom-right.
 
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
+
 use egui::{
-    Align2, Color32, ComboBox, DragValue, FontId, Pos2, Rect, ScrollArea, Sense, Slider, Stroke,
-    StrokeKind, TextEdit, TextureHandle, Ui, UiBuilder, Vec2,
+    Align2, Color32, ColorImage, ComboBox, DragValue, FontId, Pos2, Rect, ScrollArea, Sense,
+    Slider, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
 };
 
 use crate::contracts::{ScenarioManifest, VehicleManifest};
@@ -80,7 +83,8 @@ pub struct MissionConfigState {
     // Lazy texture caches
     backdrop_loaded: bool,
     backdrop_tex: Option<TextureHandle>,
-    lunar_map_loaded: bool,
+    lunar_map_spawned: bool,
+    lunar_map_rx: Option<Receiver<Option<ColorImage>>>,
     lunar_map_tex: Option<TextureHandle>,
     vehicle_thumbs: Vec<Option<Option<TextureHandle>>>,
 }
@@ -127,7 +131,8 @@ impl MissionConfigState {
             site_sort: SiteSort::Id,
             backdrop_loaded: false,
             backdrop_tex: None,
-            lunar_map_loaded: false,
+            lunar_map_spawned: false,
+            lunar_map_rx: None,
             lunar_map_tex: None,
             vehicle_thumbs: vec![None; thumb_count],
         };
@@ -136,16 +141,17 @@ impl MissionConfigState {
     }
 
     pub fn selected_vehicle(&self) -> VehicleManifest {
-        self.vehicles[self.selected_vehicle_idx.min(self.vehicles.len() - 1)]
-            .manifest
-            .clone()
+        let idx = self
+            .selected_vehicle_idx
+            .min(self.vehicles.len().saturating_sub(1));
+        self.vehicles[idx].manifest.clone()
     }
 
     pub fn selected_site(&self) -> &LandingSiteEntry {
         let idx = self
             .selected_site_idx
             .unwrap_or(0)
-            .min(self.sites.len() - 1);
+            .min(self.sites.len().saturating_sub(1));
         &self.sites[idx]
     }
 
@@ -295,15 +301,63 @@ impl MissionConfigState {
         self.backdrop_tex.as_ref()
     }
 
+    /// Decode and downscale the 21.7 MB LRO WAC global mosaic on a background
+    /// thread so frame 1 renders instantaneously with the stylized lunar fallback.
     fn ensure_lunar_map(&mut self, ctx: &egui::Context) -> Option<TextureHandle> {
-        if !self.lunar_map_loaded {
-            self.lunar_map_loaded = true;
-            self.lunar_map_tex = theme::load_local_texture(
-                ctx,
-                "assets/lunar/global/wac_global_16ppd_0_360.png",
-                "lunar_global_map_tex",
-            );
+        if !self.lunar_map_spawned {
+            self.lunar_map_spawned = true;
+            let rel = "assets/lunar/global/wac_global_16ppd_0_360.png";
+            let candidates = [
+                PathBuf::from(rel),
+                PathBuf::from("..").join(rel),
+                PathBuf::from("../..").join(rel),
+            ];
+            if let Some(path) = candidates.into_iter().find(|p| p.is_file()) {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.lunar_map_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let result = (|| -> Option<ColorImage> {
+                        let bytes = std::fs::read(path).ok()?;
+                        let decoded = image::load_from_memory(&bytes).ok()?;
+                        let rgba = decoded.to_rgba8();
+                        let max_w = 1024_u32;
+                        let max_h = 512_u32;
+                        let resized = if rgba.width() > max_w || rgba.height() > max_h {
+                            image::imageops::resize(
+                                &rgba,
+                                max_w,
+                                max_h,
+                                image::imageops::FilterType::Triangle,
+                            )
+                        } else {
+                            rgba
+                        };
+                        let size = [resized.width() as usize, resized.height() as usize];
+                        Some(ColorImage::from_rgba_unmultiplied(size, resized.as_raw()))
+                    })();
+                    let _ = tx.send(result);
+                });
+            }
         }
+
+        if let Some(rx) = self.lunar_map_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(Some(color_image)) => {
+                    self.lunar_map_tex = Some(ctx.load_texture(
+                        "lunar_global_map_tex",
+                        color_image,
+                        TextureOptions::LINEAR,
+                    ));
+                    self.lunar_map_rx = None;
+                    ctx.request_repaint();
+                }
+                Ok(None) | Err(TryRecvError::Disconnected) => {
+                    self.lunar_map_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
         self.lunar_map_tex.clone()
     }
 
@@ -410,8 +464,8 @@ pub fn show(ui: &mut Ui, state: &mut MissionConfigState) -> ConfigAction {
         Pos2::new(rect.left() + pad, top_bar.bottom() + pad),
         Pos2::new(rect.right() - pad, rect.bottom() - bot_btn_space),
     );
-    let left_w = ((content.width() - gutter) * 0.60_f32).floor();
-    let left_rect = Rect::from_min_size(content.min, Vec2::new(left_w, content.height()));
+    let left_w = ((content.width() - gutter) * 0.60_f32).floor().max(120.0_f32);
+    let left_rect = Rect::from_min_size(content.min, Vec2::new(left_w, content.height().max(120.0_f32)));
     let right_rect = Rect::from_min_max(
         Pos2::new(left_rect.right() + gutter, content.top()),
         content.right_bottom(),
@@ -592,7 +646,7 @@ fn draw_vehicle_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState) {
                 let avail_w = ui.available_width();
                 let cols = if avail_w >= 520.0_f32 { 3 } else { 2 };
                 let card_gap = 10.0_f32;
-                let card_w = (avail_w - card_gap * (cols - 1) as f32) / cols as f32;
+                let card_w = ((avail_w - card_gap * (cols - 1) as f32) / cols as f32).max(80.0_f32);
                 let card_h = 152.0_f32;
 
                 for row in filtered.chunks(cols) {
@@ -650,7 +704,7 @@ fn draw_vehicle_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState) {
                             }
 
                             // Chemical propulsion + starting delta-V at bottom-left.
-                            let dv = entry.starting_delta_v_mps().round() as u64;
+                            let dv = entry.starting_delta_v_mps().max(0.0).round() as u64;
                             cp.text(
                                 Pos2::new(card_rect.left() + 10.0_f32, card_rect.bottom() - 11.0_f32),
                                 Align2::LEFT_BOTTOM,
@@ -854,11 +908,15 @@ fn draw_site_card(ui: &mut Ui, state: &mut MissionConfigState, lunar_map_tex: Op
         ui.add_space(6.0_f32);
 
         // Compact 2D equirectangular lunar surface map with clickable pin
-        let map_w = ui.available_width();
+        let map_w = ui.available_width().max(60.0_f32);
         let map_h = (map_w * 0.34_f32).clamp(84.0_f32, 118.0_f32);
         let (map_rect, map_resp) =
             ui.allocate_exact_size(Vec2::new(map_w, map_h), Sense::click_and_drag());
-        if (map_resp.clicked() || map_resp.dragged()) && state.selected_site_idx.is_some() {
+        if (map_resp.clicked() || map_resp.dragged())
+            && state.selected_site_idx.is_some()
+            && map_rect.width() > 0.0_f32
+            && map_rect.height() > 0.0_f32
+        {
             if let Some(pos) = map_resp.interact_pointer_pos() {
                 let u = ((pos.x - map_rect.left()) / map_rect.width()).clamp(0.0_f32, 1.0_f32);
                 let v = ((pos.y - map_rect.top()) / map_rect.height()).clamp(0.0_f32, 1.0_f32);

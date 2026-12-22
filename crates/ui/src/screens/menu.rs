@@ -265,14 +265,112 @@ fn paint_tile_icon(painter: &egui::Painter, rect: Rect, icon: TileIcon, hovered:
             painter.add(egui::Shape::convex_polygon(pts, fg, Stroke::NONE));
         }
         TileIcon::NewMission => {
-            // Clean lander silhouette schematic.
-            let body = Rect::from_center_size(Pos2::new(c.x, c.y - 4.0_f32), Vec2::new(16.0_f32, 22.0_f32));
-            painter.rect_stroke(body, RADIUS, s, StrokeKind::Inside);
-            painter.line_segment([Pos2::new(c.x - 8.0_f32, c.y + 4.0_f32), Pos2::new(c.x - 20.0_f32, c.y + 20.0_f32)], s);
-            painter.line_segment([Pos2::new(c.x + 8.0_f32, c.y + 4.0_f32), Pos2::new(c.x + 20.0_f32, c.y + 20.0_f32)], s);
-            painter.line_segment([Pos2::new(c.x - 24.0_f32, c.y + 20.0_f32), Pos2::new(c.x - 16.0_f32, c.y + 20.0_f32)], s);
-            painter.line_segment([Pos2::new(c.x + 16.0_f32, c.y + 20.0_f32), Pos2::new(c.x + 24.0_f32, c.y + 20.0_f32)], s);
-            painter.line_segment([Pos2::new(c.x, c.y + 7.0_f32), Pos2::new(c.x, c.y + 15.0_f32)], ds);
+            // Geometric Apollo Lunar Module line-art icon:
+            // docking/antenna mast, octagonal ascent stage with triangular side windows,
+            // trapezoidal descent stage, engine bell, splayed struts, and circular footpads.
+            let mid_y = c.y - 1.0_f32;
+
+            // Top docking hatch & S-band antenna mast
+            painter.line_segment(
+                [Pos2::new(c.x, mid_y - 16.0_f32), Pos2::new(c.x, mid_y - 23.0_f32)],
+                s,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - 4.5_f32, mid_y - 21.0_f32), Pos2::new(c.x + 4.5_f32, mid_y - 21.0_f32)],
+                ds,
+            );
+            painter.circle_stroke(Pos2::new(c.x, mid_y - 24.5_f32), 1.8_f32, ds);
+
+            // Faceted octagonal ascent stage
+            let ascent = vec![
+                Pos2::new(c.x - 7.5_f32, mid_y - 16.0_f32),
+                Pos2::new(c.x + 7.5_f32, mid_y - 16.0_f32),
+                Pos2::new(c.x + 12.5_f32, mid_y - 11.0_f32),
+                Pos2::new(c.x + 12.5_f32, mid_y - 4.0_f32),
+                Pos2::new(c.x + 8.5_f32, mid_y),
+                Pos2::new(c.x - 8.5_f32, mid_y),
+                Pos2::new(c.x - 12.5_f32, mid_y - 4.0_f32),
+                Pos2::new(c.x - 12.5_f32, mid_y - 11.0_f32),
+            ];
+            painter.add(egui::Shape::closed_line(ascent, s));
+
+            // Triangular forward/side rendezvous windows
+            let win_l = vec![
+                Pos2::new(c.x - 8.5_f32, mid_y - 9.5_f32),
+                Pos2::new(c.x - 3.5_f32, mid_y - 10.5_f32),
+                Pos2::new(c.x - 4.5_f32, mid_y - 6.0_f32),
+            ];
+            let win_r = vec![
+                Pos2::new(c.x + 8.5_f32, mid_y - 9.5_f32),
+                Pos2::new(c.x + 3.5_f32, mid_y - 10.5_f32),
+                Pos2::new(c.x + 4.5_f32, mid_y - 6.0_f32),
+            ];
+            painter.add(egui::Shape::closed_line(win_l, ds));
+            painter.add(egui::Shape::closed_line(win_r, ds));
+
+            // Small docking/hatch line on ascent centerline
+            painter.line_segment(
+                [Pos2::new(c.x - 2.5_f32, mid_y - 4.5_f32), Pos2::new(c.x + 2.5_f32, mid_y - 4.5_f32)],
+                ds,
+            );
+
+            // Trapezoidal descent stage
+            let descent = vec![
+                Pos2::new(c.x - 11.5_f32, mid_y + 1.5_f32),
+                Pos2::new(c.x + 11.5_f32, mid_y + 1.5_f32),
+                Pos2::new(c.x + 15.0_f32, mid_y + 12.5_f32),
+                Pos2::new(c.x - 15.0_f32, mid_y + 12.5_f32),
+            ];
+            painter.add(egui::Shape::closed_line(descent, s));
+
+            // Internal descent panel ribs
+            painter.line_segment(
+                [Pos2::new(c.x - 5.0_f32, mid_y + 1.5_f32), Pos2::new(c.x - 6.5_f32, mid_y + 12.5_f32)],
+                ds,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + 5.0_f32, mid_y + 1.5_f32), Pos2::new(c.x + 6.5_f32, mid_y + 12.5_f32)],
+                ds,
+            );
+
+            // Descent engine bell
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    Pos2::new(c.x - 2.5_f32, mid_y + 12.5_f32),
+                    Pos2::new(c.x + 2.5_f32, mid_y + 12.5_f32),
+                    Pos2::new(c.x + 4.5_f32, mid_y + 18.0_f32),
+                    Pos2::new(c.x - 4.5_f32, mid_y + 18.0_f32),
+                ],
+                ds,
+            ));
+
+            // Splayed diagonal landing struts with cross-bracing and flat circular footpads
+            let pad_y = mid_y + 23.0_f32;
+            for dir in [-1.0_f32, 1.0_f32] {
+                let knee = Pos2::new(c.x + dir * 21.5_f32, mid_y + 10.5_f32);
+                let foot = Pos2::new(c.x + dir * 26.5_f32, pad_y);
+                // Primary outer strut
+                painter.line_segment([Pos2::new(c.x + dir * 12.5_f32, mid_y + 3.0_f32), knee], s);
+                painter.line_segment([knee, foot], s);
+                // Secondary diagonal brace
+                painter.line_segment([Pos2::new(c.x + dir * 14.5_f32, mid_y + 11.5_f32), knee], ds);
+                // Inner strut
+                painter.line_segment(
+                    [Pos2::new(c.x + dir * 10.5_f32, mid_y + 12.5_f32), Pos2::new(c.x + dir * 16.0_f32, pad_y)],
+                    ds,
+                );
+                // Flat circular footpad (outer)
+                painter.line_segment(
+                    [Pos2::new(foot.x - 4.0_f32, foot.y), Pos2::new(foot.x + 4.0_f32, foot.y)],
+                    s,
+                );
+                painter.circle_stroke(Pos2::new(foot.x, foot.y + 0.5_f32), 2.2_f32, ds);
+                // Small inner footpad tick
+                painter.line_segment(
+                    [Pos2::new(c.x + dir * 13.5_f32, pad_y), Pos2::new(c.x + dir * 18.5_f32, pad_y)],
+                    ds,
+                );
+            }
         }
         TileIcon::LoadState => {
             for offset in [-10.0_f32, 0.0_f32, 10.0_f32] {
