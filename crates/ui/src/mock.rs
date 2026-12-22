@@ -143,11 +143,11 @@ impl MockLoader {
             elapsed_s: 0.0,
             total_duration_s: 14.0,
             stage_names: vec![
-                "Probing GPU adapter & quality tier (detect_tier)".to_owned(),
-                "Loading config/settings.toml (schema v1)".to_owned(),
-                "Scanning vehicle & scenario manifests".to_owned(),
-                "Compiling base UI & look-dev pipelines".to_owned(),
-                "Preparing Cislunar shell".to_owned(),
+                "Detecting display capabilities...".to_owned(),
+                "Loading preferences...".to_owned(),
+                "Loading mission catalog...".to_owned(),
+                "Preparing visual systems...".to_owned(),
+                "Starting Cislunar...".to_owned(),
             ],
         }
     }
@@ -157,12 +157,12 @@ impl MockLoader {
             elapsed_s: 0.0,
             total_duration_s: 8.0,
             stage_names: vec![
-                "Validating vehicle & scenario manifests".to_owned(),
-                "Streaming lunar DEM clipmap rings (L0–L8)".to_owned(),
-                "Pre-warming albedo & horizon textures".to_owned(),
-                "Initializing ephemeris, Earth & starfield frame".to_owned(),
-                "Spinning up 200 Hz 6-DOF sim & MEKF".to_owned(),
-                "Finalizing camera & HUD overlay".to_owned(),
+                "Preparing vehicle & landing site...".to_owned(),
+                "Preparing lunar terrain...".to_owned(),
+                "Loading surface textures...".to_owned(),
+                "Setting up Earth, Sun & stars...".to_owned(),
+                "Initializing flight computer...".to_owned(),
+                "Finalizing cockpit display...".to_owned(),
             ],
         }
     }
@@ -199,7 +199,7 @@ impl LoaderHandle for MockLoader {
             .collect();
 
         let stage_caption = if finished {
-            "Ready".to_owned()
+            "Ready for launch".to_owned()
         } else {
             self.stage_names[active_idx].clone()
         };
