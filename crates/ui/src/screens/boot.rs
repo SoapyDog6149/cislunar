@@ -1,4 +1,4 @@
-//! `BootLoading` screen: minimalist full-bleed Apollo & modern lunar splash
+//! `BootLoading` screen: minimalist full-bleed color orbital & cislunar splash
 //! slideshow with centered "C I S L U N A R" wordmark, ultra-thin progress bar,
 //! status line, and quiet corner credit.
 
@@ -275,8 +275,8 @@ pub fn show(ui: &mut Ui, state: &mut BootSplashState, progress: &LoaderProgress)
     }
 }
 
-/// Per-photo cover-fit framing bias so key subjects stay balanced around the
-/// centered `C I S L U N A R` wordmark without awkward cropping.
+/// Per-photo cover-fit framing bias so key orbital subjects stay balanced
+/// around the centered `C I S L U N A R` wordmark without awkward cropping.
 fn slide_framing(slide: &SplashSlide) -> SlideFraming {
     match slide.photo_id.as_str() {
         // Apollo 8 Earthrise: keep Earth cleanly up and right above wordmark.
@@ -285,46 +285,34 @@ fn slide_framing(slide: &SplashSlide) -> SlideFraming {
             focus_y: 0.76_f32,
             base_zoom: 1.18_f32,
         },
+        // Apollo 10 Earthrise: slight upward bias to keep lunar horizon visible.
+        "AS10-34-5162" => SlideFraming {
+            focus_x: 0.5_f32,
+            focus_y: 0.62_f32,
+            base_zoom: 1.0_f32,
+        },
         // Apollo 11 Earthrise over limb: slight upward bias to show lunar limb.
         "AS11-44-6551" => SlideFraming {
             focus_x: 0.5_f32,
             focus_y: 0.65_f32,
             base_zoom: 1.0_f32,
         },
-        // Apollo 12 Surveyor 3 & Intrepid: keep foreground probe and LM balanced.
-        "AS12-48-7133" => SlideFraming {
+        // Apollo 12 LM Intrepid in orbit: centered with slight downward horizon room.
+        "AS12-51-7507" => SlideFraming {
             focus_x: 0.5_f32,
-            focus_y: 0.55_f32,
+            focus_y: 0.54_f32,
             base_zoom: 1.0_f32,
         },
-        // Apollo 16 Orion & Stone Mountain: frame mountain ridge and saluting astronaut.
-        "AS16-113-18339" => SlideFraming {
+        // Apollo 16 Earthrise: balanced Earth over curved lunar limb.
+        "AS16-120-19187" => SlideFraming {
             focus_x: 0.5_f32,
-            focus_y: 0.58_f32,
-            base_zoom: 1.0_f32,
-        },
-        // Apollo 17 Flag, Earth & Taurus-Littrow: slightly higher crop to preserve Earth.
-        "AS17-134-20384" => SlideFraming {
-            focus_x: 0.5_f32,
-            focus_y: 0.42_f32,
-            base_zoom: 1.0_f32,
-        },
-        // Apollo 17 Blue Marble: slight zoom-out bias so Earth stays centered and complete.
-        "AS17-148-22727" => SlideFraming {
-            focus_x: 0.5_f32,
-            focus_y: 0.5_f32,
+            focus_y: 0.60_f32,
             base_zoom: 1.0_f32,
         },
         // LRO Earthrise over Compton Crater: keep Earth above the cratered horizon.
         "LRO-EARTHRISE-2015" => SlideFraming {
             focus_x: 0.5_f32,
             focus_y: 0.62_f32,
-            base_zoom: 1.0_f32,
-        },
-        // SLIM LEV-2 selfie: bias slightly downward to keep lander and regolith visible.
-        "SLIM-LEV2-SELFIE" => SlideFraming {
-            focus_x: 0.5_f32,
-            focus_y: 0.54_f32,
             base_zoom: 1.0_f32,
         },
         _ => SlideFraming::default(),
