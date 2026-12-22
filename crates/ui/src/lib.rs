@@ -23,7 +23,10 @@ use screens::menu::{MainMenuState, MenuAction};
 const BOOT_AUTO_ADVANCE_DELAY_S: f32 = 0.5_f32;
 
 /// Total scripted duration of `--demo-tour` mode (seconds).
-pub const DEMO_TOUR_DURATION_S: f32 = 38.0_f32;
+pub const DEMO_TOUR_DURATION_S: f32 = 104.0_f32;
+
+/// Duration allotted in `--demo-tour` to step through all 19 splash slides (`0..=18`).
+const DEMO_BOOT_SLIDES_S: f32 = 40.0_f32;
 
 /// Top-level UI shell state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +53,7 @@ pub struct CislunarUiApp {
     boot_finish_dwell_s: f32,
     demo_tour_active: bool,
     demo_tour_elapsed_s: f32,
+    demo_launched_loading: bool,
     theme_applied: bool,
     last_frame: Option<Instant>,
 }
@@ -62,6 +66,10 @@ impl Default for CislunarUiApp {
 
 impl CislunarUiApp {
     pub fn new() -> Self {
+        let mut config_state = MissionConfigState::new();
+        // Start decoding LRO WAC global mosaic & vehicle renders immediately during BootLoading.
+        config_state.kick_off_preload();
+
         Self {
             state: AppState::BootLoading,
             settings: Settings::default(),
@@ -69,13 +77,14 @@ impl CislunarUiApp {
             scenario: default_scenario(),
             boot_splash: BootSplashState::new(curated_apollo_slides()),
             menu_state: MainMenuState::default(),
-            config_state: MissionConfigState::new(),
+            config_state,
             loading_state: ScenarioLoadingState::default(),
             boot_loader: MockLoader::boot_default(),
             scenario_loader: MockLoader::scenario_default(),
             boot_finish_dwell_s: 0.0_f32,
             demo_tour_active: false,
             demo_tour_elapsed_s: 0.0_f32,
+            demo_launched_loading: false,
             theme_applied: false,
             last_frame: None,
         }
@@ -95,9 +104,10 @@ impl CislunarUiApp {
         app
     }
 
-    /// Start directly on `MissionConfig` (`--mission-config`).
+    /// Start directly on `MissionConfig` (`--mission-config`), preloading map & thumbnails synchronously.
     pub fn start_at_mission_config() -> Self {
         let mut app = Self::new();
+        app.config_state.preload_blocking();
         app.state = AppState::MissionConfig;
         app
     }
@@ -105,6 +115,7 @@ impl CislunarUiApp {
     /// Start directly on `MissionConfig` with `Spawn in Orbit` + `Advanced` expanded (`--config-orbit`).
     pub fn start_at_config_orbit() -> Self {
         let mut app = Self::new();
+        app.config_state.preload_blocking();
         app.config_state.start_phase = StartPhase::SpawnInOrbit;
         app.config_state.orbital_advanced_open = true;
         app.state = AppState::MissionConfig;
@@ -114,6 +125,7 @@ impl CislunarUiApp {
     /// Start directly on `MissionConfig` with `Configure` open on Nova-C (`--config-customize`).
     pub fn start_at_config_customize() -> Self {
         let mut app = Self::new();
+        app.config_state.preload_blocking();
         app.config_state.select_vehicle(0);
         app.config_state.customize_open = true;
         app.config_state.customize_tab = CustomizeTab::Overview;
@@ -131,16 +143,12 @@ impl CislunarUiApp {
         app
     }
 
-    /// Start deterministic scripted UI tour (`--demo-tour`, 38.0 s total).
+    /// Start deterministic scripted UI tour (`--demo-tour`, `104.0 s` total).
     pub fn start_demo_tour() -> Self {
         let mut app = Self::new();
-        // Fast-forward boot splash to the final 2.5 s (+0.5 s settle = 3.0 s before MainMenu).
-        let total_s = screens::boot::total_slideshow_duration_s(curated_apollo_slides().len());
-        let fast_fwd = (total_s - 2.5_f32).max(0.0_f32);
-        app.boot_loader.tick(fast_fwd);
-        app.boot_splash.tick(fast_fwd);
         app.demo_tour_active = true;
         app.demo_tour_elapsed_s = 0.0_f32;
+        app.demo_launched_loading = false;
         app
     }
 
@@ -149,26 +157,36 @@ impl CislunarUiApp {
         self.scenario = self.config_state.build_scenario_manifest();
     }
 
-    fn update_demo_tour(&mut self, dt_s: f32) {
+    fn update_demo_tour(&mut self, dt_s: f32) -> f32 {
         if !self.demo_tour_active {
-            return;
+            return dt_s;
         }
         self.demo_tour_elapsed_s += dt_s;
         let t = self.demo_tour_elapsed_s;
 
-        // 0.0..3.0 s: BootLoading finishes naturally and auto-advances into MainMenu.
-        // 3.0..8.0 s: Hold MainMenu (5.0 s).
-        if t >= 3.0_f32 && t < 8.0_f32 {
+        // 0.0..40.5 s: BootLoading plays ALL 19 slides (0..=18) smoothly, preloading assets in background,
+        //              hits 100%, settles 0.5 s, and auto-advances to MainMenu.
+        let boot_total = screens::boot::total_slideshow_duration_s(curated_apollo_slides().len());
+        let boot_speed = (boot_total / DEMO_BOOT_SLIDES_S).max(1.0_f32);
+        if t < 40.5_f32 {
+            self.state = AppState::BootLoading;
+            return dt_s * boot_speed;
+        }
+
+        // 40.5..45.5 s (5.0 s): Hold MainMenu.
+        if t < 45.5_f32 {
             self.state = AppState::MainMenu;
-        } else if t >= 8.0_f32 && t < 14.0_f32 {
-            // 8.0..14.0 s: MissionConfig vehicle grid, cycling 3 craft cards.
+            self.config_state.map_context_menu_demo = false;
+        } else if t < 51.5_f32 {
+            // 45.5..51.5 s (6.0 s): Vehicle selection grid (Nova-C -> Apollo LM -> Blue Moon -> Nova-C).
             self.state = AppState::MissionConfig;
             self.config_state.customize_open = false;
-            let idx = if t < 10.0_f32 {
+            self.config_state.map_context_menu_demo = false;
+            let idx = if t < 47.5_f32 {
                 0
-            } else if t < 12.0_f32 {
+            } else if t < 49.5_f32 {
                 1
-            } else if t < 13.4_f32 {
+            } else if t < 50.8_f32 {
                 2
             } else {
                 0
@@ -176,51 +194,97 @@ impl CislunarUiApp {
             if self.config_state.selected_vehicle_idx != idx {
                 self.config_state.select_vehicle(idx);
             }
-        } else if t >= 14.0_f32 && t < 20.0_f32 {
-            // 14.0..20.0 s: Open Configure sub-view (Overview -> Mass, CG & Propellant -> Failures).
+        } else if t < 61.5_f32 {
+            // 51.5..61.5 s (10.0 s): Configure view (Overview w/ MANUFACTURER -> Mass/CG -> Failures).
             self.state = AppState::MissionConfig;
             self.config_state.customize_open = true;
-            if t < 16.0_f32 {
+            if t < 54.5_f32 {
                 self.config_state.customize_tab = CustomizeTab::Overview;
-            } else if t < 18.0_f32 {
+            } else if t < 58.0_f32 {
                 self.config_state.customize_tab = CustomizeTab::MassPropellant;
-                let u = ((t - 16.0_f32) / 2.0_f32).clamp(0.0_f32, 1.0_f32);
-                self.config_state.main_prop_pct = 100.0_f32 - 35.0_f32 * u;
+                let u = ((t - 54.5_f32) / 3.5_f32).clamp(0.0_f32, 1.0_f32);
+                self.config_state.main_prop_pct = 100.0_f32 - 38.0_f32 * u;
             } else {
                 self.config_state.customize_tab = CustomizeTab::Failures;
                 if self.config_state.failures.len() >= 2 {
                     self.config_state.failures[0].enabled = true;
-                    self.config_state.failures[1].enabled = t >= 19.0_f32;
+                    self.config_state.failures[1].enabled = t >= 59.5_f32;
                 }
             }
-        } else if t >= 20.0_f32 && t < 26.0_f32 {
-            // 20.0..26.0 s: Close Configure and toggle Wide <-> Site map.
+        } else if t < 66.5_f32 {
+            // 61.5..66.5 s (5.0 s): Close Configure & trial-select landing sites.
             self.state = AppState::MissionConfig;
             self.config_state.customize_open = false;
-            if t < 23.0_f32 {
-                self.config_state.map_mode = MapZoomMode::Wide;
-                self.config_state.map_center_lat = 0.0;
-                self.config_state.map_center_lon = 0.0;
+            self.config_state.map_context_menu_demo = false;
+            let site_idx = if t < 63.0_f32 {
+                0 // Reiner Gamma
+            } else if t < 64.7_f32 {
+                4 // Tycho Crater
             } else {
-                self.config_state.map_mode = MapZoomMode::Site;
-                self.config_state.map_center_lat = self.config_state.manual_lat_deg;
-                self.config_state.map_center_lon = self.config_state.manual_lon_deg;
+                3 // Mare Tranquillitatis
+            };
+            if self.config_state.selected_site_idx != Some(site_idx) {
+                self.config_state.select_site(site_idx);
             }
-        } else if t >= 26.0_f32 {
-            // 26.0..38.0 s: Spawn in Orbit + Advanced open + solar elevation sweep.
+        } else if t < 71.5_f32 {
+            // 66.5..71.5 s (5.0 s): 2D `Site` lunar map pan with cartographic labels.
             self.state = AppState::MissionConfig;
             self.config_state.customize_open = false;
+            self.config_state.map_mode = MapZoomMode::Site;
+            self.config_state.map_context_menu_demo = false;
+            let u = ((t - 66.5_f32) / 5.0_f32).clamp(0.0_f32, 1.0_f32) as f64;
+            self.config_state.map_center_lat = 0.67 + u * 22.0;
+            self.config_state.map_center_lon = 23.47 - u * 8.0;
+        } else if t < 77.5_f32 {
+            // 71.5..77.5 s (6.0 s): 3D orbital `Wide` Moon globe rotation.
+            self.state = AppState::MissionConfig;
+            self.config_state.customize_open = false;
+            self.config_state.map_mode = MapZoomMode::Wide;
+            self.config_state.map_context_menu_demo = false;
+            let u = ((t - 71.5_f32) / 6.0_f32).clamp(0.0_f32, 1.0_f32) as f64;
+            self.config_state.map_center_lat = 8.0 + (u * std::f64::consts::TAU).sin() * 14.0;
+            self.config_state.map_center_lon = -45.0 + u * 90.0;
+        } else if t < 80.5_f32 {
+            // 77.5..80.5 s (3.0 s): Visible right-click context menu demo.
+            self.state = AppState::MissionConfig;
+            self.config_state.customize_open = false;
+            self.config_state.map_mode = MapZoomMode::Wide;
+            self.config_state.map_context_menu_demo = true;
+        } else if t < 83.0_f32 {
+            // 80.5..83.0 s (2.5 s): Drop pin at new coordinate.
+            self.state = AppState::MissionConfig;
+            self.config_state.map_context_menu_demo = false;
+            self.config_state.map_mode = MapZoomMode::Site;
+            self.config_state.selected_site_idx = None;
+            self.config_state.manual_pin_active = true;
+            self.config_state.manual_lat_deg = -11.8250;
+            self.config_state.manual_lon_deg = 14.5400;
+            self.config_state.map_center_lat = -11.8250;
+            self.config_state.map_center_lon = 14.5400;
+            self.config_state.recompute_solar_elevation();
+        } else if t < 89.0_f32 {
+            // 83.0..89.0 s (6.0 s): Spawn in Orbit + Advanced orbital parameters expanded.
+            self.state = AppState::MissionConfig;
+            self.config_state.map_context_menu_demo = false;
             self.config_state.start_phase = StartPhase::SpawnInOrbit;
             self.config_state.orbital_advanced_open = true;
-            self.config_state.illum_manual_override = true;
-            let p = ((t - 26.0_f32) / 12.0_f32).clamp(0.0_f32, 1.0_f32);
-            let elev = if p < 0.5_f32 {
-                4.0_f32 + (p * 2.0_f32) * 74.0_f32
-            } else {
-                78.0_f32 - ((p - 0.5_f32) * 2.0_f32) * 66.0_f32
-            };
-            self.config_state.solar_elevation_deg = elev;
+        } else if t < 94.0_f32 {
+            // 89.0..94.0 s (5.0 s): Time & date presets updating sun elevation & diagram.
+            self.state = AppState::MissionConfig;
+            self.config_state.illum_manual_override = false;
+            let preset_idx = if t < 91.5_f32 { 1 } else { 4 };
+            self.config_state.apply_preset_index(preset_idx);
+        } else {
+            // 94.0..104.0 s (10.0 s): Launch vehicle -> ScenarioLoading.
+            if !self.demo_launched_loading {
+                self.demo_launched_loading = true;
+                self.sync_from_config();
+                self.scenario_loader.reset();
+            }
+            self.state = AppState::ScenarioLoading;
         }
+
+        dt_s
     }
 }
 
@@ -232,13 +296,16 @@ impl eframe::App for CislunarUiApp {
         }
 
         let now = Instant::now();
-        let dt_s = self
+        let raw_dt_s = self
             .last_frame
             .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.0_f32, 0.1_f32))
             .unwrap_or(1.0_f32 / 60.0_f32);
         self.last_frame = Some(now);
 
-        self.update_demo_tour(dt_s);
+        // Continuously poll background preloads so assets upload immediately during BootLoading.
+        self.config_state.poll_preload(ctx);
+
+        let boot_dt_s = self.update_demo_tour(raw_dt_s);
 
         ctx.request_repaint();
 
@@ -246,18 +313,21 @@ impl eframe::App for CislunarUiApp {
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| match self.state {
                 AppState::BootLoading => {
-                    self.boot_splash.tick(dt_s);
-                    self.boot_loader.tick(dt_s);
-                    let progress = self.boot_loader.progress();
-                    let skip =
-                        screens::boot::show(ui, &mut self.boot_splash, &progress)
-                            == BootAction::ContinueToMenu;
+                    self.boot_splash.tick(boot_dt_s);
+                    self.boot_loader.tick(boot_dt_s);
+                    let mut progress = self.boot_loader.progress();
+                    if !self.config_state.assets_ready() && progress.fraction > 0.25_f32 {
+                        progress.stage_caption =
+                            "Decoding LRO WAC lunar globe & vehicle renders...".to_owned();
+                    }
+                    let skip = screens::boot::show(ui, &mut self.boot_splash, &progress)
+                        == BootAction::ContinueToMenu;
 
                     if skip {
                         self.boot_finish_dwell_s = 0.0_f32;
                         self.state = AppState::MainMenu;
                     } else if self.boot_splash.locked_slide.is_none() && progress.finished {
-                        self.boot_finish_dwell_s += dt_s;
+                        self.boot_finish_dwell_s += raw_dt_s;
                         if self.boot_finish_dwell_s >= BOOT_AUTO_ADVANCE_DELAY_S {
                             self.boot_finish_dwell_s = 0.0_f32;
                             self.state = AppState::MainMenu;
@@ -267,7 +337,12 @@ impl eframe::App for CislunarUiApp {
                     }
                 }
                 AppState::MainMenu => {
-                    match screens::menu::show(ui, &mut self.menu_state, &self.vehicle, &self.scenario) {
+                    match screens::menu::show(
+                        ui,
+                        &mut self.menu_state,
+                        &self.vehicle,
+                        &self.scenario,
+                    ) {
                         MenuAction::ResumeLastMission => {
                             self.scenario_loader.reset();
                             self.state = AppState::ScenarioLoading;
@@ -298,7 +373,7 @@ impl eframe::App for CislunarUiApp {
                     ConfigAction::None => {}
                 },
                 AppState::ScenarioLoading => {
-                    self.scenario_loader.tick(dt_s);
+                    self.scenario_loader.tick(raw_dt_s);
                     let progress = self.scenario_loader.progress();
                     let backdrop_path = self.config_state.selected_site().backdrop_photo_path;
                     match screens::loading::show(
@@ -310,7 +385,11 @@ impl eframe::App for CislunarUiApp {
                         &progress,
                     ) {
                         LoadingAction::BackToMenu => self.state = AppState::MissionConfig,
-                        LoadingAction::EnterInGame => self.state = AppState::InGame,
+                        LoadingAction::EnterInGame => {
+                            if !self.demo_tour_active {
+                                self.state = AppState::InGame;
+                            }
+                        }
                         LoadingAction::None => {}
                     }
                 }
