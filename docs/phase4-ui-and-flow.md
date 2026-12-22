@@ -1,95 +1,128 @@
-# Phase 4 — Cislunar UI, Flow & App Shell (Rough Plan)
+# Phase 4 UI Shell & Navigation Flow
 
-> **Status:** Approved rough plan (21 Dec 2026). Not implemented yet; `crates/ui` is currently a placeholder (`src/lib.rs`).
->
-> This document records the intended Phase 4 application shell, screen flow, settings tabs, and build order for **Cislunar**. It keeps `crates/sim` completely headless and decoupled from rendering and UI.
+Documentation of the decoupled Phase 4 frontend prototype in `crates/ui` as of code commit `6e56589` (`6e56589c55ce921840d790ab5d6f6aa6cd542585`).
 
----
+## 1. Current Status & Branch
 
-## Architecture Overview
+- **Branch:** `feat/phase4-ui-prototype` (`main` and `.github/workflows/` remain untouched).
+- **Code HEAD:** `6e56589` — wall-clock `--demo-tour` scheduling, non-blocking direct preview startup, 3D `Wide` Moon globe earthshine/limb-culling polish, `LANDING SITE` scroll height expansion, and `Failures` header/row left alignment.
+- **CI Status:** GitHub Actions monthly quota is currently at its limit (resets **January 1, 2027**), so CI verification of `6e56589` is on hold. `docs/**` changes sit outside `ui-preview.yml`'s `paths:` trigger and do not consume Actions minutes.
+- **Next Gate:** Grok Bot is scheduled to verify `6e56589` first before Phase 3 work resumes on `main`.
 
-`crates/ui` hosts the top-level desktop shell wrapping:
+## 2. Design System & Visual Rules
 
-- **`eframe` / `egui`** for splash screens, menus, settings modals, loading progress, and the toggleable cockpit HUD.
-- **`wgpu::Surface`** driving the shared renderer in `crates/render`.
-- **Fixed-timestep `200 Hz` `crates/sim` accumulator**, completely decoupled from render FPS.
+The shell follows an X-Plane 12-inspired utilitarian aerospace layout:
 
-**Core rule:** `crates/ui` reads simulation state and submits pilot/scenario commands—it never owns physics, coordinate-frame conversions, or tier-gated physics behavior.
+- **Surfaces:** Translucent charcoal-slate panels (`rgba(16, 21, 28, 0.88)`), darker header chrome, `2 px` corner radius, and `1 px` hairline borders.
+- **Accent:** Flat `#1E7BB8` (`ACCENT`) for active selections, primary buttons (`Launch Mission`, `Configure`, active sub-tabs), and guidance pins.
+- **Typography:** Proportional UI sans for titles/descriptions paired with tabular monospace numerals for telemetry, coordinates, orbital elements, mass, and ΔV readouts.
+- **Visual Restraint:** No emojis, no neon glows, no marketing badges/fluff, and no zebra striping. Both `Failures` and `LANDING SITE` use a uniform neutral background for unselected/unticked rows, highlighting only active selections or armed faults.
 
----
+## 3. Screen-by-Screen Flow & Features
 
-## 4-State `AppState` Machine
+State machine (`crates/ui/src/lib.rs::AppState`): `BootLoading` → `MainMenu` → `MissionConfig` → `ScenarioLoading` → `InGame`.
 
-### 1. `BootLoading` — Boot Splash & Fast Startup
+### `BootLoading` — Splash & Startup Preloading
+- Displays a 10-stage boot sequence paced across all 19 curated splash slides (`0..=18`).
+- **Auto-advance:** Transitions straight to `MainMenu` after a `0.5 s` settle (`BOOT_AUTO_ADVANCE_DELAY_S = 0.5_f32`) once loading hits 100% — no Space/click prompt or `"Ready..."` pause.
+- **Genuine Preloading:** `MissionConfigState::kick_off_preload()` spawns background decode threads immediately during `CislunarUiApp::new()` for the LRO WAC global mosaic (`assets/lunar/global/wac_global_16ppd_0_360.png`) and vehicle thumbnails. `poll_preload(ctx)` runs every frame with `ctx.request_repaint()` so decoded textures upload immediately upon completion and are ready on arrival at `MissionConfig`.
+- While assets are still decoding past 25% boot progress, the status caption updates to `"Decoding LRO WAC lunar globe & vehicle renders..."`.
 
-Purpose: reach an interactive main menu quickly without blocking on multi-GB terrain loads.
+### `MainMenu` — Title Screen
+- Top-left wordmark displays **only `CISLUNAR`** (no `IM-3` or landing-site subtitle).
+- Primary navigation tiles include `NEW MISSION`, using a restrained Apollo LM geometric line-art icon.
+- Direct-preview startup modes keep the interface unblocked on frame 1 while background preloads finish.
 
-- **Background startup tasks:**
-  - Initialize `wgpu` adapter/device and run `detect_tier` (respecting manual overrides if configured).
-  - Load `config/settings.toml`, falling back to `config/settings.example.toml` if missing.
-  - Scan vehicle and scenario manifests (lightweight metadata only).
-  - Compile base render pipelines (no multi-GB `.pak`/SLDEM tile pyramid loads yet).
-- **Splash screen visual sequence:**
-  - Displays a progress bar alongside a full-bleed splash background.
-  - Opens with **Cislunar** branding, then loops with smooth fading cross-transitions through Apollo-era photography, modern lunar exploration photos, in-sim screenshots, and related imagery.
-- **Imagery attribution & licensing:**
-  - Prefer public-domain NASA photography (and in-sim captures).
-  - Track every bundled splash image's source URL, credit, and license in `assets/ATTRIBUTION.txt`.
+### `MissionConfig` — Vehicle Selection & `Configure` Sub-View
+- Two-column desktop layout: slim `40 px` top bar (`< Main Menu`, centered `Mission Configuration`), `~62%` left `VEHICLE` panel, `~38%` scrollable right configuration column, and a single flat bottom-right `Launch Mission` button.
+- **Vehicle Grid & Filters:** Filters by class, propulsion (`CH4/LOX`, `NTO/MMH`, `LH2/LOX`), program, and search text.
+  - Cards show title, vehicle render/placeholder, chemical propulsion + live starting ΔV (`format_thousands`), and **no** `Planned` / `Active` / `IM-3` status badges.
+  - Naming uses **`Apollo LM`** (without `"Descent"`).
+  - **Nova-C Thumbnail:** Loads `assets/vehicles/nova-c-im3.png` with automatic fallback to `docs/refs/im3_gold_front.png` via non-blocking `AsyncTexture`. Other landers use minimal orthographic line-art placeholders when no rendered PNG is present.
+  - The selected craft card anchors an explicit **`Configure`** button at the bottom-right.
+- **`Configure` Sub-View:** Replaces the left vehicle grid when opened (with `< Back to List` and bottom bar containing `Mass, CG & Propellant`, `Failures`, and `Start hot (avionics & tanks armed)`). No star ratings, `"AI Aircraft"` controls, or raw file-path dumps.
+  - **`Overview`:** Framed vehicle preview plus spec grid including `CLASS`, **`MANUFACTURER`**, `PROPULSION`, `DRY MASS`, `WET MASS`, `STARTING ΔV`, and `THRUST / ISP`.
+  - **`Mass, CG & Propellant`:** Sliders for main propellant (`0–100%`), RCS propellant (`0–100%`), payload mass, and X/Y/Z CG offset (`DragValue`, `-1.5..=1.5 m`). Live readout recomputes propellant mass, wet mass, and Tsiolkovsky ΔV (`G0 * Isp * ln(m_wet / m_dry)`).
+  - **`Failures`:** Scrollable table of 6 GNC & propulsion faults with strictly left-aligned `ARM`, `FAULT`, `TRIGGER`, and `THRESHOLD` columns (header indented `6.0 px` to match framed rows, `Layout::left_to_right(Align::Center)`):
+    1. Engine Gimbal Lock (`At alt (m)`, default `2500 m`)
+    2. TRN / Lidar Dropout (`At alt (m)`, default `800 m`)
+    3. IMU Drift Spike (`At T+ (s)`, default `120 s`)
+    4. Star Tracker Sun Blind (`At T+ (s)`, default `45 s`)
+    5. RCS Jet Failed Off (`At alt (m)`, default `150 m`)
+    6. Throttle Limited (`At alt (m)`, default `1200 m`)
 
-### 2. `MainMenu` — X-Plane 11/12 Inspired Hub
+### `LANDING SITE` & Interactive Lunar Map (`Site | Wide`)
+- Scrollable site selector (`max_height = 132.0`) with search, sort (`ID` / `Name` / `Latitude`), uniform neutral unselected rows (no zebra striping), and an explicit `None (no guidance target)` option.
+- Widened high-precision manual coordinate inputs (`fixed_decimals(4)`): `Lat` (`106.0 px`) and `Lon` (`108.0 px`).
+- Top-right `Site | Wide` segmented toggle switches between two interactive map modes:
+  - **`Site` (2D Equirectangular Crop):** `±15°` window around `(map_center_lat, map_center_lon)` using the real LRO WAC mosaic (wrapping cleanly across the `0°/360°` seam) with subtle `10°` graticule, cartographic halo labels, drag-to-pan, double-click pin drop, and right-click context menu.
+  - **`Wide` (3D High-Orbital Globe):** Locked-zoom pure-CPU ray-sphere renderer (`render_3d_moon_globe`) sampling the decoded LRO WAC mosaic with directional Lambert + Lommel-Seeliger-lite solar shading and a readable **`0.22` earthshine floor** (`lit = 0.22 + 0.56 * ndl + 0.34 * ls`), drag-to-rotate, limb-culled landmark labels (`radius * 0.92`, `min_z = 0.30` for major maria and `0.42` for craters/sites), `28×22 px` reserved clearance around the active pin marker, ray-sphere double-click pin drop, and right-click context menu.
+- **Right-Click Context Menu** (both modes): `Drop Pin Here`, `Center on Pin`, `Reset View`, and `Clear Pin (None)`.
+- **Curated Cartographic Landmarks (`LUNAR_LANDMARKS`):** Major maria (`Oceanus Procellarum`, `Mare Imbrium`, `Mare Serenitatis`, `Mare Tranquillitatis`, `Mare Crisium`, `Mare Foecunditatis`, `Mare Nectaris`, `Mare Nubium`, `Mare Humorum`, `Mare Cognitum`), notable craters/features (`Reiner Gamma`, `Tycho`, `Copernicus`, `Kepler`, `Aristarchus`, `Clavius`, `Plato`, `Grimaldi`, `Shackleton`), and Apollo sites (`Apollo 11`, `12`, `14`, `15`, `16`, `17`).
 
-Dark translucent overlay floating over a subtle animated orbital backdrop.
+### `START SITUATION`, `ILLUMINATION` & `EPOCH / UTC`
+- **`START SITUATION`:** Phase selector including `Spawn in Orbit`, which reveals `Apolune altitude (km)` and `Perilune altitude (km)` plus a collapsible `Advanced Orbital Elements` section with full readable labels and wide `[124.0, 20.0]` `DragValue` inputs:
+  - `Semi-major axis (km)`
+  - `Eccentricity`
+  - `Inclination (°)`
+  - `Longitude of ascending node (°)`
+  - `Argument of periapsis (°)`
+  - `True anomaly (°)`
+- **`ILLUMINATION`:** Displays lighting summary (band, elevation angle, grazing/slanted/direct descriptor), a `Manual Override` checkbox, and a live moving sun-arc diagram (`paint_sun_diagram`) that plots the sun position on a semicircular horizon arc and casts a crater-lip shadow scaled by `cot(elevation)`.
+- **`EPOCH / UTC`:** Editable UTC `year-month-day hour:minute` inputs plus historical presets. Changing epoch or coordinates recomputes solar elevation (unless `Manual Override` is enabled) and updates the derived `LST HH:MM · XX% Illum` readout.
 
-- **Top-level actions:**
-  - **New Scenario / Launch** primary CTA (transitions to `ScenarioLoading`).
-  - **Vehicle Selection & Config** card grid driven by manifests:
-    - **Nova-C IM-3** is vehicle #1.
-    - Future-proofed for additional landers with per-vehicle mass, propellant, payload, and nozzle overrides (see [`docs/future-roadmap.md`](future-roadmap.md)).
-  - **Settings** modal (tabbed):
-    - **Physical:** simulation presets (`IDEAL` / `NOMINAL` / `STRESS` / `CUSTOM`), GNC toggles (3D PVG / ZEM-ZEV / MEKF), gravity mode, and realism flags.
-    - **Audio:** Master, Engine, RCS, and UI volume/mute buses (UI stubbed until an audio crate such as `kira` or `cpal` is selected).
-    - **Graphics:** `QualityTier` (`Low` / `Medium` / `High`), clipmap ring size, Earth rendering, shadow, and plume knobs.
-    - **Input:** keyboard bindings, gamepad/HOTAS axis mapping, sensitivity, deadzones, and interactive rebinding.
+### `ScenarioLoading`
+- Full-bleed modal-free backdrop (selected landing site's photo; `MissionConfig` uses `assets/splash/AS11-44-6665.jpg`).
+- Monospace telemetry strip, flat `1.25 px` vector icons reflecting selected mission options, and a `3 px` bottom progress bar.
+- No `< Back` or `Skip >` buttons.
 
-### 3. `ScenarioLoading` — Secondary Loading Screen
+## 4. Curated 19-Slide Splash Catalog (`0..=18`)
 
-Triggered when launching a scenario from `MainMenu`.
+The authoritative slide list (IDs, asset paths, and captions) is defined in `crates/ui/src/mock.rs::curated_apollo_slides()`, containing 19 full-color slides indexed `0..=18`.
 
-- Displays the selected **vehicle**, **target landing site** (e.g., Reiner Gamma), **epoch / lighting preview**, and a real progress bar.
-- Progress is driven by channel messages emitted from a background loader performing:
-  1. Initial toroidal `.pak` / tile ring load around the target site and approach trajectory.
-  2. Earth and starfield ephemeris setup (`sim::ephemeris`, `BSC5`).
-  3. Vehicle glTF/GLB mesh & PBR texture load.
-  4. Priming `crates/sim` state, gravity model, and MEKF filter before entering frame 1.
+- **Verified Background Asset Reference:** `assets/splash/AS11-44-6665.jpg` (used as the `MissionConfig` darkened backdrop).
+- **Curation Policy:**
+  - **Accepted:** Authentic, full-color orbital and cislunar photography only (e.g., Apollo Earthrise/orbital lunar views).
+  - **Rejected:** Black-and-white imagery, blank/corrupted frames, and artificial composites/renders.
+  - **Pending Verification:** `1797919671033.jpg` remains unverified and is not approved for the splash catalog until its provenance and authenticity are confirmed.
 
-### 4. `InGame` — Live Descent & Cockpit View
+## 5. CLI Preview Flags & `--demo-tour`
 
-- Full-screen `wgpu` viewport driven by a fixed **`200 Hz` `crates/sim` accumulator** decoupled from render frame rate (with planned `400 Hz` contact sub-stepping once `PLAN.md` Step 6 lands).
-- **Toggleable `egui` cockpit HUD / telemetry overlay:**
-  - Altitude (AGL / radial)
-  - Vertical and horizontal velocity rates
-  - Attitude / artificial horizon ball
-  - Main propellant (and RCS reserve when modeled)
-  - Active GNC mode (e.g., DOI, PVG, ZEM/ZEV, Manual, SAS)
-  - Delta-V remaining / used
-  - Mission / phase timer
-- **Pause / menu overlay:** Resume, Settings, Restart scenario, Return to `MainMenu`.
-- **Quick camera switching:** cycle between cockpit/lander, chase, orbital, and external look-dev viewpoints.
+All preview modes start immediately with non-blocking background decoding (no `preload_blocking()` stall before frame 1):
 
----
+| Flag | Description |
+| --- | --- |
+| `--slide <i>` | Opens `BootLoading` locked on curated slide index `i` (`0..=18`). |
+| `--main-menu` | Opens directly on `MainMenu`. |
+| `--mission-config` | Opens directly on `MissionConfig` (vehicle grid + lunar map). |
+| `--config-orbit` | Opens `MissionConfig` with `Spawn in Orbit` and `Advanced Orbital Elements` expanded. |
+| `--config-customize` | Opens `MissionConfig` with `Configure` open on Nova-C (`Overview` tab). |
+| `--scenario-loading` | Opens directly on `ScenarioLoading` (`t = 2.8 s`). |
+| `--demo-tour` | Runs the deterministic **`104.0 s` wall-clock** scripted tour (`Instant::now()`). |
 
-## Rough Build Order
+### `--demo-tour` Timeline (`DEMO_TOUR_DURATION_S = 104.0`)
 
-1. **Shell & state machine:** `eframe`/`egui` window + `wgpu::Surface` bootstrap, `AppState` enum (`BootLoading` → `MainMenu` → `ScenarioLoading` → `InGame`), animated `BootLoading` splash cross-fade sequence, and pause overlay skeleton.
-2. **Settings persistence (`schema_version = 1`):** read/write `config/settings.toml` (falling back to `config/settings.example.toml`), wire Physical and Graphics tabs to live `RunConfig` / `RenderSettings`.
-3. **Vehicle & scenario manifests:** define lightweight TOML/JSON manifest schema, load Nova-C IM-3 as vehicle #1, populate the `MainMenu` card grid and `ScenarioLoading` background channel loader.
-4. **In-game HUD, input bindings & audio stub:** build toggleable cockpit telemetry HUD, camera switching, keyboard/gamepad/HOTAS input mapping + rebinding UI, and stubbed Audio tab buses.
+`update_demo_tour` drives elapsed time `t` from `demo_tour_start: Option<Instant>` (captured on the first frame) so the tour finishes on schedule even at low FPS under software rendering (`LIBGL_ALWAYS_SOFTWARE=1`). `.github/workflows/ui-preview.yml` expects `DEMO_SECONDS: "104"`.
 
----
+| Window (s) | Duration | Scene |
+| --- | --- | --- |
+| `0.0 – 40.5` | `40.5 s` | `BootLoading` plays all 19 slides (`0..=18`) on wall-clock schedule while preloading assets |
+| `40.5 – 45.5` | `5.0 s` | Hold `MainMenu` |
+| `45.5 – 51.5` | `6.0 s` | Vehicle selection grid (`Nova-C` → `Apollo LM` → `Blue Moon` → `Nova-C`) |
+| `51.5 – 61.5` | `10.0 s` | `Configure` view (`Overview` → `Mass, CG & Propellant` → `Failures`) |
+| `61.5 – 66.5` | `5.0 s` | Close `Configure` & cycle landing sites (`Reiner Gamma` → `Tycho Crater` → `Mare Tranquillitatis`) |
+| `66.5 – 71.5` | `5.0 s` | 2D `Site` lunar map pan with cartographic labels |
+| `71.5 – 77.5` | `6.0 s` | 3D orbital `Wide` Moon globe rotation |
+| `77.5 – 80.5` | `3.0 s` | Visible right-click context menu demo on `Wide` globe |
+| `80.5 – 83.0` | `2.5 s` | Drop custom pin at `-11.8250°, 14.5400°` in `Site` view |
+| `83.0 – 89.0` | `6.0 s` | `Spawn in Orbit` + `Advanced Orbital Elements` expanded |
+| `89.0 – 94.0` | `5.0 s` | Historical epoch presets updating sun elevation & `paint_sun_diagram` |
+| `94.0 – 104.0` | `10.0 s` | Launch mission → `ScenarioLoading` finale |
 
-## Related Docs
+## 6. Remaining Stubs & Future Work
 
-- [`docs/phases.md`](phases.md) — overall project phase status
-- [`docs/settings-quality-tiers.md`](settings-quality-tiers.md) — `schema_version = 1` settings & `QualityTier` notes
-- [`docs/PLAN.md`](PLAN.md) — active Phase 3 graphics architecture & Steps 3–10
-- [`docs/future-roadmap.md`](future-roadmap.md) — future multi-vehicle & post-nominal extensions
+- **Unwired Menu Actions:** `Load Saved State`, `Guided Tutorials`, and `Settings` currently route to `MissionConfig` as placeholders.
+- **Asset Verification:** Identify/verify `1797919671033.jpg` before deciding whether to keep or discard it.
+- **Inline Slide Table:** When convenient with direct `mock.rs` access, inline the exact 19 slide IDs/captions from `curated_apollo_slides()` into Section 4.
+- **CI Verification:** Verify commit `6e56589` via Grok Bot while GitHub Actions quota is exhausted (resets Jan 1, 2027) before resuming Phase 3 work on `main`.
+- **Phase 3 Open Items:** Tracked separately on `main` in `docs/phases.md` (untouched by this frontend branch).
