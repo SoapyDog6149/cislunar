@@ -6,6 +6,9 @@ use crate::contracts::{
 };
 use crate::screens::boot::total_slideshow_duration_s;
 
+/// Standard lunar mean radius in kilometers.
+pub const LUNAR_RADIUS_KM: f64 = 1737.4;
+
 /// Curated 19-photo full-color orbital & cislunar splash sequence matching
 /// `docs/splash-photos.md` and `assets/ATTRIBUTION.txt`.
 pub fn curated_apollo_slides() -> Vec<SplashSlide> {
@@ -241,7 +244,7 @@ pub fn curated_apollo_slides() -> Vec<SplashSlide> {
     ]
 }
 
-/// Schematic silhouette type used in the Mission Configuration vehicle grid.
+/// Schematic silhouette fallback type used when `assets/vehicles/<id>.png` is absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VehicleSilhouette {
     NovaC,
@@ -256,12 +259,23 @@ pub enum VehicleSilhouette {
 #[derive(Debug, Clone)]
 pub struct VehicleCatalogEntry {
     pub manifest: VehicleManifest,
+    pub card_title: &'static str,
     pub vehicle_class: &'static str,
+    /// Chemical notation (`CH4/LOX`, `NTO/MMH`, `LH2/LOX`).
     pub propulsion: &'static str,
     pub program: &'static str,
-    pub status_badge: &'static str,
-    pub active: bool,
+    pub thumbnail_path: &'static str,
     pub silhouette: VehicleSilhouette,
+}
+
+impl VehicleCatalogEntry {
+    /// Starting ideal delta-V (m/s) via the Tsiolkovsky rocket equation.
+    pub fn starting_delta_v_mps(&self) -> f64 {
+        const G0: f64 = 9.80665;
+        let m_dry = (self.manifest.dry_mass_kg + self.manifest.payload_mass_kg).max(1.0);
+        let m_wet = m_dry + self.manifest.propellant_mass_kg.max(0.0);
+        G0 * self.manifest.nozzle_isp_s * (m_wet / m_dry).ln()
+    }
 }
 
 /// Catalog of lunar landers shown on the Mission Configuration screen.
@@ -269,11 +283,11 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
     vec![
         VehicleCatalogEntry {
             manifest: default_vehicle(),
+            card_title: "Nova-C",
             vehicle_class: "Commercial Lander",
-            propulsion: "Methalox",
+            propulsion: "CH4/LOX",
             program: "CLPS",
-            status_badge: "IM-3 · Active",
-            active: true,
+            thumbnail_path: "assets/vehicles/nova-c-im3.png",
             silhouette: VehicleSilhouette::NovaC,
         },
         VehicleCatalogEntry {
@@ -288,11 +302,11 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
                 nozzle_isp_s: 311.0,
                 summary: "Crewed two-stage lunar module descent configuration.".to_owned(),
             },
+            card_title: "Apollo LM (Descent)",
             vehicle_class: "Crewed Lander",
-            propulsion: "Hypergolic",
+            propulsion: "NTO/MMH",
             program: "Apollo",
-            status_badge: "Planned",
-            active: false,
+            thumbnail_path: "assets/vehicles/apollo-lm-descent.png",
             silhouette: VehicleSilhouette::ApolloLm,
         },
         VehicleCatalogEntry {
@@ -307,11 +321,11 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
                 nozzle_isp_s: 450.0,
                 summary: "High-capacity uncrewed hydrolox cargo lander.".to_owned(),
             },
+            card_title: "Blue Moon Mk1",
             vehicle_class: "Cargo Lander",
-            propulsion: "Hydrolox",
+            propulsion: "LH2/LOX",
             program: "CLPS",
-            status_badge: "Planned",
-            active: false,
+            thumbnail_path: "assets/vehicles/blue-moon-mk1.png",
             silhouette: VehicleSilhouette::BlueMoon,
         },
         VehicleCatalogEntry {
@@ -326,11 +340,11 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
                 nozzle_isp_s: 318.0,
                 summary: "Medium-class hypergolic rover delivery lander.".to_owned(),
             },
+            card_title: "Griffin",
             vehicle_class: "Cargo Lander",
-            propulsion: "Hypergolic",
+            propulsion: "NTO/MMH",
             program: "CLPS",
-            status_badge: "Planned",
-            active: false,
+            thumbnail_path: "assets/vehicles/astrobotic-griffin.png",
             silhouette: VehicleSilhouette::Griffin,
         },
         VehicleCatalogEntry {
@@ -345,11 +359,11 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
                 nozzle_isp_s: 315.0,
                 summary: "Compact commercial micro-lander for polar and mare payloads.".to_owned(),
             },
+            card_title: "Hakuto-R M1",
             vehicle_class: "Micro Lander",
-            propulsion: "Hypergolic",
+            propulsion: "NTO/MMH",
             program: "Commercial",
-            status_badge: "Planned",
-            active: false,
+            thumbnail_path: "assets/vehicles/hakuto-r-m1.png",
             silhouette: VehicleSilhouette::HakutoR,
         },
         VehicleCatalogEntry {
@@ -364,11 +378,11 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
                 nozzle_isp_s: 320.0,
                 summary: "Precision pinpoint demonstrator with vision-based navigation.".to_owned(),
             },
+            card_title: "SLIM",
             vehicle_class: "Precision Lander",
-            propulsion: "Hypergolic",
+            propulsion: "NTO/MMH",
             program: "JAXA",
-            status_badge: "Planned",
-            active: false,
+            thumbnail_path: "assets/vehicles/jaxa-slim.png",
             silhouette: VehicleSilhouette::Slim,
         },
     ]
@@ -453,9 +467,127 @@ pub fn catalog_sites() -> Vec<LandingSiteEntry> {
     ]
 }
 
+/// Historical UTC epoch preset for Mission Configuration.
+#[derive(Debug, Clone, Copy)]
+pub struct EpochPreset {
+    pub label: &'static str,
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+}
+
+pub fn epoch_presets() -> Vec<EpochPreset> {
+    vec![
+        EpochPreset {
+            label: "IM-3 Reiner Gamma · 2026-03-14 04:12 UTC",
+            year: 2026,
+            month: 3,
+            day: 14,
+            hour: 4,
+            minute: 12,
+        },
+        EpochPreset {
+            label: "Apollo 11 PDI · 1969-07-20 20:05 UTC",
+            year: 1969,
+            month: 7,
+            day: 20,
+            hour: 20,
+            minute: 5,
+        },
+        EpochPreset {
+            label: "Apollo 17 PDI · 1972-12-11 19:43 UTC",
+            year: 1972,
+            month: 12,
+            day: 11,
+            hour: 19,
+            minute: 43,
+        },
+        EpochPreset {
+            label: "Chang'e 4 · 2019-01-03 02:15 UTC",
+            year: 2019,
+            month: 1,
+            day: 3,
+            hour: 2,
+            minute: 15,
+        },
+        EpochPreset {
+            label: "IM-1 Odysseus · 2024-02-22 23:11 UTC",
+            year: 2024,
+            month: 2,
+            day: 22,
+            hour: 23,
+            minute: 11,
+        },
+    ]
+}
+
+/// Keplerian orbital elements synced with apolune/perilune altitudes.
+#[derive(Debug, Clone, Copy)]
+pub struct OrbitalElements {
+    pub apolune_alt_km: f64,
+    pub perilune_alt_km: f64,
+    pub semi_major_axis_km: f64,
+    pub eccentricity: f64,
+    pub inclination_deg: f64,
+    pub raan_deg: f64,
+    pub arg_perilune_deg: f64,
+    pub true_anomaly_deg: f64,
+}
+
+impl Default for OrbitalElements {
+    fn default() -> Self {
+        let mut el = Self {
+            apolune_alt_km: 120.0,
+            perilune_alt_km: 100.0,
+            semi_major_axis_km: 0.0,
+            eccentricity: 0.0,
+            inclination_deg: 90.0,
+            raan_deg: 0.0,
+            arg_perilune_deg: 0.0,
+            true_anomaly_deg: 0.0,
+        };
+        el.sync_from_apsides();
+        el
+    }
+}
+
+impl OrbitalElements {
+    /// Update `(a, e)` from `(apolune_alt_km, perilune_alt_km)`.
+    pub fn sync_from_apsides(&mut self) {
+        self.perilune_alt_km = self.perilune_alt_km.max(0.0);
+        if self.apolune_alt_km < self.perilune_alt_km {
+            self.apolune_alt_km = self.perilune_alt_km;
+        }
+        let rp = LUNAR_RADIUS_KM + self.perilune_alt_km;
+        let ra = LUNAR_RADIUS_KM + self.apolune_alt_km;
+        self.semi_major_axis_km = 0.5 * (ra + rp);
+        self.eccentricity = if ra + rp > 0.0 {
+            ((ra - rp) / (ra + rp)).clamp(0.0, 0.99)
+        } else {
+            0.0
+        };
+    }
+
+    /// Update `(apolune_alt_km, perilune_alt_km)` from `(a, e)`.
+    pub fn sync_from_ae(&mut self) {
+        self.eccentricity = self.eccentricity.clamp(0.0, 0.95);
+        let min_a = LUNAR_RADIUS_KM / (1.0 - self.eccentricity).max(0.05);
+        if self.semi_major_axis_km < min_a {
+            self.semi_major_axis_km = min_a;
+        }
+        let rp = self.semi_major_axis_km * (1.0 - self.eccentricity);
+        let ra = self.semi_major_axis_km * (1.0 + self.eccentricity);
+        self.perilune_alt_km = (rp - LUNAR_RADIUS_KM).max(0.0);
+        self.apolune_alt_km = (ra - LUNAR_RADIUS_KM).max(self.perilune_alt_km);
+    }
+}
+
 /// Selectable starting mission phase in Mission Configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartPhase {
+    SpawnInOrbit,
     Poi120km,
     Pdi15km,
     HighGate,
@@ -464,7 +596,8 @@ pub enum StartPhase {
 }
 
 impl StartPhase {
-    pub const ALL: [StartPhase; 5] = [
+    pub const ALL: [StartPhase; 6] = [
+        StartPhase::SpawnInOrbit,
         StartPhase::Poi120km,
         StartPhase::Pdi15km,
         StartPhase::HighGate,
@@ -474,6 +607,7 @@ impl StartPhase {
 
     pub fn label(self) -> &'static str {
         match self {
+            StartPhase::SpawnInOrbit => "Spawn in Orbit",
             StartPhase::Poi120km => "POI 120 km Orbit",
             StartPhase::Pdi15km => "PDI 15 km Approach",
             StartPhase::HighGate => "High Gate 2.5 km",
@@ -484,6 +618,7 @@ impl StartPhase {
 
     pub fn short_label(self) -> &'static str {
         match self {
+            StartPhase::SpawnInOrbit => "Orbit",
             StartPhase::Poi120km => "POI 120 km",
             StartPhase::Pdi15km => "PDI 15 km",
             StartPhase::HighGate => "High Gate 2.5 km",
@@ -494,6 +629,7 @@ impl StartPhase {
 
     pub fn altitude_km(self) -> f64 {
         match self {
+            StartPhase::SpawnInOrbit => 100.0,
             StartPhase::Poi120km => 120.0,
             StartPhase::Pdi15km => 15.0,
             StartPhase::HighGate => 2.5,

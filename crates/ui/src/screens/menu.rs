@@ -49,8 +49,8 @@ enum TileIcon {
 pub fn show(
     ui: &mut Ui,
     state: &mut MainMenuState,
-    vehicle: &VehicleManifest,
-    scenario: &ScenarioManifest,
+    _vehicle: &VehicleManifest,
+    _scenario: &ScenarioManifest,
 ) -> MenuAction {
     let rect = ui.max_rect();
     let painter = ui.painter_at(rect);
@@ -80,7 +80,7 @@ pub fn show(
         Color32::from_rgba_unmultiplied(8, 11, 16, 226),
     );
 
-    // 4. Upper-left widely-spaced white CISLUNAR wordmark (matches boot splash).
+    // 4. Upper-left widely-spaced white CISLUNAR wordmark only.
     let wordmark_pos = Pos2::new(rect.left() + 52.0_f32, rect.top() + 44.0_f32);
     painter.text(
         Pos2::new(wordmark_pos.x, wordmark_pos.y + 2.0_f32),
@@ -95,13 +95,6 @@ pub fn show(
         "C I S L U N A R",
         FontId::proportional(34.0_f32),
         TEXT_PRIMARY,
-    );
-    painter.text(
-        Pos2::new(wordmark_pos.x + 2.0_f32, wordmark_pos.y + 42.0_f32),
-        Align2::LEFT_TOP,
-        format!("{}  |  {}", vehicle.display_name, scenario.target_site),
-        FontId::monospace(10.5_f32),
-        Color32::from_rgba_unmultiplied(210, 218, 228, 165),
     );
 
     // 5. Horizontal row of 5 sharp vertical frosted-dark tiles near bottom.
