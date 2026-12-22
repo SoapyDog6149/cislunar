@@ -1,6 +1,6 @@
-//! `BootLoading` screen: minimalist full-bleed Apollo splash slideshow with
-//! centered "C I S L U N A R" wordmark, ultra-thin progress bar, status line,
-//! and quiet corner credit.
+//! `BootLoading` screen: minimalist full-bleed Apollo & modern lunar splash
+//! slideshow with centered "C I S L U N A R" wordmark, ultra-thin progress bar,
+//! status line, and quiet corner credit.
 
 use std::path::PathBuf;
 
@@ -40,6 +40,9 @@ impl Default for SlideFraming {
 pub struct BootSplashState {
     pub elapsed_s: f32,
     pub slides: Vec<SplashSlide>,
+    /// Optional locked slide index used by `--slide <index>` for deterministic
+    /// CI/look-dev renders.
+    pub locked_slide: Option<usize>,
     /// Lazy per-slide texture load cache:
     /// `None` = not tried yet, `Some(None)` = missing/decode error,
     /// `Some(Some(tex))` = ready GPU texture.
@@ -52,15 +55,28 @@ impl BootSplashState {
         Self {
             elapsed_s: 0.0_f32,
             slides,
+            locked_slide: None,
             textures: vec![None; len],
         }
     }
 
+    /// Lock the splash display to a specific slide index (clamped to valid range).
+    pub fn with_locked_slide(mut self, index: usize) -> Self {
+        if !self.slides.is_empty() {
+            self.locked_slide = Some(index.min(self.slides.len() - 1));
+            self.elapsed_s = 1.0_f32;
+        }
+        self
+    }
+
     pub fn tick(&mut self, dt_s: f32) {
-        self.elapsed_s += dt_s.max(0.0_f32);
+        if self.locked_slide.is_none() {
+            self.elapsed_s += dt_s.max(0.0_f32);
+        }
     }
 
     pub fn reset(&mut self) {
+        self.locked_slide = None;
         self.elapsed_s = 0.0_f32;
     }
 
@@ -95,7 +111,10 @@ pub fn show(ui: &mut Ui, state: &mut BootSplashState, progress: &LoaderProgress)
 
     if !state.slides.is_empty() {
         let count = state.slides.len();
-        let (idx, next_idx, fade_out, kb_cur) = if state.elapsed_s < INITIAL_HOLD_S {
+        let (idx, next_idx, fade_out, kb_cur) = if let Some(locked) = state.locked_slide {
+            let i = locked.min(count - 1);
+            (i, i, 0.0_f32, 0.0_f32)
+        } else if state.elapsed_s < INITIAL_HOLD_S {
             let kb = (state.elapsed_s / INITIAL_HOLD_S).clamp(0.0_f32, 1.0_f32);
             let fade = if count > 1 && state.elapsed_s > INITIAL_HOLD_S - CROSSFADE_S {
                 ((state.elapsed_s - (INITIAL_HOLD_S - CROSSFADE_S)) / CROSSFADE_S)
@@ -162,7 +181,11 @@ pub fn show(ui: &mut Ui, state: &mut BootSplashState, progress: &LoaderProgress)
 
     // Centered minimalist white wordmark with soft dark shadow for legibility
     // over bright clouds or sunlit lunar terrain.
-    let wordmark_alpha = (state.elapsed_s / 0.7_f32).clamp(0.0_f32, 1.0_f32);
+    let wordmark_alpha = if state.locked_slide.is_some() {
+        1.0_f32
+    } else {
+        (state.elapsed_s / 0.7_f32).clamp(0.0_f32, 1.0_f32)
+    };
     let font = FontId::proportional(54.0_f32);
     let center = rect.center();
     let shadow_soft = Color32::from_rgba_unmultiplied(0, 0, 0, (wordmark_alpha * 64.0_f32) as u8);
@@ -252,16 +275,57 @@ pub fn show(ui: &mut Ui, state: &mut BootSplashState, progress: &LoaderProgress)
     }
 }
 
-/// Per-photo cover-fit framing bias.
-/// For `AS08-14-2383` (square Apollo 8 Earthrise), slight overscan (`1.18x`) plus
-/// `focus_x = 0.05` and `focus_y = 0.76` shifts Earth cleanly up and right away
-/// from the centered `C I S L U N A R` wordmark while revealing the lunar limb.
+/// Per-photo cover-fit framing bias so key subjects stay balanced around the
+/// centered `C I S L U N A R` wordmark without awkward cropping.
 fn slide_framing(slide: &SplashSlide) -> SlideFraming {
     match slide.photo_id.as_str() {
+        // Apollo 8 Earthrise: keep Earth cleanly up and right above wordmark.
         "AS08-14-2383" => SlideFraming {
             focus_x: 0.05_f32,
             focus_y: 0.76_f32,
             base_zoom: 1.18_f32,
+        },
+        // Apollo 11 Earthrise over limb: slight upward bias to show lunar limb.
+        "AS11-44-6551" => SlideFraming {
+            focus_x: 0.5_f32,
+            focus_y: 0.65_f32,
+            base_zoom: 1.0_f32,
+        },
+        // Apollo 12 Surveyor 3 & Intrepid: keep foreground probe and LM balanced.
+        "AS12-48-7133" => SlideFraming {
+            focus_x: 0.5_f32,
+            focus_y: 0.55_f32,
+            base_zoom: 1.0_f32,
+        },
+        // Apollo 16 Orion & Stone Mountain: frame mountain ridge and saluting astronaut.
+        "AS16-113-18339" => SlideFraming {
+            focus_x: 0.5_f32,
+            focus_y: 0.58_f32,
+            base_zoom: 1.0_f32,
+        },
+        // Apollo 17 Flag, Earth & Taurus-Littrow: slightly higher crop to preserve Earth.
+        "AS17-134-20384" => SlideFraming {
+            focus_x: 0.5_f32,
+            focus_y: 0.42_f32,
+            base_zoom: 1.0_f32,
+        },
+        // Apollo 17 Blue Marble: slight zoom-out bias so Earth stays centered and complete.
+        "AS17-148-22727" => SlideFraming {
+            focus_x: 0.5_f32,
+            focus_y: 0.5_f32,
+            base_zoom: 1.0_f32,
+        },
+        // LRO Earthrise over Compton Crater: keep Earth above the cratered horizon.
+        "LRO-EARTHRISE-2015" => SlideFraming {
+            focus_x: 0.5_f32,
+            focus_y: 0.62_f32,
+            base_zoom: 1.0_f32,
+        },
+        // SLIM LEV-2 selfie: bias slightly downward to keep lander and regolith visible.
+        "SLIM-LEV2-SELFIE" => SlideFraming {
+            focus_x: 0.5_f32,
+            focus_y: 0.54_f32,
+            base_zoom: 1.0_f32,
         },
         _ => SlideFraming::default(),
     }
@@ -274,7 +338,18 @@ fn format_credit(slide: &SplashSlide) -> String {
         .next()
         .map(str::trim)
         .unwrap_or(&slide.mission);
-    format!("{mission_short} · {} · NASA", slide.photo_id)
+    let agency = slide
+        .credit
+        .split('·')
+        .next()
+        .map(str::trim)
+        .unwrap_or(&slide.credit);
+    let agency_short = if agency.starts_with("NASA") {
+        "NASA"
+    } else {
+        agency
+    };
+    format!("{mission_short} · {} · {agency_short}", slide.photo_id)
 }
 
 fn paint_slide_layer(
