@@ -11,6 +11,7 @@ use crate::theme::{self, ACCENT, RADIUS, TEXT_MUTED, TEXT_PRIMARY};
 /// Optional action emitted by the scenario loading screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadingAction {
+    None,
     BackToMenu,
     EnterInGame,
 }
