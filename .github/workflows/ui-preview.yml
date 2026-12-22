@@ -113,13 +113,13 @@ jobs:
           cargo --version
           cargo build -p ui --bin cislunar-ui-preview
 
-      - name: Capture all 19 slides and loading screen
+      - name: Capture all 19 slides, loading, menu, and config screens
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           BIN: "./target/debug/cislunar-ui-preview"
         run: |
           set -euo pipefail
-          rm -f slide_*.png loading.png *.log
+          rm -f slide_*.png loading.png menu.png config.png *.log
 
           capture_slide() {
             local i="$1"
@@ -197,9 +197,33 @@ jobs:
             trap - EXIT
           '
 
+          for spec in "menu:--main-menu" "config:--mission-config"; do
+            name="${spec%%:*}"
+            flag="${spec#*:}"
+            echo "=== Capturing ${name}.png (${flag}) ==="
+            xvfb-run -a -s "-screen 0 1280x720x24" bash -c "
+              set -euo pipefail
+              \"\$BIN\" $flag > ${name}.log 2>&1 &
+              APP_PID=\$!
+              trap \"kill -TERM \$APP_PID 2>/dev/null || true; wait \$APP_PID 2>/dev/null || true\" EXIT
+              sleep 5
+              if ! kill -0 \"\$APP_PID\" 2>/dev/null; then
+                echo \"App exited early on ${name}:\"
+                cat ${name}.log || true
+                exit 1
+              fi
+              rm -f ${name}.png
+              scrot ${name}.png
+              echo \"captured ${name}.png (\$(stat -c%s ${name}.png)B)\"
+              kill -TERM \"\$APP_PID\" 2>/dev/null || true
+              wait \"\$APP_PID\" 2>/dev/null || true
+              trap - EXIT
+            "
+          done
+
           echo "=== Captured files ==="
-          ls -lh slide_*.png loading.png 2>/dev/null || true
-          file slide_*.png loading.png 2>/dev/null || true
+          ls -lh slide_*.png loading.png menu.png config.png 2>/dev/null || true
+          file slide_*.png loading.png menu.png config.png 2>/dev/null || true
 
       - name: Record live demo video (demo.mp4)
         env:
@@ -245,5 +269,7 @@ jobs:
           path: |
             slide_*.png
             loading.png
+            menu.png
+            config.png
             demo.mp4
           if-no-files-found: error
