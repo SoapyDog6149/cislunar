@@ -1,14 +1,16 @@
 //! X-Plane 12-inspired `MissionConfig` (scenario selection) screen:
-//! slim top bar, two-column desktop layout (`~60%` VEHICLE grid left,
-//! `~40%` scrollable LANDING SITE / START SITUATION / ILLUMINATION / EPOCH cards right),
-//! and a single flat `#1E7BB8` `Launch Mission` button at bottom-right.
+//! slim top bar, two-column desktop layout (`~60%` VEHICLE grid or `Configure`
+//! sub-view left, `~40%` scrollable LANDING SITE / START SITUATION /
+//! ILLUMINATION / EPOCH cards right), and a single flat `#1E7BB8`
+//! `Launch Mission` button at bottom-right.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use egui::{
     Align2, Color32, ColorImage, ComboBox, DragValue, FontId, Pos2, Rect, ScrollArea, Sense,
-    Slider, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
+    Shape, Slider, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, UiBuilder,
+    Vec2,
 };
 
 use crate::contracts::{ScenarioManifest, VehicleManifest};
@@ -45,6 +47,178 @@ impl SiteSort {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapZoomMode {
+    Macro,
+    Site,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomizeTab {
+    Overview,
+    MassPropellant,
+    Failures,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureTrigger {
+    AtAltitudeM,
+    AtTimeS,
+}
+
+impl FailureTrigger {
+    fn label(self) -> &'static str {
+        match self {
+            FailureTrigger::AtAltitudeM => "At alt (m)",
+            FailureTrigger::AtTimeS => "At T+ (s)",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FailureConfig {
+    pub name: &'static str,
+    pub enabled: bool,
+    pub trigger: FailureTrigger,
+    pub value: f64,
+}
+
+fn default_failures() -> Vec<FailureConfig> {
+    vec![
+        FailureConfig {
+            name: "Engine Gimbal Lock",
+            enabled: false,
+            trigger: FailureTrigger::AtAltitudeM,
+            value: 2500.0,
+        },
+        FailureConfig {
+            name: "TRN / Lidar Dropout",
+            enabled: false,
+            trigger: FailureTrigger::AtAltitudeM,
+            value: 800.0,
+        },
+        FailureConfig {
+            name: "IMU Drift Spike",
+            enabled: false,
+            trigger: FailureTrigger::AtTimeS,
+            value: 120.0,
+        },
+        FailureConfig {
+            name: "Star Tracker Sun Blind",
+            enabled: false,
+            trigger: FailureTrigger::AtTimeS,
+            value: 45.0,
+        },
+        FailureConfig {
+            name: "RCS Jet Failed Off",
+            enabled: false,
+            trigger: FailureTrigger::AtAltitudeM,
+            value: 150.0,
+        },
+        FailureConfig {
+            name: "Throttle Limited",
+            enabled: false,
+            trigger: FailureTrigger::AtAltitudeM,
+            value: 1200.0,
+        },
+    ]
+}
+
+/// Non-blocking background image loader slot.
+struct AsyncTexture {
+    spawned: bool,
+    rx: Option<Receiver<Option<ColorImage>>>,
+    tex: Option<TextureHandle>,
+    cache_key: String,
+    candidates: Vec<&'static str>,
+    max_w: u32,
+    max_h: u32,
+}
+
+impl AsyncTexture {
+    fn new(
+        cache_key: String,
+        candidates: Vec<&'static str>,
+        max_w: u32,
+        max_h: u32,
+    ) -> Self {
+        Self {
+            spawned: false,
+            rx: None,
+            tex: None,
+            cache_key,
+            candidates,
+            max_w,
+            max_h,
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) -> Option<TextureHandle> {
+        if !self.spawned {
+            self.spawned = true;
+            let found = self.candidates.iter().find_map(|rel| {
+                [
+                    PathBuf::from(rel),
+                    PathBuf::from("..").join(rel),
+                    PathBuf::from("../..").join(rel),
+                ]
+                .into_iter()
+                .find(|p| p.is_file())
+            });
+            if let Some(path) = found {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.rx = Some(rx);
+                let max_w = self.max_w;
+                let max_h = self.max_h;
+                std::thread::spawn(move || {
+                    let result = (|| -> Option<ColorImage> {
+                        let bytes = std::fs::read(path).ok()?;
+                        let decoded = image::load_from_memory(&bytes).ok()?;
+                        let rgba = decoded.to_rgba8();
+                        let resized = if rgba.width() > max_w || rgba.height() > max_h {
+                            let scale = (max_w as f32 / rgba.width().max(1) as f32)
+                                .min(max_h as f32 / rgba.height().max(1) as f32);
+                            let nw = ((rgba.width() as f32 * scale).round() as u32).max(1);
+                            let nh = ((rgba.height() as f32 * scale).round() as u32).max(1);
+                            image::imageops::resize(
+                                &rgba,
+                                nw,
+                                nh,
+                                image::imageops::FilterType::Triangle,
+                            )
+                        } else {
+                            rgba
+                        };
+                        let size = [resized.width() as usize, resized.height() as usize];
+                        Some(ColorImage::from_rgba_unmultiplied(size, resized.as_raw()))
+                    })();
+                    let _ = tx.send(result);
+                });
+            }
+        }
+
+        if let Some(rx) = self.rx.as_ref() {
+            match rx.try_recv() {
+                Ok(Some(color_image)) => {
+                    self.tex = Some(ctx.load_texture(
+                        self.cache_key.clone(),
+                        color_image,
+                        TextureOptions::LINEAR,
+                    ));
+                    self.rx = None;
+                    ctx.request_repaint();
+                }
+                Ok(None) | Err(TryRecvError::Disconnected) => {
+                    self.rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        self.tex.clone()
+    }
+}
+
 pub struct MissionConfigState {
     pub vehicles: Vec<VehicleCatalogEntry>,
     pub sites: Vec<LandingSiteEntry>,
@@ -56,12 +230,13 @@ pub struct MissionConfigState {
     pub manual_lat_deg: f64,
     /// Manual or site-linked selenographic longitude (`-180..=180°`).
     pub manual_lon_deg: f64,
+    pub map_mode: MapZoomMode,
 
     pub start_phase: StartPhase,
     pub orbital: OrbitalElements,
     pub orbital_advanced_open: bool,
 
-    /// Solar elevation angle in degrees (`-90.0..=90.0`, slider `0.0..=90.0`).
+    /// Solar elevation angle in degrees (`-90.0..=90.0`).
     pub solar_elevation_deg: f32,
     pub illum_manual_override: bool,
 
@@ -72,6 +247,16 @@ pub struct MissionConfigState {
     pub epoch_hour: u32,
     pub epoch_minute: u32,
 
+    // Configure sub-view state
+    pub customize_open: bool,
+    pub customize_tab: CustomizeTab,
+    pub start_hot: bool,
+    pub main_prop_pct: f32,
+    pub rcs_prop_pct: f32,
+    pub payload_override_kg: f64,
+    pub cg_offset_m: [f64; 3],
+    pub failures: Vec<FailureConfig>,
+
     // Filters
     pub filter_class: String,
     pub filter_propulsion: String,
@@ -80,13 +265,11 @@ pub struct MissionConfigState {
     pub site_search: String,
     pub site_sort: SiteSort,
 
-    // Lazy texture caches
+    // Non-blocking texture caches
     backdrop_loaded: bool,
     backdrop_tex: Option<TextureHandle>,
-    lunar_map_spawned: bool,
-    lunar_map_rx: Option<Receiver<Option<ColorImage>>>,
-    lunar_map_tex: Option<TextureHandle>,
-    vehicle_thumbs: Vec<Option<Option<TextureHandle>>>,
+    lunar_map: AsyncTexture,
+    vehicle_thumbs: Vec<AsyncTexture>,
 }
 
 impl Default for MissionConfigState {
@@ -100,11 +283,30 @@ impl MissionConfigState {
         let vehicles = catalog_vehicles();
         let sites = catalog_sites();
         let presets = epoch_presets();
-        let thumb_count = vehicles.len();
+        let init_payload = vehicles
+            .first()
+            .map(|v| v.manifest.payload_mass_kg)
+            .unwrap_or(0.0);
         let (lat, lon) = sites
             .first()
             .map(|s| (s.latitude_deg, s.longitude_deg))
             .unwrap_or((0.0, 0.0));
+        let vehicle_thumbs = vehicles
+            .iter()
+            .map(|entry| {
+                let mut candidates = vec![entry.thumbnail_path];
+                if entry.silhouette == VehicleSilhouette::NovaC {
+                    candidates.push("docs/refs/im3_gold_front.png");
+                }
+                AsyncTexture::new(
+                    format!("vehicle_thumb_{}", entry.manifest.id),
+                    candidates,
+                    640,
+                    640,
+                )
+            })
+            .collect();
+
         let mut state = Self {
             vehicles,
             sites,
@@ -113,6 +315,7 @@ impl MissionConfigState {
             selected_site_idx: Some(0), // Reiner Gamma
             manual_lat_deg: lat,
             manual_lon_deg: lon,
+            map_mode: MapZoomMode::Macro,
             start_phase: StartPhase::Pdi15km,
             orbital: OrbitalElements::default(),
             orbital_advanced_open: false,
@@ -123,6 +326,14 @@ impl MissionConfigState {
             epoch_day: 14,
             epoch_hour: 4,
             epoch_minute: 12,
+            customize_open: false,
+            customize_tab: CustomizeTab::Overview,
+            start_hot: true,
+            main_prop_pct: 100.0_f32,
+            rcs_prop_pct: 100.0_f32,
+            payload_override_kg: init_payload,
+            cg_offset_m: [0.0, 0.0, 0.12],
+            failures: default_failures(),
             filter_class: "All Classes".to_owned(),
             filter_propulsion: "All Propulsion".to_owned(),
             filter_program: "All Programs".to_owned(),
@@ -131,20 +342,63 @@ impl MissionConfigState {
             site_sort: SiteSort::Id,
             backdrop_loaded: false,
             backdrop_tex: None,
-            lunar_map_spawned: false,
-            lunar_map_rx: None,
-            lunar_map_tex: None,
-            vehicle_thumbs: vec![None; thumb_count],
+            lunar_map: AsyncTexture::new(
+                "lunar_global_map_tex".to_owned(),
+                vec!["assets/lunar/global/wac_global_16ppd_0_360.png"],
+                1024,
+                512,
+            ),
+            vehicle_thumbs,
         };
         state.recompute_solar_elevation();
         state
+    }
+
+    pub fn select_vehicle(&mut self, idx: usize) {
+        let clamped = idx.min(self.vehicles.len().saturating_sub(1));
+        self.selected_vehicle_idx = clamped;
+        if let Some(entry) = self.vehicles.get(clamped) {
+            self.payload_override_kg = entry.manifest.payload_mass_kg;
+            self.main_prop_pct = 100.0_f32;
+            self.rcs_prop_pct = 100.0_f32;
+        }
     }
 
     pub fn selected_vehicle(&self) -> VehicleManifest {
         let idx = self
             .selected_vehicle_idx
             .min(self.vehicles.len().saturating_sub(1));
-        self.vehicles[idx].manifest.clone()
+        let mut m = self.vehicles[idx].manifest.clone();
+        m.propellant_mass_kg *= (self.main_prop_pct.clamp(0.0, 100.0) / 100.0) as f64;
+        m.payload_mass_kg = self.payload_override_kg.max(0.0);
+        m
+    }
+
+    pub fn current_propellant_kg(&self) -> f64 {
+        let idx = self
+            .selected_vehicle_idx
+            .min(self.vehicles.len().saturating_sub(1));
+        let base = self.vehicles[idx].manifest.propellant_mass_kg;
+        base * (self.main_prop_pct.clamp(0.0, 100.0) / 100.0) as f64
+    }
+
+    pub fn current_wet_mass_kg(&self) -> f64 {
+        let idx = self
+            .selected_vehicle_idx
+            .min(self.vehicles.len().saturating_sub(1));
+        let dry = self.vehicles[idx].manifest.dry_mass_kg;
+        dry + self.payload_override_kg.max(0.0) + self.current_propellant_kg()
+    }
+
+    pub fn current_delta_v_mps(&self) -> f64 {
+        const G0: f64 = 9.80665;
+        let idx = self
+            .selected_vehicle_idx
+            .min(self.vehicles.len().saturating_sub(1));
+        let entry = &self.vehicles[idx];
+        let m_dry = (entry.manifest.dry_mass_kg + self.payload_override_kg.max(0.0)).max(1.0);
+        let m_wet = m_dry + self.current_propellant_kg().max(0.0);
+        G0 * entry.manifest.nozzle_isp_s * (m_wet / m_dry).ln()
     }
 
     pub fn selected_site(&self) -> &LandingSiteEntry {
@@ -177,11 +431,9 @@ impl MissionConfigState {
             self.epoch_hour,
             self.epoch_minute,
         );
-        // Reference New Moon: 2000-01-06 18:14 UTC (JD 2451550.25972)
         const SYNODIC_DAYS: f64 = 29.530_588_853;
         const REF_NEW_MOON_JD: f64 = 2_451_550.259_72;
         let phase = ((jd - REF_NEW_MOON_JD) / SYNODIC_DAYS).rem_euclid(1.0);
-        // Subsolar selenographic longitude: New Moon -> 180°, Full Moon -> 0°.
         let subsolar_lon_deg = (180.0 - phase * 360.0).rem_euclid(360.0);
         let subsolar_lon = if subsolar_lon_deg > 180.0 {
             subsolar_lon_deg - 360.0
@@ -257,7 +509,7 @@ impl MissionConfigState {
                 "free-flight".to_owned(),
                 "No Target".to_owned(),
                 format!(
-                    "{:.2}°{} {:.2}°{}",
+                    "{:.4}°{} {:.4}°{}",
                     self.manual_lat_deg.abs(),
                     if self.manual_lat_deg >= 0.0 { "N" } else { "S" },
                     self.manual_lon_deg.abs(),
@@ -301,80 +553,12 @@ impl MissionConfigState {
         self.backdrop_tex.as_ref()
     }
 
-    /// Decode and downscale the 21.7 MB LRO WAC global mosaic on a background
-    /// thread so frame 1 renders instantaneously with the stylized lunar fallback.
-    fn ensure_lunar_map(&mut self, ctx: &egui::Context) -> Option<TextureHandle> {
-        if !self.lunar_map_spawned {
-            self.lunar_map_spawned = true;
-            let rel = "assets/lunar/global/wac_global_16ppd_0_360.png";
-            let candidates = [
-                PathBuf::from(rel),
-                PathBuf::from("..").join(rel),
-                PathBuf::from("../..").join(rel),
-            ];
-            if let Some(path) = candidates.into_iter().find(|p| p.is_file()) {
-                let (tx, rx) = std::sync::mpsc::channel();
-                self.lunar_map_rx = Some(rx);
-                std::thread::spawn(move || {
-                    let result = (|| -> Option<ColorImage> {
-                        let bytes = std::fs::read(path).ok()?;
-                        let decoded = image::load_from_memory(&bytes).ok()?;
-                        let rgba = decoded.to_rgba8();
-                        let max_w = 1024_u32;
-                        let max_h = 512_u32;
-                        let resized = if rgba.width() > max_w || rgba.height() > max_h {
-                            image::imageops::resize(
-                                &rgba,
-                                max_w,
-                                max_h,
-                                image::imageops::FilterType::Triangle,
-                            )
-                        } else {
-                            rgba
-                        };
-                        let size = [resized.width() as usize, resized.height() as usize];
-                        Some(ColorImage::from_rgba_unmultiplied(size, resized.as_raw()))
-                    })();
-                    let _ = tx.send(result);
-                });
-            }
-        }
-
-        if let Some(rx) = self.lunar_map_rx.as_ref() {
-            match rx.try_recv() {
-                Ok(Some(color_image)) => {
-                    self.lunar_map_tex = Some(ctx.load_texture(
-                        "lunar_global_map_tex",
-                        color_image,
-                        TextureOptions::LINEAR,
-                    ));
-                    self.lunar_map_rx = None;
-                    ctx.request_repaint();
-                }
-                Ok(None) | Err(TryRecvError::Disconnected) => {
-                    self.lunar_map_rx = None;
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-
-        self.lunar_map_tex.clone()
+    fn poll_lunar_map(&mut self, ctx: &egui::Context) -> Option<TextureHandle> {
+        self.lunar_map.poll(ctx)
     }
 
-    fn ensure_vehicle_thumb(&mut self, ctx: &egui::Context, idx: usize) -> Option<TextureHandle> {
-        if idx >= self.vehicles.len() {
-            return None;
-        }
-        if self.vehicle_thumbs[idx].is_none() {
-            let entry = &self.vehicles[idx];
-            let tex = theme::load_local_texture(
-                ctx,
-                entry.thumbnail_path,
-                &format!("vehicle_thumb_{}", entry.manifest.id),
-            );
-            self.vehicle_thumbs[idx] = Some(tex);
-        }
-        self.vehicle_thumbs[idx].as_ref().and_then(|o| o.clone())
+    fn poll_vehicle_thumb(&mut self, ctx: &egui::Context, idx: usize) -> Option<TextureHandle> {
+        self.vehicle_thumbs.get_mut(idx)?.poll(ctx)
     }
 }
 
@@ -456,7 +640,7 @@ pub fn show(ui: &mut Ui, state: &mut MissionConfigState) -> ConfigAction {
         TEXT_PRIMARY,
     );
 
-    // ── Two-column content area (~60% left, ~40% right, 12 px gutter) ─────────
+    // ── Two-column content area (~62% left, ~38% right, 12 px gutter) ─────────
     let pad = 14.0_f32;
     let gutter = 12.0_f32;
     let bot_btn_space = 50.0_f32;
@@ -464,18 +648,22 @@ pub fn show(ui: &mut Ui, state: &mut MissionConfigState) -> ConfigAction {
         Pos2::new(rect.left() + pad, top_bar.bottom() + pad),
         Pos2::new(rect.right() - pad, rect.bottom() - bot_btn_space),
     );
-    let left_w = ((content.width() - gutter) * 0.60_f32).floor().max(120.0_f32);
+    let left_w = ((content.width() - gutter) * 0.62_f32).floor().max(120.0_f32);
     let left_rect = Rect::from_min_size(content.min, Vec2::new(left_w, content.height().max(120.0_f32)));
     let right_rect = Rect::from_min_max(
         Pos2::new(left_rect.right() + gutter, content.top()),
         content.right_bottom(),
     );
 
-    // Left column: VEHICLE
-    draw_vehicle_panel(ui, left_rect, state);
+    // Left column: VEHICLE grid OR X-Plane-inspired Configure sub-view
+    if state.customize_open {
+        draw_customize_panel(ui, left_rect, state);
+    } else {
+        draw_vehicle_panel(ui, left_rect, state);
+    }
 
     // Right column: scrollable stack of LANDING SITE, START SITUATION, ILLUMINATION, EPOCH / UTC
-    let lunar_map_tex = state.ensure_lunar_map(ui.ctx());
+    let lunar_map_tex = state.poll_lunar_map(ui.ctx());
     ui.scope_builder(UiBuilder::new().max_rect(right_rect), |ui| {
         ScrollArea::vertical()
             .id_salt("cfg_right_scroll")
@@ -647,14 +835,17 @@ fn draw_vehicle_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState) {
                 let cols = if avail_w >= 520.0_f32 { 3 } else { 2 };
                 let card_gap = 10.0_f32;
                 let card_w = ((avail_w - card_gap * (cols - 1) as f32) / cols as f32).max(80.0_f32);
-                let card_h = 152.0_f32;
+                let card_h = 160.0_f32;
+
+                let mut pending_select: Option<usize> = None;
+                let mut pending_customize: Option<usize> = None;
 
                 for row in filtered.chunks(cols) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = card_gap;
                         for &idx in row {
                             let selected = state.selected_vehicle_idx == idx;
-                            let thumb = state.ensure_vehicle_thumb(&ctx, idx);
+                            let thumb = state.poll_vehicle_thumb(&ctx, idx);
                             let entry = &state.vehicles[idx];
                             let (card_rect, resp) =
                                 ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
@@ -692,10 +883,10 @@ fn draw_vehicle_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState) {
                                 TEXT_PRIMARY,
                             );
 
-                            // Render 3D model PNG thumbnail if present, else minimal orthographic placeholder.
+                            // Real 3D model render thumbnail when available, else minimal orthographic placeholder.
                             let art_rect = Rect::from_min_max(
                                 Pos2::new(card_rect.left() + 10.0_f32, card_rect.top() + 34.0_f32),
-                                Pos2::new(card_rect.right() - 10.0_f32, card_rect.bottom() - 32.0_f32),
+                                Pos2::new(card_rect.right() - 10.0_f32, card_rect.bottom() - 36.0_f32),
                             );
                             if let Some(tex) = thumb.as_ref() {
                                 paint_contain_texture(&cp, art_rect, tex);
@@ -706,25 +897,404 @@ fn draw_vehicle_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState) {
                             // Chemical propulsion + starting delta-V at bottom-left.
                             let dv = entry.starting_delta_v_mps().max(0.0).round() as u64;
                             cp.text(
-                                Pos2::new(card_rect.left() + 10.0_f32, card_rect.bottom() - 11.0_f32),
+                                Pos2::new(card_rect.left() + 10.0_f32, card_rect.bottom() - 12.0_f32),
                                 Align2::LEFT_BOTTOM,
                                 format!("{} · ΔV {} m/s", entry.propulsion, format_thousands(dv)),
                                 FontId::monospace(9.5_f32),
                                 TEXT_MUTED,
                             );
 
-                            if resp.clicked() {
-                                state.selected_vehicle_idx = idx;
+                            // Explicit bottom-right `Configure` button on selected craft card.
+                            let mut configure_clicked = false;
+                            if selected {
+                                let cfg_btn = Rect::from_min_size(
+                                    Pos2::new(card_rect.right() - 78.0_f32, card_rect.bottom() - 28.0_f32),
+                                    Vec2::new(68.0_f32, 20.0_f32),
+                                );
+                                let cfg_resp = ui.interact(
+                                    cfg_btn,
+                                    ui.id().with(("cfg_open_customize", idx)),
+                                    Sense::click(),
+                                );
+                                cp.rect_filled(
+                                    cfg_btn,
+                                    RADIUS,
+                                    if cfg_resp.hovered() { ACCENT_HOVER } else { ACCENT },
+                                );
+                                cp.text(
+                                    cfg_btn.center(),
+                                    Align2::CENTER_CENTER,
+                                    "Configure",
+                                    FontId::proportional(10.0_f32),
+                                    TEXT_PRIMARY,
+                                );
+                                if cfg_resp.clicked() {
+                                    configure_clicked = true;
+                                    pending_customize = Some(idx);
+                                }
+                            }
+
+                            if !configure_clicked && resp.clicked() {
+                                pending_select = Some(idx);
                             }
                         }
                     });
                     ui.add_space(card_gap);
                 }
+
+                if let Some(idx) = pending_customize {
+                    state.select_vehicle(idx);
+                    state.customize_open = true;
+                    state.customize_tab = CustomizeTab::Overview;
+                } else if let Some(idx) = pending_select {
+                    state.select_vehicle(idx);
+                }
             });
     });
 }
 
-fn draw_site_card(ui: &mut Ui, state: &mut MissionConfigState, lunar_map_tex: Option<&TextureHandle>) {
+fn draw_customize_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState) {
+    let painter = ui.painter_at(rect);
+    draw_panel_chrome(&painter, rect, "VEHICLE");
+
+    let idx = state
+        .selected_vehicle_idx
+        .min(state.vehicles.len().saturating_sub(1));
+    let thumb = state.poll_vehicle_thumb(ui.ctx(), idx);
+
+    let bot_bar_h = 44.0_f32;
+    let body_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 14.0_f32, rect.top() + 34.0_f32),
+        Pos2::new(rect.right() - 14.0_f32, rect.bottom() - bot_bar_h - 6.0_f32),
+    );
+    let bot_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 1.0_f32, rect.bottom() - bot_bar_h),
+        Pos2::new(rect.right() - 1.0_f32, rect.bottom() - 1.0_f32),
+    );
+
+    // Bottom sub-tab bar matching X-Plane 12 Configure layout.
+    let bp = ui.painter_at(bot_rect);
+    bp.rect_filled(bot_rect, 0.0_f32, PANEL_BG_DARK);
+    bp.line_segment(
+        [bot_rect.left_top(), bot_rect.right_top()],
+        Stroke::new(1.0_f32, HAIRLINE),
+    );
+
+    ui.scope_builder(UiBuilder::new().max_rect(body_rect), |ui| {
+        // Top row: `< Back to List` + vehicle title
+        ui.horizontal(|ui| {
+            let back_btn = egui::Button::new(
+                egui::RichText::new("< Back to List")
+                    .size(11.0_f32)
+                    .color(TEXT_PRIMARY),
+            )
+            .fill(CARD_BG)
+            .stroke(Stroke::new(1.0_f32, HAIRLINE))
+            .corner_radius(RADIUS);
+            if ui.add(back_btn).clicked() {
+                state.customize_open = false;
+            }
+            ui.add_space(10.0_f32);
+            let title = state.vehicles[idx].card_title.to_uppercase();
+            ui.label(
+                egui::RichText::new(title)
+                    .size(15.5_f32)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            if state.customize_tab != CustomizeTab::Overview {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ov_btn = egui::Button::new(
+                        egui::RichText::new("Overview")
+                            .size(10.5_f32)
+                            .color(TEXT_PRIMARY),
+                    )
+                    .fill(CARD_BG)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                    .corner_radius(RADIUS);
+                    if ui.add(ov_btn).clicked() {
+                        state.customize_tab = CustomizeTab::Overview;
+                    }
+                });
+            }
+        });
+
+        ui.add_space(8.0_f32);
+
+        match state.customize_tab {
+            CustomizeTab::Overview => {
+                let entry = &state.vehicles[idx];
+                let preview_h = (ui.available_height() * 0.56_f32).clamp(150.0_f32, 280.0_f32);
+                let (art_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), preview_h),
+                    Sense::hover(),
+                );
+                let ap = ui.painter_at(art_rect);
+                ap.rect_filled(art_rect, RADIUS, Color32::from_rgba_unmultiplied(10, 14, 19, 175));
+                ap.rect_stroke(art_rect, RADIUS, Stroke::new(1.0_f32, HAIRLINE), StrokeKind::Inside);
+
+                let inner_art = art_rect.shrink(14.0_f32);
+                if let Some(tex) = thumb.as_ref() {
+                    paint_contain_texture(&ap, inner_art, tex);
+                } else {
+                    paint_lander_silhouette(&ap, inner_art, entry.silhouette, true);
+                }
+
+                ui.add_space(14.0_f32);
+
+                let dv_live = state.current_delta_v_mps().max(0.0).round() as u64;
+                let wet_kg = state.current_wet_mass_kg().round() as u64;
+                egui::Grid::new("cfg_cust_specs")
+                    .num_columns(2)
+                    .spacing([28.0_f32, 6.0_f32])
+                    .show(ui, |ui| {
+                        spec_row(ui, "CLASS", entry.vehicle_class);
+                        spec_row(ui, "PROPULSION", entry.propulsion);
+                        spec_row(
+                            ui,
+                            "DRY MASS",
+                            &format!("{} kg", format_thousands(entry.manifest.dry_mass_kg.round() as u64)),
+                        );
+                        spec_row(
+                            ui,
+                            "WET MASS",
+                            &format!("{} kg", format_thousands(wet_kg)),
+                        );
+                        spec_row(
+                            ui,
+                            "STARTING ΔV",
+                            &format!("{} m/s", format_thousands(dv_live)),
+                        );
+                        spec_row(
+                            ui,
+                            "THRUST / ISP",
+                            &format!(
+                                "{} N  ·  {:.0} s",
+                                format_thousands(entry.manifest.main_engine_thrust_n.round() as u64),
+                                entry.manifest.nozzle_isp_s
+                            ),
+                        );
+                    });
+            }
+            CustomizeTab::MassPropellant => {
+                ui.label(
+                    egui::RichText::new("MASS, CG & PROPELLANT")
+                        .monospace()
+                        .size(11.0_f32)
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(10.0_f32);
+
+                let max_payload = (state.vehicles[idx].manifest.payload_mass_kg * 2.5).max(500.0);
+                egui::Grid::new("cfg_mass_grid")
+                    .num_columns(2)
+                    .spacing([20.0_f32, 10.0_f32])
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new("Main Propellant").size(11.5_f32).color(TEXT_MUTED));
+                        ui.add(
+                            Slider::new(&mut state.main_prop_pct, 0.0_f32..=100.0_f32)
+                                .suffix("%")
+                                .fixed_decimals(1),
+                        );
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("RCS Propellant").size(11.5_f32).color(TEXT_MUTED));
+                        ui.add(
+                            Slider::new(&mut state.rcs_prop_pct, 0.0_f32..=100.0_f32)
+                                .suffix("%")
+                                .fixed_decimals(1),
+                        );
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Payload Mass").size(11.5_f32).color(TEXT_MUTED));
+                        ui.add(
+                            Slider::new(&mut state.payload_override_kg, 0.0..=max_payload)
+                                .suffix(" kg")
+                                .fixed_decimals(0),
+                        );
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("CG Offset (m)").size(11.5_f32).color(TEXT_MUTED));
+                        ui.horizontal(|ui| {
+                            for (axis, val) in ["X", "Y", "Z"].iter().zip(state.cg_offset_m.iter_mut()) {
+                                ui.label(egui::RichText::new(*axis).monospace().size(10.0_f32).color(TEXT_MUTED));
+                                ui.add_sized(
+                                    [68.0_f32, 20.0_f32],
+                                    DragValue::new(val)
+                                        .speed(0.01)
+                                        .range(-1.5..=1.5)
+                                        .fixed_decimals(2),
+                                );
+                            }
+                        });
+                        ui.end_row();
+                    });
+
+                ui.add_space(18.0_f32);
+                let frame = egui::Frame::NONE
+                    .fill(PANEL_BG_DARK)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                    .corner_radius(RADIUS)
+                    .inner_margin(egui::Margin::symmetric(14, 10));
+                frame.show(ui, |ui| {
+                    egui::Grid::new("cfg_mass_readout")
+                        .num_columns(2)
+                        .spacing([28.0_f32, 6.0_f32])
+                        .show(ui, |ui| {
+                            spec_row(
+                                ui,
+                                "PROPELLANT MASS",
+                                &format!("{} kg", format_thousands(state.current_propellant_kg().round() as u64)),
+                            );
+                            spec_row(
+                                ui,
+                                "COMPUTED WET MASS",
+                                &format!("{} kg", format_thousands(state.current_wet_mass_kg().round() as u64)),
+                            );
+                            spec_row(
+                                ui,
+                                "STARTING ΔV (LIVE)",
+                                &format!("{} m/s", format_thousands(state.current_delta_v_mps().max(0.0).round() as u64)),
+                            );
+                        });
+                });
+            }
+            CustomizeTab::Failures => {
+                ui.label(
+                    egui::RichText::new("GNC & PROPULSION FAULT INJECTION")
+                        .monospace()
+                        .size(11.0_f32)
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(8.0_f32);
+
+                ScrollArea::vertical()
+                    .id_salt("cfg_failures_scroll")
+                    .show(ui, |ui| {
+                        egui::Grid::new("cfg_failures_grid")
+                            .num_columns(4)
+                            .spacing([14.0_f32, 8.0_f32])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new("ARM").monospace().size(9.5_f32).color(TEXT_MUTED));
+                                ui.label(egui::RichText::new("FAULT").monospace().size(9.5_f32).color(TEXT_MUTED));
+                                ui.label(egui::RichText::new("TRIGGER").monospace().size(9.5_f32).color(TEXT_MUTED));
+                                ui.label(egui::RichText::new("THRESHOLD").monospace().size(9.5_f32).color(TEXT_MUTED));
+                                ui.end_row();
+
+                                for (fi, fault) in state.failures.iter_mut().enumerate() {
+                                    ui.checkbox(&mut fault.enabled, "");
+                                    ui.label(
+                                        egui::RichText::new(fault.name)
+                                            .size(11.5_f32)
+                                            .color(if fault.enabled { TEXT_PRIMARY } else { TEXT_MUTED }),
+                                    );
+                                    ComboBox::from_id_salt(("cfg_fail_trig", fi))
+                                        .selected_text(fault.trigger.label())
+                                        .width(96.0_f32)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut fault.trigger,
+                                                FailureTrigger::AtAltitudeM,
+                                                FailureTrigger::AtAltitudeM.label(),
+                                            );
+                                            ui.selectable_value(
+                                                &mut fault.trigger,
+                                                FailureTrigger::AtTimeS,
+                                                FailureTrigger::AtTimeS.label(),
+                                            );
+                                        });
+                                    let suffix = match fault.trigger {
+                                        FailureTrigger::AtAltitudeM => " m",
+                                        FailureTrigger::AtTimeS => " s",
+                                    };
+                                    ui.add_sized(
+                                        [88.0_f32, 20.0_f32],
+                                        DragValue::new(&mut fault.value)
+                                            .speed(10.0)
+                                            .range(0.0..=50_000.0)
+                                            .suffix(suffix)
+                                            .fixed_decimals(0),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
+        }
+    });
+
+    // Populate bottom sub-tab buttons + `Start hot` checkbox.
+    let bot_inner = bot_rect.shrink2(Vec2::new(12.0_f32, 6.0_f32));
+    ui.scope_builder(UiBuilder::new().max_rect(bot_inner), |ui| {
+        ui.horizontal_centered(|ui| {
+            let mass_active = state.customize_tab == CustomizeTab::MassPropellant;
+            let mass_btn = egui::Button::new(
+                egui::RichText::new("Mass, CG & Propellant")
+                    .size(11.0_f32)
+                    .color(TEXT_PRIMARY),
+            )
+            .fill(if mass_active { ACCENT_HOVER } else { ACCENT })
+            .stroke(Stroke::NONE)
+            .corner_radius(RADIUS);
+            if ui.add(mass_btn).clicked() {
+                state.customize_tab = if mass_active {
+                    CustomizeTab::Overview
+                } else {
+                    CustomizeTab::MassPropellant
+                };
+            }
+
+            let fail_active = state.customize_tab == CustomizeTab::Failures;
+            let fail_btn = egui::Button::new(
+                egui::RichText::new("Failures")
+                    .size(11.0_f32)
+                    .color(TEXT_PRIMARY),
+            )
+            .fill(if fail_active { ACCENT_HOVER } else { ACCENT })
+            .stroke(Stroke::NONE)
+            .corner_radius(RADIUS);
+            if ui.add(fail_btn).clicked() {
+                state.customize_tab = if fail_active {
+                    CustomizeTab::Overview
+                } else {
+                    CustomizeTab::Failures
+                };
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.checkbox(
+                    &mut state.start_hot,
+                    egui::RichText::new("Start hot (avionics & tanks armed)")
+                        .size(11.0_f32)
+                        .color(TEXT_PRIMARY),
+                );
+            });
+        });
+    });
+}
+
+fn spec_row(ui: &mut Ui, label: &str, value: &str) {
+    ui.label(
+        egui::RichText::new(label)
+            .monospace()
+            .size(10.0_f32)
+            .color(TEXT_MUTED),
+    );
+    ui.label(
+        egui::RichText::new(value)
+            .monospace()
+            .size(11.5_f32)
+            .color(TEXT_PRIMARY),
+    );
+    ui.end_row();
+}
+
+fn draw_site_card(
+    ui: &mut Ui,
+    state: &mut MissionConfigState,
+    lunar_map_tex: Option<&TextureHandle>,
+) {
     draw_card_frame(ui, "LANDING SITE", |ui| {
         ui.label(
             egui::RichText::new("Preloads guidance computer target (optional)")
@@ -784,7 +1354,7 @@ fn draw_site_card(ui: &mut Ui, state: &mut MissionConfigState, lunar_map_tex: Op
 
         ScrollArea::vertical()
             .id_salt("cfg_site_scroll")
-            .max_height(112.0_f32)
+            .max_height(104.0_f32)
             .show(ui, |ui| {
                 // `None` row
                 let none_selected = state.selected_site_idx.is_none();
@@ -879,64 +1449,150 @@ fn draw_site_card(ui: &mut Ui, state: &mut MissionConfigState, lunar_map_tex: Op
 
         ui.add_space(6.0_f32);
 
-        // Manual Latitude / Longitude inputs
+        // Wider high-precision manual Latitude / Longitude inputs (never clip)
         let mut coords_changed = false;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Lat").monospace().size(10.0_f32).color(TEXT_MUTED));
             coords_changed |= ui
-                .add(
+                .add_sized(
+                    [106.0_f32, 20.0_f32],
                     DragValue::new(&mut state.manual_lat_deg)
-                        .speed(0.1)
+                        .speed(0.05)
                         .range(-90.0..=90.0)
                         .suffix("°")
-                        .fixed_decimals(2),
+                        .fixed_decimals(4),
                 )
                 .changed();
-            ui.add_space(8.0_f32);
+            ui.add_space(10.0_f32);
             ui.label(egui::RichText::new("Lon").monospace().size(10.0_f32).color(TEXT_MUTED));
             coords_changed |= ui
-                .add(
+                .add_sized(
+                    [108.0_f32, 20.0_f32],
                     DragValue::new(&mut state.manual_lon_deg)
-                        .speed(0.1)
+                        .speed(0.05)
                         .range(-180.0..=180.0)
                         .suffix("°")
-                        .fixed_decimals(2),
+                        .fixed_decimals(4),
                 )
                 .changed();
         });
 
         ui.add_space(6.0_f32);
 
-        // Compact 2D equirectangular lunar surface map with clickable pin
+        // Compact 2D equirectangular lunar surface map with Site/Macro toggle
         let map_w = ui.available_width().max(60.0_f32);
-        let map_h = (map_w * 0.34_f32).clamp(84.0_f32, 118.0_f32);
+        let map_h = (map_w * 0.36_f32).clamp(92.0_f32, 132.0_f32);
         let (map_rect, map_resp) =
             ui.allocate_exact_size(Vec2::new(map_w, map_h), Sense::click_and_drag());
-        if (map_resp.clicked() || map_resp.dragged())
+
+        let (lon_min, lon_max, lat_min, lat_max) = map_view_bounds(
+            state.map_mode,
+            state.manual_lat_deg,
+            state.manual_lon_deg,
+        );
+
+        let toggle_rect = Rect::from_min_size(
+            Pos2::new(map_rect.right() - 88.0_f32, map_rect.top() + 6.0_f32),
+            Vec2::new(82.0_f32, 18.0_f32),
+        );
+        let site_btn = Rect::from_min_size(toggle_rect.min, Vec2::new(41.0_f32, 18.0_f32));
+        let macro_btn = Rect::from_min_size(
+            Pos2::new(toggle_rect.left() + 41.0_f32, toggle_rect.top()),
+            Vec2::new(41.0_f32, 18.0_f32),
+        );
+
+        let site_resp = ui.interact(site_btn, ui.id().with("map_mode_site"), Sense::click());
+        let macro_resp = ui.interact(macro_btn, ui.id().with("map_mode_macro"), Sense::click());
+        let toggle_clicked = site_resp.clicked() || macro_resp.clicked();
+        if site_resp.clicked() {
+            state.map_mode = MapZoomMode::Site;
+        } else if macro_resp.clicked() {
+            state.map_mode = MapZoomMode::Macro;
+        }
+
+        if !toggle_clicked
+            && (map_resp.clicked() || map_resp.dragged())
             && state.selected_site_idx.is_some()
             && map_rect.width() > 0.0_f32
             && map_rect.height() > 0.0_f32
         {
             if let Some(pos) = map_resp.interact_pointer_pos() {
-                let u = ((pos.x - map_rect.left()) / map_rect.width()).clamp(0.0_f32, 1.0_f32);
-                let v = ((pos.y - map_rect.top()) / map_rect.height()).clamp(0.0_f32, 1.0_f32);
-                state.manual_lon_deg = (u as f64 * 360.0 - 180.0).clamp(-180.0, 180.0);
-                state.manual_lat_deg = (90.0 - v as f64 * 180.0).clamp(-90.0, 90.0);
+                let u = ((pos.x - map_rect.left()) / map_rect.width()).clamp(0.0_f32, 1.0_f32) as f64;
+                let v = ((pos.y - map_rect.top()) / map_rect.height()).clamp(0.0_f32, 1.0_f32) as f64;
+                state.manual_lon_deg = (lon_min + u * (lon_max - lon_min)).clamp(-180.0, 180.0);
+                state.manual_lat_deg = (lat_max - v * (lat_max - lat_min)).clamp(-90.0, 90.0);
                 coords_changed = true;
             }
         }
         if coords_changed {
             state.recompute_solar_elevation();
         }
+
+        let mp = ui.painter_at(map_rect);
         paint_lunar_map(
-            &ui.painter_at(map_rect),
+            &mp,
             map_rect,
             lunar_map_tex,
             state.selected_site_idx.is_some(),
             state.manual_lat_deg,
             state.manual_lon_deg,
+            lon_min,
+            lon_max,
+            lat_min,
+            lat_max,
+        );
+
+        // Paint crisp `Site | Macro` toggle overlay
+        mp.rect_filled(toggle_rect, RADIUS, Color32::from_rgba_unmultiplied(11, 15, 20, 224));
+        mp.rect_stroke(toggle_rect, RADIUS, Stroke::new(1.0_f32, HAIRLINE_STRONG), StrokeKind::Inside);
+        let active_rect = match state.map_mode {
+            MapZoomMode::Site => site_btn,
+            MapZoomMode::Macro => macro_btn,
+        };
+        mp.rect_filled(active_rect, RADIUS, ACCENT);
+        mp.text(
+            site_btn.center(),
+            Align2::CENTER_CENTER,
+            "Site",
+            FontId::monospace(9.0_f32),
+            if state.map_mode == MapZoomMode::Site { TEXT_PRIMARY } else { TEXT_MUTED },
+        );
+        mp.text(
+            macro_btn.center(),
+            Align2::CENTER_CENTER,
+            "Macro",
+            FontId::monospace(9.0_f32),
+            if state.map_mode == MapZoomMode::Macro { TEXT_PRIMARY } else { TEXT_MUTED },
         );
     });
+}
+
+fn map_view_bounds(mode: MapZoomMode, lat_deg: f64, lon_deg: f64) -> (f64, f64, f64, f64) {
+    match mode {
+        MapZoomMode::Macro => (-180.0, 180.0, -90.0, 90.0),
+        MapZoomMode::Site => {
+            const HALF_SPAN: f64 = 15.0;
+            let mut lon_min = lon_deg - HALF_SPAN;
+            let mut lon_max = lon_deg + HALF_SPAN;
+            if lon_min < -180.0 {
+                lon_min = -180.0;
+                lon_max = -180.0 + HALF_SPAN * 2.0;
+            } else if lon_max > 180.0 {
+                lon_max = 180.0;
+                lon_min = 180.0 - HALF_SPAN * 2.0;
+            }
+            let mut lat_min = lat_deg - HALF_SPAN;
+            let mut lat_max = lat_deg + HALF_SPAN;
+            if lat_min < -90.0 {
+                lat_min = -90.0;
+                lat_max = -90.0 + HALF_SPAN * 2.0;
+            } else if lat_max > 90.0 {
+                lat_max = 90.0;
+                lat_min = 90.0 - HALF_SPAN * 2.0;
+            }
+            (lon_min, lon_max, lat_min, lat_max)
+        }
+    }
 }
 
 fn draw_situation_card(ui: &mut Ui, state: &mut MissionConfigState) {
@@ -1073,7 +1729,7 @@ fn draw_illumination_card(ui: &mut Ui, state: &mut MissionConfigState) {
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(state.lighting_summary())
-                    .size(12.5_f32)
+                    .size(12.0_f32)
                     .color(TEXT_PRIMARY),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1088,6 +1744,13 @@ fn draw_illumination_card(ui: &mut Ui, state: &mut MissionConfigState) {
         });
 
         ui.add_space(4.0_f32);
+
+        // Flat moving sun elevation diagram with crater lip & dynamic cot(elev) shadow.
+        let diag_w = ui.available_width().max(120.0_f32);
+        let (diag_rect, _) = ui.allocate_exact_size(Vec2::new(diag_w, 64.0_f32), Sense::hover());
+        paint_sun_diagram(&ui.painter_at(diag_rect), diag_rect, state.solar_elevation_deg);
+
+        ui.add_space(4.0_f32);
         ui.add_enabled_ui(state.illum_manual_override, |ui| {
             ui.spacing_mut().slider_width = (ui.available_width() - 8.0_f32).max(120.0_f32);
             ui.add(
@@ -1096,6 +1759,103 @@ fn draw_illumination_card(ui: &mut Ui, state: &mut MissionConfigState) {
             );
         });
     });
+}
+
+fn paint_sun_diagram(painter: &egui::Painter, rect: Rect, elevation_deg: f32) {
+    painter.rect_filled(rect, RADIUS, Color32::from_rgb(12, 16, 22));
+
+    let horizon_y = rect.bottom() - 14.0_f32;
+    let cx = rect.left() + rect.width() * 0.48_f32;
+    let arc_r = (rect.height() - 24.0_f32).max(20.0_f32);
+
+    // Subtle 180° sun path arc.
+    let arc_stroke = Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34));
+    let mut arc_pts = Vec::with_capacity(25);
+    for i in 0..=24 {
+        let t = i as f32 / 24.0_f32;
+        let a = std::f32::consts::PI * (1.0_f32 - t);
+        arc_pts.push(Pos2::new(cx + a.cos() * arc_r, horizon_y - a.sin() * arc_r));
+    }
+    painter.add(Shape::line(arc_pts, arc_stroke));
+
+    // Small lunar crater ridge/lip seated on horizon.
+    let crater_lip_x = cx - 4.0_f32;
+    let crater_h = 8.5_f32;
+    let ridge_pts = vec![
+        Pos2::new(cx - 26.0_f32, horizon_y),
+        Pos2::new(cx - 16.0_f32, horizon_y - 4.5_f32),
+        Pos2::new(crater_lip_x, horizon_y - crater_h),
+        Pos2::new(cx + 6.0_f32, horizon_y - 2.0_f32),
+        Pos2::new(cx + 12.0_f32, horizon_y),
+    ];
+    painter.add(Shape::convex_polygon(
+        ridge_pts.clone(),
+        Color32::from_rgb(44, 50, 58),
+        Stroke::NONE,
+    ));
+    painter.add(Shape::line(
+        ridge_pts,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(210, 218, 228, 120)),
+    ));
+
+    // Dynamic shadow cast across the horizon proportional to cot(elevation).
+    let clamped = elevation_deg.clamp(-10.0_f32, 90.0_f32);
+    if clamped > 0.2_f32 {
+        let elev_r = clamped.to_radians();
+        let sun_a = std::f32::consts::PI - elev_r;
+        let sun_pos = Pos2::new(cx + sun_a.cos() * arc_r, horizon_y - sun_a.sin() * arc_r);
+
+        let cot = (elev_r.cos() / elev_r.sin().max(0.05_f32)).max(0.0_f32);
+        let shadow_len = (crater_h * cot).min(rect.right() - crater_lip_x - 6.0_f32);
+        let shadow_end = Pos2::new(crater_lip_x + shadow_len, horizon_y);
+
+        // Grazing ray line from sun across crater lip to shadow tip.
+        painter.line_segment(
+            [sun_pos, shadow_end],
+            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(234, 236, 239, 95)),
+        );
+        // Dark flat shadow strip on horizon.
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(crater_lip_x, horizon_y - 0.5_f32),
+                Pos2::new(shadow_end.x, horizon_y + 4.0_f32),
+            ),
+            0.0_f32,
+            Color32::from_rgba_unmultiplied(4, 6, 9, 230),
+        );
+
+        // Flat sun disc (no neon glow).
+        painter.circle_filled(sun_pos, 4.0_f32, TEXT_PRIMARY);
+        painter.circle_stroke(
+            sun_pos,
+            6.0_f32,
+            Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(234, 236, 239, 100)),
+        );
+    } else {
+        // Below horizon (lunar night): full dark ground bar + dim disc beneath horizon.
+        let night_x = cx - arc_r * 0.92_f32;
+        let night_y = horizon_y + 6.0_f32;
+        painter.circle_stroke(
+            Pos2::new(night_x, night_y),
+            3.5_f32,
+            Stroke::new(1.0_f32, TEXT_MUTED),
+        );
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(rect.left() + 6.0_f32, horizon_y),
+                Pos2::new(rect.right() - 6.0_f32, horizon_y + 4.0_f32),
+            ),
+            0.0_f32,
+            Color32::from_rgba_unmultiplied(4, 6, 9, 230),
+        );
+    }
+
+    // Horizon line on top.
+    painter.line_segment(
+        [Pos2::new(rect.left() + 6.0_f32, horizon_y), Pos2::new(rect.right() - 6.0_f32, horizon_y)],
+        Stroke::new(1.0_f32, HAIRLINE_STRONG),
+    );
+    painter.rect_stroke(rect, RADIUS, Stroke::new(1.0_f32, HAIRLINE), StrokeKind::Inside);
 }
 
 fn draw_epoch_card(ui: &mut Ui, state: &mut MissionConfigState) {
@@ -1160,7 +1920,8 @@ fn draw_epoch_card(ui: &mut Ui, state: &mut MissionConfigState) {
     });
 }
 
-/// Paint an equirectangular lunar map (`-180°..+180°` lon, `+90°..-90°` lat) with pin.
+/// Paint an equirectangular lunar map (`lon_min..lon_max`, `lat_min..lat_max`) with pin.
+#[allow(clippy::too_many_arguments)]
 fn paint_lunar_map(
     painter: &egui::Painter,
     rect: Rect,
@@ -1168,68 +1929,112 @@ fn paint_lunar_map(
     show_pin: bool,
     lat_deg: f64,
     lon_deg: f64,
+    lon_min: f64,
+    lon_max: f64,
+    lat_min: f64,
+    lat_max: f64,
 ) {
     painter.rect_filled(rect, RADIUS, Color32::from_rgb(16, 19, 24));
 
+    let lon_span = (lon_max - lon_min).max(1e-6);
+    let lat_span = (lat_max - lat_min).max(1e-6);
+    let v0 = ((90.0 - lat_max) / 180.0).clamp(0.0, 1.0) as f32;
+    let v1 = ((90.0 - lat_min) / 180.0).clamp(0.0, 1.0) as f32;
+
     if let Some(tex) = texture {
-        // `wac_global_16ppd_0_360.png` spans 0°..360°E; split so 0° sits centered.
-        let mid_x = rect.center().x;
-        let left_half = Rect::from_min_max(rect.min, Pos2::new(mid_x, rect.bottom()));
-        let right_half = Rect::from_min_max(Pos2::new(mid_x, rect.top()), rect.max);
+        // `wac_global_16ppd_0_360.png` spans 0°..360°E; handle prime-meridian seam cleanly.
         let tint = Color32::from_rgb(205, 210, 218);
-        painter.image(
-            tex.id(),
-            left_half,
-            Rect::from_min_max(Pos2::new(0.5, 0.0), Pos2::new(1.0, 1.0)),
-            tint,
-        );
-        painter.image(
-            tex.id(),
-            right_half,
-            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(0.5, 1.0)),
-            tint,
-        );
+        if lon_min < 0.0 && lon_max > 0.0 {
+            let split_frac = ((-lon_min) / lon_span).clamp(0.0, 1.0) as f32;
+            let split_x = rect.left() + split_frac * rect.width();
+            let left_rect = Rect::from_min_max(rect.min, Pos2::new(split_x, rect.bottom()));
+            let right_rect = Rect::from_min_max(Pos2::new(split_x, rect.top()), rect.max);
+
+            let u0_l = ((lon_min + 360.0) / 360.0).clamp(0.0, 1.0) as f32;
+            painter.image(
+                tex.id(),
+                left_rect,
+                Rect::from_min_max(Pos2::new(u0_l, v0), Pos2::new(1.0, v1)),
+                tint,
+            );
+            let u1_r = (lon_max / 360.0).clamp(0.0, 1.0) as f32;
+            painter.image(
+                tex.id(),
+                right_rect,
+                Rect::from_min_max(Pos2::new(0.0, v0), Pos2::new(u1_r, v1)),
+                tint,
+            );
+        } else {
+            let tex_lon0 = lon_min.rem_euclid(360.0);
+            let tex_lon1 = if (lon_max - lon_min) >= 359.9 {
+                360.0
+            } else {
+                lon_max.rem_euclid(360.0)
+            };
+            let u0 = (tex_lon0 / 360.0).clamp(0.0, 1.0) as f32;
+            let u1 = (tex_lon1 / 360.0).clamp(0.0, 1.0) as f32;
+            painter.image(
+                tex.id(),
+                rect,
+                Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1.max(u0 + 0.001), v1)),
+                tint,
+            );
+        }
     } else {
-        // Clean stylized lunar highland/maria fallback canvas.
+        // Stylized lunar highland/maria fallback canvas.
         painter.rect_filled(rect, RADIUS, Color32::from_rgb(44, 48, 54));
         let mare_color = Color32::from_rgba_unmultiplied(20, 23, 28, 175);
         for (lon, lat, rx, ry) in [
-            (-50.0_f32, 15.0_f32, 0.11_f32, 0.22_f32), // Oceanus Procellarum
-            (-16.0, 33.0, 0.08, 0.14),                  // Mare Imbrium
-            (18.0, 28.0, 0.055, 0.10),                  // Mare Serenitatis
-            (31.0, 8.0, 0.06, 0.11),                    // Mare Tranquillitatis
-            (59.0, 17.0, 0.035, 0.07),                  // Mare Crisium
-            (-22.0, -21.0, 0.055, 0.09),                // Mare Nubium
+            (-50.0_f64, 15.0_f64, 40.0_f64, 40.0_f64),
+            (-16.0, 33.0, 28.0, 25.0),
+            (18.0, 28.0, 20.0, 18.0),
+            (31.0, 8.0, 22.0, 20.0),
+            (59.0, 17.0, 12.0, 12.0),
+            (-22.0, -21.0, 20.0, 16.0),
         ] {
-            let cx = rect.left() + ((lon + 180.0) / 360.0) * rect.width();
-            let cy = rect.top() + ((90.0 - lat) / 180.0) * rect.height();
-            painter.add(egui::epaint::EllipseShape::filled(
-                Pos2::new(cx, cy),
-                Vec2::new(rx * rect.width(), ry * rect.height()),
-                mare_color,
-            ));
+            let cx = rect.left() + ((lon - lon_min) / lon_span) as f32 * rect.width();
+            let cy = rect.top() + ((lat_max - lat) / lat_span) as f32 * rect.height();
+            let erx = (rx / lon_span) as f32 * rect.width();
+            let ery = (ry / lat_span) as f32 * rect.height();
+            if cx + erx >= rect.left()
+                && cx - erx <= rect.right()
+                && cy + ery >= rect.top()
+                && cy - ery <= rect.bottom()
+            {
+                painter.add(egui::epaint::EllipseShape::filled(
+                    Pos2::new(cx, cy),
+                    Vec2::new(erx, ery),
+                    mare_color,
+                ));
+            }
         }
     }
 
-    // Subtle lat/lon graticule.
+    // Subtle lat/lon graticule adapted to zoom level.
     let grid = Stroke::new(0.6_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36));
-    for lon in [-120.0_f32, -60.0, 0.0, 60.0, 120.0] {
-        let x = rect.left() + ((lon + 180.0) / 360.0) * rect.width();
+    let step = if lon_span <= 40.0 { 10.0 } else { 60.0 };
+    let mut g_lon = (lon_min / step).ceil() * step;
+    while g_lon < lon_max {
+        let x = rect.left() + ((g_lon - lon_min) / lon_span) as f32 * rect.width();
         painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], grid);
+        g_lon += step;
     }
-    for lat in [-45.0_f32, 0.0, 45.0] {
-        let y = rect.top() + ((90.0 - lat) / 180.0) * rect.height();
+    let lstep = if lat_span <= 40.0 { 10.0 } else { 45.0 };
+    let mut g_lat = (lat_min / lstep).ceil() * lstep;
+    while g_lat < lat_max {
+        let y = rect.top() + ((lat_max - g_lat) / lat_span) as f32 * rect.height();
         painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], grid);
+        g_lat += lstep;
     }
 
     // Active pin marker.
     if show_pin {
-        let u = ((lon_deg + 180.0) / 360.0).clamp(0.0, 1.0) as f32;
-        let v = ((90.0 - lat_deg) / 180.0).clamp(0.0, 1.0) as f32;
+        let u = ((lon_deg - lon_min) / lon_span).clamp(0.0, 1.0) as f32;
+        let v = ((lat_max - lat_deg) / lat_span).clamp(0.0, 1.0) as f32;
         let p = Pos2::new(rect.left() + u * rect.width(), rect.top() + v * rect.height());
         let crosshair = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(38, 140, 206, 175));
-        painter.line_segment([Pos2::new(p.x - 8.0, p.y), Pos2::new(p.x + 8.0, p.y)], crosshair);
-        painter.line_segment([Pos2::new(p.x, p.y - 8.0), Pos2::new(p.x, p.y + 8.0)], crosshair);
+        painter.line_segment([Pos2::new(p.x - 9.0, p.y), Pos2::new(p.x + 9.0, p.y)], crosshair);
+        painter.line_segment([Pos2::new(p.x, p.y - 9.0), Pos2::new(p.x, p.y + 9.0)], crosshair);
         painter.circle_filled(p, 3.5_f32, ACCENT_HOVER);
         painter.circle_stroke(p, 3.5_f32, Stroke::new(1.0_f32, TEXT_PRIMARY));
     }

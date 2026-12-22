@@ -5,7 +5,10 @@
 //! `cargo run -p ui --bin cislunar-ui-preview -- --slide 0`
 //! `cargo run -p ui --bin cislunar-ui-preview -- --main-menu`
 //! `cargo run -p ui --bin cislunar-ui-preview -- --mission-config`
+//! `cargo run -p ui --bin cislunar-ui-preview -- --config-orbit`
+//! `cargo run -p ui --bin cislunar-ui-preview -- --config-customize`
 //! `cargo run -p ui --bin cislunar-ui-preview -- --scenario-loading`
+//! `cargo run -p ui --bin cislunar-ui-preview -- --demo-tour`
 
 use ui::CislunarUiApp;
 
@@ -37,7 +40,10 @@ fn main() -> eframe::Result<()> {
     };
 
     let args: Vec<String> = std::env::args().collect();
+    let start_demo_tour = args.iter().any(|arg| arg == "--demo-tour");
     let start_main_menu = args.iter().any(|arg| arg == "--main-menu");
+    let start_config_orbit = args.iter().any(|arg| arg == "--config-orbit");
+    let start_config_customize = args.iter().any(|arg| arg == "--config-customize");
     let start_mission_config = args.iter().any(|arg| arg == "--mission-config");
     let start_loading = args.iter().any(|arg| arg == "--scenario-loading");
     let slide_index = parse_slide_arg(&args);
@@ -46,8 +52,14 @@ fn main() -> eframe::Result<()> {
         "Cislunar",
         options,
         Box::new(move |_cc| {
-            let app = if start_loading {
+            let app = if start_demo_tour {
+                CislunarUiApp::start_demo_tour()
+            } else if start_loading {
                 CislunarUiApp::start_at_scenario_loading()
+            } else if start_config_customize {
+                CislunarUiApp::start_at_config_customize()
+            } else if start_config_orbit {
+                CislunarUiApp::start_at_config_orbit()
             } else if start_mission_config {
                 CislunarUiApp::start_at_mission_config()
             } else if start_main_menu {
