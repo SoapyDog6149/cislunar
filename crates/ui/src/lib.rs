@@ -58,6 +58,14 @@ impl CislunarUiApp {
         }
     }
 
+    /// Start in `BootLoading` locked directly onto a single slide index with
+    /// the wordmark visible (`--slide <index>`).
+    pub fn start_at_slide(index: usize) -> Self {
+        let mut app = Self::new();
+        app.boot_splash = BootSplashState::new(curated_apollo_slides()).with_locked_slide(index);
+        app
+    }
+
     /// Start in `ScenarioLoading` for quick previewing of the secondary loader.
     pub fn start_at_scenario_loading() -> Self {
         let mut app = Self::new();
