@@ -4,7 +4,7 @@
 //! and a single flat `#1E7BB8` `Launch Mission` button at bottom-right.
 
 use egui::{
-    Align2, Color32, ComboBox, FontId, Frame, Margin, Pos2, Rect, ScrollArea, Sense, Slider,
+    Align2, Color32, ComboBox, FontId, Pos2, Rect, ScrollArea, Sense, Slider,
     Stroke, StrokeKind, TextEdit, TextureHandle, Ui, UiBuilder, Vec2,
 };
 

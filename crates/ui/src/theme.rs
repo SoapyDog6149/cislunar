@@ -8,23 +8,23 @@ use egui::{
 };
 
 /// Desaturated charcoal-slate translucent panel surface (`rgba(16, 21, 28, 0.88)`).
-pub const PANEL_BG: Color32 = Color32::from_rgba_unmultiplied(16, 21, 28, 224);
+pub const PANEL_BG: Color32 = Color32::from_rgba_premultiplied(14, 18, 25, 224);
 /// Slightly denser dark panel for nested tables and dropdown bars.
-pub const PANEL_BG_DARK: Color32 = Color32::from_rgba_unmultiplied(11, 15, 20, 232);
+pub const PANEL_BG_DARK: Color32 = Color32::from_rgba_premultiplied(10, 14, 18, 232);
 /// Matte card surface inside vehicle grid.
-pub const CARD_BG: Color32 = Color32::from_rgba_unmultiplied(22, 28, 36, 238);
+pub const CARD_BG: Color32 = Color32::from_rgba_premultiplied(21, 26, 34, 238);
 /// Matte card hover surface.
-pub const CARD_BG_HOVER: Color32 = Color32::from_rgba_unmultiplied(28, 36, 46, 245);
+pub const CARD_BG_HOVER: Color32 = Color32::from_rgba_premultiplied(27, 35, 44, 245);
 /// Subtle 1 px hairline border (`rgba(255, 255, 255, 0.12)`).
-pub const HAIRLINE: Color32 = Color32::from_rgba_unmultiplied(255, 255, 255, 31);
+pub const HAIRLINE: Color32 = Color32::from_rgba_premultiplied(31, 31, 31, 31);
 /// Stronger hairline for hovered or focused controls.
-pub const HAIRLINE_STRONG: Color32 = Color32::from_rgba_unmultiplied(255, 255, 255, 64);
+pub const HAIRLINE_STRONG: Color32 = Color32::from_rgba_premultiplied(64, 64, 64, 64);
 /// Single restrained instrument steel-blue accent (`#1E7BB8`).
 pub const ACCENT: Color32 = Color32::from_rgb(0x1E, 0x7B, 0xB8);
 /// Accent hover state (`#268CCE`).
 pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x26, 0x8C, 0xCE);
 /// Translucent steel-blue wash for selected rows/cards.
-pub const ACCENT_SOFT: Color32 = Color32::from_rgba_unmultiplied(0x1E, 0x7B, 0xB8, 52);
+pub const ACCENT_SOFT: Color32 = Color32::from_rgba_premultiplied(6, 25, 38, 52);
 /// Primary off-white text (`#EAECEF`).
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xEA, 0xEC, 0xEF);
 /// Muted secondary text (`#8E98A4`).
