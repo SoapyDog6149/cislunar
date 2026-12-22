@@ -229,7 +229,7 @@ jobs:
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           BIN: "./target/debug/cislunar-ui-preview"
-          DEMO_SECONDS: "45"
+          DEMO_SECONDS: "80"
         run: |
           set -euo pipefail
           rm -f demo.mp4 demo.log xvfb.log
@@ -249,42 +249,8 @@ jobs:
           DISPLAY=:99 "$BIN" > demo.log 2>&1 &
           APP_PID=$!
 
-          # Record real app output (boot splash, progress bar, cross-fades) without X11 cursor
+          # Record all 19 slides + automatic jump into MainMenu (72.1s) without X11 cursor
           ffmpeg -y -f x11grab -draw_mouse 0 -video_size 1280x720 -framerate 15 \
-            -i :99.0 -t "$DEMO_SECONDS" \
-            -c:v libx264 -preset veryfast -pix_fmt yuv420p -movflags +faststart \
-            demo.mp4 || {
-              echo "ffmpeg recording failed:"
-              cat demo.log || true
-              exit 1
-            }
-
-          ls -lh demo.mp4
-          file demo.mp4
-
-      - name: Upload screenshots and demo video artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: cislunar-ui-preview
-          path: |
-            slide_*.png
-            loading.png
-            menu.png
-            config.png
-            demo.mp4
-          if-no-files-found: error
-t "$APP_PID" 2>/dev/null || true
-            kill -TERM "$XVFB_PID" 2>/dev/null || true
-            wait "$XVFB_PID" 2>/dev/null || true
-          }
-          trap cleanup EXIT
-          sleep 1
-
-          DISPLAY=:99 "$BIN" > demo.log 2>&1 &
-          APP_PID=$!
-
-          # Record real app output (boot splash, progress bar, cross-fades)
-          ffmpeg -y -f x11grab -video_size 1280x720 -framerate 15 \
             -i :99.0 -t "$DEMO_SECONDS" \
             -c:v libx264 -preset veryfast -pix_fmt yuv420p -movflags +faststart \
             demo.mp4 || {
