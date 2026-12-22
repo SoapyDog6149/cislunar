@@ -47,7 +47,7 @@ jobs:
             pkg-config \
             imagemagick
 
-      - name: Fetch all 11 curated splash images
+      - name: Fetch all 16 curated Apollo splash images
         run: |
           set -euo pipefail
           mkdir -p assets/splash
@@ -79,20 +79,27 @@ jobs:
             fi
           }
 
-          # 0–6: Apollo orbital / cislunar (NASA public domain)
+          # 0–5: Apollo orbital / cislunar (NASA public domain)
           fetch "AS08-14-2383"   "https://images-assets.nasa.gov/image/as08-14-2383/as08-14-2383~large.jpg" || true
           fetch "AS10-34-5162"   "https://images-assets.nasa.gov/image/as10-34-5162/as10-34-5162~large.jpg" || true
           fetch "AS11-44-6642"   "https://images-assets.nasa.gov/image/as11-44-6642/as11-44-6642~large.jpg" || true
           fetch "AS11-44-6551"   "https://images-assets.nasa.gov/image/as11-44-6551/as11-44-6551~large.jpg" || true
           fetch "AS12-51-7507"   "https://images-assets.nasa.gov/image/as12-51-7507/as12-51-7507~large.jpg" || true
           fetch "AS16-120-19187" "https://images-assets.nasa.gov/image/as16-120-19187/as16-120-19187~large.jpg" || true
-          fetch "AS17-148-22727" "https://images-assets.nasa.gov/image/as17-148-22727/as17-148-22727~large.jpg" || true
 
-          # 7–10: Modern orbital / cislunar
-          fetch "CE5T1-MOON-EARTH"     "https://apod.nasa.gov/apod/image/1411/MoonEarth_change5T1CNSA_960.jpg" || true
-          fetch "DSCOVR-EPIC-MOON-2015" "https://svs.gsfc.nasa.gov/vis/a010000/a011900/a011924/c-1280.jpg" || true
-          fetch "LRO-EARTHRISE-2015"   "https://assets.science.nasa.gov/dynamicimage/assets/science/psd/solar/2023/09/e/EarthRise1000w.jpg" || true
-          fetch "ARTEMIS-I-ORION-MOON" "https://www.nasa.gov/wp-content/uploads/2023/03/52530824918_0f808fa548_4k.jpg" || true
+          # 6–10: Apollo orbital / cislunar replacements (NASA public domain)
+          fetch "AS10-34-5112"   "https://images-assets.nasa.gov/image/as10-34-5112/as10-34-5112~large.jpg" || true
+          fetch "AS11-44-6665"   "https://images-assets.nasa.gov/image/as11-44-6665/as11-44-6665~large.jpg" || true
+          fetch "AS10-27-3908"   "https://images-assets.nasa.gov/image/as10-27-3908/as10-27-3908~large.jpg" || true
+          fetch "AS16-120-19242" "https://images-assets.nasa.gov/image/as16-120-19242/as16-120-19242~large.jpg" || true
+          fetch "AS17-145-22257" "https://images-assets.nasa.gov/image/as17-145-22257/as17-145-22257~large.jpg" || true
+
+          # 11–15: Additional Apollo orbital / cislunar (NASA public domain)
+          fetch "AS08-14-2384"   "https://images-assets.nasa.gov/image/as08-14-2384/as08-14-2384~large.jpg" || true
+          fetch "AS11-44-6548"   "https://images-assets.nasa.gov/image/as11-44-6548/as11-44-6548~large.jpg" || true
+          fetch "AS13-59-8500"   "https://images-assets.nasa.gov/image/as13-59-8500/as13-59-8500~large.jpg" || true
+          fetch "AS15-88-11963"  "https://images-assets.nasa.gov/image/as15-88-11963/as15-88-11963~large.jpg" || true
+          fetch "AS17-152-23311" "https://images-assets.nasa.gov/image/as17-152-23311/as17-152-23311~large.jpg" || true
 
           echo "=== Splash assets after fetch ==="
           ls -lh assets/splash/ || true
@@ -104,7 +111,7 @@ jobs:
           cargo --version
           cargo build -p ui --bin cislunar-ui-preview
 
-      - name: Capture all 11 slides and loading screen
+      - name: Capture all 16 slides and loading screen
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           BIN: "./target/debug/cislunar-ui-preview"
@@ -157,7 +164,7 @@ jobs:
             "
           }
 
-          for i in $(seq 0 10); do
+          for i in $(seq 0 15); do
             capture_slide "$i" || echo "WARN: failed to capture slide $i (continuing)"
           done
 
