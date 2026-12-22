@@ -5,7 +5,7 @@ use crate::contracts::{
     LoaderHandle, LoaderProgress, LoaderStage, ScenarioManifest, SplashSlide, VehicleManifest,
 };
 
-/// Curated 16-photo full-color orbital & cislunar splash sequence matching
+/// Curated 19-photo full-color orbital & cislunar splash sequence matching
 /// `docs/splash-photos.md` and `assets/ATTRIBUTION.txt`.
 pub fn curated_apollo_slides() -> Vec<SplashSlide> {
     vec![
@@ -165,41 +165,77 @@ pub fn curated_apollo_slides() -> Vec<SplashSlide> {
             backdrop_rgb: [10, 14, 24],
             accent_rgb: [108, 150, 212],
         },
-        // 13 — Apollo 13
-        SplashSlide {
-            photo_id: "AS13-59-8500".to_owned(),
-            mission: "Apollo 13 · Apr 1970".to_owned(),
-            title: "Damaged Service Module".to_owned(),
-            description: "Apollo 13 damaged Service Module drifting with the distant Moon.".to_owned(),
-            credit: "NASA / JSC · Public Domain".to_owned(),
-            official_url: "https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS13&roll=59&frame=8500".to_owned(),
-            local_path: "assets/splash/AS13-59-8500.jpg".to_owned(),
-            backdrop_rgb: [8, 10, 14],
-            accent_rgb: [190, 182, 166],
-        },
-        // 14 — Apollo 15
+        // 13 — Apollo 15
         SplashSlide {
             photo_id: "AS15-88-11963".to_owned(),
-            mission: "Apollo 15 · Jul 1971".to_owned(),
-            title: "CSM SIM Bay in Lunar Orbit".to_owned(),
-            description: "Apollo 15 Command/Service Module SIM bay viewed in lunar orbit.".to_owned(),
+            mission: "Apollo 15 · Aug 1971".to_owned(),
+            title: "CSM Endeavour SIM Bay".to_owned(),
+            description: "Apollo 15 Command/Service Module Endeavour SIM bay viewed from the Lunar Module.".to_owned(),
             credit: "NASA / JSC · Public Domain".to_owned(),
             official_url: "https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS15&roll=88&frame=11963".to_owned(),
             local_path: "assets/splash/AS15-88-11963.jpg".to_owned(),
             backdrop_rgb: [10, 12, 18],
             accent_rgb: [182, 178, 170],
         },
-        // 15 — Apollo 17
+        // 14 — Apollo 17
         SplashSlide {
-            photo_id: "AS17-152-23311".to_owned(),
+            photo_id: "AS17-145-22254".to_owned(),
             mission: "Apollo 17 · Dec 1972".to_owned(),
-            title: "Full Lunar Disc".to_owned(),
-            description: "Apollo 17 full lunar disc during trans-Earth coast.".to_owned(),
+            title: "CSM America in Lunar Orbit".to_owned(),
+            description: "Apollo 17 CSM America with exposed SIM bay photographed from LM Challenger.".to_owned(),
             credit: "NASA / JSC · Public Domain".to_owned(),
-            official_url: "https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS17&roll=152&frame=23311".to_owned(),
-            local_path: "assets/splash/AS17-152-23311.jpg".to_owned(),
-            backdrop_rgb: [8, 10, 14],
-            accent_rgb: [174, 176, 182],
+            official_url: "https://images.nasa.gov/details/as17-145-22254".to_owned(),
+            local_path: "assets/splash/AS17-145-22254.jpg".to_owned(),
+            backdrop_rgb: [8, 10, 16],
+            accent_rgb: [186, 182, 172],
+        },
+        // 15 — Apollo 16
+        SplashSlide {
+            photo_id: "AS16-113-18294".to_owned(),
+            mission: "Apollo 16 · Apr 1972".to_owned(),
+            title: "CSM Casper in Lunar Orbit".to_owned(),
+            description: "Apollo 16 CSM Casper over Dufay B and Valier craters seen from LM Orion.".to_owned(),
+            credit: "NASA / JSC · Public Domain".to_owned(),
+            official_url: "https://www.lpi.usra.edu/resources/apollo/frame/?AS16-113-18294".to_owned(),
+            local_path: "assets/splash/AS16-113-18294.jpg".to_owned(),
+            backdrop_rgb: [10, 12, 16],
+            accent_rgb: [176, 174, 168],
+        },
+        // 16 — Artemis I
+        SplashSlide {
+            photo_id: "ARTEMIS-I-EARTHSET".to_owned(),
+            mission: "Artemis I · Nov 2022".to_owned(),
+            title: "Artemis I Earthset".to_owned(),
+            description: "Orion on the left, the Moon on the right, and Earth setting just below the lunar limb.".to_owned(),
+            credit: "NASA · Public Domain".to_owned(),
+            official_url: "https://www.planetary.org/space-images/artemis-1-earthset".to_owned(),
+            local_path: "assets/splash/ARTEMIS-I-EARTHSET.jpg".to_owned(),
+            backdrop_rgb: [6, 10, 18],
+            accent_rgb: [110, 158, 224],
+        },
+        // 17 — Artemis II
+        SplashSlide {
+            photo_id: "art002e009288".to_owned(),
+            mission: "Artemis II · Apr 2026".to_owned(),
+            title: "Artemis II Earthset".to_owned(),
+            description: "Blue Earth setting behind cratered lunar terrain near Ohm crater during Artemis II flyby.".to_owned(),
+            credit: "NASA / JSC · Public Domain".to_owned(),
+            official_url: "https://images.nasa.gov/details/art002e009288".to_owned(),
+            local_path: "assets/splash/art002e009288.jpg".to_owned(),
+            backdrop_rgb: [6, 10, 20],
+            accent_rgb: [96, 156, 226],
+        },
+        // 18 — Hakuto-R M1
+        SplashSlide {
+            photo_id: "HAKUTO-R-M1-EARTHRISE".to_owned(),
+            mission: "Hakuto-R M1 · Apr 2023".to_owned(),
+            title: "Hakuto-R M1 Earthrise".to_owned(),
+            description: "Lunar Earthrise during the hybrid solar eclipse captured from ~100 km orbit.".to_owned(),
+            credit: "ispace".to_owned(),
+            official_url: "https://www.space.com/moon-earth-shadow-solar-eclipse-landing-ispace".to_owned(),
+            local_path: "assets/splash/HAKUTO-R-M1-EARTHRISE.jpg".to_owned(),
+            backdrop_rgb: [6, 8, 14],
+            accent_rgb: [120, 162, 220],
         },
     ]
 }
