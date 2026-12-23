@@ -19,7 +19,6 @@ memmap2 = "0.9"
 zstd = "0.13"
 winit = { version = "0.30", default-features = true }
 softbuffer = "0.4"
-gif = "0.13"
 
 [[bin]]
 name = "lookdev_frame"
