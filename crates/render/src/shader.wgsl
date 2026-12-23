@@ -35,6 +35,8 @@ struct FrameUniforms {
     vfx_origin_cam: vec4<f32>,
     // Step 9b: x = ground impingement glow intensity, y = scour_pressure, z = footpad_load, w = hat_m
     pri_glow_params: vec4<f32>,
+    // Global f64-wrapped cube-face detail origin [gx_mod_m, gy_mod_m, face_id, 0.0] (zero pad bias).
+    global_detail_origin: vec4<f32>,
 };
 
 struct MaterialUniforms {
@@ -149,14 +151,10 @@ fn eval_bowl_octave_s6(
 }
 
 fn eval_step6_crater_bowls_en(en_m: vec2<f32>) -> f32 {
-    let pad_r = length(en_m);
-    let pad_fade = smoothstep(10.0, 22.0, pad_r);
-    if (pad_fade <= 1e-5) {
-        return 0.0;
-    }
+    // Globally uniform sparse weathered 5-50 m crater bowls (zero pad-centered flattening).
     let b1 = eval_bowl_octave_s6(en_m, 84.0, vec2<f32>(11.3, -19.7), 0.24, 9.0, 25.0);
     let b2 = eval_bowl_octave_s6(en_m, 36.0, vec2<f32>(-31.1, 23.4), 0.22, 2.8, 8.5);
-    return (b1 + b2) * pad_fade;
+    return b1 + b2;
 }
 
 // Shared vertex displacement for both main pass and shadow pass (Step 6 bowls + Step 7A clipmap geomorphing).
@@ -201,7 +199,7 @@ fn displace_terrain_cam_rel(in_pos: vec3<f32>) -> vec3<f32> {
             if (bowl_w * ring_w > 0.001) {
                 let east_v = safe_normalize3(vec3<f32>(-up_v.z, 0.0, up_v.x), vec3<f32>(1.0, 0.0, 0.0));
                 let north_v = safe_normalize3(cross(up_v, east_v), vec3<f32>(0.0, 0.0, 1.0));
-                let cam_en = world_to_east_north(frame.camera_pos_world_f32);
+                let cam_en = frame.global_detail_origin.xy;
                 let en_m = cam_en + vec2<f32>(dot(cam_rel, east_v), dot(cam_rel, north_v));
                 dh += eval_step6_crater_bowls_en(en_m) * bowl_w * ring_w;
             }
@@ -1806,7 +1804,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let tang_n = safe_normalize3(cross(up_m, tang_e), vec3<f32>(0.0, 0.0, 1.0));
             // Sub-millimeter precision: project camera-relative f32 position onto local tangent basis
             // instead of adding to 1.737e6 m world_f32 (which quantizes to 12.5 cm in f32).
-            let cam_uv_m = world_to_east_north(frame.camera_pos_world_f32);
+            let cam_uv_m = frame.global_detail_origin.xy;
             let uv_m = cam_uv_m + vec2<f32>(dot(in.cam_rel, tang_e), dot(in.cam_rel, tang_n));
             // Step 6: analytical normal slope of the sparse 5-50 m crater bowls (< 2.2 km ring)
             let bowl_ring_w = (1.0 - smoothstep(600.0, 2200.0, dist_m)) * micro_w;

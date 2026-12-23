@@ -19,8 +19,8 @@ use crate::moon_globe::{GlobalLdem, GlobalSldem, MOON_RADIUS_M};
 /// Exclusion radius around the lander center (m) so rocks never clip legs/nozzle.
 pub const PAD_CLEARANCE_RADIUS_M: f64 = 4.5;
 
-/// Outer scatter radius (m) per PLAN.md §7 Step 4.
-pub const ROCK_SCATTER_MAX_RADIUS_M: f64 = 400.0;
+/// Outer scatter radius (m) for global camera-streamed rock tiers.
+pub const ROCK_SCATTER_MAX_RADIUS_M: f64 = 1_100.0;
 
 /// Step 6 default collider promotion bubble radius (m).
 pub const COLLIDER_BUBBLE_RADIUS_M: f64 = 50.0;
@@ -125,7 +125,7 @@ struct RingSpec {
     base_prob: f32,
 }
 
-const RINGS: [RingSpec; 3] = [
+const RINGS: [RingSpec; 4] = [
     RingSpec {
         id: 0,
         r_min: 0.0,
@@ -147,13 +147,52 @@ const RINGS: [RingSpec; 3] = [
     RingSpec {
         id: 2,
         r_min: 110.0,
-        r_max: ROCK_SCATTER_MAX_RADIUS_M,
+        r_max: 520.0,
         cell_m: 18.0,
         scale_min: 0.65,
         scale_max: 2.10,
         base_prob: 0.20,
     },
+    RingSpec {
+        id: 3,
+        r_min: 360.0,
+        r_max: ROCK_SCATTER_MAX_RADIUS_M,
+        cell_m: 42.0,
+        scale_min: 1.15,
+        scale_max: 2.85,
+        base_prob: 0.14,
+    },
 ];
+
+const HALF_FACE_M: f64 = MOON_RADIUS_M * std::f64::consts::FRAC_PI_4;
+
+#[inline]
+fn cube_face_m_to_dir_f64(face: u8, gx_m: f64, gy_m: f64) -> DVec3 {
+    let _ = HALF_FACE_M;
+    let uc = (gx_m / MOON_RADIUS_M).clamp(-0.85, 0.85).tan();
+    let vc = (gy_m / MOON_RADIUS_M).clamp(-0.85, 0.85).tan();
+    let v = match face {
+        0 => DVec3::new(1.0, vc, -uc),
+        1 => DVec3::new(-1.0, vc, uc),
+        2 => DVec3::new(uc, 1.0, -vc),
+        3 => DVec3::new(uc, -1.0, vc),
+        4 => DVec3::new(uc, vc, 1.0),
+        _ => DVec3::new(-uc, vc, -1.0),
+    };
+    v.normalize()
+}
+
+#[inline]
+fn hash_global_cell(face: u8, ring_id: u64, ix: i64, iz: i64, channel: u64) -> u64 {
+    let f = (face as u64 + 1).wrapping_mul(0x3c79ac492ba7b653);
+    splitmix64(f ^ hash_cell(ring_id, ix, iz, channel))
+}
+
+#[inline]
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
 
 /// Approximate vertical axis scale per basalt variant for exposed height computation.
 const VARIANT_AXIS_SCALES: [[f32; 3]; 4] = [
@@ -371,6 +410,7 @@ pub trait RockHeightSource {
 }
 
 pub struct DemRockHeightSource<'a> {
+    pub terrain_eval: Option<&'a sim::terrain_eval::TerrainEval<crate::terrain_parity::PakHeightProvider>>,
     pub sldem: Option<&'a GlobalSldem>,
     pub ldem: Option<&'a GlobalLdem>,
     pub fallback_h_m: f64,
@@ -379,6 +419,12 @@ pub struct DemRockHeightSource<'a> {
 impl<'a> DemRockHeightSource<'a> {
     fn height_only(&self, lat_deg: f64, lon_east_deg: f64) -> f64 {
         let lon = lon_east_deg.rem_euclid(360.0);
+        let lat_r = lat_deg.to_radians();
+        let lon_r = lon.to_radians();
+        let dir = [lat_r.cos() * lon_r.cos(), lat_r.sin(), lat_r.cos() * lon_r.sin()];
+        if let Some(te) = self.terrain_eval {
+            return te.eval_height_only_m(dir).0 as f64;
+        }
         let base_h = if let Some(s) = self.sldem {
             if let Some(h) = s.try_height_m(lon, lat_deg) {
                 h as f64
@@ -392,12 +438,8 @@ impl<'a> DemRockHeightSource<'a> {
         } else {
             self.fallback_h_m
         };
-        // Step 6 coupling: include identical sparse 5-50 m crater bowl displacement so rocks never float or bury.
-        let lat_r = lat_deg.to_radians();
-        let lon_r = lon.to_radians();
-        let dir = [lat_r.cos() * lon_r.cos(), lat_r.sin(), lat_r.cos() * lon_r.sin()];
-        let site = crate::lookdev::lookdev_site_deg();
-        let en = sim::terrain_eval::dir_to_site_east_north_f32(dir, site.0, site.1);
+        // Step 6 coupling: global cube-face sparse 5-50 m crater bowls (zero pad-center bias).
+        let en = sim::terrain_eval::dir_to_global_face_en_wrapped_f32(dir);
         base_h + sim::terrain_eval::eval_sparse_crater_bowls_en_f32(en) as f64
     }
 }
@@ -458,92 +500,112 @@ impl<'a> RockHeightSource for DemRockHeightSource<'a> {
     }
 }
 
-/// Pure CPU deterministic world-space rock generator (Step 4 render & Step 6 collider source of truth).
+/// Pure CPU deterministic global world-space rock generator (Step 4 render & Step 6 collider source of truth).
 ///
-/// Generates all rocks inside `[0, max_radius_m.min(ROCK_SCATTER_MAX_RADIUS_M)]` excluding
-/// `PAD_CLEARANCE_RADIUS_M`, with deterministic world positions, bounding radii, exposed heights,
-/// orientations, and variants.
+/// Streams multi-tier world-space grid cells hashed deterministically from global cube-face
+/// cell indices in `f64` around `(center_lat_deg, center_lon_east_deg)` — zero pad-center bias.
+/// Both visual rocks and `sim::contact` collider rocks query the exact same global cell hash.
 pub fn generate_world_rocks<H: RockHeightSource>(
-    site_lat_deg: f64,
-    site_lon_east_deg: f64,
+    center_lat_deg: f64,
+    center_lon_east_deg: f64,
     max_radius_m: f64,
     height_src: &H,
     variant_count: usize,
 ) -> Vec<WorldRock> {
+    generate_world_rocks_with_clearance(
+        center_lat_deg,
+        center_lon_east_deg,
+        max_radius_m,
+        Some((center_lat_deg, center_lon_east_deg, PAD_CLEARANCE_RADIUS_M)),
+        height_src,
+        variant_count,
+    )
+}
+
+/// Global cube-face rock generator with optional dynamic lander clearance around any live lander position.
+pub fn generate_world_rocks_with_clearance<H: RockHeightSource>(
+    center_lat_deg: f64,
+    center_lon_east_deg: f64,
+    max_radius_m: f64,
+    lander_clearance: Option<(f64, f64, f64)>,
+    height_src: &H,
+    variant_count: usize,
+) -> Vec<WorldRock> {
     let mut rocks = Vec::new();
-    if variant_count == 0 || max_radius_m <= PAD_CLEARANCE_RADIUS_M {
+    if variant_count == 0 || max_radius_m <= 1.0 {
         return rocks;
     }
 
     let clamp_r = max_radius_m.min(ROCK_SCATTER_MAX_RADIUS_M);
-    let lat0 = site_lat_deg.to_radians();
-    let lon0 = site_lon_east_deg.to_radians();
+    let lat0 = center_lat_deg.to_radians();
+    let lon0 = center_lon_east_deg.to_radians();
     let up0 = DVec3::new(lat0.cos() * lon0.cos(), lat0.sin(), lat0.cos() * lon0.sin());
-    let east0 = DVec3::new(-up0.z, 0.0, up0.x).normalize();
-    let north0 = up0.cross(east0).normalize();
-    let site_h0 = height_src.sample(site_lat_deg, site_lon_east_deg).0;
-    let site_surface = up0 * (MOON_RADIUS_M + site_h0);
+    let (face, gx0, gy0) = sim::terrain_eval::dir_to_global_face_m_f64([up0.x, up0.y, up0.z]);
 
-    let tangent_rot = Quat::from_rotation_arc(
-        Vec3::Y,
-        Vec3::new(up0.x as f32, up0.y as f32, up0.z as f32).normalize(),
-    );
+    let clearance_dir_r = lander_clearance.map(|(clat, clon, rad)| {
+        let la = clat.to_radians();
+        let lo = clon.to_radians();
+        (DVec3::new(la.cos() * lo.cos(), la.sin(), la.cos() * lo.sin()), rad)
+    });
 
     for ring in RINGS {
         if ring.r_min >= clamp_r {
             continue;
         }
         let ring_limit = ring.r_max.min(clamp_r);
-        let max_idx = (ring_limit / ring.cell_m).ceil() as i64;
-        for iz in -max_idx..=max_idx {
-            for ix in -max_idx..=max_idx {
-                let jx = hash_f32(hash_cell(ring.id, ix, iz, 1)) as f64 - 0.5;
-                let jz = hash_f32(hash_cell(ring.id, ix, iz, 2)) as f64 - 0.5;
-                let e_m = (ix as f64 + 0.5 + jx * 0.85) * ring.cell_m;
-                let n_m = (iz as f64 + 0.5 + jz * 0.85) * ring.cell_m;
-                let dist_site = (e_m * e_m + n_m * n_m).sqrt();
+        let ix_min = ((gx0 - ring_limit) / ring.cell_m).floor() as i64;
+        let ix_max = ((gx0 + ring_limit) / ring.cell_m).ceil() as i64;
+        let iz_min = ((gy0 - ring_limit) / ring.cell_m).floor() as i64;
+        let iz_max = ((gy0 + ring_limit) / ring.cell_m).ceil() as i64;
 
-                if dist_site < PAD_CLEARANCE_RADIUS_M
-                    || dist_site < ring.r_min
-                    || dist_site > ring_limit
-                {
+        for iz in iz_min..=iz_max {
+            for ix in ix_min..=ix_max {
+                let jx = hash_f32(hash_global_cell(face, ring.id, ix, iz, 1)) as f64 - 0.5;
+                let jz = hash_f32(hash_global_cell(face, ring.id, ix, iz, 2)) as f64 - 0.5;
+                let gx = (ix as f64 + 0.5 + jx * 0.85) * ring.cell_m;
+                let gy = (iz as f64 + 0.5 + jz * 0.85) * ring.cell_m;
+
+                let dir = cube_face_m_to_dir_f64(face, gx, gy);
+                let dist_center = (dir - up0).length() * MOON_RADIUS_M;
+                if dist_center < ring.r_min || dist_center > ring_limit {
                     continue;
                 }
+                if let Some((cdir, crad)) = clearance_dir_r {
+                    if (dir - cdir).length() * MOON_RADIUS_M < crad {
+                        continue;
+                    }
+                }
 
-                let approx_world = site_surface + east0 * e_m + north0 * n_m;
-                let dir = approx_world.normalize();
                 let lat_deg = dir.y.clamp(-1.0, 1.0).asin().to_degrees();
                 let lon_deg = dir.z.atan2(dir.x).to_degrees().rem_euclid(360.0);
 
                 let (h_m, slope, rim) = height_src.sample(lat_deg, lon_deg);
                 let slope_boost = 1.0 + 3.0 * slope.clamp(0.0, 0.35) + 4.0 * rim.clamp(0.0, 0.25);
                 let prob = (ring.base_prob * slope_boost).clamp(0.0, 0.85);
-                let roll = hash_f32(hash_cell(ring.id, ix, iz, 3));
+                let roll = hash_f32(hash_global_cell(face, ring.id, ix, iz, 3));
                 if roll >= prob {
                     continue;
                 }
 
-                // Distance scale-out over the outer 15% of each ring so rocks never pop.
-                let fade_start = ring.r_max * 0.85;
-                let ring_fade = if dist_site <= fade_start {
+                // Smooth camera-relative outer-radius fade over outer 30% of each tier (zero hard circle edge).
+                let fade_start = ring_limit * 0.70;
+                let ring_fade = if dist_center <= fade_start {
                     1.0_f32
                 } else {
-                    (1.0 - ((dist_site - fade_start) / (ring.r_max - fade_start)) as f32)
-                        .clamp(0.0, 1.0)
+                    1.0 - smoothstep_f32(fade_start as f32, ring_limit as f32, dist_center as f32)
                 };
                 if ring_fade <= 0.02 {
                     continue;
                 }
 
-                let u_scale = hash_f32(hash_cell(ring.id, ix, iz, 4));
+                let u_scale = hash_f32(hash_global_cell(face, ring.id, ix, iz, 4));
                 let scale_m = (ring.scale_min
                     + (ring.scale_max - ring.scale_min) * (u_scale * u_scale * u_scale))
                     * ring_fade;
 
-                let variant = (hash_cell(ring.id, ix, iz, 8) as usize) % variant_count;
+                let variant = (hash_global_cell(face, ring.id, ix, iz, 8) as usize) % variant_count;
                 let ax = VARIANT_AXIS_SCALES[variant % VARIANT_AXIS_SCALES.len()];
-                // Embed 20–35% of rock height below terrain_eval surface so boulders never float.
-                let embed_frac = 0.20 + 0.15 * hash_f32(hash_cell(ring.id, ix, iz, 10));
+                let embed_frac = 0.20 + 0.15 * hash_f32(hash_global_cell(face, ring.id, ix, iz, 10));
                 let full_h = scale_m * (ax[1] * 1.65);
                 let exposed_h = (full_h * (1.0 - embed_frac)).max(0.01);
                 let center_off_m = (scale_m as f64) * (0.35 - embed_frac as f64) * (ax[1] as f64);
@@ -552,20 +614,22 @@ pub fn generate_world_rocks<H: RockHeightSource>(
 
                 let world_pos = dir * (MOON_RADIUS_M + h_m + center_off_m);
 
-                let yaw = hash_f32(hash_cell(ring.id, ix, iz, 5)) * std::f32::consts::TAU;
-                let pitch = (hash_f32(hash_cell(ring.id, ix, iz, 6)) - 0.5) * 0.45;
-                let roll_a = (hash_f32(hash_cell(ring.id, ix, iz, 7)) - 0.5) * 0.45;
+                let tangent_rot = Quat::from_rotation_arc(
+                    Vec3::Y,
+                    Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize(),
+                );
+                let yaw = hash_f32(hash_global_cell(face, ring.id, ix, iz, 5)) * std::f32::consts::TAU;
+                let pitch = (hash_f32(hash_global_cell(face, ring.id, ix, iz, 6)) - 0.5) * 0.45;
+                let roll_a = (hash_f32(hash_global_cell(face, ring.id, ix, iz, 7)) - 0.5) * 0.45;
                 let local_q = Quat::from_euler(glam::EulerRot::YXZ, yaw, pitch, roll_a);
                 let rot_quat = (tangent_rot * local_q).normalize();
 
-                // Step 7C: weathered mid-gray lunar basalt close to (or modestly above) regolith dust
-                // so front-lit rocks sit grounded without reading chalky/pasted-on.
-                let u_albedo = hash_f32(hash_cell(ring.id, ix, iz, 9));
+                let u_albedo = hash_f32(hash_global_cell(face, ring.id, ix, iz, 9));
                 let shade = 0.042 + 0.054 * (u_albedo * u_albedo);
 
                 rocks.push(WorldRock {
                     world_pos,
-                    dist_site_m: dist_site,
+                    dist_site_m: dist_center,
                     scale_m,
                     radius_m,
                     height_m,
@@ -574,21 +638,25 @@ pub fn generate_world_rocks<H: RockHeightSource>(
                     shade,
                 });
 
-                // Step 4b spatial clustering: radial ejecta/spall halos around parent boulders (D > 0.30 m).
-                if radius_m * 2.0 > 0.30 && dist_site <= 65.0 {
-                    let halo_n = 3 + ((hash_cell(ring.id, ix, iz, 20) as usize) % 5);
+                // Spatial clustering: radial ejecta/spall halos around parent boulders (D > 0.30 m).
+                if radius_m * 2.0 > 0.30 && dist_center <= 65.0 {
+                    let halo_n = 3 + ((hash_global_cell(face, ring.id, ix, iz, 20) as usize) % 5);
                     for hi in 0..halo_n {
-                        let hs = hash_cell(ring.id, ix, iz, 30 + hi as u64);
+                        let hs = hash_global_cell(face, ring.id, ix, iz, 30 + hi as u64);
                         let ang = hash_f32(hs ^ 1) * std::f32::consts::TAU;
                         let r_off = (radius_m as f64) * 1.15 + (0.35 + 2.35 * hash_f32(hs ^ 2) as f64);
-                        let he = e_m + r_off * (ang as f64).cos();
-                        let hn = n_m + r_off * (ang as f64).sin();
-                        let hd = (he * he + hn * hn).sqrt();
-                        if hd < PAD_CLEARANCE_RADIUS_M || hd > clamp_r {
+                        let hgx = gx + r_off * (ang as f64).cos();
+                        let hgy = gy + r_off * (ang as f64).sin();
+                        let h_dir = cube_face_m_to_dir_f64(face, hgx, hgy);
+                        let hd = (h_dir - up0).length() * MOON_RADIUS_M;
+                        if hd > clamp_r {
                             continue;
                         }
-                        let h_world = site_surface + east0 * he + north0 * hn;
-                        let h_dir = h_world.normalize();
+                        if let Some((cdir, crad)) = clearance_dir_r {
+                            if (h_dir - cdir).length() * MOON_RADIUS_M < crad {
+                                continue;
+                            }
+                        }
                         let h_lat = h_dir.y.clamp(-1.0, 1.0).asin().to_degrees();
                         let h_lon = h_dir.z.atan2(h_dir.x).to_degrees().rem_euclid(360.0);
                         let (hh_m, _, _) = height_src.sample(h_lat, h_lon);
@@ -665,6 +733,11 @@ pub fn generate_rock_instances<H: RockHeightSource>(
     );
     let shadow_keep_r = (shadow_half_extent_m as f64) * 1.15;
 
+    // Screen-space sub-pixel culling/fade: prevents distant 555 m - 2.5 km rocks from aliasing
+    // into a noisy black-pepper smudge. Approximate vertical focal scale in pixels (720p ref).
+    let proj_y = view_proj.col(1).truncate().length().max(1.0);
+    let focal_px = proj_y * 360.0;
+
     for r in world_rocks {
         let cam_rel_d = r.world_pos - eye_world;
         let cam_rel = Vec3::new(cam_rel_d.x as f32, cam_rel_d.y as f32, cam_rel_d.z as f32);
@@ -674,8 +747,23 @@ pub fn generate_rock_instances<H: RockHeightSource>(
             continue;
         }
 
+        let dist_cam = cam_rel.length().max(0.5);
+        let px_diam = (2.0 * r.radius_m / dist_cam) * focal_px;
+        if !in_shadow_box && px_diam < 1.15 {
+            continue;
+        }
+        let subpx_fade = if in_shadow_box {
+            1.0_f32
+        } else {
+            smoothstep_f32(1.15, 2.8, px_diam)
+        };
+        let eff_scale = r.scale_m * subpx_fade;
+        if eff_scale <= 0.005 {
+            continue;
+        }
+
         out[r.variant].push(RockInstance {
-            pos_scale: [cam_rel.x, cam_rel.y, cam_rel.z, r.scale_m],
+            pos_scale: [cam_rel.x, cam_rel.y, cam_rel.z, eff_scale],
             rot_quat: [r.rot_quat.x, r.rot_quat.y, r.rot_quat.z, r.rot_quat.w],
             tint_ao: [r.shade, r.shade, r.shade, 0.68],
         });
@@ -1274,6 +1362,23 @@ mod tests {
         assert!(mid > 0.45 && mid < 0.55, "mid weight={mid}");
         assert_eq!(micro_relief_altitude_weight(18_000.0), 0.0);
         assert_eq!(micro_relief_altitude_weight(100_000.0), 0.0);
+    }
+
+    #[test]
+    fn global_rock_scatter_has_identical_density_far_from_reiner_gamma() {
+        let flat = FlatHeight { h: -1500.0, slope: 0.05, rim: 0.02 };
+        // Nominal Reiner Gamma vs unrelated site > 150 km away
+        let r_reiner = generate_world_rocks(7.585, 301.275, 250.0, &flat, 4);
+        let r_offsite = generate_world_rocks(12.40, 310.80, 250.0, &flat, 4);
+        assert!(r_reiner.len() > 50 && r_offsite.len() > 50);
+        let ratio = r_offsite.len() as f64 / r_reiner.len() as f64;
+        assert!(
+            ratio > 0.70 && ratio < 1.35,
+            "off-site rock density must match nominal site (reiner={}, offsite={}, ratio={:.2})",
+            r_reiner.len(),
+            r_offsite.len(),
+            ratio
+        );
     }
 
     #[test]

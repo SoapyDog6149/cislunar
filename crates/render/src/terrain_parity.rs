@@ -30,7 +30,7 @@ mod tests {
     use super::*;
     use bytemuck::{Pod, Zeroable};
     use sim::terrain_eval::{
-        dir_to_site_east_north_f32, face_of_f32, face_uv_f32, TerrainEval, DEFAULT_L8_LEVEL,
+        dir_to_global_face_en_wrapped_f32, face_of_f32, face_uv_f32, TerrainEval, DEFAULT_L8_LEVEL,
         DEFAULT_LRU_CAPACITY, HEIGHT_TILE_RAW_BYTES, TILE_DIM, TILE_STORED_DIM,
     };
     use std::path::Path;
@@ -128,11 +128,9 @@ fn eval_bowl_octave_s6(en_m: vec2<f32>, cell_m: f32, seed_off: vec2<f32>, occupa
 }
 
 fn eval_step6_crater_bowls_en(en_m: vec2<f32>) -> f32 {
-    let pad_fade = smoothstep(10.0, 22.0, length(en_m));
-    if (pad_fade <= 1e-5) { return 0.0; }
     let b1 = eval_bowl_octave_s6(en_m, 84.0, vec2<f32>(11.3, -19.7), 0.24, 9.0, 25.0);
     let b2 = eval_bowl_octave_s6(en_m, 36.0, vec2<f32>(-31.1, 23.4), 0.22, 2.8, 8.5);
-    return (b1 + b2) * pad_fade;
+    return b1 + b2;
 }
 
 @compute @workgroup_size(64)
@@ -274,7 +272,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 s
             });
 
-            let en = dir_to_site_east_north_f32(d, site_lat, site_lon);
+            let en = dir_to_global_face_en_wrapped_f32(d);
             gpu_inputs.push(ParitySampleIn {
                 dir: [pf[0], pf[1], pf[2], slot as f32],
                 en_m: [en[0], en[1], 0.0, 0.0],

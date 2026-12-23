@@ -218,20 +218,46 @@ fn eval_bowl_octave_f32(
     h_sum
 }
 
-/// Evaluate sparse, weathered 5–50 m crater bowls at local site tangent east/north coordinates (metres).
+/// Exact integer multiple of all procedural detail / crater wavelengths (84, 36, 48, 14, 2.4 m).
+/// Wrapping global cube-face metre coordinates in `f64` modulo this span keeps `f32` coordinates
+/// sub-millimetre everywhere on the Moon with zero pad-center bias and zero `f32` swimming.
+pub const GLOBAL_DETAIL_WRAP_M: f64 = 4_032.0;
+
+/// Global cube-face tangent coordinates in metres (`f64`), independent of any landing site.
+pub fn dir_to_global_face_m_f64(dir_unit: [f64; 3]) -> (u8, f64, f64) {
+    let face = face_of_f32([dir_unit[0] as f32, dir_unit[1] as f32, dir_unit[2] as f32]);
+    let ax = dir_unit[0].abs().max(1e-30);
+    let ay = dir_unit[1].abs().max(1e-30);
+    let az = dir_unit[2].abs().max(1e-30);
+    let (uc, vc) = match face {
+        0 => (-dir_unit[2] / ax, dir_unit[1] / ax),
+        1 => (dir_unit[2] / ax, dir_unit[1] / ax),
+        2 => (dir_unit[0] / ay, -dir_unit[2] / ay),
+        3 => (dir_unit[0] / ay, dir_unit[2] / ay),
+        4 => (dir_unit[0] / az, dir_unit[1] / az),
+        _ => (-dir_unit[0] / az, dir_unit[1] / az),
+    };
+    (face, uc.atan() * MOON_RADIUS_M, vc.atan() * MOON_RADIUS_M)
+}
+
+/// Global `f64`-wrapped cube-face coordinates in `[0, GLOBAL_DETAIL_WRAP_M)` (`f32`),
+/// matching WGSL `global_detail_en_m` identically with zero pad-center dependency.
+pub fn dir_to_global_face_en_wrapped_f32(dir_unit: [f64; 3]) -> [f32; 2] {
+    let (_face, gx, gy) = dir_to_global_face_m_f64(dir_unit);
+    [
+        gx.rem_euclid(GLOBAL_DETAIL_WRAP_M) as f32,
+        gy.rem_euclid(GLOBAL_DETAIL_WRAP_M) as f32,
+    ]
+}
+
+/// Evaluate sparse, weathered 5–50 m crater bowls globally (zero pad-centered flattening).
 /// Matches WGSL `eval_step6_crater_bowls_en` identically in `f32`.
 pub fn eval_sparse_crater_bowls_en_f32(en_m: [f32; 2]) -> f32 {
-    // Keep immediate 0–14 m landing pad clear of surprise holes while 15–500 m bowls break the horizon.
-    let pad_r = (en_m[0] * en_m[0] + en_m[1] * en_m[1]).sqrt();
-    let pad_fade = smoothstep_f32(10.0, 22.0, pad_r);
-    if pad_fade <= 1e-5 {
-        return 0.0;
-    }
-    // Octave 1: sparse 16–48 m eroded bowls (cell 92 m, occupancy 0.18)
+    // Octave 1: sparse 16–48 m eroded bowls (cell 84 m, occupancy 0.24)
     let b1 = eval_bowl_octave_f32(en_m, 84.0, [11.3, -19.7], 0.24, 9.0, 25.0);
-    // Octave 2: sparse 5–16 m weathered bowls (cell 38 m, occupancy 0.15)
+    // Octave 2: sparse 5–16 m weathered bowls (cell 36 m, occupancy 0.22)
     let b2 = eval_bowl_octave_f32(en_m, 36.0, [-31.1, 23.4], 0.22, 2.8, 8.5);
-    (b1 + b2) * pad_fade
+    b1 + b2
 }
 
 /// Convert a Moon-fixed unit direction into site-local east/north metres (matching WGSL `world_to_east_north`).
@@ -384,7 +410,7 @@ impl<P: TileHeightProvider> TerrainEval<P> {
     pub fn eval_height_only_m(&self, dir_unit_f64: [f64; 3]) -> (f32, u8) {
         let (dem_h, face) = self.eval_dem_height_m(dir_unit_f64);
         let bowl_h = if self.enable_crater_bowls {
-            let en = dir_to_site_east_north_f32(dir_unit_f64, self.site_lat_deg, self.site_lon_east_deg);
+            let en = dir_to_global_face_en_wrapped_f32(dir_unit_f64);
             eval_sparse_crater_bowls_en_f32(en)
         } else {
             0.0
@@ -456,9 +482,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sparse_crater_bowls_are_clear_at_pad_and_sparse_in_field() {
-        assert_eq!(eval_sparse_crater_bowls_en_f32([0.0, 0.0]), 0.0);
-        assert_eq!(eval_sparse_crater_bowls_en_f32([5.0, -4.0]), 0.0);
+    fn sparse_crater_bowls_are_globally_uniform_and_sparse() {
+        // Verify zero pad-centered flattening: (0,0) and far off-site points use the exact same field.
+        let h_origin = eval_sparse_crater_bowls_en_f32([0.0, 0.0]);
+        assert!(h_origin.is_finite());
         // Sample 200x200 m field and verify non-zero bowls exist while majority of ground stays near 0
         let mut depressed = 0usize;
         let mut total = 0usize;

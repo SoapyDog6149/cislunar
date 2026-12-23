@@ -43,6 +43,7 @@ struct FrameUniforms {
     csm_vfx_flags: [f32; 4],
     vfx_origin_cam: [f32; 4],
     pri_glow_params: [f32; 4],
+    global_detail_origin: [f32; 4],
 }
 
 #[repr(C)]
@@ -1041,6 +1042,7 @@ pub struct LookdevSession {
     pri_dust_renderer: crate::pri_dust::PriDustRenderer,
     post_aa_renderer: crate::vfx::PostAaRenderer,
     toroidal_cache: crate::toroidal::ToroidalCache,
+    pak_terrain_eval: Option<sim::terrain_eval::TerrainEval<crate::terrain_parity::PakHeightProvider>>,
     horizon_runner: crate::horizon_map::HorizonMapRunner,
     global_ldem: Option<moon_globe::GlobalLdem>,
     global_sldem: Option<moon_globe::GlobalSldem>,
@@ -1638,6 +1640,14 @@ impl LookdevSession {
         let pri_dust_renderer = crate::pri_dust::PriDustRenderer::new(device, color_format, depth_format);
         let post_aa_renderer = crate::vfx::PostAaRenderer::new(device, color_format);
         let toroidal_cache = crate::toroidal::ToroidalCache::new();
+        let pak_terrain_eval = toroidal_cache.height_pak_reader().map(|r| {
+            sim::terrain_eval::TerrainEval::new(
+                crate::terrain_parity::PakHeightProvider::new(r),
+                0.0,
+                0.0,
+                sim::terrain_eval::DEFAULT_LRU_CAPACITY,
+            )
+        });
         let horizon_runner = crate::horizon_map::HorizonMapRunner::new(device);
         let global_ldem = moon_globe::GlobalLdem::load_preferred(assets_root).ok();
         let global_sldem = moon_globe::GlobalSldem::load_optional(assets_root);
@@ -1689,6 +1699,7 @@ impl LookdevSession {
             pri_dust_renderer,
             post_aa_renderer,
             toroidal_cache,
+            pak_terrain_eval,
             horizon_runner,
             global_ldem,
             global_sldem,
@@ -2131,6 +2142,16 @@ impl LookdevSession {
         csm_vfx_flags: [0.0; 4],
         vfx_origin_cam: [0.0; 4],
         pri_glow_params: [0.0; 4],
+        global_detail_origin: {
+            let d = eye_out.normalize();
+            let (face, gx, gy) = sim::terrain_eval::dir_to_global_face_m_f64([d.x, d.y, d.z]);
+            [
+                gx.rem_euclid(sim::terrain_eval::GLOBAL_DETAIL_WRAP_M) as f32,
+                gy.rem_euclid(sim::terrain_eval::GLOBAL_DETAIL_WRAP_M) as f32,
+                face as f32,
+                0.0,
+            ]
+        },
     };
 
 
@@ -2242,11 +2263,20 @@ impl LookdevSession {
             // punch was the overcontrasted rectangle, not albedo alone).
             let site_r_approx = MOON_RADIUS_M - 1_765.0;
             let alt_m = eye.length() - site_r_approx;
+            let active_site_deg = if let Some(pose) = req.camera_override {
+                let d = pose.target.normalize();
+                (
+                    d.y.clamp(-1.0, 1.0).asin().to_degrees(),
+                    d.z.atan2(d.x).to_degrees().rem_euclid(360.0),
+                )
+            } else {
+                lookdev_site_deg()
+            };
             let lod = moon_globe::select_globe_lod(
                 alt_m,
                 settings.tier,
-                lookdev_site_deg().0,
-                lookdev_site_deg().1,
+                active_site_deg.0,
+                active_site_deg.1,
             );
             // t163: Reiner Gamma 2 m NAC elevation/orthophoto stay permanently off.
             let terrain_nac = if lookdev_includes_nac_for_band(lod.band) {
@@ -2316,7 +2346,7 @@ impl LookdevSession {
             if diag_dem_n_off {
                 eprintln!("DIAG DEM normals disabled (NOVA_DIAG_DEM_NORMALS=0); vertex/flat only");
             }
-            let site_deg = lookdev_site_deg();
+            let site_deg = active_site_deg;
             let use_local_sldem_n = matches!(lod.band, GlobeLodBand::Descent | GlobeLodBand::Near)
                 && !diag_dem_n_off;
             // Phase 2 (t183): below 150 km bind R16Unorm height-tile atlas for
@@ -2749,15 +2779,18 @@ impl LookdevSession {
 
             // Lander + mesh vacuum plume at the pad, oriented to local ENU
             // (model +Y → local up / body +z; plume along −up into the surface).
-            let site = lookdev_site_deg();
+            let site = active_site_deg;
             let lat = site.0.to_radians();
             let lon = site.1.to_radians();
             let up = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
             let east = DVec3::new(-up.z, 0.0, up.x).normalize();
             let north = up.cross(east).normalize();
-            // t157: NAC patch removed; sit the lander on the SLDEM surface now drawn.
-            let ground_h_m = self.global_sldem.as_ref()
-                .and_then(|g| g.try_height_m(site.1, site.0).map(|h| h as f64))
+            // Global height source: prefer live L8 .pak TerrainEval (works at ANY lat/lon on the Moon),
+            // falling back to SLDEM / LDEM if .pak is absent.
+            let ground_h_m = self.pak_terrain_eval.as_ref()
+                .map(|te| te.eval_height_only_m([up.x, up.y, up.z]).0 as f64)
+                .or_else(|| self.global_sldem.as_ref().and_then(|g| g.try_height_m(site.1, site.0).map(|h| h as f64)))
+                .or_else(|| self.global_ldem.as_ref().map(|g| g.height_m(site.1, site.0) as f64))
                 .or_else(|| terrain_nac.as_ref().map(|t| t.reference_elevation_m as f64))
                 .unwrap_or(-1_765.0);
             eprintln!(
@@ -3112,8 +3145,18 @@ impl LookdevSession {
         let rock_draws = if cam_alt_m < 4_000.0
             && matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::CloseField)
         {
-            let site = lookdev_site_deg();
+            let rock_center_deg = if let Some(pose) = req.camera_override {
+                let d = pose.target.normalize();
+                (
+                    d.y.clamp(-1.0, 1.0).asin().to_degrees(),
+                    d.z.atan2(d.x).to_degrees().rem_euclid(360.0),
+                )
+            } else {
+                lookdev_site_deg()
+            };
+            let site = rock_center_deg;
             let height_src = crate::rocks::DemRockHeightSource {
+                terrain_eval: self.pak_terrain_eval.as_ref(),
                 sldem: self.global_sldem.as_ref(),
                 ldem: self.global_ldem.as_ref(),
                 fallback_h_m: -1_765.0,
