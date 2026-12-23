@@ -1806,47 +1806,80 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // instead of adding to 1.737e6 m world_f32 (which quantizes to 12.5 cm in f32).
             let cam_uv_m = frame.global_detail_origin.xy;
             let uv_m = cam_uv_m + vec2<f32>(dot(in.cam_rel, tang_e), dot(in.cam_rel, tang_n));
-            // Step 6: analytical normal slope of the sparse 5-50 m crater bowls (< 2.2 km ring)
-            let bowl_ring_w = (1.0 - smoothstep(600.0, 2200.0, dist_m)) * micro_w;
+            let px_m = max(dist_m * 0.00105, 0.001);
+
+            // Step 10 M3: Continuous meso-to-micro bridge (< 18 km; strictly 0 at 100 km LLO).
+            // 1) Subtle footprint-band-limited meso-relief (~36-220 m rocky hummocks) + weathered
+            //    secondary meso-craters (168 m cell) bridge the 15 km -> 500 m resolution gap
+            //    without stucco artifacts or abrupt transitions.
+            let meso_w = micro_w * smoothstep(180.0, 900.0, dist_m) * (1.0 - smoothstep(12000.0, 26000.0, dist_m));
+            if (meso_w > 0.002) {
+                let meps = max(px_m * 1.5, 4.0);
+                let mh0 = eval_meso_ridged_fbm(uv_m, px_m);
+                let mhe = eval_meso_ridged_fbm(uv_m + vec2<f32>(meps, 0.0), px_m);
+                let mhn = eval_meso_ridged_fbm(uv_m + vec2<f32>(0.0, meps), px_m);
+                let mg_e = ((mhe - mh0) / meps) * 2.6;
+                let mg_n = ((mhn - mh0) / meps) * 2.6;
+                let mg = (tang_e * mg_e + tang_n * mg_n) * meso_w;
+                lunar_n = safe_normalize3(lunar_n - (mg - lunar_n * dot(mg, lunar_n)), lunar_n);
+                albedo = albedo * (1.0 + clamp(mh0 * 0.045 * meso_w, -0.05, 0.05));
+            }
+            let meso_crater_w = micro_w * micro_band_weight(42.0, px_m) * smoothstep(280.0, 1100.0, dist_m) * (1.0 - smoothstep(9000.0, 20000.0, dist_m));
+            if (meso_crater_w > 0.002) {
+                let ceps = max(px_m * 1.1, 2.0);
+                let c_e = (eval_bowl_octave_s6(uv_m + vec2<f32>(ceps, 0.0), 168.0, vec2<f32>(7.1, 13.9), 0.28, 18.0, 52.0)
+                         - eval_bowl_octave_s6(uv_m - vec2<f32>(ceps, 0.0), 168.0, vec2<f32>(7.1, 13.9), 0.28, 18.0, 52.0)) / (2.0 * ceps);
+                let c_n = (eval_bowl_octave_s6(uv_m + vec2<f32>(0.0, ceps), 168.0, vec2<f32>(7.1, 13.9), 0.28, 18.0, 52.0)
+                         - eval_bowl_octave_s6(uv_m - vec2<f32>(0.0, ceps), 168.0, vec2<f32>(7.1, 13.9), 0.28, 18.0, 52.0)) / (2.0 * ceps);
+                let cg = (tang_e * c_e + tang_n * c_n) * (meso_crater_w * 0.72);
+                lunar_n = safe_normalize3(lunar_n - (cg - lunar_n * dot(cg, lunar_n)), lunar_n);
+            }
+
+            // 2) Analytical normal slope of sparse 5-50 m crater bowls, blended smoothly out to 4.8 km.
+            let bowl_ring_w = (1.0 - smoothstep(1400.0, 4800.0, dist_m)) * micro_w * micro_band_weight(8.0, px_m);
             if (bowl_ring_w > 0.002) {
-                let beps = 0.5;
+                let beps = max(px_m * 0.5, 0.5);
                 let bh_e = (eval_step6_crater_bowls_en(uv_m + vec2<f32>(beps, 0.0)) - eval_step6_crater_bowls_en(uv_m - vec2<f32>(beps, 0.0))) / (2.0 * beps);
                 let bh_n = (eval_step6_crater_bowls_en(uv_m + vec2<f32>(0.0, beps)) - eval_step6_crater_bowls_en(uv_m - vec2<f32>(0.0, beps))) / (2.0 * beps);
                 let bg = (tang_e * bh_e + tang_n * bh_n) * bowl_ring_w;
                 lunar_n = safe_normalize3(lunar_n - (bg - lunar_n * dot(bg, lunar_n)), lunar_n);
             }
             // Step 8b.B: Cap grazing anisotropy ratio of screen-space tangent derivatives.
-            // At low grazing angles (1.5 m boulder_field or 25-30 m behind pad), |dpdy| is 10-25x |dpdx|,
-            // which causes software/low-aniso samplers (llvmpipe) to jump 4-5 mip levels into a hard blur cliff.
-            // Bounding major-axis length to <= 2.0 * px_minor preserves true anisotropic direction while
-            // guaranteeing a seamless continuous depth rolloff on every GPU and software renderer.
-            let duv_dx_raw = clamp_finite_vec2(vec2<f32>(dot(ddx_cam_rel, tang_e), dot(ddx_cam_rel, tang_n)), 6.0);
-            let duv_dy_raw = clamp_finite_vec2(vec2<f32>(dot(ddy_cam_rel, tang_e), dot(ddy_cam_rel, tang_n)), 6.0);
+            let duv_dx_raw = clamp_finite_vec2(vec2<f32>(dot(ddx_cam_rel, tang_e), dot(ddx_cam_rel, tang_n)), 48.0);
+            let duv_dy_raw = clamp_finite_vec2(vec2<f32>(dot(ddy_cam_rel, tang_e), dot(ddy_cam_rel, tang_n)), 48.0);
             let len_dx = length(duv_dx_raw);
             let len_dy = length(duv_dy_raw);
             let px_minor = max(min(len_dx, len_dy), max(dist_m * 0.00055, 0.001));
-            // Step 8c: tighter anisotropy ratio cap (1.35x px_minor) + broad 48 m midground dust swell
-            // eliminates the remaining smooth blur shelf behind the lander on llvmpipe (1x-8x aniso).
             let max_aniso_len = px_minor * 1.35;
             let duv_dx_m = select(duv_dx_raw, duv_dx_raw * (max_aniso_len / max(len_dx, 1e-6)), len_dx > max_aniso_len);
             let duv_dy_m = select(duv_dy_raw, duv_dy_raw * (max_aniso_len / max(len_dy, 1e-6)), len_dy > max_aniso_len);
-            let px_m = max(dist_m * 0.00105, 0.001);
 
+            // 3) Continuous 4-octave hex-tiled regolith cascade (168 m -> 48 m -> 14 m -> 2.4 m).
             let fine_w = micro_band_weight(0.65, px_minor) * (1.0 - smoothstep(180.0, 1200.0, dist_m));
-            let broad_w = smoothstep(18.0, 85.0, dist_m) * (1.0 - smoothstep(450.0, 2200.0, dist_m));
+            let broad_w = smoothstep(18.0, 85.0, dist_m) * (1.0 - smoothstep(1800.0, 6000.0, dist_m));
+            let ultra_broad_w = smoothstep(140.0, 650.0, dist_m) * (1.0 - smoothstep(6500.0, 18000.0, dist_m));
             let macro_s = sample_hex_regolith_layer(uv_m, 14.0, duv_dx_m, duv_dy_m);
             var n_ts = vec3<f32>(macro_s.normal_ts.xy * 0.74, macro_s.normal_ts.z);
             var cav = macro_s.cavity_ao;
             var alb_delta = macro_s.albedo_mod * 0.85;
             var h0_m = macro_s.height * 0.075;
 
+            if (ultra_broad_w > 0.005) {
+                let ub_s = sample_hex_regolith_layer(uv_m + vec2<f32>(43.1, -29.7), 168.0, duv_dx_m, duv_dy_m);
+                n_ts = safe_normalize3(
+                    vec3<f32>(n_ts.xy + ub_s.normal_ts.xy * 0.56 * ultra_broad_w, n_ts.z * ub_s.normal_ts.z),
+                    vec3<f32>(0.0, 0.0, 1.0),
+                );
+                alb_delta += ub_s.albedo_mod * 0.55 * ultra_broad_w;
+            }
+
             if (broad_w > 0.005) {
                 let broad_s = sample_hex_regolith_layer(uv_m + vec2<f32>(-19.3, 11.7), 48.0, duv_dx_m, duv_dy_m);
                 n_ts = safe_normalize3(
-                    vec3<f32>(n_ts.xy + broad_s.normal_ts.xy * 0.52 * broad_w, n_ts.z * broad_s.normal_ts.z),
+                    vec3<f32>(n_ts.xy + broad_s.normal_ts.xy * 0.58 * broad_w, n_ts.z * broad_s.normal_ts.z),
                     vec3<f32>(0.0, 0.0, 1.0),
                 );
-                alb_delta += broad_s.albedo_mod * 0.50 * broad_w;
+                alb_delta += broad_s.albedo_mod * 0.54 * broad_w;
             }
 
             if (fine_w > 0.005) {
