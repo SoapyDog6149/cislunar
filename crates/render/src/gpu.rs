@@ -58,10 +58,21 @@ impl GpuContext {
         manual_tier: QualityTier,
     ) -> Result<Self, GpuInitError> {
         let backends = Self::preferred_backends(backend);
+        let mut backend_options = wgpu::BackendOptions::default();
+        // FXC cannot compile the lookdev fragment shader on the RTX 3060
+        // (X3511, unable to unroll the tor_albedo loop). DXC can.
+        // wgpu falls back to FXC if dxcompiler.dll / dxil.dll are missing.
+        #[cfg(target_os = "windows")]
+        {
+            backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::DynamicDxc {
+                dxc_path: String::from("dxcompiler.dll"),
+                dxil_path: String::from("dxil.dll"),
+            };
+        }
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends,
             flags: wgpu::InstanceFlags::default(),
-            backend_options: wgpu::BackendOptions::default(),
+            backend_options,
         });
 
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
