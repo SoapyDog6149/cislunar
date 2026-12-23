@@ -193,6 +193,7 @@ pub fn build_basalt_variants() -> Vec<CpuMesh> {
 }
 
 fn build_faceted_rock(kind: u32, seed: u64, axis_scale: [f32; 3]) -> CpuMesh {
+    let is_pebble_shard = kind >= 4;
     let (mut pts, mut tris) = match kind {
         0 => {
             let (p, t) = base_icosahedron();
@@ -206,19 +207,29 @@ fn build_faceted_rock(kind: u32, seed: u64, axis_scale: [f32; 3]) -> CpuMesh {
             let (p, t) = base_dipyramid(5);
             subdivide_sphere(&p, &t, 2) // 10 * 16 = 160 tris
         }
-        _ => {
+        3 => {
             let (p, t) = base_dipyramid(6);
             subdivide_sphere(&p, &t, 2) // 12 * 16 = 192 tris
         }
+        4 => {
+            // 16-tri angular basalt shard for visual-only pebble/cobble tier
+            base_dipyramid(8)
+        }
+        _ => {
+            // 20-tri fractured icosahedral shard for visual-only pebble/cobble tier
+            base_icosahedron()
+        }
     };
 
-    let mut planes: Vec<(Vec3, f32)> = Vec::with_capacity(6);
-    for i in 0..6u64 {
+    let n_planes: u64 = if is_pebble_shard { 5 } else { 7 };
+    let mut planes: Vec<(Vec3, f32)> = Vec::with_capacity(n_planes as usize);
+    for i in 0..n_planes {
         let theta = hash_f32(seed ^ (i * 13 + 1)) * std::f32::consts::TAU;
         let z = hash_f32(seed ^ (i * 13 + 2)) * 2.0 - 1.0;
         let r = (1.0 - z * z).max(0.0).sqrt();
         let n = Vec3::new(r * theta.cos(), z, r * theta.sin()).normalize();
-        let d = 0.68 + 0.24 * hash_f32(seed ^ (i * 13 + 3));
+        // Sharper planar fracture truncations for crisp angular basalt facets (> 35° creases).
+        let d = 0.58 + 0.26 * hash_f32(seed ^ (i * 13 + 3));
         planes.push((n, d));
     }
 
@@ -484,11 +495,15 @@ pub fn generate_world_rocks<H: RockHeightSource>(
 
                 let variant = (hash_cell(ring.id, ix, iz, 8) as usize) % variant_count;
                 let ax = VARIANT_AXIS_SCALES[variant % VARIANT_AXIS_SCALES.len()];
-                // Exposed height above ground: top of rock (ax[1]*scale) + 0.16*scale embed offset.
-                let height_m = scale_m * (ax[1] + 0.16);
+                // Embed 20–35% of rock height below terrain_eval surface so boulders never float.
+                let embed_frac = 0.20 + 0.15 * hash_f32(hash_cell(ring.id, ix, iz, 10));
+                let full_h = scale_m * (ax[1] * 1.65);
+                let exposed_h = (full_h * (1.0 - embed_frac)).max(0.01);
+                let center_off_m = (scale_m as f64) * (0.35 - embed_frac as f64) * (ax[1] as f64);
+                let height_m = exposed_h;
                 let radius_m = scale_m * ax[0].max(ax[2]);
 
-                let world_pos = dir * (MOON_RADIUS_M + h_m + (scale_m as f64) * 0.16);
+                let world_pos = dir * (MOON_RADIUS_M + h_m + center_off_m);
 
                 let yaw = hash_f32(hash_cell(ring.id, ix, iz, 5)) * std::f32::consts::TAU;
                 let pitch = (hash_f32(hash_cell(ring.id, ix, iz, 6)) - 0.5) * 0.45;
@@ -496,7 +511,9 @@ pub fn generate_world_rocks<H: RockHeightSource>(
                 let local_q = Quat::from_euler(glam::EulerRot::YXZ, yaw, pitch, roll_a);
                 let rot_quat = (tangent_rot * local_q).normalize();
 
-                let shade = 0.024 + 0.020 * hash_f32(hash_cell(ring.id, ix, iz, 9));
+                // Basalt / anorthosite albedo variation slightly darker & lighter than background regolith.
+                let u_albedo = hash_f32(hash_cell(ring.id, ix, iz, 9));
+                let shade = 0.052 + 0.072 * (u_albedo * u_albedo);
 
                 rocks.push(WorldRock {
                     world_pos,
@@ -508,6 +525,51 @@ pub fn generate_world_rocks<H: RockHeightSource>(
                     variant,
                     shade,
                 });
+
+                // Step 4b spatial clustering: radial ejecta/spall halos around parent boulders (D > 0.30 m).
+                if radius_m * 2.0 > 0.30 && dist_site <= 65.0 {
+                    let halo_n = 3 + ((hash_cell(ring.id, ix, iz, 20) as usize) % 5);
+                    for hi in 0..halo_n {
+                        let hs = hash_cell(ring.id, ix, iz, 30 + hi as u64);
+                        let ang = hash_f32(hs ^ 1) * std::f32::consts::TAU;
+                        let r_off = (radius_m as f64) * 1.15 + (0.35 + 2.35 * hash_f32(hs ^ 2) as f64);
+                        let he = e_m + r_off * (ang as f64).cos();
+                        let hn = n_m + r_off * (ang as f64).sin();
+                        let hd = (he * he + hn * hn).sqrt();
+                        if hd < PAD_CLEARANCE_RADIUS_M || hd > clamp_r {
+                            continue;
+                        }
+                        let h_world = site_surface + east0 * he + north0 * hn;
+                        let h_dir = h_world.normalize();
+                        let h_lat = h_dir.y.clamp(-1.0, 1.0).asin().to_degrees();
+                        let h_lon = h_dir.z.atan2(h_dir.x).to_degrees().rem_euclid(360.0);
+                        let (hh_m, _, _) = height_src.sample(h_lat, h_lon);
+                        let c_diam = 0.05 + 0.13 * (hash_f32(hs ^ 3).powi(2));
+                        let c_scale = c_diam * 0.55;
+                        let c_embed = 0.24 + 0.11 * hash_f32(hs ^ 4);
+                        let c_height = (c_scale * 1.35 * (1.0 - c_embed)).min(COLLIDER_MIN_HEIGHT_M - 0.01);
+                        let c_pos = h_dir * (MOON_RADIUS_M + hh_m + (c_scale as f64) * (0.32 - c_embed as f64));
+                        let c_q = (tangent_rot
+                            * Quat::from_euler(
+                                glam::EulerRot::YXZ,
+                                hash_f32(hs ^ 5) * std::f32::consts::TAU,
+                                (hash_f32(hs ^ 6) - 0.5) * 0.6,
+                                (hash_f32(hs ^ 7) - 0.5) * 0.6,
+                            ))
+                            .normalize();
+                        let c_shade = 0.048 + 0.070 * hash_f32(hs ^ 8);
+                        rocks.push(WorldRock {
+                            world_pos: c_pos,
+                            dist_site_m: hd,
+                            scale_m: c_scale,
+                            radius_m: c_diam * 0.5,
+                            height_m: c_height,
+                            rot_quat: c_q,
+                            variant: (hs as usize) % variant_count,
+                            shade: c_shade,
+                        });
+                    }
+                }
             }
         }
     }
@@ -583,6 +645,116 @@ fn in_frustum_sphere(view_proj: Mat4, center: Vec3, radius: f32) -> bool {
     clip.x.abs() <= w && clip.y.abs() <= w
 }
 
+/// Tier-scalable visual pebble/cobble cap (0–35 m) to keep SL7 Adreno GPU cost bounded.
+pub fn pebble_cap_for_tier(tier: crate::QualityTier) -> usize {
+    match tier {
+        crate::QualityTier::Low => 1_500,
+        crate::QualityTier::Medium => 3_500,
+        crate::QualityTier::High => 5_500,
+    }
+}
+
+/// Visual-only power-law SFD pebble/cobble tier (N(>D) ∝ D^-k, k = 2.5, D = 0.02–0.18 m)
+/// inside 0–35 m with distance scale-out & frustum culling. Strictly < COLLIDER_MIN_HEIGHT_M (0.20 m),
+/// never promoted into Step 6 colliders.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_pebble_instances<H: RockHeightSource>(
+    site_lat_deg: f64,
+    site_lon_east_deg: f64,
+    eye_world: DVec3,
+    view_proj: Mat4,
+    height_src: &H,
+    max_instances: usize,
+) -> [Vec<RockInstance>; 2] {
+    let mut out = [Vec::new(), Vec::new()];
+    if max_instances == 0 {
+        return out;
+    }
+
+    let lat0 = site_lat_deg.to_radians();
+    let lon0 = site_lon_east_deg.to_radians();
+    let up0 = DVec3::new(lat0.cos() * lon0.cos(), lat0.sin(), lat0.cos() * lon0.sin());
+    let east0 = DVec3::new(-up0.z, 0.0, up0.x).normalize();
+    let north0 = up0.cross(east0).normalize();
+    let site_h0 = height_src.sample(site_lat_deg, site_lon_east_deg).0;
+    let site_surface = up0 * (MOON_RADIUS_M + site_h0);
+    let tangent_rot = Quat::from_rotation_arc(
+        Vec3::Y,
+        Vec3::new(up0.x as f32, up0.y as f32, up0.z as f32).normalize(),
+    );
+
+    const PEBBLE_MAX_R: f64 = 35.0;
+    const CELL_M: f64 = 0.65;
+    let max_idx = (PEBBLE_MAX_R / CELL_M).ceil() as i64;
+    let mut total = 0usize;
+
+    for iz in -max_idx..=max_idx {
+        if total >= max_instances {
+            break;
+        }
+        for ix in -max_idx..=max_idx {
+            if total >= max_instances {
+                break;
+            }
+            let h0 = hash_cell(901, ix, iz, 0);
+            let e_m = (ix as f64 + 0.1 + 0.8 * hash_f32(h0 ^ 1) as f64) * CELL_M;
+            let n_m = (iz as f64 + 0.1 + 0.8 * hash_f32(h0 ^ 2) as f64) * CELL_M;
+            let dist_site = (e_m * e_m + n_m * n_m).sqrt();
+            if dist_site < PAD_CLEARANCE_RADIUS_M || dist_site > PEBBLE_MAX_R {
+                continue;
+            }
+            let dist_fade = if dist_site <= 26.0 {
+                1.0_f32
+            } else {
+                (1.0 - ((dist_site - 26.0) / (PEBBLE_MAX_R - 26.0)) as f32).clamp(0.0, 1.0)
+            };
+            if dist_fade <= 0.05 {
+                continue;
+            }
+            if hash_f32(h0 ^ 3) > 0.58 {
+                continue;
+            }
+            // Power-law SFD: N(>D) ∝ D^-2.5 clamped to D in [0.02, 0.18] m.
+            let u = hash_f32(h0 ^ 4).clamp(0.0, 0.996);
+            let d_m = (0.02 * (1.0 - u).powf(-1.0 / 2.5)).min(0.18) * dist_fade;
+            if d_m < 0.018 {
+                continue;
+            }
+            let scale_m = d_m * 0.55;
+            let approx_world = site_surface + east0 * e_m + north0 * n_m;
+            let dir = approx_world.normalize();
+            let lat_deg = dir.y.clamp(-1.0, 1.0).asin().to_degrees();
+            let lon_deg = dir.z.atan2(dir.x).to_degrees().rem_euclid(360.0);
+            let (h_m, _, _) = height_src.sample(lat_deg, lon_deg);
+            let embed = 0.25 + 0.10 * hash_f32(h0 ^ 5);
+            let world_pos = dir * (MOON_RADIUS_M + h_m + (scale_m as f64) * (0.30 - embed as f64));
+            let cam_rel_d = world_pos - eye_world;
+            let cam_rel = Vec3::new(cam_rel_d.x as f32, cam_rel_d.y as f32, cam_rel_d.z as f32);
+            if !in_frustum_sphere(view_proj, cam_rel, d_m) {
+                continue;
+            }
+            let rot_quat = (tangent_rot
+                * Quat::from_euler(
+                    glam::EulerRot::YXZ,
+                    hash_f32(h0 ^ 6) * std::f32::consts::TAU,
+                    (hash_f32(h0 ^ 7) - 0.5) * 0.7,
+                    (hash_f32(h0 ^ 8) - 0.5) * 0.7,
+                ))
+                .normalize();
+            let u_alb = hash_f32(h0 ^ 9);
+            let shade = 0.055 + 0.075 * (u_alb * u_alb);
+            let slot = (h0 as usize) & 1;
+            out[slot].push(RockInstance {
+                pos_scale: [cam_rel.x, cam_rel.y, cam_rel.z, scale_m],
+                rot_quat: [rot_quat.x, rot_quat.y, rot_quat.z, rot_quat.w],
+                tint_ao: [shade, shade, shade, 0.58],
+            });
+            total += 1;
+        }
+    }
+    out
+}
+
 /// Build GPU instanced rock pass sharing `shader.wgsl`'s `FrameUniforms` and lighting.
 #[allow(clippy::too_many_arguments)]
 pub fn build_rock_pass(
@@ -599,22 +771,68 @@ pub fn build_rock_pass(
     shadow_half_extent_m: f32,
     height_src: &dyn RockHeightSource,
 ) -> Option<RockPass> {
-    let cpu_variants = build_basalt_variants();
+    build_rock_pass_for_tier(
+        device,
+        shader,
+        frame_bgl,
+        color_format,
+        depth_format,
+        shadow_format,
+        site_lat_deg,
+        site_lon_east_deg,
+        eye_world,
+        view_proj,
+        shadow_half_extent_m,
+        height_src,
+        crate::QualityTier::Medium,
+    )
+}
+
+/// Tier-aware GPU instanced basalt rock + visual pebble scatter pass.
+#[allow(clippy::too_many_arguments)]
+pub fn build_rock_pass_for_tier(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    frame_bgl: &wgpu::BindGroupLayout,
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+    shadow_format: wgpu::TextureFormat,
+    site_lat_deg: f64,
+    site_lon_east_deg: f64,
+    eye_world: DVec3,
+    view_proj: Mat4,
+    shadow_half_extent_m: f32,
+    height_src: &dyn RockHeightSource,
+    tier: crate::QualityTier,
+) -> Option<RockPass> {
+    let mut cpu_variants = build_basalt_variants();
+    cpu_variants.push(build_faceted_rock(4, 0x51A7_0005, [1.05, 0.58, 0.88]));
+    cpu_variants.push(build_faceted_rock(5, 0x51A7_0006, [0.92, 0.65, 1.12]));
     struct DynHeight<'a>(&'a dyn RockHeightSource);
     impl<'a> RockHeightSource for DynHeight<'a> {
         fn sample(&self, lat_deg: f64, lon_east_deg: f64) -> (f64, f32, f32) {
             self.0.sample(lat_deg, lon_east_deg)
         }
     }
-    let grouped = generate_rock_instances(
+    let dyn_h = DynHeight(height_src);
+    let mut grouped = generate_rock_instances(
         site_lat_deg,
         site_lon_east_deg,
         eye_world,
         view_proj,
         shadow_half_extent_m,
-        &DynHeight(height_src),
-        cpu_variants.len(),
+        &dyn_h,
+        4,
     );
+    let pebbles = generate_pebble_instances(
+        site_lat_deg,
+        site_lon_east_deg,
+        eye_world,
+        view_proj,
+        &dyn_h,
+        pebble_cap_for_tier(tier),
+    );
+    grouped.extend(pebbles);
 
     let total_instances: u32 = grouped.iter().map(|v| v.len() as u32).sum();
     if total_instances == 0 {
@@ -805,6 +1023,52 @@ mod tests {
         for r in &colliders {
             assert!(r.height_m > COLLIDER_MIN_HEIGHT_M);
             assert!(r.dist_site_m >= PAD_CLEARANCE_RADIUS_M && r.dist_site_m <= COLLIDER_BUBBLE_RADIUS_M);
+        }
+    }
+
+    #[test]
+    fn pebbles_and_spall_excluded_from_collider_bubble() {
+        let flat = FlatHeight { h: -1765.0, slope: 0.08, rim: 0.06 };
+        let lat = 7.5;
+        let lon = 300.9;
+        let colliders = collider_rocks_in_bubble(
+            lat,
+            lon,
+            COLLIDER_BUBBLE_RADIUS_M,
+            COLLIDER_MIN_HEIGHT_M,
+            &flat,
+        );
+        assert!(!colliders.is_empty());
+        for r in &colliders {
+            assert!(
+                r.height_m > COLLIDER_MIN_HEIGHT_M,
+                "collider_rocks_in_bubble must exclude <0.20 m pebbles/cobbles, got {}",
+                r.height_m
+            );
+            assert!(r.dist_site_m <= COLLIDER_BUBBLE_RADIUS_M);
+        }
+        let up = DVec3::new(
+            lat.to_radians().cos() * lon.to_radians().cos(),
+            lat.to_radians().sin(),
+            lat.to_radians().cos() * lon.to_radians().sin(),
+        );
+        let east = DVec3::new(-up.z, 0.0, up.x).normalize();
+        let eye = up * (MOON_RADIUS_M - 1760.0);
+        let look_dir = Vec3::new(
+            (east.x * 12.0 - up.x * 5.0) as f32,
+            (east.y * 12.0 - up.y * 5.0) as f32,
+            (east.z * 12.0 - up.z * 5.0) as f32,
+        );
+        let up_f = Vec3::new(up.x as f32, up.y as f32, up.z as f32);
+        let view = Mat4::look_at_rh(Vec3::ZERO, look_dir, up_f);
+        let proj = Mat4::perspective_rh(40.0_f32.to_radians(), 16.0 / 9.0, 0.45, 500.0);
+        let pebbles = generate_pebble_instances(lat, lon, eye, proj * view, &flat, 1500);
+        let total_pebbles = pebbles[0].len() + pebbles[1].len();
+        assert!(total_pebbles > 0, "expected visual pebbles in 0..35 m");
+        for list in &pebbles {
+            for p in list {
+                assert!(p.pos_scale[3] * 2.0 < COLLIDER_MIN_HEIGHT_M);
+            }
         }
     }
 

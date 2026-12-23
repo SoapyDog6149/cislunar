@@ -24,6 +24,7 @@ fn main() {
         "earth" | "earth_limb" => LookdevView::EarthLimb,
         "close" | "near_close" | "low" => LookdevView::CloseField,
         "pad" | "lander" | "plume" => LookdevView::LanderPad,
+        "pad_crosslit" | "crosslit" => LookdevView::LanderPadCrosslit,
         "llo" | "low_orbit" | "lowlunar" => LookdevView::LowLunarOrbit,
         "near_lowsun" | "lowsun" | "near15" => LookdevView::NearFieldLowSun,
         _ => LookdevView::NearField,

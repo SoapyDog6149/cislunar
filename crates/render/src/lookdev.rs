@@ -224,6 +224,8 @@ pub enum LookdevView {
     /// Tight pad view (~35 m from lander) to verify mesh vacuum plume + lander shading.
     /// Does **not** replace accepted surface look-dev frames.
     LanderPad,
+    /// Cross-lit pad verification view: same camera/framing as LanderPad, sun at 15° elev / 90° azimuth.
+    LanderPadCrosslit,
     /// Whole Moon displaced by preferred LOLA (LDEM_64 when chunks exist).
     Orbital,
     /// Look-dev camera beside the Moon aimed between the limb and Earth, so the
@@ -893,7 +895,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             };
             (eye, target, 5.0_f32, 50.0_f32, sun, 0.0083_f32, 2.05_f32)
         }
-        LookdevView::LanderPad => {
+        LookdevView::LanderPad | LookdevView::LanderPadCrosslit => {
             // Whole lander in frame, large enough to read hull + bell.
             // Mesh Y: feet~0 .. top~4.4 m at origin; feet sit at PAD_HOVER_M.
             let lat = lookdev_site_deg().0.to_radians();
@@ -918,6 +920,12 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     s.dot(face)
                 );
                 s
+            } else if matches!(req.view, LookdevView::LanderPadCrosslit) {
+                // Cross-lit verification sun: 15° elevation, 90° azimuth off horizontal camera vector (16E, 8N).
+                let elev = 15.0_f32.to_radians();
+                let side = (-east_f * 8.0 + north_f * 16.0).normalize();
+                eprintln!("lookdev pad_crosslit sun: 15 deg elev, 90 deg cross-lit azimuth");
+                (face * elev.sin() + side * elev.cos()).normalize()
             } else {
                 // Camera is from +east/+north: key light in that hemisphere so the
                 // camera-facing hull stays lit (accepted pad presentation).
@@ -960,7 +968,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     // Pad view: camera up must be the local surface normal. World +Y (lunar pole)
     // is ~82 deg from local up at Reiner Gamma, which rolled the frame so the
     // upright lander read as lying on its side and the horizon ran vertically.
-    let cam_up = if matches!(req.view, LookdevView::LanderPad) {
+    let cam_up = if matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit) {
         let lat = lookdev_site_deg().0.to_radians();
         let lon = lookdev_site_deg().1.to_radians();
         DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin())
@@ -1423,7 +1431,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     let mut toroidal_faces_packed: Option<f32> = None;
 
     match req.view {
-        LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::LowLunarOrbit | LookdevView::CloseField | LookdevView::LanderPad => {
+        LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::LowLunarOrbit | LookdevView::CloseField | LookdevView::LanderPad | LookdevView::LanderPadCrosslit => {
             // Altitude LOD first so Descent can attenuate NAC relief (self-shadow
             // punch was the overcontrasted rectangle, not albedo alone).
             let site_r_approx = MOON_RADIUS_M - 1_765.0;
@@ -1919,7 +1927,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let lander_r = MOON_RADIUS_M + ground_h_m + terrain::NAC_ZFIGHT_BIAS_M;
             // Pad look-dev: hover so the mesh plume below the engine is above
             // the surface instead of buried in the terrain (depth-occluded).
-            let hover_m = if matches!(req.view, LookdevView::LanderPad) {
+            let hover_m = if matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit) {
                 PAD_HOVER_M
             } else {
                 0.0
@@ -1930,7 +1938,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 let center_cam = Vec3::new(c.x as f32, c.y as f32, c.z as f32);
                 let half = match req.view {
                     // Wider than the craft so nearby NAC crater rims can cast onto the pad.
-                    LookdevView::LanderPad => 56.0_f32,
+                    LookdevView::LanderPad | LookdevView::LanderPadCrosslit => 56.0_f32,
                     // Cover the NAC patch so the ortho does not stamp a smaller dark square.
                     LookdevView::CloseField => 2200.0_f32,
                     // Near/LLO: ortho must cover the visible ground; a tight box reads as a gray square.
@@ -2490,7 +2498,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     // when camera is close to the surface (< 4 km alt; 100 km LLO & 12 km near stay pure DEM/WAC).
     let cam_alt_m = (eye_out.length() - MOON_RADIUS_M).max(0.0);
     let rock_pass = if cam_alt_m < 4_000.0
-        && matches!(req.view, LookdevView::LanderPad | LookdevView::CloseField)
+        && matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::CloseField)
     {
         let site = lookdev_site_deg();
         let sldem_rocks = moon_globe::GlobalSldem::load_optional(req.assets_root);
@@ -2501,7 +2509,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             fallback_h_m: -1_765.0,
         };
         let shadow_half = shadow_volume.map(|(_, h)| h).unwrap_or(56.0);
-        let rp = crate::rocks::build_rock_pass(
+        let rp = crate::rocks::build_rock_pass_for_tier(
             device,
             &shader,
             &frame_bgl,
@@ -2514,6 +2522,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             view_proj,
             shadow_half,
             &height_src,
+            settings.tier,
         );
         if let Some(ref r) = rp {
             eprintln!(
@@ -2591,7 +2600,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         // Depth slack: pad needs lander+nearby craters; close/near need NAC relief
         // (~133 m) plus margin for sun-oblique paths through the volume.
         let depth_slack = match req.view {
-            LookdevView::LanderPad => 48.0_f32,
+            LookdevView::LanderPad | LookdevView::LanderPadCrosslit => 48.0_f32,
             LookdevView::CloseField => 280.0_f32,
             LookdevView::NearField | LookdevView::NearFieldLowSun => 420.0_f32,
             LookdevView::LowLunarOrbit => 900.0_f32,
@@ -2602,7 +2611,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         uniforms.shadow_enabled = 1.0;
         // Constant bias kept modest; slope-scale lives in sample_shadow (WGSL).
         uniforms.shadow_bias = match (req.view, settings.tier) {
-            (LookdevView::LanderPad, _) => 0.0025,
+            (LookdevView::LanderPad | LookdevView::LanderPadCrosslit, _) => 0.00055,
             (_, crate::QualityTier::Low) => 0.0025,
             _ => 0.0015,
         };
@@ -2649,7 +2658,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         // Local NAC (+ lander on pad) cast shadows. Do not feed the coarse globe
         // into the ortho map — that stamped a dark rectangle on the site.
         // NAC + lander on pad (manual depth compare). No coarse globe into the SM.
-        let lander_casts = matches!(req.view, LookdevView::LanderPad);
+        let lander_casts = matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit);
         for draw in draws.iter().filter(|d| {
             d.role == DrawRole::Nac || (lander_casts && d.role == DrawRole::Other)
         }) {
