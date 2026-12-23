@@ -279,9 +279,13 @@ fn sample_shadow(cam_rel: vec3<f32>, ndotl: f32) -> f32 {
     let dims = vec2<f32>(textureDimensions(shadow_map));
     var raw = 1.0;
     if (cam_alt_m < 250.0) {
-        // Step 4b pad/close: tight bias so 0.10–0.50 m rocks cast crisp shadows right from their base,
-        // and tight 3x3 PCF matching airless 0.53° solar angular diameter (~0.9 cm penumbra per m).
-        let bias = frame.shadow_bias + 0.00035 * min(tan_theta, 4.0);
+        // Step 4c pad/close: compute grazing slope bias from geometric planetary-up vs sun (not micro-normal)
+        // so sun-facing micro-clods at 12-15° sun never under-bias against the 5.5 cm shadow texel step,
+        // while keeping vertical bias <= 7 cm so 0.10-0.50 m rocks cast crisp grounded shadows from their base.
+        let up_geom = safe_normalize3(cam_rel + frame.camera_pos_world_f32, vec3<f32>(0.0, 1.0, 0.0));
+        let nd_geom = clamp(min(ndotl, max(dot(up_geom, normalize(frame.sun_dir_world)), 0.05)), 0.05, 1.0);
+        let tan_geom = sqrt(max(1.0 - nd_geom * nd_geom, 0.0)) / nd_geom;
+        let bias = frame.shadow_bias + 0.00072 * min(tan_geom, 6.0);
         let recv = max(saturate(ndc.z) - bias, 0.0);
         var sum = 0.0;
         for (var yi = -1; yi <= 1; yi++) {
@@ -309,6 +313,44 @@ fn sample_shadow(cam_rel: vec3<f32>, ndotl: f32) -> f32 {
     }
     // Soften the ortho shadow-map square (diagnosis: gray square = shadow coverage).
     // Fade to fully lit near the map border; do not disable shadows for the view.
+    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    let fade = smoothstep(0.0, 0.12, edge);
+    return mix(1.0, raw, fade);
+}
+
+// Decoupled lander receiver shadow sampling: normal-offset bias (~1.5 shadow-map texels at 56m/2048)
+// + safer depth bias prevents self-shadow acne on curved spherical tanks under 12-18 deg cross-light
+// without relaxing the tight terrain/rock bias in sample_shadow().
+fn sample_shadow_lander(cam_rel: vec3<f32>, geom_n: vec3<f32>, ndotl: f32) -> f32 {
+    if (frame.shadow_enabled < 0.5) {
+        return 1.0;
+    }
+    if (ndotl <= 0.0) {
+        return 0.0;
+    }
+    let cam_alt_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
+    let n_offset_m = select(0.25, 0.085, cam_alt_m < 250.0);
+    let pos_biased = cam_rel + geom_n * n_offset_m;
+    let light_clip = frame.light_view_proj * vec4<f32>(pos_biased, 1.0);
+    let ndc = light_clip.xyz / max(light_clip.w, 1e-6);
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    let nd = clamp(ndotl, 0.08, 1.0);
+    let tan_theta = sqrt(max(1.0 - nd * nd, 0.0)) / nd;
+    let bias = max(frame.shadow_bias, 0.0018) + 0.0014 * min(tan_theta, 4.0);
+    let recv = max(saturate(ndc.z) - bias, 0.0);
+    let dims = vec2<f32>(textureDimensions(shadow_map));
+    var sum = 0.0;
+    for (var yi = -1; yi <= 1; yi++) {
+        for (var xi = -1; xi <= 1; xi++) {
+            let px = vec2<i32>(uv * dims) + vec2<i32>(xi, yi);
+            let closest = textureLoad(shadow_map, px, 0);
+            sum += select(0.0, 1.0, closest >= recv);
+        }
+    }
+    let raw = sum / 9.0;
     let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
     let fade = smoothstep(0.0, 0.12, edge);
     return mix(1.0, raw, fade);
@@ -433,7 +475,8 @@ fn lit_lunar(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<
     return lit;
 }
 
-// Oren–Nayar macroscopic roughness factor (sigma in radians, ~0.52 rad ≈ 30° dry regolith).
+// Energy-preserving Oren–Nayar macroscopic roughness factor (sigma in radians, ~0.52 rad ≈ 30° dry regolith).
+// Normalized by 1/A so mean sunlit diffuse reflectance does not suffer uncompensated 0.775x darkening.
 fn oren_nayar_factor(n: vec3<f32>, l: vec3<f32>, v: vec3<f32>, sigma: f32) -> f32 {
     let ndotl = max(dot(n, l), 0.0);
     let ndotv = max(dot(n, v), 0.001);
@@ -448,11 +491,20 @@ fn oren_nayar_factor(n: vec3<f32>, l: vec3<f32>, v: vec3<f32>, sigma: f32) -> f3
     let theta_r = acos(clamp(ndotv, 0.0, 1.0));
     let alpha = max(theta_i, theta_r);
     let beta = min(theta_i, theta_r);
-    return ndotl * (a + b * cos_dphi * sin(alpha) * tan(min(beta, 1.48)));
+    return ndotl * (1.0 + (b / max(a, 0.5)) * cos_dphi * sin(alpha) * tan(min(beta, 1.48)));
 }
 
-// Step 4b: dry matte lunar regolith BRDF with Oren-Nayar macroscopic roughness,
-// micro-shadowing, and curvature cavity AO. Only called when micro_w > 0 (< 18 km).
+// Close-range dusty lunar regolith reflectance calibration (< 4 km smoothstep; 0 at >= 4 km,
+// so mid-alt near_lowsun @ 12 km and orbital llo @ 100 km stay untouched).
+fn close_regolith_lift_gain(micro_w: f32) -> f32 {
+    let cam_alt_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
+    let close_w = (1.0 - smoothstep(1200.0, 4000.0, cam_alt_m)) * micro_w;
+    return mix(1.0, 2.35, close_w);
+}
+
+// Step 4c: powdery dry lunar regolith BRDF with energy-preserving Oren-Nayar roughness,
+// close-range dusty reflectance calibration, micro-shadowing, and crease-only cavity AO.
+// Only called when micro_w > 0 (< 18 km); llo (100 km) never enters this function.
 fn lit_lunar_micro(
     albedo_in: vec3<f32>,
     n: vec3<f32>,
@@ -474,24 +526,21 @@ fn lit_lunar_micro(
     let ndotv = max(dot(n, view_dir), 0.001);
     let ls = ndotl / max(ndotl + ndotv, 0.001);
     let ls_mix = select(0.90, GLOBE_LS_MIX, globe);
-    // Blend Oren-Nayar dry regolith roughness (sigma = 0.52 rad) into the Lambert side
-    // so sunlit micro-slopes read as dry matte dust rather than smooth clay.
     let on_diff = oren_nayar_factor(n, sun, view_dir, 0.52);
-    let diff_term = mix(ndotl, on_diff, 0.75 * micro_w);
+    let diff_term = mix(ndotl, on_diff, 0.78 * micro_w);
     var photo = mix(diff_term, ls, ls_mix);
     let phase = lunar_phase_angle(sun, view_dir);
     photo = photo * lunar_opposition_surge(phase);
     let graze = pow(ndotl, 0.15);
-    photo = photo * mix(0.82, 1.0, graze);
+    photo = photo * mix(0.84, 1.0, graze);
     let shadow = sample_shadow(cam_rel, ndotl) * micro_shadow;
-    var gain = SUN_IRRADIANCE * 0.44;
+    var gain = SUN_IRRADIANCE * 0.44 * close_regolith_lift_gain(micro_w);
     if (globe) {
         gain = gain * GLOBE_LIGHT_GAIN;
     }
-    // Curvature cavity AO darkens concave craterlet interiors & crevices subtly;
-    // frame.ambient = 0.0083 stays untouched.
+    // Crease-only cavity AO (~1.0 on flat soil); frame.ambient = 0.0083 keeps shadows pitch black.
     let direct_term = (1.0 - frame.ambient) * photo * shadow * cavity_ao;
-    let amb_term = frame.ambient * mix(0.75, 1.0, cavity_ao);
+    let amb_term = frame.ambient * mix(0.85, 1.0, cavity_ao);
     return albedo * (amb_term + direct_term) * gain / PI;
 }
 
@@ -508,7 +557,7 @@ fn lit_pbr(albedo: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f32>,
     let v = view_dir;
     let h = normalize(v + l);
     let ndotl = max(dot(n_mapped, l), 0.0);
-    let shadow = sample_shadow(cam_rel, ndotl);
+    let shadow = sample_shadow_lander(cam_rel, n, ndotl);
     // White dielectric paint (M-1_B) needs strong diffuse; dark cells stay cool.
     // Midcurve nudged so mip-beige array does not lift as hard as white panels.
     let sun_diff = mix(SUN_IRRADIANCE * 0.09, SUN_IRRADIANCE * 0.78, smoothstep(0.07, 0.30, albedo_lum));
@@ -935,171 +984,138 @@ fn micro_band_weight(wavelength_m: f32, px_m: f32) -> f32 {
     return 1.0 - smoothstep(wavelength_m * 0.25, wavelength_m * 0.55, px_m);
 }
 
-// Single jittered Voronoi micro-craterlet layer: returns vec3(height_m, cavity_dark, albedo_shift).
-// Randomized occupancy, radius, and cell jitter prevent any grid periodicity or golf-ball uniformity.
-fn eval_craterlet_layer(uv_m: vec2<f32>, cell_m: f32, seed_off: vec2<f32>, occupancy: f32) -> vec3<f32> {
-    let p = uv_m / cell_m + seed_off;
-    let ip = floor(p);
-    let fp = fract(p);
+// Step 4c: Dual-scale rotated stochastic hex-tiling over seamless 1024x1024 powdery lunar regolith maps.
+// metallic_tex (binding 4 on terrain): R=height [0..1], G=cavity_ao [0.68..1], B=zero-mean albedo_mod (0.5=neutral), A=roughness
+// roughness_tex (binding 5 on terrain): RGB=tangent-space normal map derived from exact periodic Scharr gradient.
+// Uses analytical footprint gradients with finite clamped textureSampleGrad (ZERO dpdx/dpdy, ZERO derivative-NaN).
 
-    var h_sum = 0.0;
-    var cav_sum = 0.0;
-    var alb_sum = 0.0;
+struct HexWeights {
+    w: vec3<f32>,
+    c0: vec2<f32>,
+    c1: vec2<f32>,
+    c2: vec2<f32>,
+};
 
-    for (var dy = -1; dy <= 1; dy++) {
-        for (var dx = -1; dx <= 1; dx++) {
-            let cell = ip + vec2<f32>(f32(dx), f32(dy));
-            let rnd = hash23_micro(cell);
-            if (rnd.x > occupancy) {
-                continue;
-            }
-            let rnd2 = hash23_micro(cell + vec2<f32>(37.1, 91.7));
-            let center = vec2<f32>(f32(dx), f32(dy)) + vec2<f32>(0.16 + 0.68 * rnd.y, 0.16 + 0.68 * rnd.z);
-            let d_vec = fp - center;
-            let dist = length(d_vec);
-            // Radius in cell units: randomized power-law skewed toward smaller bowls.
-            let r_cell = mix(0.14, 0.42, rnd2.x * rnd2.x);
-            if (dist > r_cell * 1.48) {
-                continue;
-            }
-            let q = dist / max(r_cell, 1e-4);
-            let r_m = r_cell * cell_m;
-            // Depth-to-diameter ratio ~0.18 (fresh lunar micro-craterlets) with subtle age softening.
-            let age = mix(0.55, 1.0, rnd2.y);
-            let depth_m = r_m * 0.28 * age;
-            let rim_h_m = depth_m * 0.26;
-            if (q < 1.0) {
-                // Concave parabolic bowl with steep inner wall near rim (q -> 1).
-                let bowl = (q * q - 1.0) * depth_m;
-                let inner_lip = smoothstep(0.72, 1.0, q) * rim_h_m;
-                h_sum += bowl + inner_lip;
-                let floor_w = 1.0 - q * q;
-                cav_sum += floor_w * 0.32 * age;
-                alb_sum -= floor_w * 0.065 * age;
-            } else {
-                // Narrow raised ejecta rim falling off cleanly by 1.48 R.
-                let t = clamp((q - 1.0) / 0.48, 0.0, 1.0);
-                let rim = (1.0 - t) * (1.0 - t) * rim_h_m;
-                h_sum += rim;
-                alb_sum += (1.0 - t) * 0.025 * age;
-            }
-        }
+fn hex_grid_cells(uv: vec2<f32>) -> HexWeights {
+    let skew = vec2<f32>(uv.x * 1.1547005, uv.y + uv.x * 0.57735027);
+    let vx = floor(skew);
+    let f = fract(skew);
+    let z = 1.0 - f.x - f.y;
+    var out: HexWeights;
+    if (z > 0.0) {
+        out.w = vec3<f32>(z, f.y, f.x);
+        out.c0 = vx;
+        out.c1 = vx + vec2<f32>(0.0, 1.0);
+        out.c2 = vx + vec2<f32>(1.0, 0.0);
+    } else {
+        out.w = vec3<f32>(-z, 1.0 - f.x, 1.0 - f.y);
+        out.c0 = vx + vec2<f32>(1.0, 1.0);
+        out.c1 = vx + vec2<f32>(0.0, 1.0);
+        out.c2 = vx + vec2<f32>(1.0, 0.0);
     }
-    return vec3<f32>(h_sum, cav_sum, alb_sum);
+    let pw = out.w * out.w * out.w;
+    out.w = pw / max(pw.x + pw.y + pw.z, 1e-5);
+    return out;
 }
 
-// Angular cellular/ridged grit octave for 0.02–0.30 m dry regolith clods.
-fn eval_grit_octave(uv_m: vec2<f32>, wavelength_m: f32, rot_c: f32, rot_s: f32, off: vec2<f32>) -> f32 {
-    let r = vec2<f32>(uv_m.x * rot_c - uv_m.y * rot_s, uv_m.x * rot_s + uv_m.y * rot_c);
-    let q = r / wavelength_m + off;
-    let n1 = vnoise2(q);
-    let n2 = vnoise2(q * 1.93 + vec2<f32>(11.7, -5.3));
-    // Sharp ridged clod profile + angular asymmetry (not smooth sine-like lumps).
-    let ridge = 1.0 - abs(n1);
-    let sharp = ridge * ridge - 0.35;
-    return sharp * 0.72 + (1.0 - abs(n2)) * 0.28 - 0.14;
+fn hex_cell_uv_rot(uv: vec2<f32>, cell: vec2<f32>) -> vec4<f32> {
+    let h = hash23_micro(cell * 1.37 + vec2<f32>(19.1, 47.3));
+    let ang = h.x * 6.2831853;
+    let ca = cos(ang);
+    let sa = sin(ang);
+    let r = vec2<f32>(uv.x * ca - uv.y * sa, uv.x * sa + uv.y * ca) + h.yz;
+    return vec4<f32>(fract(r), ca, sa);
 }
 
-// Three-band deterministic composite micro-heightfield in local site tangent coordinates (metres).
-// Returns vec3(height_m, cavity_dark_0_to_1, albedo_shift).
-fn eval_regolith_composite_height(uv_m: vec2<f32>, px_m: f32) -> vec3<f32> {
-    var h = 0.0;
-    var cav = 0.0;
-    var alb = 0.0;
+struct RegolithMicroSample {
+    height: f32,
+    cavity_ao: f32,
+    albedo_mod: f32,
+    normal_ts: vec3<f32>,
+};
 
-    // Band 1: Meso undulations (3–15 m wavelength), domain-warped fBm, low amplitude (no pillow lumps).
-    let w_m1 = micro_band_weight(12.0, px_m);
-    if (w_m1 > 0.002) {
-        let warp = vec2<f32>(vnoise2(uv_m * 0.07 + vec2<f32>(3.1, 7.4)), vnoise2(uv_m * 0.07 + vec2<f32>(-9.2, 4.8))) * 1.8;
-        let m1 = vnoise2((uv_m + warp) / 12.0);
-        h += m1 * 0.028 * w_m1;
-        alb += m1 * 0.025 * w_m1;
-    }
-    let w_m2 = micro_band_weight(4.5, px_m);
-    if (w_m2 > 0.002) {
-        let m2 = vnoise2(uv_m / 4.5 + vec2<f32>(19.3, -11.7));
-        h += m2 * 0.012 * w_m2;
-        alb += m2 * 0.018 * w_m2;
-    }
+fn sample_hex_regolith_layer(uv_m: vec2<f32>, tile_m: f32, px_m: f32) -> RegolithMicroSample {
+    let uv = uv_m / tile_m;
+    let hx = hex_grid_cells(uv);
+    let grad_step = clamp(px_m / max(tile_m, 0.05), 1e-5, 0.25);
+    let ddx = vec2<f32>(grad_step, 0.0);
+    let ddy = vec2<f32>(0.0, grad_step);
 
-    // Band 2: Micro-craterlets / pockmarks (0.25–4.0 m diameter, fragment-only).
-    let w_c1 = micro_band_weight(3.6, px_m);
-    if (w_c1 > 0.002) {
-        let c1 = eval_craterlet_layer(uv_m, 3.6, vec2<f32>(13.7, -29.1), 0.26);
-        h += c1.x * w_c1;
-        cav += c1.y * w_c1;
-        alb += c1.z * w_c1;
-    }
-    let w_c2 = micro_band_weight(1.4, px_m);
-    if (w_c2 > 0.002) {
-        let c2 = eval_craterlet_layer(uv_m, 1.4, vec2<f32>(-41.3, 17.9), 0.30);
-        h += c2.x * w_c2;
-        cav += c2.y * w_c2;
-        alb += c2.z * w_c2;
-    }
-    let w_c3 = micro_band_weight(0.55, px_m);
-    if (w_c3 > 0.002) {
-        let c3 = eval_craterlet_layer(uv_m, 0.55, vec2<f32>(71.5, 53.2), 0.30);
-        h += c3.x * w_c3;
-        cav += c3.y * w_c3;
-        alb += c3.z * w_c3;
-    }
+    let r0 = hex_cell_uv_rot(uv, hx.c0);
+    let r1 = hex_cell_uv_rot(uv, hx.c1);
+    let r2 = hex_cell_uv_rot(uv, hx.c2);
 
-    // Band 3: High-freq regolith grit/clods (0.02–0.30 m), rotated angular ridged noise.
-    let w_g1 = micro_band_weight(0.28, px_m);
-    if (w_g1 > 0.002) {
-        let g1 = eval_grit_octave(uv_m, 0.28, 0.8660, 0.5000, vec2<f32>(5.2, 8.9));
-        h += g1 * 0.014 * w_g1;
-        alb += g1 * 0.030 * w_g1;
-    }
-    let w_g2 = micro_band_weight(0.09, px_m);
-    if (w_g2 > 0.002) {
-        let g2 = eval_grit_octave(uv_m, 0.09, 0.5000, -0.8660, vec2<f32>(-14.1, 22.3));
-        h += g2 * 0.0065 * w_g2;
-        alb += g2 * 0.026 * w_g2;
-    }
-    let w_g3 = micro_band_weight(0.03, px_m);
-    if (w_g3 > 0.002) {
-        let g3 = eval_grit_octave(uv_m, 0.03, -0.7071, 0.7071, vec2<f32>(31.4, -19.8));
-        h += g3 * 0.0028 * w_g3;
-        alb += g3 * 0.018 * w_g3;
-    }
+    let p0 = textureSampleGrad(metallic_tex, albedo_samp, r0.xy, ddx, ddy);
+    let p1 = textureSampleGrad(metallic_tex, albedo_samp, r1.xy, ddx, ddy);
+    let p2 = textureSampleGrad(metallic_tex, albedo_samp, r2.xy, ddx, ddy);
+    let packed = p0 * hx.w.x + p1 * hx.w.y + p2 * hx.w.z;
 
-    return vec3<f32>(h, clamp(cav, 0.0, 0.45), clamp(alb, -0.11, 0.11));
+    let n0_raw = textureSampleGrad(roughness_tex, albedo_samp, r0.xy, ddx, ddy).xyz * 2.0 - 1.0;
+    let n1_raw = textureSampleGrad(roughness_tex, albedo_samp, r1.xy, ddx, ddy).xyz * 2.0 - 1.0;
+    let n2_raw = textureSampleGrad(roughness_tex, albedo_samp, r2.xy, ddx, ddy).xyz * 2.0 - 1.0;
+
+    let n0 = vec3<f32>(n0_raw.x * r0.z + n0_raw.y * r0.w, -n0_raw.x * r0.w + n0_raw.y * r0.z, n0_raw.z);
+    let n1 = vec3<f32>(n1_raw.x * r1.z + n1_raw.y * r1.w, -n1_raw.x * r1.w + n1_raw.y * r1.z, n1_raw.z);
+    let n2 = vec3<f32>(n2_raw.x * r2.z + n2_raw.y * r2.w, -n2_raw.x * r2.w + n2_raw.y * r2.z, n2_raw.z);
+    let n_ts = safe_normalize3(n0 * hx.w.x + n1 * hx.w.y + n2 * hx.w.z, vec3<f32>(0.0, 0.0, 1.0));
+
+    var out: RegolithMicroSample;
+    out.height = packed.r;
+    out.cavity_ao = packed.g;
+    out.albedo_mod = (packed.b - 0.5) * 0.20;
+    out.normal_ts = n_ts;
+    return out;
 }
 
-// Fast height-only evaluator for tangent-space micro-shadow marching.
-fn eval_regolith_height_only(uv_m: vec2<f32>, px_m: f32) -> f32 {
-    return eval_regolith_composite_height(uv_m, px_m).x;
+fn sample_hex_height_only(uv_m: vec2<f32>, tile_m: f32, px_m: f32) -> f32 {
+    let uv = uv_m / tile_m;
+    let hx = hex_grid_cells(uv);
+    let grad_step = clamp(px_m / max(tile_m, 0.05), 1e-5, 0.25);
+    let ddx = vec2<f32>(grad_step, 0.0);
+    let ddy = vec2<f32>(0.0, grad_step);
+    let r0 = hex_cell_uv_rot(uv, hx.c0);
+    let r1 = hex_cell_uv_rot(uv, hx.c1);
+    let r2 = hex_cell_uv_rot(uv, hx.c2);
+    let h0 = textureSampleGrad(metallic_tex, albedo_samp, r0.xy, ddx, ddy).r;
+    let h1 = textureSampleGrad(metallic_tex, albedo_samp, r1.xy, ddx, ddy).r;
+    let h2 = textureSampleGrad(metallic_tex, albedo_samp, r2.xy, ddx, ddy).r;
+    return h0 * hx.w.x + h1 * hx.w.y + h2 * hx.w.z;
 }
 
-// Tangent-space micro-shadow march (< 200 m): 5 exponentially spaced taps along projected sun.
-fn eval_micro_shadow(
+fn eval_regolith_micro_height_m(uv_m: vec2<f32>, px_m: f32, fine_w: f32) -> f32 {
+    let h_macro = sample_hex_height_only(uv_m, 14.0, px_m) * 0.075;
+    if (fine_w > 0.01) {
+        let h_fine = sample_hex_height_only(uv_m + vec2<f32>(3.7, -5.1), 2.4, px_m) * 0.022;
+        return h_macro + h_fine * fine_w;
+    }
+    return h_macro;
+}
+
+fn eval_micro_shadow_hex(
     uv_m: vec2<f32>,
-    h0: f32,
+    h0_m: f32,
     px_m: f32,
+    fine_w: f32,
     sun_t: vec2<f32>,
     sun_elev_tan: f32,
     march_w: f32,
 ) -> f32 {
-    if (march_w <= 0.002 || length(sun_t) < 1e-4) {
+    let dir_len = length(sun_t);
+    if (dir_len < 1e-4 || sun_elev_tan <= 0.015 || march_w <= 0.001) {
         return 1.0;
     }
-    let dir = normalize(sun_t);
-    let scale = max(1.0, px_m * 4.0);
-    let dists = array<f32, 5>(0.045, 0.11, 0.26, 0.60, 1.35);
+    let dir = sun_t / dir_len;
+    let base_step = max(px_m * 1.15, 0.03);
     var max_occ = 0.0;
+    var dist = base_step;
     for (var i = 0; i < 5; i++) {
-        let t = dists[i] * scale;
-        let hs = eval_regolith_height_only(uv_m + dir * t, px_m * 1.15);
-        let dh = hs - h0;
-        let ray_h = t * sun_elev_tan;
-        if (dh > ray_h) {
-            let excess = (dh - ray_h) / max(0.012 + t * 0.06, 1e-4);
-            max_occ = max(max_occ, clamp(excess, 0.0, 1.0));
-        }
+        let hs = eval_regolith_micro_height_m(uv_m + dir * dist, px_m, fine_w);
+        let ray_h = h0_m + dist * sun_elev_tan;
+        let diff = (hs - ray_h) / max(dist * 0.14 + 0.010, 0.010);
+        max_occ = max(max_occ, clamp(diff, 0.0, 1.0));
+        dist *= 2.05;
     }
-    return 1.0 - max_occ * 0.85 * march_w;
+    return 1.0 - max_occ * 0.72 * march_w;
 }
 
 @fragment
@@ -1213,52 +1229,55 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var micro_w_active = 0.0;
     var micro_shadow = 1.0;
     var micro_cavity_ao = 1.0;
-    if (mode < 1.5) {
+    if (mode < 1.5 && material._plume_pad > 0.5) {
         let micro_w = micro_relief_altitude_weight();
-        if (micro_w > 0.0001) {
+        if (micro_w > 0.0005) {
             micro_w_active = micro_w;
-            // Analytical pixel world-footprint (finite-guarded; zero dpdx/dpdy NaN risk).
-            let px_m = clamp(dist_m * 0.0011, 0.002, 500.0);
-            // Local tangent frame anchored to wrapped world coordinates for meter-exact precision.
-            let wp_m = in.cam_rel + frame.camera_pos_world_f32;
-            let up_m = safe_normalize3(wp_m, vec3<f32>(0.0, 1.0, 0.0));
-            let ref_axis = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(up_m.y) > 0.9);
-            let tang_e = safe_normalize3(cross(ref_axis, up_m), vec3<f32>(1.0, 0.0, 0.0));
+            let world = in.cam_rel + frame.camera_pos_world_f32;
+            let up_m = safe_normalize3(world, geom_n);
+            let east_raw = vec3<f32>(-up_m.z, 0.0, up_m.x);
+            let tang_e = safe_normalize3(east_raw, vec3<f32>(1.0, 0.0, 0.0));
             let tang_n = safe_normalize3(cross(up_m, tang_e), vec3<f32>(0.0, 0.0, 1.0));
-            let cam_wrap = frame.camera_pos_world_f32 - floor(frame.camera_pos_world_f32 / 1024.0) * 1024.0;
-            let p_anchor = in.cam_rel + cam_wrap;
-            let uv_m = vec2<f32>(dot(p_anchor, tang_e), dot(p_anchor, tang_n));
+            // Sub-millimeter precision: project camera-relative f32 position onto local tangent basis
+            // instead of adding to 1.737e6 m world_f32 (which quantizes to 12.5 cm in f32).
+            let cam_uv_m = world_to_east_north(frame.camera_pos_world_f32);
+            let uv_m = cam_uv_m + vec2<f32>(dot(in.cam_rel, tang_e), dot(in.cam_rel, tang_n));
+            let px_m = max(dist_m * 0.00105, 0.001);
 
-            let center_sample = eval_regolith_composite_height(uv_m, px_m);
-            let eps = clamp(px_m * 0.65, 0.004, 0.50);
-            let h_px = eval_regolith_height_only(uv_m + vec2<f32>(eps, 0.0), px_m);
-            let h_mx = eval_regolith_height_only(uv_m - vec2<f32>(eps, 0.0), px_m);
-            let h_py = eval_regolith_height_only(uv_m + vec2<f32>(0.0, eps), px_m);
-            let h_my = eval_regolith_height_only(uv_m - vec2<f32>(0.0, eps), px_m);
+            let fine_w = micro_band_weight(0.55, px_m) * (1.0 - smoothstep(180.0, 1400.0, dist_m));
+            let macro_s = sample_hex_regolith_layer(uv_m, 14.0, px_m);
+            var n_ts = vec3<f32>(macro_s.normal_ts.xy * 0.72, macro_s.normal_ts.z);
+            var cav = macro_s.cavity_ao;
+            var alb_delta = macro_s.albedo_mod * 0.85;
+            var h0_m = macro_s.height * 0.075;
 
-            let dh_de = clamp((h_px - h_mx) / max(2.0 * eps, 1e-4), -2.2, 2.2);
-            let dh_dn = clamp((h_py - h_my) / max(2.0 * eps, 1e-4), -2.2, 2.2);
-            let grad_world = tang_e * dh_de + tang_n * dh_dn;
-            let tang_g = grad_world - lunar_n * dot(grad_world, lunar_n);
-            lunar_n = safe_normalize3(lunar_n - tang_g * micro_w, lunar_n);
+            if (fine_w > 0.005) {
+                let fine_s = sample_hex_regolith_layer(uv_m + vec2<f32>(3.7, -5.1), 2.4, px_m);
+                n_ts = safe_normalize3(
+                    vec3<f32>(n_ts.xy + fine_s.normal_ts.xy * 0.58 * fine_w, n_ts.z * fine_s.normal_ts.z),
+                    vec3<f32>(0.0, 0.0, 1.0),
+                );
+                cav = mix(cav, min(cav, fine_s.cavity_ao), 0.55 * fine_w);
+                alb_delta += fine_s.albedo_mod * 0.45 * fine_w;
+                h0_m += fine_s.height * 0.022 * fine_w;
+            }
 
-            // Curvature cavity AO from Laplacian + craterlet floor darkening.
-            let h_avg = 0.25 * (h_px + h_mx + h_py + h_my);
-            let lap_cav = clamp((h_avg - center_sample.x) / max(eps * 0.55, 0.005), 0.0, 0.35);
-            micro_cavity_ao = 1.0 - clamp((center_sample.y + lap_cav * 0.45) * micro_w, 0.0, 0.42);
-
-            // Subtle micro-albedo variation (±8–11%), strictly band-limited.
-            let alb_mod = 1.0 + clamp(center_sample.z * micro_w, -0.11, 0.11);
+            let micro_n_world = safe_normalize3(
+                tang_e * n_ts.x + tang_n * n_ts.y + lunar_n * max(n_ts.z, 0.15),
+                lunar_n,
+            );
+            lunar_n = safe_normalize3(mix(lunar_n, micro_n_world, micro_w), lunar_n);
+            micro_cavity_ao = mix(1.0, clamp(cav, 0.74, 1.0), 0.72 * micro_w);
+            let alb_mod = 1.0 + clamp(alb_delta * micro_w, -0.10, 0.10);
             albedo = albedo * alb_mod;
 
-            // Tangent-space micro-shadow march gated < 200 m.
             let march_w = (1.0 - smoothstep(45.0, 200.0, dist_m)) * micro_w;
             let sun_up = dot(sun, up_m);
             if (march_w > 0.002 && sun_up > 0.02) {
                 let sun_t = vec2<f32>(dot(sun, tang_e), dot(sun, tang_n));
                 let sun_horiz = max(length(sun_t), 1e-4);
                 let sun_elev_tan = sun_up / sun_horiz;
-                micro_shadow = eval_micro_shadow(uv_m, center_sample.x, px_m, sun_t, sun_elev_tan, march_w);
+                micro_shadow = eval_micro_shadow_hex(uv_m, h0_m, px_m, fine_w, sun_t, sun_elev_tan, march_w);
             }
         }
     }
@@ -1487,16 +1506,35 @@ fn vs_rock_shadow(in: VsIn, inst: RockInstIn) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs_rock(in: VsRockOut) -> @location(0) vec4<f32> {
-    let n = safe_normalize3(in.normal, vec3<f32>(0.0, 1.0, 0.0));
+    let base_n = safe_normalize3(in.normal, vec3<f32>(0.0, 1.0, 0.0));
     let sun = normalize(frame.sun_dir_world);
     let view_dir = normalize(-in.cam_rel);
-    let up_dir = safe_normalize3(in.cam_rel + frame.camera_pos_world_f32, vec3<f32>(0.0, 1.0, 0.0));
+    let world = in.cam_rel + frame.camera_pos_world_f32;
+    let up_dir = safe_normalize3(world, vec3<f32>(0.0, 1.0, 0.0));
+
+    // High-frequency rough stone micro-normal perturbation (band-limited by distance)
+    let dist_m = max(length(in.cam_rel), 0.25);
+    let stone_w = 1.0 - smoothstep(18.0, 110.0, dist_m);
+    var n = base_n;
+    if (stone_w > 0.01) {
+        let p = in.cam_rel * 16.0;
+        let eps = 0.12;
+        let n0 = vnoise2(p.xz + p.y * 1.37) + 0.5 * vnoise2(p.xy * 2.3 + p.z * 1.9);
+        let nx = vnoise2(p.xz + vec2<f32>(eps, 0.0) + p.y * 1.37) + 0.5 * vnoise2((p.xy + vec2<f32>(eps, 0.0)) * 2.3 + p.z * 1.9);
+        let ny = vnoise2(p.xz + (p.y + eps) * 1.37) + 0.5 * vnoise2((p.xy + vec2<f32>(0.0, eps)) * 2.3 + p.z * 1.9);
+        let nz = vnoise2(p.xz + vec2<f32>(0.0, eps) + p.y * 1.37) + 0.5 * vnoise2(p.xy * 2.3 + (p.z + eps) * 1.9);
+        let g = vec3<f32>(nx - n0, ny - n0, nz - n0) / eps;
+        let tang_g = g - base_n * dot(g, base_n);
+        n = safe_normalize3(base_n - tang_g * (0.14 * stone_w), base_n);
+    }
 
     // Tight contact darkening at the rock-regolith fillet + subtle +up-weighted lunar dust coating.
-    let contact_ao = mix(1.0 - in.tint_ao.w, 1.0, smoothstep(-0.28, 0.16, in.local_y));
-    let dust_w = smoothstep(0.30, 0.85, dot(n, up_dir)) * 0.30;
-    let dust_albedo = vec3<f32>(0.072, 0.072, 0.072);
-    var base_albedo = mix(in.tint_ao.rgb * 0.72, dust_albedo, dust_w);
+    let contact_ao = mix(1.0 - in.tint_ao.w * 0.85, 1.0, smoothstep(-0.30, 0.16, in.local_y));
+    let dust_w = smoothstep(0.35, 0.88, dot(n, up_dir)) * 0.28;
+    // Pale-to-mid weathered gray lunar anorthosite/basalt (~1.25-1.45x mare dust) so sunlit boulder
+    // faces pop crisply against dusty regolith while shadowed faces stay pitch black.
+    let dust_albedo = vec3<f32>(0.085, 0.085, 0.085);
+    var base_albedo = mix(in.tint_ao.rgb * 0.88, dust_albedo, dust_w);
     let r_lum = dot(base_albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
     let r_lum_c = GLOBE_PIVOT * pow(max(r_lum, 1e-5) / GLOBE_PIVOT, GLOBE_CONTRAST);
     base_albedo = base_albedo * (r_lum_c / max(r_lum, 1e-5));
@@ -1505,14 +1543,14 @@ fn fs_rock(in: VsRockOut) -> @location(0) vec4<f32> {
     let ndotl = max(dot(n, sun), 0.0);
     let ndotv = max(dot(n, view_dir), 0.001);
     let ls = ndotl / max(ndotl + ndotv, 0.001);
-    let on_diff = oren_nayar_factor(n, sun, view_dir, 0.55);
-    var photo = mix(mix(ndotl, on_diff, 0.70), ls, GLOBE_LS_MIX);
+    let on_diff = oren_nayar_factor(n, sun, view_dir, 0.56);
+    var photo = mix(mix(ndotl, on_diff, 0.78), ls, GLOBE_LS_MIX * 0.85);
     let phase = lunar_phase_angle(sun, view_dir);
     photo = photo * lunar_opposition_surge(phase);
     let graze = pow(ndotl, 0.15);
-    photo = photo * mix(0.82, 1.0, graze);
+    photo = photo * mix(0.84, 1.0, graze);
     let shadow = sample_shadow(in.cam_rel, ndotl);
-    let gain = SUN_IRRADIANCE * 0.44 * GLOBE_LIGHT_GAIN;
+    let gain = SUN_IRRADIANCE * 0.44 * GLOBE_LIGHT_GAIN * close_regolith_lift_gain(1.0);
     let lit = albedo * (frame.ambient + (1.0 - frame.ambient) * photo * shadow) * gain / PI;
     let color = tonemap_filmic(lit * frame.exposure);
     return vec4<f32>(color, 1.0);

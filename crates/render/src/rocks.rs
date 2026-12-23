@@ -129,29 +129,29 @@ const RINGS: [RingSpec; 3] = [
     RingSpec {
         id: 0,
         r_min: 0.0,
-        r_max: 48.0,
-        cell_m: 2.6,
-        scale_min: 0.055,
-        scale_max: 0.34,
-        base_prob: 0.24,
+        r_max: 45.0,
+        cell_m: 2.4,
+        scale_min: 0.07,
+        scale_max: 0.58,
+        base_prob: 0.30,
     },
     RingSpec {
         id: 1,
-        r_min: 48.0,
-        r_max: 160.0,
-        cell_m: 9.0,
-        scale_min: 0.28,
-        scale_max: 1.05,
-        base_prob: 0.18,
+        r_min: 15.0,
+        r_max: 140.0,
+        cell_m: 7.5,
+        scale_min: 0.38,
+        scale_max: 1.45,
+        base_prob: 0.26,
     },
     RingSpec {
         id: 2,
-        r_min: 160.0,
+        r_min: 110.0,
         r_max: ROCK_SCATTER_MAX_RADIUS_M,
-        cell_m: 22.0,
-        scale_min: 0.75,
-        scale_max: 2.30,
-        base_prob: 0.14,
+        cell_m: 18.0,
+        scale_min: 0.65,
+        scale_max: 2.10,
+        base_prob: 0.20,
     },
 ];
 
@@ -229,7 +229,7 @@ fn build_faceted_rock(kind: u32, seed: u64, axis_scale: [f32; 3]) -> CpuMesh {
         let r = (1.0 - z * z).max(0.0).sqrt();
         let n = Vec3::new(r * theta.cos(), z, r * theta.sin()).normalize();
         // Sharper planar fracture truncations for crisp angular basalt facets (> 35° creases).
-        let d = 0.58 + 0.26 * hash_f32(seed ^ (i * 13 + 3));
+        let d = 0.64 + 0.24 * hash_f32(seed ^ (i * 13 + 3));
         planes.push((n, d));
     }
 
@@ -742,7 +742,7 @@ pub fn generate_pebble_instances<H: RockHeightSource>(
                 ))
                 .normalize();
             let u_alb = hash_f32(h0 ^ 9);
-            let shade = 0.055 + 0.075 * (u_alb * u_alb);
+            let shade = 0.110 + 0.075 * u_alb;
             let slot = (h0 as usize) & 1;
             out[slot].push(RockInstance {
                 pos_scale: [cam_rel.x, cam_rel.y, cam_rel.z, scale_m],

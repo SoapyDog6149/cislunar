@@ -226,6 +226,8 @@ pub enum LookdevView {
     LanderPad,
     /// Cross-lit pad verification view: same camera/framing as LanderPad, sun at 15° elev / 90° azimuth.
     LanderPadCrosslit,
+    /// Low-angle cross-lit boulder cluster view matching docs/refs/gold_boulder_surface.png.
+    BoulderField,
     /// Whole Moon displaced by preferred LOLA (LDEM_64 when chunks exist).
     Orbital,
     /// Look-dev camera beside the Moon aimed between the limb and Earth, so the
@@ -648,6 +650,101 @@ fn make_albedo_bind_group_rgba(
     ))
 }
 
+fn upload_rgba_texture_linear_mipmapped(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    w: u32,
+    h: u32,
+    pixels: &[u8],
+    is_normal_map: bool,
+    label: &str,
+) -> Result<wgpu::TextureView, LookdevError> {
+    let mip_levels = (w.max(h) as f32).log2().floor() as u32 + 1;
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: mip_levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut cur_w = w;
+    let mut cur_h = h;
+    let mut cur_px = pixels.to_vec();
+    for mip in 0..mip_levels {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: mip,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &cur_px,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(cur_w * 4),
+                rows_per_image: Some(cur_h),
+            },
+            wgpu::Extent3d {
+                width: cur_w,
+                height: cur_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        if mip + 1 == mip_levels {
+            break;
+        }
+        let next_w = (cur_w / 2).max(1);
+        let next_h = (cur_h / 2).max(1);
+        let mut next_px = vec![0u8; (next_w * next_h * 4) as usize];
+        for y in 0..next_h {
+            for x in 0..next_w {
+                let x0 = (x * 2).min(cur_w - 1);
+                let x1 = (x * 2 + 1).min(cur_w - 1);
+                let y0 = (y * 2).min(cur_h - 1);
+                let y1 = (y * 2 + 1).min(cur_h - 1);
+                let idxs = [
+                    ((y0 * cur_w + x0) * 4) as usize,
+                    ((y0 * cur_w + x1) * 4) as usize,
+                    ((y1 * cur_w + x0) * 4) as usize,
+                    ((y1 * cur_w + x1) * 4) as usize,
+                ];
+                let dst = ((y * next_w + x) * 4) as usize;
+                if is_normal_map {
+                    let mut nx = 0.0_f32;
+                    let mut ny = 0.0_f32;
+                    let mut nz = 0.0_f32;
+                    for &i in &idxs {
+                        nx += cur_px[i] as f32 / 255.0 * 2.0 - 1.0;
+                        ny += cur_px[i + 1] as f32 / 255.0 * 2.0 - 1.0;
+                        nz += cur_px[i + 2] as f32 / 255.0 * 2.0 - 1.0;
+                    }
+                    let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-5);
+                    next_px[dst] = ((nx / len * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    next_px[dst + 1] = ((ny / len * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    next_px[dst + 2] = ((nz / len * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    next_px[dst + 3] = 255;
+                } else {
+                    for c in 0..4 {
+                        let sum: u32 = idxs.iter().map(|&i| cur_px[i + c] as u32).sum();
+                        next_px[dst + c] = ((sum + 2) / 4) as u8;
+                    }
+                }
+            }
+        }
+        cur_w = next_w;
+        cur_h = next_h;
+        cur_px = next_px;
+    }
+    Ok(tex.create_view(&wgpu::TextureViewDescriptor::default()))
+}
+
 fn make_solid_detail_view(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -932,7 +1029,33 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 eprintln!("lookdev pad sun: key-light (camera hemisphere)");
                 (face * 0.45 + east_f * 0.85 + north_f * 0.40).normalize()
             };
-            (eye, target, 0.45_f32, 40.0_f32, sun, 0.0083_f32, 2.70_f32)
+            let pad_exp = if matches!(req.view, LookdevView::LanderPadCrosslit) {
+                3.60_f32
+            } else {
+                2.70_f32
+            };
+            (eye, target, 0.45_f32, 40.0_f32, sun, 0.0083_f32, pad_exp)
+        }
+        LookdevView::BoulderField => {
+            let lat = lookdev_site_deg().0.to_radians();
+            let lon = lookdev_site_deg().1.to_radians();
+            let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
+            let site_r = MOON_RADIUS_M - 1_765.0;
+            let surface = dir * site_r;
+            let east = DVec3::new(-dir.z, 0.0, dir.x).normalize();
+            let north = dir.cross(east).normalize();
+            // Low camera angle (~1.8 m eye height) at ground level looking outward across boulder clusters
+            let surface_g = dir * (MOON_RADIUS_M - 1_767.9);
+            let eye = surface_g + dir * 1.8 + east * 18.0 + north * 6.0;
+            let target = surface_g + dir * 1.1 + east * 62.0 + north * 22.0;
+            let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
+            let east_f = Vec3::new(east.x as f32, east.y as f32, east.z as f32).normalize();
+            let north_f = Vec3::new(north.x as f32, north.y as f32, north.z as f32).normalize();
+            let elev = 13.0_f32.to_radians();
+            let side = (-east_f * 16.0 + north_f * 44.0).normalize();
+            eprintln!("lookdev boulder_field sun: 12 deg elev, cross-lit azimuth");
+            let sun = (face * elev.sin() + side * elev.cos()).normalize();
+            (eye, target, 0.25_f32, 42.0_f32, sun, 0.0083_f32, 3.60_f32)
         }
         LookdevView::Orbital => {
             // Face the Reiner hemisphere; pull back for a clear curved limb.
@@ -968,7 +1091,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     // Pad view: camera up must be the local surface normal. World +Y (lunar pole)
     // is ~82 deg from local up at Reiner Gamma, which rolled the frame so the
     // upright lander read as lying on its side and the horizon ran vertically.
-    let cam_up = if matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit) {
+    let cam_up = if matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField) {
         let lat = lookdev_site_deg().0.to_radians();
         let lon = lookdev_site_deg().1.to_radians();
         DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin())
@@ -1293,10 +1416,30 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         .assets_root
         .join("lunar/reiner-gamma/detail_albedo_surface_512.png");
     let surface_detail_off = true;
-    let surface_detail_view = {
-        eprintln!("surface detail off (frozen §4.1)");
-        make_solid_rgba_view(device, queue, [128, 128, 128, 255], "surface-detail-neutral")?
+    let (micro_regolith_packed_view, micro_regolith_normal_view) = {
+        let dir = req.assets_root.join("lunar/micro_regolith");
+        let p_packed = dir.join("regolith_micro_height_ao_albedo.png");
+        let p_norm = dir.join("regolith_micro_normal.png");
+        if p_packed.is_file() && p_norm.is_file() {
+            let (pw, ph, ppx) = load_rgba8(&p_packed)?;
+            let (nw, nh, npx) = load_rgba8(&p_norm)?;
+            eprintln!(
+                "micro regolith hex-tile textures loaded: packed {}x{} normal {}x{} (full mipmap chain)",
+                pw, ph, nw, nh
+            );
+            (
+                upload_rgba_texture_linear_mipmapped(device, queue, pw, ph, &ppx, false, "regolith_micro_packed")?,
+                upload_rgba_texture_linear_mipmapped(device, queue, nw, nh, &npx, true, "regolith_micro_normal")?,
+            )
+        } else {
+            eprintln!("micro regolith textures not found under {}; using neutral fallback", dir.display());
+            (
+                make_solid_rgba_view(device, queue, [128, 255, 128, 128], "regolith_micro_packed_fallback")?,
+                make_solid_rgba_view(device, queue, [128, 128, 255, 255], "regolith_micro_normal_fallback")?,
+            )
+        }
     };
+    let surface_detail_view = micro_regolith_normal_view;
     let surface_detail_strength = 0.0_f32;
     let _ = (surface_detail_off, surface_detail_path.is_file());
     let normal_flat = make_solid_rgba_view(device, queue, [128, 128, 255, 255], "normal-flat")?;
@@ -1431,7 +1574,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     let mut toroidal_faces_packed: Option<f32> = None;
 
     match req.view {
-        LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::LowLunarOrbit | LookdevView::CloseField | LookdevView::LanderPad | LookdevView::LanderPadCrosslit => {
+        LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::LowLunarOrbit | LookdevView::CloseField | LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField => {
             // Altitude LOD first so Descent can attenuate NAC relief (self-shadow
             // punch was the overcontrasted rectangle, not albedo alone).
             let site_r_approx = MOON_RADIUS_M - 1_765.0;
@@ -1616,7 +1759,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     &globe_sampler,
                     &globe.albedo_path,
                     &detail_neutral,
-                    &metallic_zero,
+                    &micro_regolith_packed_view,
                     &surface_detail_view,
                     globe_n_view,
                     {
@@ -1720,7 +1863,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                         &globe_sampler,
                         &collar_albedo_view,
                         detail_wac100,
-                        &metallic_zero,
+                        &micro_regolith_packed_view,
                         &surface_detail_view,
                         clipmap_n_view,
                         {
@@ -1754,7 +1897,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     &globe_sampler,
                     &globe.albedo_path,
                     &surround_view,
-                    &metallic_zero,
+                    &micro_regolith_packed_view,
                     &surface_detail_view,
                     globe_normal.as_ref().unwrap_or(&normal_flat),
                     {
@@ -1927,7 +2070,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let lander_r = MOON_RADIUS_M + ground_h_m + terrain::NAC_ZFIGHT_BIAS_M;
             // Pad look-dev: hover so the mesh plume below the engine is above
             // the surface instead of buried in the terrain (depth-occluded).
-            let hover_m = if matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit) {
+            let hover_m = if matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField) {
                 PAD_HOVER_M
             } else {
                 0.0
@@ -1938,7 +2081,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 let center_cam = Vec3::new(c.x as f32, c.y as f32, c.z as f32);
                 let half = match req.view {
                     // Wider than the craft so nearby NAC crater rims can cast onto the pad.
-                    LookdevView::LanderPad | LookdevView::LanderPadCrosslit => 56.0_f32,
+                    LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField => 56.0_f32,
                     // Cover the NAC patch so the ortho does not stamp a smaller dark square.
                     LookdevView::CloseField => 2200.0_f32,
                     // Near/LLO: ortho must cover the visible ground; a tight box reads as a gray square.
@@ -2154,7 +2297,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     &globe_sampler,
                     &globe.albedo_path,
                     &detail_neutral,
-                    &metallic_zero,
+                    &micro_regolith_packed_view,
                     &surface_detail_view,
                     globe_normal.as_ref().unwrap_or(&normal_flat),
                     {
@@ -2498,7 +2641,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     // when camera is close to the surface (< 4 km alt; 100 km LLO & 12 km near stay pure DEM/WAC).
     let cam_alt_m = (eye_out.length() - MOON_RADIUS_M).max(0.0);
     let rock_pass = if cam_alt_m < 4_000.0
-        && matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::CloseField)
+        && matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::CloseField)
     {
         let site = lookdev_site_deg();
         let sldem_rocks = moon_globe::GlobalSldem::load_optional(req.assets_root);
@@ -2600,7 +2743,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         // Depth slack: pad needs lander+nearby craters; close/near need NAC relief
         // (~133 m) plus margin for sun-oblique paths through the volume.
         let depth_slack = match req.view {
-            LookdevView::LanderPad | LookdevView::LanderPadCrosslit => 48.0_f32,
+            LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField => 48.0_f32,
             LookdevView::CloseField => 280.0_f32,
             LookdevView::NearField | LookdevView::NearFieldLowSun => 420.0_f32,
             LookdevView::LowLunarOrbit => 900.0_f32,
@@ -2611,7 +2754,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         uniforms.shadow_enabled = 1.0;
         // Constant bias kept modest; slope-scale lives in sample_shadow (WGSL).
         uniforms.shadow_bias = match (req.view, settings.tier) {
-            (LookdevView::LanderPad | LookdevView::LanderPadCrosslit, _) => 0.00055,
+            (LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField, _) => 0.00055,
             (_, crate::QualityTier::Low) => 0.0025,
             _ => 0.0015,
         };
@@ -2658,7 +2801,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         // Local NAC (+ lander on pad) cast shadows. Do not feed the coarse globe
         // into the ortho map — that stamped a dark rectangle on the site.
         // NAC + lander on pad (manual depth compare). No coarse globe into the SM.
-        let lander_casts = matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit);
+        let lander_casts = matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField);
         for draw in draws.iter().filter(|d| {
             d.role == DrawRole::Nac || (lander_casts && d.role == DrawRole::Other)
         }) {
