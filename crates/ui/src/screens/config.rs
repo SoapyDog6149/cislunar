@@ -1595,51 +1595,45 @@ fn draw_customize_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState)
                 ScrollArea::vertical()
                     .id_salt("cfg_failures_scroll")
                     .show(ui, |ui| {
-                        let full_w = ui.available_width();
-                        let col_arm = 40.0_f32;
-                        let col_trig = 110.0_f32;
-                        let col_thresh = 104.0_f32;
-                        let col_name = (full_w - col_arm - col_trig - col_thresh - 24.0_f32).max(140.0_f32);
+                        const COL_GAP: f32 = 8.0_f32;
+                        const ROW_PAD_X: i8 = 6;
+                        const COL_ARM: f32 = 34.0_f32;
+                        const COL_TRIG: f32 = 116.0_f32;
+                        const COL_THRESH: f32 = 96.0_f32;
+                        let inner_w = (ui.available_width() - (ROW_PAD_X as f32 * 2.0 + 2.0)).max(0.0_f32);
+                        let col_name =
+                            (inner_w - COL_ARM - COL_TRIG - COL_THRESH - COL_GAP * 3.0_f32).max(140.0_f32);
 
-                        // Header row (indented to match framed row inner margin + left-aligned)
-                        ui.horizontal(|ui| {
-                            ui.add_space(6.0_f32);
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(col_arm - 6.0_f32, 18.0_f32),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new("ARM").monospace().size(9.5_f32).color(TEXT_MUTED),
+                        // Header row uses identical Frame margins, border width, and fixed column boxes as rows.
+                        let hdr_frame = egui::Frame::NONE
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::new(1.0_f32, Color32::TRANSPARENT))
+                            .corner_radius(RADIUS)
+                            .inner_margin(egui::Margin::symmetric(ROW_PAD_X, 2));
+                        hdr_frame.show(ui, |ui| {
+                            ui.set_width(inner_w);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = COL_GAP;
+                                for (w, title) in [
+                                    (COL_ARM, "ARM"),
+                                    (col_name, "FAULT"),
+                                    (COL_TRIG, "TRIGGER"),
+                                    (COL_THRESH, "THRESHOLD"),
+                                ] {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(w, 18.0_f32),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(title)
+                                                    .monospace()
+                                                    .size(9.5_f32)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        },
                                     );
-                                },
-                            );
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(col_name, 18.0_f32),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new("FAULT").monospace().size(9.5_f32).color(TEXT_MUTED),
-                                    );
-                                },
-                            );
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(col_trig, 18.0_f32),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new("TRIGGER").monospace().size(9.5_f32).color(TEXT_MUTED),
-                                    );
-                                },
-                            );
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(col_thresh, 18.0_f32),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new("THRESHOLD").monospace().size(9.5_f32).color(TEXT_MUTED),
-                                    );
-                                },
-                            );
+                                }
+                            });
                         });
                         ui.add_space(4.0_f32);
 
@@ -1658,13 +1652,17 @@ fn draw_customize_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState)
                                 .fill(row_fill)
                                 .stroke(row_stroke)
                                 .corner_radius(RADIUS)
-                                .inner_margin(egui::Margin::symmetric(6, 5));
+                                .inner_margin(egui::Margin::symmetric(ROW_PAD_X, 5));
                             row_frame.show(ui, |ui| {
-                                ui.set_width(ui.available_width());
+                                ui.set_width(inner_w);
                                 ui.horizontal(|ui| {
-                                    ui.add_sized(
-                                        [col_arm - 6.0_f32, 20.0_f32],
-                                        egui::Checkbox::without_text(&mut fault.enabled),
+                                    ui.spacing_mut().item_spacing.x = COL_GAP;
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(COL_ARM, 20.0_f32),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(egui::Checkbox::without_text(&mut fault.enabled));
+                                        },
                                     );
                                     ui.allocate_ui_with_layout(
                                         Vec2::new(col_name, 20.0_f32),
@@ -1677,32 +1675,44 @@ fn draw_customize_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState)
                                             );
                                         },
                                     );
-                                    ComboBox::from_id_salt(("cfg_fail_trig", fi))
-                                        .selected_text(fault.trigger.label())
-                                        .width(col_trig - 8.0_f32)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut fault.trigger,
-                                                FailureTrigger::AtAltitudeM,
-                                                FailureTrigger::AtAltitudeM.label(),
-                                            );
-                                            ui.selectable_value(
-                                                &mut fault.trigger,
-                                                FailureTrigger::AtTimeS,
-                                                FailureTrigger::AtTimeS.label(),
-                                            );
-                                        });
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(COL_TRIG, 20.0_f32),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ComboBox::from_id_salt(("cfg_fail_trig", fi))
+                                                .selected_text(fault.trigger.label())
+                                                .width((COL_TRIG - 4.0_f32).max(60.0_f32))
+                                                .show_ui(ui, |ui| {
+                                                    ui.selectable_value(
+                                                        &mut fault.trigger,
+                                                        FailureTrigger::AtAltitudeM,
+                                                        FailureTrigger::AtAltitudeM.label(),
+                                                    );
+                                                    ui.selectable_value(
+                                                        &mut fault.trigger,
+                                                        FailureTrigger::AtTimeS,
+                                                        FailureTrigger::AtTimeS.label(),
+                                                    );
+                                                });
+                                        },
+                                    );
                                     let suffix = match fault.trigger {
                                         FailureTrigger::AtAltitudeM => " m",
                                         FailureTrigger::AtTimeS => " s",
                                     };
-                                    ui.add_sized(
-                                        [col_thresh - 10.0_f32, 20.0_f32],
-                                        DragValue::new(&mut fault.value)
-                                            .speed(10.0)
-                                            .range(0.0..=50_000.0)
-                                            .suffix(suffix)
-                                            .fixed_decimals(0),
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(COL_THRESH, 20.0_f32),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add_sized(
+                                                [(COL_THRESH - 4.0_f32).max(60.0_f32), 20.0_f32],
+                                                DragValue::new(&mut fault.value)
+                                                    .speed(10.0)
+                                                    .range(0.0..=50_000.0)
+                                                    .suffix(suffix)
+                                                    .fixed_decimals(0),
+                                            );
+                                        },
                                     );
                                 });
                             });
