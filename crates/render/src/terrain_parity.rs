@@ -197,12 +197,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     #[test]
     fn gpu_cpu_terrain_eval_parity_across_tile_borders_and_seams() {
-        let pak_path = Path::new("/workspace/nova-c-im3-paks/height_l0_l8.pak");
-        let pak = if pak_path.is_file() {
-            TilePakReader::open(pak_path).ok().map(Arc::new)
-        } else {
-            None
-        };
+        let env_pak = crate::pak::open_env_paks()
+            .into_iter()
+            .find(|r| r.path().file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().contains("height")));
+        let pak = env_pak.or_else(|| {
+            let pak_path = Path::new("/workspace/nova-c-im3-paks/height_l0_l8.pak");
+            if pak_path.is_file() {
+                TilePakReader::open(pak_path).ok().map(Arc::new)
+            } else {
+                None
+            }
+        });
         let using_real_pak = pak.is_some();
         let pak_clone = pak.clone();
         let provider = SyntheticOrPakProvider { pak };

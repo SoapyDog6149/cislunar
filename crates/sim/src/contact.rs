@@ -165,8 +165,12 @@ impl<'a, P: TileHeightProvider> TerrainEvalEnuSurface<'a, P> {
         let lon = site_lon_east_deg.to_radians();
         let site_dir = [lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()];
         let east_raw = [-site_dir[2], 0.0, site_dir[0]];
-        let elen = (east_raw[0] * east_raw[0] + east_raw[2] * east_raw[2]).sqrt().max(1e-12);
-        let east = [east_raw[0] / elen, 0.0, east_raw[2] / elen];
+        let elen = (east_raw[0] * east_raw[0] + east_raw[2] * east_raw[2]).sqrt();
+        let east = if elen < 1e-8 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [east_raw[0] / elen, 0.0, east_raw[2] / elen]
+        };
         let north = cross3(site_dir, east);
         let ref_h = eval.eval_height_and_normal(site_dir).height_m as f64;
         Self {
@@ -351,7 +355,7 @@ fn step_400hz_substep<S: LocalSurfaceQuery>(
     }
 
     // Symplectic Euler integration at 400 Hz (dt = 2.5 ms)
-    let acc = scale3(f_total, 1.0 / state.mass_kg);
+    let acc = scale3(f_total, 1.0 / state.mass_kg.max(1e-6));
     state.vel_mps = add3(state.vel_mps, scale3(acc, dt));
     state.pos_m = add3(state.pos_m, scale3(state.vel_mps, dt));
     if max_swept_lift > 0.0 {
@@ -370,9 +374,9 @@ fn step_400hz_substep<S: LocalSurfaceQuery>(
     ];
     let gyro = cross3(state.omega_body, iw);
     let alpha = [
-        (tau_body[0] - gyro[0]) / state.inertia_body[0],
-        (tau_body[1] - gyro[1]) / state.inertia_body[1],
-        (tau_body[2] - gyro[2]) / state.inertia_body[2],
+        (tau_body[0] - gyro[0]) / state.inertia_body[0].max(1e-6),
+        (tau_body[1] - gyro[1]) / state.inertia_body[1].max(1e-6),
+        (tau_body[2] - gyro[2]) / state.inertia_body[2].max(1e-6),
     ];
     state.omega_body = add3(state.omega_body, scale3(alpha, dt));
     // Gentle numerical angular damping only when in ground contact to model regolith pad-shear damping
@@ -635,5 +639,16 @@ mod tests {
         assert!(com_clearance > 0.30, "CoM tunneled into terrain: clearance={com_clearance:.3} m");
         assert!(max_pen < 0.10, "excessive penetration during tip-over: {max_pen}");
         assert!(max_fn < 2.0e5, "unbounded contact impulse during tip-over: {max_fn}");
+    }
+
+    #[test]
+    fn terrain_eval_enu_surface_handles_lunar_poles_without_singularity() {
+        let te = TerrainEval::new(crate::terrain_eval::AnalyticHeightProvider { base_height_m: 0.0 }, -90.0, 0.0, 9);
+        let surf = TerrainEvalEnuSurface::new(&te, -90.0, 0.0);
+        assert!((norm3(surf.east) - 1.0).abs() < 1e-9);
+        assert!((norm3(surf.north) - 1.0).abs() < 1e-9);
+        let (h, n) = surf.query_enu(10.0, -5.0);
+        assert!(h.is_finite() && n[0].is_finite() && n[1].is_finite() && n[2].is_finite());
+        assert!((norm3(n) - 1.0).abs() < 1e-6);
     }
 }

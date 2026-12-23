@@ -92,6 +92,11 @@ impl HorizonMapCache {
             + camera_world[2] * camera_world[2])
             .sqrt();
         let alt_m = (r - 1_737_400.0).max(0.0);
+        let prev_r = (prev_cam[0] * prev_cam[0] + prev_cam[1] * prev_cam[1] + prev_cam[2] * prev_cam[2]).sqrt();
+        let prev_alt_m = (prev_r - 1_737_400.0).max(0.0);
+        if (alt_m < 40_000.0) != (prev_alt_m < 40_000.0) {
+            return true;
+        }
         let eff_thresh = self.movement_threshold_m.max(alt_m * 0.015);
         if moved_m >= eff_thresh {
             return true;
@@ -634,5 +639,15 @@ mod tests {
 
         // Tier step count change -> triggers recompute
         assert!(cache.needs_recompute(cam0, sun0, 16, 8, faces));
+    }
+
+    #[test]
+    fn horizon_cache_invalidates_across_40km_level_band_switch() {
+        let mut cache = HorizonMapCache::default();
+        let above = [1_737_400.0 + 40_100.0, 0.0, 0.0];
+        let below = [1_737_400.0 + 39_900.0, 0.0, 0.0];
+        let sun = [0.0, 1.0, 0.0];
+        cache.mark_computed(above, sun, 12, 3, 1);
+        assert!(cache.needs_recompute(below, sun, 12, 3, 1));
     }
 }

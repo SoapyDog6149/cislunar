@@ -100,6 +100,9 @@ pub fn catmull_rom_1d(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
 /// matching WGSL `tor_height_texel`: `u * (20000.0 / 65535.0) - 10000.0`.
 #[inline]
 pub fn decode_r16_texel_m(tile_bytes: &[u8], x: i32, y: i32) -> f32 {
+    if tile_bytes.len() < HEIGHT_TILE_RAW_BYTES {
+        return 0.0;
+    }
     let cx = x.clamp(0, TILE_STORED_DIM - 1) as usize;
     let cy = y.clamp(0, TILE_STORED_DIM - 1) as usize;
     let off = (cy * (TILE_STORED_DIM as usize) + cx) * 2;
@@ -337,7 +340,7 @@ impl<P: TileHeightProvider> TerrainEval<P> {
     }
 
     pub fn cache_stats(&self) -> (u64, u64) {
-        let g = self.cache.lock().unwrap();
+        let g = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         (g.hits, g.misses)
     }
 
@@ -350,7 +353,7 @@ impl<P: TileHeightProvider> TerrainEval<P> {
         ];
         let face = face_of_f32(p);
         let uv = face_uv_f32(face, p);
-        let n = 1u32 << self.level;
+        let n = 1u32 << self.level.min(16);
         let px_x = uv[0].clamp(0.0, 0.999_999) * ((n * (TILE_DIM as u32)) as f32);
         let px_y = uv[1].clamp(0.0, 0.999_999) * ((n * (TILE_DIM as u32)) as f32);
         let ti = ((px_x / (TILE_DIM as f32)).floor() as i32).clamp(0, (n as i32) - 1) as u32;
@@ -360,7 +363,7 @@ impl<P: TileHeightProvider> TerrainEval<P> {
             px_y - ((tj as f32) * (TILE_DIM as f32)),
         ];
 
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let h = if let Some(tile) = cache.get_or_load(
             &self.provider,
             CacheKey {
@@ -504,5 +507,11 @@ mod tests {
         assert!((s1.height_m - s2.height_m).abs() < 1e-6);
         let (hits, misses) = te.cache_stats();
         assert!(hits >= 5 && misses >= 1);
+    }
+
+    #[test]
+    fn decode_r16_texel_handles_short_slice_without_panic() {
+        assert_eq!(decode_r16_texel_m(&[], 0, 0), 0.0);
+        assert_eq!(decode_r16_texel_m(&[0u8; 16], 100, 100), 0.0);
     }
 }

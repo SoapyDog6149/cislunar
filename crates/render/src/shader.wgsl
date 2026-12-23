@@ -2215,7 +2215,7 @@ fn fs_rock(in: VsRockOut) -> @location(0) vec4<f32> {
     var photo = mix(mix(ndotl, on_diff, 0.78), ls, GLOBE_LS_MIX * 0.85);
     let phase = lunar_phase_angle(sun, view_dir);
     photo = photo * lunar_opposition_surge(phase);
-    let graze = pow(ndotl, 0.15);
+    let graze = pow(max(ndotl, 0.0), 0.15);
     photo = photo * mix(0.84, 1.0, graze);
     let shadow = sample_shadow(in.cam_rel, ndotl);
     let gain = SUN_IRRADIANCE * 0.44 * GLOBE_LIGHT_GAIN * close_regolith_lift_gain(1.0);

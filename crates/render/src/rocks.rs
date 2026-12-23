@@ -425,11 +425,14 @@ pub fn world_rocks_to_boulder_colliders(
             let e_m = d.dot(east);
             let n_m = d.dot(north);
             let z_m = d.dot(site_dir);
+            // WorldRock.height_m is already exposed height = full_h * (1 - embed_frac);
+            // recover full_height_m so BoulderCollider::exposed_crown_height_m() matches r.height_m exactly.
+            let embed_frac = 0.28_f64;
             sim::contact::BoulderCollider {
                 base_enu_m: [e_m, n_m, z_m],
                 radius_m: (r.scale_m * 0.72) as f64,
-                full_height_m: r.height_m as f64,
-                embed_frac: 0.28,
+                full_height_m: (r.height_m as f64) / (1.0 - embed_frac),
+                embed_frac,
             }
         })
         .collect()
@@ -1125,5 +1128,33 @@ mod tests {
         assert!(mid > 0.45 && mid < 0.55, "mid weight={mid}");
         assert_eq!(micro_relief_altitude_weight(18_000.0), 0.0);
         assert_eq!(micro_relief_altitude_weight(100_000.0), 0.0);
+    }
+
+    #[test]
+    fn boulder_collider_crown_matches_visual_exposed_height() {
+        let lat = 7.585_f64;
+        let lon = 301.275_f64;
+        let up = DVec3::new(
+            lat.to_radians().cos() * lon.to_radians().cos(),
+            lat.to_radians().sin(),
+            lat.to_radians().cos() * lon.to_radians().sin(),
+        );
+        let rock = WorldRock {
+            world_pos: up * (MOON_RADIUS_M - 1765.0),
+            dist_site_m: 10.0,
+            scale_m: 1.0,
+            radius_m: 0.72,
+            height_m: 0.55,
+            rot_quat: Quat::IDENTITY,
+            variant: 0,
+            shade: 0.22,
+        };
+        let cols = world_rocks_to_boulder_colliders(&[rock], lat, lon, MOON_RADIUS_M - 1765.0);
+        assert_eq!(cols.len(), 1);
+        assert!(
+            (cols[0].exposed_crown_height_m() - 0.55).abs() < 1e-6,
+            "expected exposed crown 0.55, got {}",
+            cols[0].exposed_crown_height_m()
+        );
     }
 }

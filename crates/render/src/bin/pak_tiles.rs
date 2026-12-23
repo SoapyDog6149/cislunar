@@ -189,8 +189,12 @@ fn run_bench(pak_path: &Path, samples: usize, workers: usize) {
         .iter()
         .map(|d| d.decode_time.as_secs_f64() * 1e6)
         .collect();
-    us.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let mean = us.iter().sum::<f64>() / us.len().max(1) as f64;
+    if us.is_empty() {
+        eprintln!("BENCH {}: no tiles decoded", pak_path.display());
+        return;
+    }
+    us.sort_by(f64::total_cmp);
+    let mean = us.iter().sum::<f64>() / us.len() as f64;
     let p50 = us[us.len() / 2];
     let p95 = us[(us.len() * 95) / 100];
     let p99 = us[(us.len() * 99) / 100];

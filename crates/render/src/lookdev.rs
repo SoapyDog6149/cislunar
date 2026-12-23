@@ -887,6 +887,9 @@ fn load_globe_normal_view(
 
 /// Render one look-dev PNG. Soft-fails with `is_no_adapter` when no Vulkan/DX12 device exists.
 pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, LookdevError> {
+    if req.width == 0 || req.height == 0 {
+        return Err(LookdevError::Image("invalid zero render target dimensions".into()));
+    }
     let gpu = GpuContext::init(req.backend, req.tier_selection, req.manual_tier)
         .map_err(LookdevError::Gpu)?;
     let settings = gpu.settings.clone();

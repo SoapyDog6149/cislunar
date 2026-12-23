@@ -33,6 +33,8 @@ pub const PAK_INDEX_ENTRY_BYTES: usize = 28;
 
 pub const HEIGHT_TILE_DIM: usize = 264;
 pub const HEIGHT_TILE_RAW_BYTES: usize = HEIGHT_TILE_DIM * HEIGHT_TILE_DIM * 2; // 139,392
+/// Safety cap on any single decompressed tile payload (16 MiB) to prevent corrupt-header OOM.
+pub const MAX_TILE_RAW_BYTES: usize = 16 * 1024 * 1024;
 
 /// Tile data kind stored in the `.pak` index key.
 #[repr(u8)]
@@ -230,9 +232,23 @@ pub fn compress_tile(kind: TileKind, raw: &[u8], zstd_level: i32) -> io::Result<
 
 /// Decompress a single tile payload back to exact original bytes.
 pub fn decompress_tile(comp: &[u8], raw_len: usize, codec: TileCodec) -> io::Result<Vec<u8>> {
+    if raw_len > MAX_TILE_RAW_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("tile raw_len {raw_len} exceeds safety cap {MAX_TILE_RAW_BYTES}"),
+        ));
+    }
     let decomp = zstd::bulk::decompress(comp, raw_len)?;
     match codec {
-        TileCodec::RawZstd => Ok(decomp),
+        TileCodec::RawZstd => {
+            if decomp.len() != raw_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("raw zstd length {} != expected {raw_len}", decomp.len()),
+                ));
+            }
+            Ok(decomp)
+        }
         TileCodec::DeltaR16Planar2DZstd => decode_height_r16_delta(&decomp, HEIGHT_TILE_DIM),
     }
 }
@@ -264,13 +280,18 @@ impl TilePakWriter {
         raw_len: u32,
         codec: TileCodec,
     ) -> io::Result<()> {
+        let comp_len = u32::try_from(compressed.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "compressed tile exceeds u32::MAX")
+        })?;
         let off = self.offset;
         self.writer.write_all(compressed)?;
-        self.offset += compressed.len() as u64;
+        self.offset = self.offset.checked_add(compressed.len() as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "pak file offset overflow")
+        })?;
         self.entries.push(PakIndexEntry {
             key,
             offset: off,
-            compressed_len: compressed.len() as u32,
+            compressed_len: comp_len,
             raw_len,
             codec: codec as u32,
         });
@@ -328,10 +349,18 @@ impl TilePakReader {
                 format!("unsupported pak version {version}"),
             ));
         }
-        let entry_count = u64::from_le_bytes(mmap[8..16].try_into().unwrap()) as usize;
-        let index_offset = u64::from_le_bytes(mmap[16..24].try_into().unwrap()) as usize;
+        let entry_count = usize::try_from(u64::from_le_bytes(mmap[8..16].try_into().unwrap()))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pak entry_count overflow"))?;
+        let index_offset = usize::try_from(u64::from_le_bytes(mmap[16..24].try_into().unwrap()))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pak index_offset overflow"))?;
+        if index_offset < PAK_HEADER_BYTES || index_offset > mmap.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "pak index_offset out of bounds"));
+        }
+        let table_bytes = entry_count
+            .checked_mul(PAK_INDEX_ENTRY_BYTES)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "pak index table overflow"))?;
         let needed = index_offset
-            .checked_add(entry_count.saturating_mul(PAK_INDEX_ENTRY_BYTES))
+            .checked_add(table_bytes)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "pak index overflow"))?;
         if needed > mmap.len() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "pak index truncated"));
@@ -392,9 +421,12 @@ impl TilePakReader {
         let Some(entry) = self.find(key) else {
             return Ok(None);
         };
-        let start = entry.offset as usize;
-        let end = start + entry.compressed_len as usize;
-        if end > self.index_offset {
+        let start = usize::try_from(entry.offset)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pak entry offset overflow"))?;
+        let end = start
+            .checked_add(entry.compressed_len as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "pak entry length overflow"))?;
+        if start < PAK_HEADER_BYTES || end > self.index_offset {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "pak entry out of bounds"));
         }
         let codec = TileCodec::from_u32(entry.codec).ok_or_else(|| {
@@ -558,7 +590,7 @@ pub fn open_paks_from_spec(spec: &str) -> Vec<Arc<TilePakReader>> {
                 Ok(rd) => {
                     let mut dir_paks: Vec<PathBuf> = rd
                         .filter_map(|e| e.ok().map(|e| e.path()))
-                        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("pak"))
+                        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pak")))
                         .collect();
                     dir_paks.sort();
                     paths.extend(dir_paks);
@@ -682,5 +714,63 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pak_rejects_corrupt_headers_overflows_and_bad_zstd_without_panicking() {
+        let dir = std::env::temp_dir().join("nova_pak_corrupt_test");
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1) index_offset < PAK_HEADER_BYTES
+        let p1 = dir.join("bad_index_off.pak");
+        let mut hdr = [0u8; PAK_HEADER_BYTES + PAK_INDEX_ENTRY_BYTES];
+        hdr[0..4].copy_from_slice(&PAK_MAGIC);
+        hdr[4..8].copy_from_slice(&PAK_VERSION.to_le_bytes());
+        hdr[8..16].copy_from_slice(&1u64.to_le_bytes());
+        hdr[16..24].copy_from_slice(&0u64.to_le_bytes()); // invalid: overlaps header
+        std::fs::write(&p1, &hdr).unwrap();
+        assert!(TilePakReader::open(&p1).is_err());
+
+        // 2) overflowing entry offset + compressed_len and corrupt zstd payload
+        let p2 = dir.join("overflow_entry.pak");
+        let mut buf = Vec::new();
+        let mut h2 = [0u8; PAK_HEADER_BYTES];
+        h2[0..4].copy_from_slice(&PAK_MAGIC);
+        h2[4..8].copy_from_slice(&PAK_VERSION.to_le_bytes());
+        h2[8..16].copy_from_slice(&2u64.to_le_bytes());
+        let idx_off = (PAK_HEADER_BYTES + 8) as u64;
+        h2[16..24].copy_from_slice(&idx_off.to_le_bytes());
+        buf.extend_from_slice(&h2);
+        buf.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x03]); // corrupt zstd bytes
+        let k_ovf = TileKey::new(TileKind::AlbedoBc1, 0, 0, 0, 0);
+        let k_zstd = TileKey::new(TileKind::AlbedoBc1, 0, 0, 0, 1);
+        let mut ebuf = [0u8; PAK_INDEX_ENTRY_BYTES];
+        PakIndexEntry {
+            key: k_ovf,
+            offset: u64::MAX - 4,
+            compressed_len: 16,
+            raw_len: 16,
+            codec: TileCodec::RawZstd as u32,
+        }
+        .write_le(&mut ebuf);
+        buf.extend_from_slice(&ebuf);
+        PakIndexEntry {
+            key: k_zstd,
+            offset: PAK_HEADER_BYTES as u64,
+            compressed_len: 8,
+            raw_len: 64,
+            codec: TileCodec::RawZstd as u32,
+        }
+        .write_le(&mut ebuf);
+        buf.extend_from_slice(&ebuf);
+        std::fs::write(&p2, &buf).unwrap();
+
+        let r = TilePakReader::open(&p2).expect("header is valid");
+        assert!(r.read_and_decode(k_ovf).is_err(), "overflowing entry must return Err, not panic");
+        assert!(r.read_and_decode(k_zstd).is_err(), "corrupt zstd must return Err, not panic");
+        assert!(decompress_tile(&[0u8; 4], MAX_TILE_RAW_BYTES + 1, TileCodec::RawZstd).is_err());
+
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
     }
 }
