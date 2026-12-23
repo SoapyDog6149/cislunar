@@ -51,6 +51,7 @@ struct MaterialUniforms {
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
 @group(0) @binding(2) var shadow_samp: sampler;
+@group(0) @binding(3) var horizon_tex: texture_2d<f32>;
 
 @group(1) @binding(0) var albedo_tex: texture_2d<f32>;
 @group(1) @binding(1) var albedo_samp: sampler;
@@ -560,6 +561,72 @@ fn lunar_opposition_surge(phase: f32) -> f32 {
     return 1.0 + clamp(b, 0.0, 0.35);
 }
 
+
+// Step 8: Sparse DEM horizon map lookup over active toroidal L4-L7 pyramid.
+// Returns [0..1] direct-sun visibility (1.0 when dummy 1x1 texture is bound, keeping 100 km LLO bit-identical).
+fn horizon_texel_level(level: i32, face: i32, slot: vec2<i32>, local_px: vec2<f32>) -> f32 {
+    let face_slot = max(tor_face_slot(face), 0);
+    let ring = tor_ring();
+    let tile_dim = 64;
+    let level_px = ring * tile_dim;
+    let li = clamp(level - 4, 0, 3);
+    let lx = li % 2;
+    let ly = li / 2;
+    let org = vec2<i32>(
+        face_slot * 2 * level_px + lx * level_px + slot.x * tile_dim,
+        ly * level_px + slot.y * tile_dim,
+    );
+    let xy = clamp(local_px * 0.25 - vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(62.999));
+    let base = vec2<i32>(i32(floor(xy.x)), i32(floor(xy.y)));
+    let f = xy - vec2<f32>(base);
+    let e00 = textureLoad(horizon_tex, org + base, 0).r;
+    let e10 = textureLoad(horizon_tex, org + base + vec2<i32>(1, 0), 0).r;
+    let e01 = textureLoad(horizon_tex, org + base + vec2<i32>(0, 1), 0).r;
+    let e11 = textureLoad(horizon_tex, org + base + vec2<i32>(1, 1), 0).r;
+    return mix(mix(e00, e10, f.x), mix(e01, e11, f.x), f.y);
+}
+
+fn sample_horizon_shadow(world_p: vec3<f32>, sun: vec3<f32>) -> f32 {
+    if (frame.local_n_half_deg < 0.5 || material.lighting_mode > 0.5) {
+        return 1.0;
+    }
+    let hdims = textureDimensions(horizon_tex);
+    if (hdims.x <= 1u || hdims.y <= 1u) {
+        return 1.0;
+    }
+    let face = tor_face_of(world_p);
+    if (tor_face_slot(face) < 0) {
+        return 1.0;
+    }
+    let uv = tor_face_uv(face, world_p);
+    var max_elev = -1.5;
+    var found = false;
+    for (var l = 7; l >= 4; l--) {
+        let loc = tor_locate(l, face, uv);
+        if (loc.ok) {
+            max_elev = horizon_texel_level(l, face, loc.slot, loc.local);
+            if (l > 4) {
+                let morph = tor_ring_margin_blend(l, face, uv);
+                if (morph > 0.001) {
+                    let loc_c = tor_locate(l - 1, face, uv);
+                    if (loc_c.ok) {
+                        let e_coarse = horizon_texel_level(l - 1, face, loc_c.slot, loc_c.local);
+                        max_elev = mix(max_elev, e_coarse, morph);
+                    }
+                }
+            }
+            found = true;
+            break;
+        }
+    }
+    if (!found || max_elev < -1.0) {
+        return 1.0;
+    }
+    let up = safe_normalize3(world_p, vec3<f32>(0.0, 1.0, 0.0));
+    let sun_elev = asin(clamp(dot(up, sun), -1.0, 1.0));
+    return 1.0 - smoothstep(sun_elev - 0.0055, sun_elev + 0.0055, max_elev);
+}
+
 fn lit_lunar(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f32>, cam_rel: vec3<f32>) -> vec3<f32> {
     let globe = material._plume_pad > 0.5;
     var albedo = albedo_in;
@@ -581,7 +648,9 @@ fn lit_lunar(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<
     // Soft limb darkening at grazing incidence (dusty regolith, not plastic).
     let graze = pow(ndotl, 0.15);
     photo = photo * mix(0.82, 1.0, graze);
-    let shadow = sample_shadow(cam_rel, ndotl);
+    let local_shadow = sample_shadow(cam_rel, ndotl);
+    let horiz_shadow = sample_horizon_shadow(cam_rel + frame.camera_pos_world_f32, sun);
+    let shadow = min(local_shadow, horiz_shadow);
     // Pad exposure stays 2.70; scale lands sunlit ground near IM-3 mid-gray (~113).
     var gain = SUN_IRRADIANCE * 0.44;
     if (globe) {
@@ -650,7 +719,9 @@ fn lit_lunar_micro(
     photo = photo * lunar_opposition_surge(phase);
     let graze = pow(ndotl, 0.15);
     photo = photo * mix(0.84, 1.0, graze);
-    let shadow = sample_shadow(cam_rel, ndotl) * micro_shadow;
+    let local_shadow = sample_shadow(cam_rel, ndotl);
+    let horiz_shadow = sample_horizon_shadow(cam_rel + frame.camera_pos_world_f32, sun);
+    let shadow = min(local_shadow, horiz_shadow) * micro_shadow;
     var gain = SUN_IRRADIANCE * 0.44 * close_regolith_lift_gain(micro_w);
     if (globe) {
         gain = gain * GLOBE_LIGHT_GAIN;

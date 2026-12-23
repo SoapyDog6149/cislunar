@@ -11,6 +11,7 @@
 mod camera;
 mod earth;
 mod gpu;
+pub mod horizon_map;
 mod lander;
 mod lookdev;
 mod mesh;

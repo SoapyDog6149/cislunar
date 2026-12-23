@@ -219,6 +219,8 @@ pub enum LookdevView {
     NearFieldLowSun,
     /// Judgment-only low lunar orbit (~100 km) over Reiner, oblique. Not the accepted globe.
     LowLunarOrbit,
+    /// Step 8: 100 km orbital/limb view at 10 deg grazing sun to exercise L4-L7 horizon self-shadowing.
+    LowSunLimb,
     /// Close approach below High Gate (~2.5 km): NAC 2 m relief fills more of the frame.
     CloseField,
     /// Tight pad view (~35 m from lander) to verify mesh vacuum plume + lander shading.
@@ -945,6 +947,24 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             };
             (eye, target, 150.0_f32, 46.0_f32, sun, 0.0083_f32, 2.55_f32)
         }
+        LookdevView::LowSunLimb => {
+            let (site_lat, site_lon) = lookdev_site_deg();
+            let lat = site_lat.to_radians();
+            let lon = site_lon.to_radians();
+            let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
+            let east = DVec3::new(-dir.z, 0.0, dir.x).normalize();
+            let north = dir.cross(east).normalize();
+            let eye = dir * (MOON_RADIUS_M + 100_000.0);
+            let target = dir * MOON_RADIUS_M + east * 320_000.0 + north * 75_000.0;
+            let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
+            let east_f = Vec3::new(east.x as f32, east.y as f32, east.z as f32).normalize();
+            let north_f = Vec3::new(north.x as f32, north.y as f32, north.z as f32).normalize();
+            let elev = 10.0_f32.to_radians();
+            let side = (-east_f * 0.45 + north_f * 0.89).normalize();
+            let sun = (face * elev.sin() + side * elev.cos()).normalize();
+            eprintln!("lookdev lowsun_limb sun: 10 deg elev, grazing orbital limb");
+            (eye, target, 200.0_f32, 42.0_f32, sun, 0.0083_f32, 2.80_f32)
+        }
         LookdevView::LowLunarOrbit => {
             // Judgment-only ~100 km oblique over Reiner Gamma (not accepted orbital).
             let lat = lookdev_site_deg().0.to_radians();
@@ -1195,6 +1215,16 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     });
 
@@ -1245,8 +1275,9 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         view_formats: &[],
     });
     let shadow_dummy_view = shadow_dummy.create_view(&Default::default());
+    let horizon_dummy_view = crate::horizon_map::create_dummy_horizon_view(device, queue);
 
-    let frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let mut frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("frame-bg"),
         layout: &frame_bgl,
         entries: &[
@@ -1261,6 +1292,10 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(&shadow_samp),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&horizon_dummy_view),
             },
         ],
     });
@@ -1279,6 +1314,10 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(&shadow_samp),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&horizon_dummy_view),
             },
         ],
     });
@@ -1601,7 +1640,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     let mut toroidal_faces_packed: Option<f32> = None;
 
     match req.view {
-        LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::LowLunarOrbit | LookdevView::CloseField | LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField => {
+        LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::LowLunarOrbit | LookdevView::LowSunLimb | LookdevView::CloseField | LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField => {
             // Altitude LOD first so Descent can attenuate NAC relief (self-shadow
             // punch was the overcontrasted rectangle, not albedo alone).
             let site_r_approx = MOON_RADIUS_M - 1_765.0;
@@ -1691,7 +1730,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 // Multi-face only for wide Descent views (LLO / ~12 km near) where the
                 // frustum crosses cube seams. Pad/close keep RING=8 single-face density.
                 let max_faces = match req.view {
-                    LookdevView::LowLunarOrbit | LookdevView::NearField | LookdevView::NearFieldLowSun => 2,
+                    LookdevView::LowLunarOrbit | LookdevView::LowSunLimb | LookdevView::NearField | LookdevView::NearFieldLowSun => 2,
                     _ => 1,
                 };
                 Some(crate::toroidal::build_ex(
@@ -1703,10 +1742,51 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             } else {
                 None
             };
+            let mut _horizon_gpu: Option<crate::horizon_map::HorizonMapGpu> = None;
             if let Some(ref tor) = toroidal {
                 let faces: Vec<usize> = tor.faces[..tor.face_count].to_vec();
-                toroidal_faces_packed =
-                    Some(crate::toroidal::pack_faces_uniform_with_ring(&faces, tor.ring));
+                let packed = crate::toroidal::pack_faces_uniform_with_ring(&faces, tor.ring);
+                toroidal_faces_packed = Some(packed);
+                // Step 8: sparse DEM horizon map over active toroidal L4-L7 pyramid.
+                // Skip on locked 78.9 deg LowLunarOrbit (0-pixel-diff parity) or when NOVA_HORIZON_OFF=1.
+                let horizon_off = std::env::var("NOVA_HORIZON_OFF").as_deref() == Ok("1");
+                if !horizon_off && !matches!(req.view, LookdevView::LowLunarOrbit) {
+                    let mut hcache = crate::horizon_map::HorizonMapCache::default();
+                    let hgpu = crate::horizon_map::compute_horizon_map(
+                        device,
+                        queue,
+                        &tor.height,
+                        [eye_out.x, eye_out.y, eye_out.z],
+                        [sun_dir.x, sun_dir.y, sun_dir.z],
+                        settings.tier,
+                        tor.ring,
+                        packed as u32,
+                        &mut hcache,
+                    );
+                    frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("frame-bg-with-horizon"),
+                        layout: &frame_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniform_buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&shadow_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(&shadow_samp),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(&hgpu.view),
+                            },
+                        ],
+                    });
+                    _horizon_gpu = Some(hgpu);
+                }
             }
             let height_tile_atlas = toroidal
                 .as_ref()
@@ -2117,7 +2197,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     LookdevView::CloseField => 2200.0_f32,
                     // Near/LLO: ortho must cover the visible ground; a tight box reads as a gray square.
                     LookdevView::NearField | LookdevView::NearFieldLowSun => 9000.0_f32,
-                    LookdevView::LowLunarOrbit => 28000.0_f32,
+                    LookdevView::LowLunarOrbit | LookdevView::LowSunLimb => 28000.0_f32,
                     LookdevView::Orbital | LookdevView::EarthLimb => 48.0_f32,
                 };
                 shadow_volume = Some((center_cam, half));
@@ -2777,7 +2857,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField => 48.0_f32,
             LookdevView::CloseField => 280.0_f32,
             LookdevView::NearField | LookdevView::NearFieldLowSun => 420.0_f32,
-            LookdevView::LowLunarOrbit => 900.0_f32,
+            LookdevView::LowLunarOrbit | LookdevView::LowSunLimb => 900.0_f32,
             LookdevView::Orbital | LookdevView::EarthLimb => 80.0_f32,
         };
         let light_vp = sun_ortho_light_matrix(sun_dir, center, half, depth_slack);
