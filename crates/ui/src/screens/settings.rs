@@ -666,7 +666,8 @@ fn draw_graphics_tab(ui: &mut Ui, state: &mut SettingsState) {
     });
 
     setting_row(ui, "VSync", "Synchronize swaps to monitor refresh", |ui| {
-        if ui.checkbox(&mut state.vsync, if state.vsync { "Enabled" } else { "Off" }).changed() {
+        let vsync = state.vsync;
+        if ui.checkbox(&mut state.vsync, if vsync { "Enabled" } else { "Off" }).changed() {
             state.dirty = true;
         }
     });
@@ -729,10 +730,11 @@ fn draw_graphics_tab(ui: &mut Ui, state: &mut SettingsState) {
     });
 
     setting_row(ui, "Telemetry / FPS Overlay", "Show frame time & solver diagnostics in-game", |ui| {
+        let show_perf_overlay = state.show_perf_overlay;
         if ui
             .checkbox(
                 &mut state.show_perf_overlay,
-                if state.show_perf_overlay { "Visible" } else { "Hidden" },
+                if show_perf_overlay { "Visible" } else { "Hidden" },
             )
             .changed()
         {
@@ -745,8 +747,9 @@ fn draw_audio_tab(ui: &mut Ui, state: &mut SettingsState) {
     setting_section(ui, "LEVELS");
 
     setting_row(ui, "Master Mute", "Silence all simulation audio buses", |ui| {
+        let muted = state.muted;
         if ui
-            .checkbox(&mut state.muted, if state.muted { "Muted" } else { "Active" })
+            .checkbox(&mut state.muted, if muted { "Muted" } else { "Active" })
             .changed()
         {
             state.dirty = true;
@@ -884,10 +887,11 @@ fn draw_physics_tab(ui: &mut Ui, state: &mut SettingsState) {
         },
         |ui| {
             ui.add_enabled_ui(!locked_prop, |ui| {
+                let propellant_depletion = state.propellant_depletion;
                 if ui
                     .checkbox(
                         &mut state.propellant_depletion,
-                        if state.propellant_depletion { "Enabled" } else { "Infinite" },
+                        if propellant_depletion { "Enabled" } else { "Infinite" },
                     )
                     .changed()
                 {

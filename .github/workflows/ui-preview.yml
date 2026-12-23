@@ -113,13 +113,13 @@ jobs:
           cargo --version
           cargo build -p ui --bin cislunar-ui-preview
 
-      - name: Capture all 19 slides, loading, menu, and config screens
+      - name: Capture all 19 slides, loading, menu, config, and settings screens
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           BIN: "./target/debug/cislunar-ui-preview"
         run: |
           set -euo pipefail
-          rm -f slide_*.png loading.png menu.png config.png config_orbit.png config_customize.png *.log
+          rm -f slide_*.png loading.png menu.png config.png config_orbit.png config_customize.png settings.png *.log
 
           capture_slide() {
             local i="$1"
@@ -197,7 +197,7 @@ jobs:
             trap - EXIT
           '
 
-          for spec in "menu:--main-menu" "config:--mission-config" "config_orbit:--config-orbit" "config_customize:--config-customize"; do
+          for spec in "menu:--main-menu" "config:--mission-config" "config_orbit:--config-orbit" "config_customize:--config-customize" "settings:--settings"; do
             name="${spec%%:*}"
             flag="${spec#*:}"
             echo "=== Capturing ${name}.png (${flag}) ==="
@@ -222,8 +222,8 @@ jobs:
           done
 
           echo "=== Captured files ==="
-          ls -lh slide_*.png loading.png menu.png config.png config_orbit.png config_customize.png 2>/dev/null || true
-          file slide_*.png loading.png menu.png config.png config_orbit.png config_customize.png 2>/dev/null || true
+          ls -lh slide_*.png loading.png menu.png config.png config_orbit.png config_customize.png settings.png 2>/dev/null || true
+          file slide_*.png loading.png menu.png config.png config_orbit.png config_customize.png settings.png 2>/dev/null || true
 
       - name: Record live demo video (demo.mp4)
         env:
@@ -298,5 +298,6 @@ jobs:
             config.png
             config_orbit.png
             config_customize.png
+            settings.png
             demo.mp4
           if-no-files-found: error
