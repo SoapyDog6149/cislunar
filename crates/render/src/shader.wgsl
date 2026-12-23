@@ -360,12 +360,28 @@ fn apply_normal_map(geom_n: vec3<f32>, cam_rel: vec3<f32>, uv: vec2<f32>) -> vec
 // draw only the global WAC/LDEM globe, which read darker and flatter than the
 // gold full-disk still. NAC, surround-matched ground, and the lander are not
 // flagged, so pad and close keep their exposure and mid-gray ground.
-// n3: less LS so DEM slopes read; gain/contrast toward gold full-disk without
-// washing NAC/pad (those paths are not globe-flagged).
+// Step 3: Hapke / Lommel–Seeliger diffuse with bounded opposition surge,
+// ~120:1 direct-to-ambient (ambient set in lookdev), filmic via tonemap_filmic.
 const GLOBE_LS_MIX: f32 = 0.42;
-const GLOBE_LIGHT_GAIN: f32 = 1.85;
-const GLOBE_CONTRAST: f32 = 1.16;
+const GLOBE_LIGHT_GAIN: f32 = 1.70;
+const GLOBE_CONTRAST: f32 = 1.22;
 const GLOBE_PIVOT: f32 = 0.18;
+// Opposition surge (Shoemaker–Hapke-style, bounded and tightly phase-gated near zero phase):
+// peaks at 0° (<=1.35x) and smoothly gates to 0.0 by ~9.2° (0.16 rad) so 14.6° pad gets 1.00x.
+const HAPKE_B0: f32 = 0.35;
+const HAPKE_H: f32 = 0.06;
+
+fn lunar_phase_angle(sun: vec3<f32>, view_dir: vec3<f32>) -> f32 {
+    return acos(clamp(dot(sun, view_dir), -1.0, 1.0));
+}
+
+fn lunar_opposition_surge(phase: f32) -> f32 {
+    // B(α) = B0 / (1 + tan(α/2) / h), strictly phase-gated to near-zero phase.
+    let gate = 1.0 - smoothstep(0.03, 0.16, phase);
+    let t = tan(min(phase * 0.5, 1.2));
+    let b = (HAPKE_B0 / max(1.0 + t / HAPKE_H, 1e-3)) * gate;
+    return 1.0 + clamp(b, 0.0, 0.35);
+}
 
 fn lit_lunar(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f32>, cam_rel: vec3<f32>) -> vec3<f32> {
     let globe = material._plume_pad > 0.5;
@@ -379,18 +395,22 @@ fn lit_lunar(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<
     }
     let ndotl = max(dot(n, sun), 0.0);
     let ndotv = max(dot(n, view_dir), 0.001);
+    // Lommel–Seeliger + mild Lambert. No grazing specular sheen on regolith.
     let ls = ndotl / max(ndotl + ndotv, 0.001);
-    // Mild Lambert in the LS mix for crater-wall relief. Gold IM-3 stills use mid
-    // neutral gray sunlit regolith (~110 luma), not HLS silver — keep LS dominant.
-    // Globe uses less LS so DEM slopes facing or turned from the sun read as relief.
-    let ls_mix = select(0.88, GLOBE_LS_MIX, globe);
-    let photo = mix(ndotl, ls, ls_mix);
+    let ls_mix = select(0.90, GLOBE_LS_MIX, globe);
+    var photo = mix(ndotl, ls, ls_mix);
+    let phase = lunar_phase_angle(sun, view_dir);
+    photo = photo * lunar_opposition_surge(phase);
+    // Soft limb darkening at grazing incidence (dusty regolith, not plastic).
+    let graze = pow(ndotl, 0.15);
+    photo = photo * mix(0.82, 1.0, graze);
     let shadow = sample_shadow(cam_rel, ndotl);
     // Pad exposure stays 2.70; scale lands sunlit ground near IM-3 mid-gray (~113).
     var gain = SUN_IRRADIANCE * 0.44;
     if (globe) {
         gain = gain * GLOBE_LIGHT_GAIN;
     }
+    // Direct-to-ambient contrast comes from frame.ambient (~1/120).
     let lit = albedo * (frame.ambient + (1.0 - frame.ambient) * photo * shadow) * gain / PI;
     return lit;
 }
@@ -424,7 +444,7 @@ fn lit_pbr(albedo: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f32>,
     // Foil tanks + silver legs: bright specular streaks (stills). Shadow path still * ndotl.
     let lit_fill = f0 * (0.24 * sun_spec) * ndotl * shadow;
     let lit_sheen = albedo * (1.30 * sun_spec) * ndotl * shadow * metallic;
-    let ambient_diff = albedo * (frame.ambient + 0.016) * (1.0 - metallic);
+    let ambient_diff = albedo * (frame.ambient + 0.002) * (1.0 - metallic);
     var lit = ambient_diff + lit_fill + lit_sheen + direct;
     // Soft toe on dark dielectrics so solar cells stay near-black after lighting.
     // Metals (foil/legs) and bright paint are untouched.

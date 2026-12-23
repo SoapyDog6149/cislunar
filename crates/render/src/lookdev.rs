@@ -215,6 +215,8 @@ impl LookdevError {
 pub enum LookdevView {
     /// Mid-altitude Reiner (~12 km): Moon-centered NAC 2 m + coarse globe + local collar.
     NearField,
+    /// Mid-altitude (~12 km) verification view with 15° low-elevation sun for hard-shadow / micro-relief checks.
+    NearFieldLowSun,
     /// Judgment-only low lunar orbit (~100 km) over Reiner, oblique. Not the accepted globe.
     LowLunarOrbit,
     /// Close approach below High Gate (~2.5 km): NAC 2 m relief fills more of the frame.
@@ -808,9 +810,9 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 .and_then(|v| v.parse::<f32>().ok())
                 .filter(|v| *v > 1.0 && *v < 120.0)
                 .unwrap_or(40.0_f32);
-            (eye, target, (MOON_RADIUS_M * 0.05) as f32, fovy, sun, 0.012_f32, 2.40_f32)
+            (eye, target, (MOON_RADIUS_M * 0.05) as f32, fovy, sun, 0.0083_f32, 2.40_f32)
         }
-        LookdevView::NearField => {
+        LookdevView::NearField | LookdevView::NearFieldLowSun => {
             // Mid-altitude above Reiner Gamma (~12 km up, ~24 km east).
             let lat = lookdev_site_deg().0.to_radians();
             let lon = lookdev_site_deg().1.to_radians();
@@ -824,7 +826,14 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             // Default: fixed look-dev key light (judgment frames). Simulated sun
             // only when NOVA_LOOKDEV_SIM_SUN=1 (explicit time check; may be night).
             let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
-            let sun = if std::env::var("NOVA_LOOKDEV_SIM_SUN").as_deref() == Ok("1") {
+            let sun = if matches!(req.view, LookdevView::NearFieldLowSun) {
+                let off = Vec3::new(0.32, 0.20, -0.14);
+                let tangent = (off - face * off.dot(face)).normalize();
+                let elev = 15.0_f32.to_radians();
+                let s = (face * elev.sin() + tangent * elev.cos()).normalize();
+                eprintln!("lookdev near_lowsun sun: 15deg elevation verification key-light site_dot={:.3}", s.dot(face));
+                s
+            } else if std::env::var("NOVA_LOOKDEV_SIM_SUN").as_deref() == Ok("1") {
                 let s = Vec3::from_array(sky.sun_dir.map(|v| v as f32)).normalize();
                 eprintln!(
                     "lookdev near sun: SIMULATED (NOVA_LOOKDEV_SIM_SUN=1) dir={s:?} site_dot={:.3}",
@@ -835,7 +844,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 eprintln!("lookdev near sun: key-light (set NOVA_LOOKDEV_SIM_SUN=1 for simulated)");
                 (face + Vec3::new(0.32, 0.20, -0.14)).normalize()
             };
-            (eye, target, 150.0_f32, 46.0_f32, sun, 0.012_f32, 2.55_f32)
+            (eye, target, 150.0_f32, 46.0_f32, sun, 0.0083_f32, 2.55_f32)
         }
         LookdevView::LowLunarOrbit => {
             // Judgment-only ~100 km oblique over Reiner Gamma (not accepted orbital).
@@ -857,7 +866,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 eprintln!("lookdev llo sun: key-light");
                 (face + Vec3::new(0.32, 0.20, -0.14)).normalize()
             };
-            (eye, target, 800.0_f32, 42.0_f32, sun, 0.012_f32, 2.45_f32)
+            (eye, target, 800.0_f32, 42.0_f32, sun, 0.0083_f32, 2.45_f32)
         }
         LookdevView::CloseField => {
             // Below High Gate (~2.5 km): NAC 2 m relief should clearly read.
@@ -882,7 +891,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 eprintln!("lookdev close sun: key-light");
                 (face + Vec3::new(0.35, 0.18, -0.12)).normalize()
             };
-            (eye, target, 5.0_f32, 50.0_f32, sun, 0.012_f32, 2.05_f32)
+            (eye, target, 5.0_f32, 50.0_f32, sun, 0.0083_f32, 2.05_f32)
         }
         LookdevView::LanderPad => {
             // Whole lander in frame, large enough to read hull + bell.
@@ -915,7 +924,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 eprintln!("lookdev pad sun: key-light (camera hemisphere)");
                 (face * 0.45 + east_f * 0.85 + north_f * 0.40).normalize()
             };
-            (eye, target, 0.45_f32, 40.0_f32, sun, 0.012_f32, 2.70_f32)
+            (eye, target, 0.45_f32, 40.0_f32, sun, 0.0083_f32, 2.70_f32)
         }
         LookdevView::Orbital => {
             // Face the Reiner hemisphere; pull back for a clear curved limb.
@@ -930,7 +939,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let target = DVec3::ZERO;
             let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
             let sun = (face + Vec3::new(0.40, 0.22, -0.18)).normalize();
-            (eye, target, (MOON_RADIUS_M * 0.05) as f32, 35.0_f32, sun, 0.012_f32, 2.40_f32)
+            (eye, target, (MOON_RADIUS_M * 0.05) as f32, 35.0_f32, sun, 0.0083_f32, 2.40_f32)
         }
     };
     // Diagnostic only: NOVA_DIAG_EXPOSURE overrides the view exposure for this
@@ -1414,7 +1423,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     let mut toroidal_faces_packed: Option<f32> = None;
 
     match req.view {
-        LookdevView::NearField | LookdevView::LowLunarOrbit | LookdevView::CloseField | LookdevView::LanderPad => {
+        LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::LowLunarOrbit | LookdevView::CloseField | LookdevView::LanderPad => {
             // Altitude LOD first so Descent can attenuate NAC relief (self-shadow
             // punch was the overcontrasted rectangle, not albedo alone).
             let site_r_approx = MOON_RADIUS_M - 1_765.0;
@@ -1504,7 +1513,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 // Multi-face only for wide Descent views (LLO / ~12 km near) where the
                 // frustum crosses cube seams. Pad/close keep RING=8 single-face density.
                 let max_faces = match req.view {
-                    LookdevView::LowLunarOrbit | LookdevView::NearField => 2,
+                    LookdevView::LowLunarOrbit | LookdevView::NearField | LookdevView::NearFieldLowSun => 2,
                     _ => 1,
                 };
                 Some(crate::toroidal::build_ex(
@@ -1925,7 +1934,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     // Cover the NAC patch so the ortho does not stamp a smaller dark square.
                     LookdevView::CloseField => 2200.0_f32,
                     // Near/LLO: ortho must cover the visible ground; a tight box reads as a gray square.
-                    LookdevView::NearField => 9000.0_f32,
+                    LookdevView::NearField | LookdevView::NearFieldLowSun => 9000.0_f32,
                     LookdevView::LowLunarOrbit => 28000.0_f32,
                     LookdevView::Orbital | LookdevView::EarthLimb => 48.0_f32,
                 };
@@ -2542,7 +2551,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         let depth_slack = match req.view {
             LookdevView::LanderPad => 48.0_f32,
             LookdevView::CloseField => 280.0_f32,
-            LookdevView::NearField => 420.0_f32,
+            LookdevView::NearField | LookdevView::NearFieldLowSun => 420.0_f32,
             LookdevView::LowLunarOrbit => 900.0_f32,
             LookdevView::Orbital | LookdevView::EarthLimb => 80.0_f32,
         };

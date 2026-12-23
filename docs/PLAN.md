@@ -193,10 +193,10 @@ At startup, query `AdapterInfo` / device limits to select a tier (overridable in
 - [x] **Finite clamped explicit LOD:** Pass `clamp(lod, 0.0, max_mip)` into `textureSampleLevel` so orbital views stay crisp without grazing aliasing.
 
 #### Step 3 — Physically based lunar lighting, exposure & tone-mapping (`shader.wgsl`)
-- [ ] **Lunar photometric BRDF:** Lommel–Seeliger–Lambert / Hapke regolith model with bounded opposition surge (backscatter near zero phase) and suppressed grazing specular sheen so slopes read as dusty regolith rather than plastic.
-- [ ] **Direct-to-ambient contrast:** Calibrate solar irradiance against minimal ambient/earthshine fill (`~120:1` ratio) so crater rims carve crisp, dark shadows matching the IM-3 references (§14).
-- [ ] **Physical EV exposure & filmic tone-mapping:** Linear HDR scene color through a calibrated filmic shoulder curve that preserves bright highland/crater-rim detail and readable white hull logos without lifting black sky or shadows to gray.
-- [ ] **Grounded lander shadow parity:** Align the spacecraft's directional PCF shadow and contact AO under the pads to the terrain's linear light scale.
+- [x] **Lunar photometric BRDF:** Lommel–Seeliger–Lambert / Hapke regolith model with bounded opposition surge (backscatter near zero phase, tightly phase-gated by ~9.2°) and suppressed grazing specular sheen so slopes read as dusty regolith rather than plastic.
+- [x] **Direct-to-ambient contrast:** Calibrate solar irradiance against minimal ambient/earthshine fill (`~120:1` ratio, `ambient = 0.0083`) so crater rims carve crisp, dark shadows matching the IM-3 references (§14) under low-elevation sun (`near_lowsun` 15° verification view added alongside untouched locked 78.9°/25.6° baselines).
+- [x] **Physical EV exposure & filmic tone-mapping:** Linear HDR scene color through a calibrated filmic shoulder curve that preserves bright highland/crater-rim detail and readable white hull logos without lifting black sky or shadows to gray.
+- [x] **Grounded lander shadow parity:** Align the spacecraft's directional PCF shadow and contact AO under the pads to the terrain's linear light scale.
 
 #### Step 4 — `< 18 km` procedural regolith micro-detail & 3D rock scatter
 - [ ] **Altitude-faded procedural micro-relief (fragment shader):** Smoothly blend from `0%` weight at `18 km` to `100%` below `~2 km` (keeping orbital views pure LOLA/LROC data). Evaluate **3–4 octaves** of distance-filtered world-space fBm (`10 m` undulations down to `2 cm` grit) to perturb the `59 m` DEM normal analytically and modulate micro-albedo by `±8–12%`. High frequencies attenuate with distance to prevent shimmer or graininess.
@@ -217,7 +217,7 @@ At startup, query `AdapterInfo` / device limits to select a tier (overridable in
 #### Step 7 — Motion continuity & grazing-angle horizon filtering
 - [ ] **Clipmap ring-margin geomorphing:** Smoothly morph vertex elevations and shading weights toward each coarser parent ring across the outer `10–15%` margin so crater rims never visibly pop during descent.
 - [ ] **Anisotropic grazing filtering:** Move albedo/height sampling to `textureSampleGrad` using **finite, clamped `ddx`/`ddy` screen-space derivatives** plus `4×–16×` anisotropic filtering to remove horizontal horizon banding at `0 m`.
-- [ ] **Conditional lossless `R8` albedo upgrade:** If desaturated `BC1` still displays subtle `4×4` luminance stepping at `0 m` after Steps 3–4, re-pack the smaller `~4.3 GB` `L0–L7` albedo pyramid as lossless `R8` + `zstd` inside the `.pak` archive.
+- [ ] **Conditional lossless `R8` albedo upgrade & WAC streak audit:** If desaturated `BC1` still displays subtle `4×4` luminance stepping at `0 m` after Steps 3–4, re-pack the smaller `~4.3 GB` `L0–L7` albedo pyramid as lossless `R8` + `zstd` inside the `.pak` archive. **Step 3 diagnostic note (23 Dec 2026):** The `~12 km` vertical streaks live in the `BC1`/WAC unlit albedo (`0.98–1.00` high-pass column correlation vs. clean DEM `N·L`); audit raw WAC mosaic vs. tile bake before locking the Step 5/7 albedo `.pak`.
 
 #### Step 8 — Long-range terrain self-shadowing
 - [ ] **Sparse DEM horizon map:** Compute pass over the active toroidal `L4–L7` height pyramid casting `8–16` exponentially spaced radial march steps per texel toward the sun azimuth, storing horizon elevation angle.

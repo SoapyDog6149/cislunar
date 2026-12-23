@@ -25,6 +25,7 @@ fn main() {
         "close" | "near_close" | "low" => LookdevView::CloseField,
         "pad" | "lander" | "plume" => LookdevView::LanderPad,
         "llo" | "low_orbit" | "lowlunar" => LookdevView::LowLunarOrbit,
+        "near_lowsun" | "lowsun" | "near15" => LookdevView::NearFieldLowSun,
         _ => LookdevView::NearField,
     };
 
