@@ -1450,6 +1450,7 @@ pub fn build_ldem_displaced_sphere_ex(
     })
 }
 
+#[derive(Clone)]
 pub struct MoonGlobe {
     pub mesh: CpuMesh,
     pub albedo_path: PathBuf,

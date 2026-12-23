@@ -1051,8 +1051,33 @@ pub struct LookdevSession {
     offscreen: Option<OffscreenTargets>,
     color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
+    globe_collar_cache: Option<GlobeCollarCache>,
 }
 
+
+/// Cached globe + local collar mesh for one exact LOD/site key. The collar build
+/// (millions of SLDEM posts) and the L8 .pak height alignment are identical for the
+/// same key, so a persistent session reuses them instead of rebuilding every frame.
+struct GlobeCollarCache {
+    key: GlobeCollarKey,
+    globe: moon_globe::MoonGlobe,
+    collar: Option<crate::mesh::CpuMesh>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GlobeCollarKey {
+    band: moon_globe::GlobeLodBand,
+    coarse: (u32, u32),
+    /// Local collar (center lat, lon_east, half extent, spacing) as exact bits.
+    local: Option<(u64, u64, u64, u64)>,
+    /// L8 .pak alignment applied (camera below 18 km).
+    aligned: bool,
+}
+
+/// Radius (m) around the active site inside which collar vertices are fully aligned to
+/// the L8 .pak DEM; alignment fades to zero at COLLAR_ALIGN_FADE_END_M.
+const COLLAR_ALIGN_FULL_M: f64 = 4_000.0;
+const COLLAR_ALIGN_FADE_END_M: f64 = 6_000.0;
 
 /// Exact f64 ray-triangle intersection against the GPU-displaced `local_collar` mesh
 /// (vertex positions + `eval_sparse_crater_bowls_en_f32` matching `displace_terrain_cam_rel` in
@@ -1096,6 +1121,18 @@ fn rendered_collar_surface_radius_at_dir(
         let p0_raw = to_d(vertices[tri[0] as usize].position);
         let v0_approx = DVec3::from_array(p0_raw);
         if v0_approx.normalize().dot(dir_unit) < cos_thresh {
+            continue;
+        }
+        // Footpad queries only need triangles within a few km; reject on all 3 vertices
+        // (chord 0.0018 rad ~ 3.1 km, far above the largest collar edge ~1.3 km).
+        let near = |i: u32| -> bool {
+            let p = vertices[i as usize].position;
+            DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64)
+                .normalize()
+                .dot(dir_unit)
+                >= 0.999_998_4
+        };
+        if !(near(tri[0]) || near(tri[1]) || near(tri[2])) {
             continue;
         }
         let v0 = disp_vert(p0_raw);
@@ -1783,6 +1820,7 @@ impl LookdevSession {
             offscreen: None,
             color_format,
             depth_format,
+            globe_collar_cache: None,
         })
     }
 
@@ -2444,23 +2482,101 @@ impl LookdevSession {
                 None
             };
             let _ = terrain_nac.as_ref();
-            let (globe, mut local_collar) = moon_globe::load_moon_globe_with_lod(req.assets_root, &lod)
-                .map_err(LookdevError::Globe)?;
-            // Below 18 km (strictly skipping 100 km LLO), align local_collar vertex heights to the
-            // exact global L8 .pak DEM used by sim::terrain_eval so GPU triangle heights match CPU
-            // contact physics everywhere on the Moon (not coarse LDEM).
             let cam_alt_for_collar = (eye.length() - MOON_RADIUS_M).max(0.0);
-            if cam_alt_for_collar < 18_000.0 {
-                if let (Some(collar), Some(te)) = (local_collar.as_mut(), self.pak_terrain_eval.as_ref()) {
-                    for vtx in &mut collar.vertices {
-                        let v = DVec3::new(vtx.position[0] as f64, vtx.position[1] as f64, vtx.position[2] as f64);
-                        let u = v.normalize();
-                        let h_dem = te.eval_dem_height_m([u.x, u.y, u.z]).0 as f64;
-                        let r_new = MOON_RADIUS_M + h_dem;
-                        vtx.position = [(u.x * r_new) as f32, (u.y * r_new) as f32, (u.z * r_new) as f32];
+            let align_collar = cam_alt_for_collar < 18_000.0 && self.pak_terrain_eval.is_some();
+            let collar_key = GlobeCollarKey {
+                band: lod.band,
+                coarse: (lod.coarse.lon_segments, lod.coarse.lat_segments),
+                local: lod.local.map(|l| {
+                    (
+                        l.center_lat_deg.to_bits(),
+                        l.center_lon_east_deg.to_bits(),
+                        l.half_extent_deg.to_bits(),
+                        l.spacing_deg.to_bits(),
+                    )
+                }),
+                aligned: align_collar,
+            };
+            let t_collar = std::time::Instant::now();
+            let cache_hit = self
+                .globe_collar_cache
+                .as_ref()
+                .is_some_and(|c| c.key == collar_key);
+            if !cache_hit {
+                let (globe, mut local_collar) =
+                    moon_globe::load_moon_globe_with_lod(req.assets_root, &lod)
+                        .map_err(LookdevError::Globe)?;
+                // Below 18 km (strictly skipping 100 km LLO), align local_collar vertex heights to the
+                // exact global L8 .pak DEM used by sim::terrain_eval so GPU triangle heights match CPU
+                // contact physics around the active site. Full alignment within 4 km, fading out by
+                // 6 km; the collar is drawn camera-relative in f32, so beyond that the sub-metre
+                // SLDEM/L8 difference is far below vertex precision anyway.
+                if align_collar {
+                    if let (Some(collar), Some(te)) =
+                        (local_collar.as_mut(), self.pak_terrain_eval.as_ref())
+                    {
+                        let slat = active_site_deg.0.to_radians();
+                        let slon = active_site_deg.1.to_radians();
+                        let site_dir = DVec3::new(
+                            slat.cos() * slon.cos(),
+                            slat.sin(),
+                            slat.cos() * slon.sin(),
+                        );
+                        let cos_fade_end =
+                            (COLLAR_ALIGN_FADE_END_M / MOON_RADIUS_M).cos();
+                        let mut aligned = 0usize;
+                        for vtx in &mut collar.vertices {
+                            let v = DVec3::new(
+                                vtx.position[0] as f64,
+                                vtx.position[1] as f64,
+                                vtx.position[2] as f64,
+                            );
+                            let r_old = v.length();
+                            let u = v / r_old.max(1.0);
+                            let c = u.dot(site_dir);
+                            if c <= cos_fade_end {
+                                continue;
+                            }
+                            let d_m = c.clamp(-1.0, 1.0).acos() * MOON_RADIUS_M;
+                            let w = if d_m <= COLLAR_ALIGN_FULL_M {
+                                1.0
+                            } else {
+                                let t = (d_m - COLLAR_ALIGN_FULL_M)
+                                    / (COLLAR_ALIGN_FADE_END_M - COLLAR_ALIGN_FULL_M);
+                                1.0 - t * t * (3.0 - 2.0 * t)
+                            };
+                            let h_dem = te.eval_dem_height_m([u.x, u.y, u.z]).0 as f64;
+                            let r_new = r_old + (MOON_RADIUS_M + h_dem - r_old) * w;
+                            vtx.position = [
+                                (u.x * r_new) as f32,
+                                (u.y * r_new) as f32,
+                                (u.z * r_new) as f32,
+                            ];
+                            aligned += 1;
+                        }
+                        eprintln!(
+                            "collar L8 align: {aligned}/{} verts within {:.0} m of site ({:.3},{:.3})",
+                            collar.vertices.len(),
+                            COLLAR_ALIGN_FADE_END_M,
+                            active_site_deg.0,
+                            active_site_deg.1
+                        );
                     }
                 }
+                self.globe_collar_cache = Some(GlobeCollarCache {
+                    key: collar_key,
+                    globe,
+                    collar: local_collar,
+                });
             }
+            let cached = self.globe_collar_cache.as_ref().expect("globe collar cache filled");
+            let globe = cached.globe.clone();
+            let local_collar = cached.collar.clone();
+            eprintln!(
+                "globe/collar cache {} in {:.1} ms",
+                if cache_hit { "hit" } else { "miss (built)" },
+                t_collar.elapsed().as_secs_f64() * 1000.0
+            );
             let coarse_verts = globe.mesh.vertices.len();
             let local_verts = local_collar.as_ref().map(|m| m.vertices.len()).unwrap_or(0);
             eprintln!(
@@ -2965,7 +3081,20 @@ impl LookdevSession {
             let pad_geom = lander.footpad_geometry();
             let mut pad_r_gpu = [MOON_RADIUS_M + ground_h_m; 4];
             let mut max_cpu_gpu_diff_mm = 0.0_f64;
-            if let Some(ref collar) = local_collar {
+            // Only scan rendered triangles when the lander is actually near the surface.
+            let seat_on_triangles = hover_m <= 50.0
+                && matches!(
+                    req.view,
+                    LookdevView::LanderPad
+                        | LookdevView::LanderPadCrosslit
+                        | LookdevView::BoulderField
+                        | LookdevView::DescentVfx
+                        | LookdevView::DescentPri10m
+                        | LookdevView::DescentPri2m
+                        | LookdevView::DescentPriCutoff
+                        | LookdevView::FootpadCloseup
+                );
+            if let Some(ref collar) = local_collar.filter(|_| seat_on_triangles) {
                 let cam_alt_seat = (eye_out.length() - MOON_RADIUS_M).max(0.0);
                 for (pi, [pe, pn]) in pad_geom.pads_enu.iter().enumerate() {
                     let pad_dir = (up * MOON_RADIUS_M + east * *pe + north * *pn).normalize();
