@@ -497,6 +497,14 @@ impl LunarMapAsset {
     }
 }
 
+/// Requested scroll target inside the right-hand configuration `ScrollArea`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightScrollTarget {
+    Top,
+    StartSituation,
+    EpochUtc,
+}
+
 pub struct MissionConfigState {
     pub vehicles: Vec<VehicleCatalogEntry>,
     pub sites: Vec<LandingSiteEntry>,
@@ -520,6 +528,8 @@ pub struct MissionConfigState {
     pub start_phase: StartPhase,
     pub orbital: OrbitalElements,
     pub orbital_advanced_open: bool,
+    pub pending_right_scroll: Option<RightScrollTarget>,
+    pending_right_scroll_frames: u8,
 
     /// Solar elevation angle in degrees (`-90.0..=90.0`).
     pub solar_elevation_deg: f32,
@@ -619,6 +629,8 @@ impl MissionConfigState {
             start_phase: StartPhase::Pdi15km,
             orbital: OrbitalElements::default(),
             orbital_advanced_open: false,
+            pending_right_scroll: None,
+            pending_right_scroll_frames: 0,
             solar_elevation_deg: 8.4_f32,
             illum_manual_override: false,
             epoch_year: 2026,
@@ -753,6 +765,11 @@ impl MissionConfigState {
         self.epoch_minute = preset.minute;
         self.illum_manual_override = false;
         self.recompute_solar_elevation();
+    }
+
+    pub fn request_right_scroll(&mut self, target: RightScrollTarget) {
+        self.pending_right_scroll = Some(target);
+        self.pending_right_scroll_frames = 2;
     }
 
     pub fn apply_preset_index(&mut self, idx: usize) {
@@ -1044,18 +1061,41 @@ pub fn show(ui: &mut Ui, state: &mut MissionConfigState) -> ConfigAction {
     }
 
     // Right column: scrollable stack of LANDING SITE, START SITUATION, ILLUMINATION, EPOCH / UTC
+    let scroll_target = state.pending_right_scroll;
     ui.scope_builder(UiBuilder::new().max_rect(right_rect), |ui| {
         ScrollArea::vertical()
             .id_salt("cfg_right_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 10.0_f32;
-                draw_site_card(ui, state);
-                draw_situation_card(ui, state);
+                let site_rect = ui.scope(|ui| draw_site_card(ui, state)).response.rect;
+                let situation_rect = ui.scope(|ui| draw_situation_card(ui, state)).response.rect;
                 draw_illumination_card(ui, state);
-                draw_epoch_card(ui, state);
+                let epoch_rect = ui.scope(|ui| draw_epoch_card(ui, state)).response.rect;
+
+                match scroll_target {
+                    Some(RightScrollTarget::Top) => {
+                        ui.scroll_to_rect(site_rect, Some(egui::Align::TOP));
+                    }
+                    Some(RightScrollTarget::StartSituation) => {
+                        ui.scroll_to_rect(situation_rect, Some(egui::Align::TOP));
+                    }
+                    Some(RightScrollTarget::EpochUtc) => {
+                        ui.scroll_to_rect(epoch_rect, Some(egui::Align::BOTTOM));
+                    }
+                    None => {}
+                }
             });
     });
+    if scroll_target.is_some() && state.pending_right_scroll == scroll_target {
+        if state.pending_right_scroll_frames > 1 {
+            state.pending_right_scroll_frames -= 1;
+            ui.ctx().request_repaint();
+        } else {
+            state.pending_right_scroll = None;
+            state.pending_right_scroll_frames = 0;
+        }
+    }
 
     // ── Clean bottom-right Launch Mission button ──────────────────────────────
     let launch_rect = Rect::from_min_size(
@@ -2503,13 +2543,8 @@ fn paint_lunar_map_2d(
 
     if let Some(tex) = texture {
         let tint = Color32::from_rgb(205, 210, 218);
-        let mut cursor = lon_min;
-        while cursor < lon_max - 1e-6 {
-            let tex_l0 = cursor.rem_euclid(360.0);
-            let seg_max = (cursor + (360.0 - tex_l0)).min(lon_max);
-            let tex_l1 = tex_l0 + (seg_max - cursor);
-
-            let x0 = rect.left() + ((cursor - lon_min) / lon_span) as f32 * rect.width();
+        for (seg_min, seg_max, tex_l0, tex_l1) in longitude_texture_segments(lon_min, lon_max) {
+            let x0 = rect.left() + ((seg_min - lon_min) / lon_span) as f32 * rect.width();
             let x1 = rect.left() + ((seg_max - lon_min) / lon_span) as f32 * rect.width();
             let seg_rect = Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom()));
 
@@ -2521,7 +2556,6 @@ fn paint_lunar_map_2d(
                 Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1.max(u0 + 0.0005), v1)),
                 tint,
             );
-            cursor = seg_max;
         }
     } else {
         painter.rect_filled(rect, RADIUS, Color32::from_rgb(44, 48, 54));
@@ -2639,6 +2673,7 @@ fn draw_halo_label(
 
 fn draw_situation_card(ui: &mut Ui, state: &mut MissionConfigState) {
     draw_card_frame(ui, "START SITUATION", |ui| {
+        let prev_phase = state.start_phase;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Phase").size(11.0_f32).color(TEXT_MUTED));
             ComboBox::from_id_salt("cfg_start_phase")
@@ -2650,6 +2685,9 @@ fn draw_situation_card(ui: &mut Ui, state: &mut MissionConfigState) {
                     }
                 });
         });
+        if state.start_phase == StartPhase::SpawnInOrbit && prev_phase != StartPhase::SpawnInOrbit {
+            state.request_right_scroll(RightScrollTarget::StartSituation);
+        }
 
         if state.start_phase == StartPhase::SpawnInOrbit {
             ui.add_space(6.0_f32);
@@ -2702,6 +2740,9 @@ fn draw_situation_card(ui: &mut Ui, state: &mut MissionConfigState) {
                 .clicked()
             {
                 state.orbital_advanced_open = !state.orbital_advanced_open;
+                if state.orbital_advanced_open {
+                    state.request_right_scroll(RightScrollTarget::StartSituation);
+                }
             }
 
             if state.orbital_advanced_open {
@@ -3063,6 +3104,49 @@ fn paint_lander_silhouette(
             painter.line_segment([Pos2::new(body.left(), body.top()), Pos2::new(body.right(), body.bottom())], ds);
             for dx in [-1.0_f32, 1.0_f32] {
                 painter.line_segment([Pos2::new(c.x + dx * 10.0_f32, c.y + 9.0_f32), Pos2::new(c.x + dx * 18.0_f32, gy)], s);
+            }
+        }
+    }
+}
+
+
+/// Split `[lon_min, lon_max]` into non-wrapping `[0°, 360°]` equirectangular texture segments.
+/// Guards against IEEE 754 `(-eps).rem_euclid(360.0) == 360.0` stalling at the prime meridian.
+fn longitude_texture_segments(lon_min: f64, lon_max: f64) -> Vec<(f64, f64, f64, f64)> {
+    let mut out = Vec::new();
+    let mut cursor = lon_min;
+    let mut guard = 0usize;
+    while cursor < lon_max - 1e-6 && guard < 16 {
+        guard += 1;
+        let mut tex_l0 = cursor.rem_euclid(360.0);
+        if tex_l0 >= 360.0 - 1e-9 {
+            tex_l0 = 0.0;
+        }
+        let step = (360.0 - tex_l0).max(1e-3);
+        let seg_max = (cursor + step).min(lon_max);
+        let tex_l1 = (tex_l0 + (seg_max - cursor)).min(360.0);
+        out.push((cursor, seg_max, tex_l0, tex_l1));
+        cursor = seg_max;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn longitude_segments_do_not_hang_across_prime_meridian() {
+        for center_lon in [14.54_f64, 0.0, -14.54, 14.9999999999, 179.0, -179.0] {
+            let (lon_min, lon_max, _, _) = map_site_bounds(-11.8250, center_lon);
+            let segs = longitude_texture_segments(lon_min, lon_max);
+            assert!(!segs.is_empty(), "expected segments for center_lon={center_lon}");
+            assert!(segs.len() <= 2, "expected <= 2 segments for 30 deg span, got {}", segs.len());
+            assert!((segs.first().unwrap().0 - lon_min).abs() < 1e-9);
+            assert!((segs.last().unwrap().1 - lon_max).abs() < 1e-6);
+            for &(_, _, tl0, tl1) in &segs {
+                assert!(tl0 >= 0.0 && tl0 < 360.0);
+                assert!(tl1 > tl0 && tl1 <= 360.0);
             }
         }
     }

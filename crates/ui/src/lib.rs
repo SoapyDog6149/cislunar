@@ -14,7 +14,7 @@ use std::time::Instant;
 use contracts::{LoaderHandle, ScenarioManifest, Settings, VehicleManifest};
 use mock::{MockLoader, StartPhase, curated_apollo_slides, default_scenario, default_vehicle};
 use screens::boot::{BootAction, BootSplashState};
-use screens::config::{ConfigAction, CustomizeTab, MapZoomMode, MissionConfigState};
+use screens::config::{ConfigAction, CustomizeTab, MapZoomMode, MissionConfigState, RightScrollTarget};
 use screens::hud::HudAction;
 use screens::loading::{LoadingAction, ScenarioLoadingState};
 use screens::menu::{MainMenuState, MenuAction};
@@ -55,6 +55,7 @@ pub struct CislunarUiApp {
     demo_tour_start: Option<Instant>,
     demo_tour_last_s: f32,
     demo_tour_elapsed_s: f32,
+    demo_tour_scroll_stage: u8,
     demo_launched_loading: bool,
     theme_applied: bool,
     last_frame: Option<Instant>,
@@ -88,6 +89,7 @@ impl CislunarUiApp {
             demo_tour_start: None,
             demo_tour_last_s: 0.0_f32,
             demo_tour_elapsed_s: 0.0_f32,
+            demo_tour_scroll_stage: 0,
             demo_launched_loading: false,
             theme_applied: false,
             last_frame: None,
@@ -120,6 +122,7 @@ impl CislunarUiApp {
         let mut app = Self::new();
         app.config_state.start_phase = StartPhase::SpawnInOrbit;
         app.config_state.orbital_advanced_open = true;
+        app.config_state.request_right_scroll(RightScrollTarget::StartSituation);
         app.state = AppState::MissionConfig;
         app
     }
@@ -151,6 +154,7 @@ impl CislunarUiApp {
         app.demo_tour_start = None;
         app.demo_tour_last_s = 0.0_f32;
         app.demo_tour_elapsed_s = 0.0_f32;
+        app.demo_tour_scroll_stage = 0;
         app.demo_launched_loading = false;
         app
     }
@@ -220,6 +224,10 @@ impl CislunarUiApp {
         } else if t < 66.5_f32 {
             // 61.5..66.5 s (5.0 s): Close Configure & trial-select landing sites.
             self.state = AppState::MissionConfig;
+            if self.demo_tour_scroll_stage != 1 {
+                self.demo_tour_scroll_stage = 1;
+                self.config_state.request_right_scroll(RightScrollTarget::Top);
+            }
             self.config_state.customize_open = false;
             self.config_state.map_context_menu_demo = false;
             let site_idx = if t < 63.0_f32 {
@@ -274,12 +282,21 @@ impl CislunarUiApp {
             self.config_state.map_context_menu_demo = false;
             self.config_state.start_phase = StartPhase::SpawnInOrbit;
             self.config_state.orbital_advanced_open = true;
+            if self.demo_tour_scroll_stage != 2 {
+                self.demo_tour_scroll_stage = 2;
+                self.config_state.request_right_scroll(RightScrollTarget::StartSituation);
+            }
         } else if t < 94.0_f32 {
             // 89.0..94.0 s (5.0 s): Time & date presets updating sun elevation & diagram.
             self.state = AppState::MissionConfig;
+            self.config_state.map_context_menu_demo = false;
             self.config_state.illum_manual_override = false;
             let preset_idx = if t < 91.5_f32 { 1 } else { 4 };
             self.config_state.apply_preset_index(preset_idx);
+            if self.demo_tour_scroll_stage != 3 {
+                self.demo_tour_scroll_stage = 3;
+                self.config_state.request_right_scroll(RightScrollTarget::EpochUtc);
+            }
         } else {
             // 94.0..104.0 s (10.0 s): Launch vehicle -> ScenarioLoading.
             if !self.demo_launched_loading {
@@ -410,5 +427,53 @@ impl eframe::App for CislunarUiApp {
                     }
                 }
             });
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn demo_tour_advances_through_all_stages_past_context_menu() {
+        let mut app = CislunarUiApp::start_demo_tour();
+        let t0 = Instant::now();
+        app.demo_tour_start = Some(t0);
+
+        let step = |app: &mut CislunarUiApp, secs: f32| {
+            app.update_demo_tour(t0 + Duration::from_secs_f32(secs), 1.0 / 60.0);
+        };
+
+        step(&mut app, 1.0);
+        assert_eq!(app.state, AppState::BootLoading);
+
+        step(&mut app, 42.0);
+        assert_eq!(app.state, AppState::MainMenu);
+
+        step(&mut app, 78.5);
+        assert_eq!(app.state, AppState::MissionConfig);
+        assert!(app.config_state.map_context_menu_demo);
+
+        step(&mut app, 81.5);
+        assert_eq!(app.state, AppState::MissionConfig);
+        assert!(!app.config_state.map_context_menu_demo);
+        assert_eq!(app.config_state.map_mode, MapZoomMode::Site);
+        assert!(app.config_state.manual_pin_active);
+
+        step(&mut app, 85.0);
+        assert_eq!(app.state, AppState::MissionConfig);
+        assert_eq!(app.config_state.start_phase, StartPhase::SpawnInOrbit);
+        assert!(app.config_state.orbital_advanced_open);
+        assert_eq!(app.config_state.pending_right_scroll, Some(RightScrollTarget::StartSituation));
+
+        step(&mut app, 91.0);
+        assert_eq!(app.state, AppState::MissionConfig);
+        assert_eq!(app.config_state.pending_right_scroll, Some(RightScrollTarget::EpochUtc));
+
+        step(&mut app, 96.0);
+        assert_eq!(app.state, AppState::ScenarioLoading);
+        assert!(app.demo_launched_loading);
     }
 }

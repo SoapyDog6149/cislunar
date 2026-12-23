@@ -78,7 +78,29 @@ State machine (`crates/ui/src/lib.rs::AppState`): `BootLoading` → `MainMenu` �
 
 ## 4. Curated 19-Slide Splash Catalog (`0..=18`)
 
-The authoritative slide list (IDs, asset paths, and captions) is defined in `crates/ui/src/mock.rs::curated_apollo_slides()`, containing 19 full-color slides indexed `0..=18`.
+The authoritative slide list (IDs, asset paths, and captions) is defined in `crates/ui/src/mock.rs::curated_apollo_slides()`, containing 19 full-color slides indexed `0..=18`:
+
+| Index | Photo ID | Mission | Title | Asset Path |
+| ---: | --- | --- | --- | --- |
+| 0 | `AS08-14-2383` | Apollo 8 · Dec 1968 | Earthrise | `assets/splash/AS08-14-2383.jpg` |
+| 1 | `AS10-34-5162` | Apollo 10 · May 1969 | Color Earthrise | `assets/splash/AS10-34-5162.jpg` |
+| 2 | `AS11-44-6642` | Apollo 11 · Jul 1969 | Eagle's Return | `assets/splash/AS11-44-6642.jpg` |
+| 3 | `AS11-44-6551` | Apollo 11 · Jul 1969 | Lunar Limb Earthrise | `assets/splash/AS11-44-6551.jpg` |
+| 4 | `AS12-51-7507` | Apollo 12 · Nov 1969 | LM Intrepid in Lunar Orbit | `assets/splash/AS12-51-7507.jpg` |
+| 5 | `AS16-120-19187` | Apollo 16 · Apr 1972 | Apollo 16 Earthrise | `assets/splash/AS16-120-19187.jpg` |
+| 6 | `AS10-34-5112` | Apollo 10 · May 1969 | LM Snoopy Approaching CSM | `assets/splash/AS10-34-5112.jpg` |
+| 7 | `AS11-44-6665` | Apollo 11 · Jul 1969 | Full Nearside of the Moon | `assets/splash/AS11-44-6665.jpg` |
+| 8 | `AS10-27-3908` | Apollo 10 · May 1969 | Central Bay & Bruce Crater | `assets/splash/AS10-27-3908.jpg` |
+| 9 | `AS16-120-19242` | Apollo 16 · Apr 1972 | Bullialdus Crater | `assets/splash/AS16-120-19242.jpg` |
+| 10 | `AS17-145-22257` | Apollo 17 · Dec 1972 | CSM SIM Bay Inspection | `assets/splash/AS17-145-22257.jpg` |
+| 11 | `AS08-14-2384` | Apollo 8 · Dec 1968 | Earthrise (Second Frame) | `assets/splash/AS08-14-2384.jpg` |
+| 12 | `AS11-44-6548` | Apollo 11 · Jul 1969 | Earthrise Above Lunar Horizon | `assets/splash/AS11-44-6548.jpg` |
+| 13 | `AS15-88-11963` | Apollo 15 · Aug 1971 | CSM Endeavour SIM Bay | `assets/splash/AS15-88-11963.jpg` |
+| 14 | `AS17-145-22254` | Apollo 17 · Dec 1972 | CSM America in Lunar Orbit | `assets/splash/AS17-145-22254.jpg` |
+| 15 | `AS16-113-18294` | Apollo 16 · Apr 1972 | CSM Casper in Lunar Orbit | `assets/splash/AS16-113-18294.jpg` |
+| 16 | `ARTEMIS-I-EARTHSET` | Artemis I · Nov 2022 | Artemis I Earthset | `assets/splash/ARTEMIS-I-EARTHSET.jpg` |
+| 17 | `art002e009288` | Artemis II · Apr 2026 | Artemis II Earthset | `assets/splash/art002e009288.jpg` |
+| 18 | `HAKUTO-R-M1-EARTHRISE` | Hakuto-R M1 · Apr 2023 | Hakuto-R M1 Earthrise | `assets/splash/HAKUTO-R-M1-EARTHRISE.jpg` |
 
 - **Verified Background Asset Reference:** `assets/splash/AS11-44-6665.jpg` (used as the `MissionConfig` darkened backdrop).
 - **Curation Policy:**
@@ -123,6 +145,5 @@ All preview modes start immediately with non-blocking background decoding (no `p
 
 - **Unwired Menu Actions:** `Load Saved State`, `Guided Tutorials`, and `Settings` currently route to `MissionConfig` as placeholders.
 - **Asset Verification:** Identify/verify `1797919671033.jpg` before deciding whether to keep or discard it.
-- **Inline Slide Table:** When convenient with direct `mock.rs` access, inline the exact 19 slide IDs/captions from `curated_apollo_slides()` into Section 4.
 - **CI Verification:** Verify commit `6e56589` via Grok Bot while GitHub Actions quota is exhausted (resets Jan 1, 2027) before resuming Phase 3 work on `main`.
 - **Phase 3 Open Items:** Tracked separately on `main` in `docs/phases.md` (untouched by this frontend branch).
