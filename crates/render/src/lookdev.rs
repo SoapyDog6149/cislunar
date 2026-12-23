@@ -1,6 +1,6 @@
 //! Offscreen look-dev frame: black lunar sky + real BSC5 stars, one sun, NASA ground, Nova-C lander.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Mat4, Vec3};
@@ -918,20 +918,793 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     Ok(render_lookdev_frame(req)?.settings)
 }
 
-pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, LookdevError> {
-    if req.width == 0 || req.height == 0 {
-        return Err(LookdevError::Image("invalid zero render target dimensions".into()));
+
+struct OffscreenTargets {
+    width: u32,
+    height: u32,
+    color_tex: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    scene_tex: wgpu::Texture,
+    scene_view: wgpu::TextureView,
+    depth_tex: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    post_aa_bg: wgpu::BindGroup,
+    readback: wgpu::Buffer,
+}
+
+impl OffscreenTargets {
+    fn new(
+        device: &wgpu::Device,
+        post_aa: &crate::vfx::PostAaRenderer,
+        width: u32,
+        height: u32,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+    ) -> Self {
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lookdev-color-cached"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: color_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&Default::default());
+        let scene_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lookdev-scene-pre-aa-cached"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: color_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let scene_view = scene_tex.create_view(&Default::default());
+        let post_aa_bg = post_aa.bind_source(device, &scene_view);
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lookdev-depth-cached"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: depth_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&Default::default());
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let unpadded = width * 4;
+        let padded = (unpadded + align - 1) / align * align;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lookdev-readback-cached"),
+            size: (padded * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        Self {
+            width,
+            height,
+            color_tex,
+            color_view,
+            scene_tex,
+            scene_view,
+            depth_tex,
+            depth_view,
+            post_aa_bg,
+            readback,
+        }
     }
-    let gpu = GpuContext::init(req.backend, req.tier_selection, req.manual_tier)
-        .map_err(LookdevError::Gpu)?;
-    let settings = gpu.settings.clone();
-    let device = &gpu.device;
-    let queue = &gpu.queue;
+}
 
-    let lander = lander::load_lander(&req.assets_root.join("lander")).map_err(LookdevError::Lander)?;
+/// Persistent GPU + asset session for Step 10 multi-frame lookdev rendering.
+/// Initializes `GpuContext`, both `.pak` archives, the `5760x2880` globe DEM normal map,
+/// BSC5 star catalog, Earth pass, lander PBR textures, micro-regolith textures, and ALL
+/// render/compute pipelines ONCE, then updates only per-frame state in `render_frame`.
+pub struct LookdevSession {
+    pub gpu: GpuContext,
+    pub aniso_active: u16,
+    lander: lander::LanderCpu,
+    uniform_buffer: wgpu::Buffer,
+    frame_bgl: wgpu::BindGroupLayout,
+    tex_bgl: wgpu::BindGroupLayout,
+    shadow_res: u32,
+    _shadow_tex_single: wgpu::Texture,
+    shadow_view_single: wgpu::TextureView,
+    _shadow_tex_csm: wgpu::Texture,
+    shadow_view_csm: wgpu::TextureView,
+    shadow_samp: wgpu::Sampler,
+    shadow_dummy_view: wgpu::TextureView,
+    horizon_dummy_view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    globe_sampler: wgpu::Sampler,
+    terrain_repeat_sampler: wgpu::Sampler,
+    detail_neutral: wgpu::TextureView,
+    metallic_zero: wgpu::TextureView,
+    roughness_half: wgpu::TextureView,
+    normal_flat: wgpu::TextureView,
+    micro_regolith_packed_view: wgpu::TextureView,
+    surface_detail_view: wgpu::TextureView,
+    globe_normal: Option<wgpu::TextureView>,
+    base_material_bgs: std::collections::HashMap<String, wgpu::BindGroup>,
+    plume_albedo_view: wgpu::TextureView,
+    pipeline: wgpu::RenderPipeline,
+    stencil_mask_pipeline: wgpu::RenderPipeline,
+    underlay_pipeline: wgpu::RenderPipeline,
+    plume_pipeline: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
+    earth_pass: Option<crate::earth::EarthPass>,
+    star_renderer: Option<crate::stars::StarRenderer>,
+    rock_renderer: crate::rocks::RockRenderer,
+    pri_dust_renderer: crate::pri_dust::PriDustRenderer,
+    post_aa_renderer: crate::vfx::PostAaRenderer,
+    toroidal_cache: crate::toroidal::ToroidalCache,
+    horizon_runner: crate::horizon_map::HorizonMapRunner,
+    global_ldem: Option<moon_globe::GlobalLdem>,
+    global_sldem: Option<moon_globe::GlobalSldem>,
+    offscreen: Option<OffscreenTargets>,
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+}
 
-    let (sky, sky_label) = crate::earth::lookdev_sky_from_env();
-    eprintln!("sky sun_dir {:?} earth_dir {:?} earth_dist {}", sky.sun_dir, sky.earth_dir, sky.earth_distance_m);
+impl LookdevSession {
+    pub fn new(
+        assets_root: &Path,
+        backend: GraphicsBackend,
+        tier_selection: TierSelection,
+        manual_tier: QualityTier,
+    ) -> Result<Self, LookdevError> {
+        let t_init = std::time::Instant::now();
+        let gpu = GpuContext::init(backend, tier_selection, manual_tier)
+            .map_err(LookdevError::Gpu)?;
+        let device = &gpu.device;
+        let queue = &gpu.queue;
+        let settings = gpu.settings.clone();
+
+        let lander = lander::load_lander(&assets_root.join("lander")).map_err(LookdevError::Lander)?;
+
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("frame-uniforms"),
+            size: std::mem::size_of::<FrameUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("frame-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let shadow_res: u32 = match settings.tier {
+            crate::QualityTier::Low => 1024,
+            _ => 2048,
+        };
+        let shadow_tex_single = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lookdev-shadow-single"),
+            size: wgpu::Extent3d { width: shadow_res, height: shadow_res, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view_single = shadow_tex_single.create_view(&Default::default());
+        let shadow_tex_csm = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lookdev-shadow-csm"),
+            size: wgpu::Extent3d { width: shadow_res * 2, height: shadow_res, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view_csm = shadow_tex_csm.create_view(&Default::default());
+        let shadow_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow-nearest"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            compare: None,
+            ..Default::default()
+        });
+        let shadow_dummy = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow-dummy"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let shadow_dummy_view = shadow_dummy.create_view(&Default::default());
+        let horizon_dummy_view = crate::horizon_map::create_dummy_horizon_view(device, queue);
+
+        let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tex-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let adapter_max_aniso = if gpu.adapter.get_downlevel_capabilities().is_webgpu_compliant() {
+            16.0_f32
+        } else {
+            4.0_f32
+        };
+        let aniso = settings.aniso_for_device(adapter_max_aniso).clamp(1.0, 16.0);
+        let aniso_u16 = (aniso.round() as u16).clamp(1, 16);
+        eprintln!(
+            "sampler anisotropy: tier={} requested={}x adapter_cap={}x active={}x",
+            settings.tier.as_str(),
+            settings.aniso_max,
+            adapter_max_aniso as u16,
+            aniso_u16
+        );
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("albedo-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            anisotropy_clamp: aniso_u16,
+            ..Default::default()
+        });
+        let globe_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("globe-equirect-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            anisotropy_clamp: aniso_u16,
+            ..Default::default()
+        });
+        let terrain_repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("terrain-repeat-aniso-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            anisotropy_clamp: aniso_u16,
+            ..Default::default()
+        });
+
+        let detail_neutral = make_solid_detail_view(device, queue)?;
+        let metallic_zero = make_solid_rgba_view(device, queue, [0, 0, 0, 255], "metallic-zero")?;
+        let roughness_half = make_solid_rgba_view(device, queue, [128, 128, 128, 255], "roughness-half")?;
+        let normal_flat = make_solid_rgba_view(device, queue, [128, 128, 255, 255], "normal-flat")?;
+
+        let (micro_regolith_packed_view, surface_detail_view) = {
+            let dir = assets_root.join("lunar/micro_regolith");
+            let p_packed = dir.join("regolith_micro_height_ao_albedo.png");
+            let p_norm = dir.join("regolith_micro_normal.png");
+            if p_packed.is_file() && p_norm.is_file() {
+                let (pw, ph, ppx) = load_rgba8(&p_packed)?;
+                let (nw, nh, npx) = load_rgba8(&p_norm)?;
+                eprintln!(
+                    "micro regolith hex-tile textures loaded: packed {}x{} normal {}x{} (full mipmap chain)",
+                    pw, ph, nw, nh
+                );
+                (
+                    upload_rgba_texture_linear_mipmapped(device, queue, pw, ph, &ppx, false, "regolith_micro_packed")?,
+                    upload_rgba_texture_linear_mipmapped(device, queue, nw, nh, &npx, true, "regolith_micro_normal")?,
+                )
+            } else {
+                eprintln!("micro regolith textures not found under {}; using neutral fallback", dir.display());
+                (
+                    make_solid_rgba_view(device, queue, [128, 255, 128, 128], "regolith_micro_packed_fallback")?,
+                    make_solid_rgba_view(device, queue, [128, 128, 255, 255], "regolith_micro_normal_fallback")?,
+                )
+            }
+        };
+        let globe_normal = load_globe_normal_view(device, queue, assets_root);
+
+        let mut base_material_bgs: std::collections::HashMap<String, wgpu::BindGroup> =
+            std::collections::HashMap::new();
+        let lander_tex_dir = assets_root.join("lander/textures");
+        for (mat, path) in &lander.albedo_paths {
+            let stem = mat.as_str();
+            let metallic_path = lander_tex_dir.join(format!("{stem}_Metallic.png"));
+            let roughness_path = lander_tex_dir.join(format!("{stem}_Roughness.png"));
+            let normal_path = lander_tex_dir.join(format!("{stem}_Normal_OpenGL.png"));
+            let metallic_view = if metallic_path.is_file() {
+                let (w, h, px) = load_rgba8(&metallic_path)?;
+                upload_rgba_texture_linear(device, queue, w, h, &px, &format!("{stem}_metallic"))?
+            } else {
+                make_solid_rgba_view(device, queue, [0, 0, 0, 255], &format!("{stem}_metallic_missing"))?
+            };
+            let roughness_view = if roughness_path.is_file() {
+                let (w, h, px) = load_rgba8(&roughness_path)?;
+                upload_rgba_texture_linear(device, queue, w, h, &px, &format!("{stem}_roughness"))?
+            } else {
+                make_solid_rgba_view(device, queue, [140, 140, 140, 255], &format!("{stem}_rough_missing"))?
+            };
+            let normal_view = if normal_path.is_file() {
+                let (w, h, px) = load_rgba8(&normal_path)?;
+                upload_rgba_texture_linear(device, queue, w, h, &px, &format!("{stem}_normal"))?
+            } else {
+                make_solid_rgba_view(device, queue, [128, 128, 255, 255], &format!("{stem}_normal_missing"))?
+            };
+            let bg = make_albedo_bind_group(
+                device,
+                queue,
+                &tex_bgl,
+                &sampler,
+                path,
+                &detail_neutral,
+                &metallic_view,
+                &roughness_view,
+                &normal_view,
+                MaterialUniforms::lander(),
+                mat,
+            )?;
+            base_material_bgs.insert(mat.clone(), bg);
+        }
+        if !base_material_bgs.contains_key("fallback") {
+            let bg = make_albedo_bind_group_rgba(
+                device,
+                queue,
+                &tex_bgl,
+                &sampler,
+                1,
+                1,
+                &[180, 180, 180, 255],
+                &detail_neutral,
+                &metallic_zero,
+                &roughness_half,
+                &normal_flat,
+                MaterialUniforms::lander(),
+                "fallback",
+            )?;
+            base_material_bgs.insert("fallback".into(), bg);
+        }
+        let plume_albedo_view =
+            upload_rgba_texture(device, queue, 1, 1, &[200, 210, 230, 255], "plume_albedo")?;
+        let plume_bg = make_material_bind_group(
+            device,
+            queue,
+            &tex_bgl,
+            &sampler,
+            &plume_albedo_view,
+            &detail_neutral,
+            &metallic_zero,
+            &roughness_half,
+            &normal_flat,
+            MaterialUniforms::plume(),
+            "vacuum_plume",
+        );
+        base_material_bgs.insert("vacuum_plume".into(), plume_bg);
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lookdev"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("shader.wgsl"))),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lookdev-pl"),
+            bind_group_layouts: &[&frame_bgl, &tex_bgl],
+            push_constant_ranges: &[],
+        });
+        let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let sample_count = settings.msaa_for_device(false);
+        let depth_format = wgpu::TextureFormat::Depth24PlusStencil8;
+        let stencil_replace = wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::Always,
+            fail_op: wgpu::StencilOperation::Keep,
+            depth_fail_op: wgpu::StencilOperation::Keep,
+            pass_op: wgpu::StencilOperation::Replace,
+        };
+        let stencil_hide_marked = wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::NotEqual,
+            fail_op: wgpu::StencilOperation::Keep,
+            depth_fail_op: wgpu::StencilOperation::Keep,
+            pass_op: wgpu::StencilOperation::Keep,
+        };
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lookdev-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Vertex::layout()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::GreaterEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: sample_count, mask: !0, alpha_to_coverage_enabled: false },
+            multiview: None,
+            cache: None,
+        });
+        let stencil_mask_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lookdev-nac-stencil"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Vertex::layout()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_nac_stencil"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::empty(),
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Always,
+                stencil: wgpu::StencilState { front: stencil_replace, back: stencil_replace, read_mask: 0xff, write_mask: 0xff },
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: sample_count, mask: !0, alpha_to_coverage_enabled: false },
+            multiview: None,
+            cache: None,
+        });
+        let underlay_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lookdev-underlay"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Vertex::layout()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::GreaterEqual,
+                stencil: wgpu::StencilState { front: stencil_hide_marked, back: stencil_hide_marked, read_mask: 0xff, write_mask: 0x00 },
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: sample_count, mask: !0, alpha_to_coverage_enabled: false },
+            multiview: None,
+            cache: None,
+        });
+        let plume_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lookdev-plume"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Vertex::layout()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::SrcAlpha,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent::OVER,
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::GreaterEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: sample_count, mask: !0, alpha_to_coverage_enabled: false },
+            multiview: None,
+            cache: None,
+        });
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lookdev-shadow"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_shadow"),
+                buffers: &[Vertex::layout()],
+                compilation_options: Default::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        // Earth pass initialized once; per-frame updates only write its uniform buffer.
+        let earth_path = assets_root.join(
+            std::env::var("NOVA_EARTH_TEX").unwrap_or_else(|_| crate::earth::BMNG_REL.to_string()),
+        );
+        let cloud_path = assets_root.join(
+            std::env::var("NOVA_EARTH_CLOUDS").unwrap_or_else(|_| crate::earth::CLOUDS_REL.to_string()),
+        );
+        let earth_pass = if earth_path.is_file() && cloud_path.is_file() {
+            let (dummy_sky, _) = crate::earth::lookdev_sky_from_env();
+            let shell_steps = if matches!(settings.tier, crate::QualityTier::Low) { 4 } else { 8 };
+            let eu = crate::earth::EarthUniforms::build(&dummy_sky, Mat4::IDENTITY, DVec3::Z * MOON_RADIUS_M, 1.0, shell_steps);
+            match crate::earth::build_earth_pass(device, queue, assets_root, color_format, depth_format, &eu) {
+                Ok(p) => Some(p),
+                Err(e) => return Err(LookdevError::Image(e)),
+            }
+        } else {
+            None
+        };
+
+        // BSC5 starfield loaded & uploaded once.
+        let star_renderer = {
+            let p = assets_root.join(crate::stars::BSC5_REL);
+            match crate::stars::load_bsc5(&p) {
+                Ok(c) if !c.is_empty() => {
+                    let (sky_epoch, _) = crate::earth::lookdev_sky_from_env();
+                    let instances = crate::stars::instances_at_jd(&c, sky_epoch.jd_utc);
+                    eprintln!("stars: cached {} (V <= {}) from {}", c.len(), crate::stars::MAX_VMAG, p.display());
+                    Some(crate::stars::StarRenderer::new(device, color_format, depth_format, &instances))
+                }
+                _ => None,
+            }
+        };
+
+        let rock_renderer = crate::rocks::RockRenderer::new(
+            device,
+            &shader,
+            &frame_bgl,
+            color_format,
+            depth_format,
+            wgpu::TextureFormat::Depth32Float,
+        );
+        let pri_dust_renderer = crate::pri_dust::PriDustRenderer::new(device, color_format, depth_format);
+        let post_aa_renderer = crate::vfx::PostAaRenderer::new(device, color_format);
+        let toroidal_cache = crate::toroidal::ToroidalCache::new();
+        let horizon_runner = crate::horizon_map::HorizonMapRunner::new(device);
+        let global_ldem = moon_globe::GlobalLdem::load_preferred(assets_root).ok();
+        let global_sldem = moon_globe::GlobalSldem::load_optional(assets_root);
+
+        eprintln!(
+            "LookdevSession initialized once: adapter={:?} backend={:?} tier={} aniso={}x in {:.1} ms",
+            gpu.adapter_info.name,
+            gpu.adapter_info.backend,
+            settings.tier.as_str(),
+            aniso_u16,
+            t_init.elapsed().as_secs_f64() * 1e3
+        );
+
+        Ok(Self {
+            gpu,
+            aniso_active: aniso_u16,
+            lander,
+            uniform_buffer,
+            frame_bgl,
+            tex_bgl,
+            shadow_res,
+            _shadow_tex_single: shadow_tex_single,
+            shadow_view_single,
+            _shadow_tex_csm: shadow_tex_csm,
+            shadow_view_csm,
+            shadow_samp,
+            shadow_dummy_view,
+            horizon_dummy_view,
+            sampler,
+            globe_sampler,
+            terrain_repeat_sampler,
+            detail_neutral,
+            metallic_zero,
+            roughness_half,
+            normal_flat,
+            micro_regolith_packed_view,
+            surface_detail_view,
+            globe_normal,
+            base_material_bgs,
+            plume_albedo_view,
+            pipeline,
+            stencil_mask_pipeline,
+            underlay_pipeline,
+            plume_pipeline,
+            shadow_pipeline,
+            earth_pass,
+            star_renderer,
+            rock_renderer,
+            pri_dust_renderer,
+            post_aa_renderer,
+            toroidal_cache,
+            horizon_runner,
+            global_ldem,
+            global_sldem,
+            offscreen: None,
+            color_format,
+            depth_format,
+        })
+    }
+
+    pub fn render_frame(&mut self, req: LookdevRequest<'_>) -> Result<LookdevFrame, LookdevError> {
+        let device = &self.gpu.device;
+        let queue = &self.gpu.queue;
+        let settings = self.gpu.settings.clone();
+        if req.width == 0 || req.height == 0 { return Err(LookdevError::Image("invalid zero render target dimensions".into())); }
+        let lander = &self.lander;
+        let (sky, _sky_label) = crate::earth::lookdev_sky_from_env();
 
     let (eye, target, z_near, fovy_deg, sun_dir, ambient, exposure) = match req.view {
         LookdevView::EarthLimb => {
@@ -1360,469 +2133,98 @@ pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, Loo
         pri_glow_params: [0.0; 4],
     };
 
-    let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("frame-uniforms"),
-        contents: bytemuck::bytes_of(&uniforms),
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-    });
 
-    let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("frame-bgl"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-        ],
-    });
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
-    // Shadow map: Low uses 1024; Medium/High 2048. Surface views allocate a 2-cascade side-by-side CSM atlas.
-    let shadow_res: u32 = match settings.tier {
-        crate::QualityTier::Low => 1024,
-        _ => 2048,
-    };
-    let use_2cascade_csm = matches!(
-        req.view,
-        LookdevView::LanderPad
-            | LookdevView::LanderPadCrosslit
-            | LookdevView::BoulderField
-            | LookdevView::DescentVfx
-            | LookdevView::DescentPri10m
-            | LookdevView::DescentPri2m
-            | LookdevView::DescentPriCutoff
-    );
-    let shadow_tex_w = if use_2cascade_csm { shadow_res * 2 } else { shadow_res };
-    let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("lookdev-shadow"),
-        size: wgpu::Extent3d {
-            width: shadow_tex_w,
-            height: shadow_res,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth32Float,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    let shadow_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor::default());
-    let shadow_samp = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("shadow-nearest"),
-        address_mode_u: wgpu::AddressMode::ClampToEdge,
-        address_mode_v: wgpu::AddressMode::ClampToEdge,
-        address_mode_w: wgpu::AddressMode::ClampToEdge,
-        mag_filter: wgpu::FilterMode::Nearest,
-        min_filter: wgpu::FilterMode::Nearest,
-        mipmap_filter: wgpu::FilterMode::Nearest,
-        compare: None,
-        ..Default::default()
-    });
-    // 1x1 dummy depth so orbital (no local lander shadow volume) still binds.
-    let shadow_dummy = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("shadow-dummy"),
-        size: wgpu::Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth32Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
-    let shadow_dummy_view = shadow_dummy.create_view(&Default::default());
-    let horizon_dummy_view = crate::horizon_map::create_dummy_horizon_view(device, queue);
-
-    let mut frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("frame-bg"),
-        layout: &frame_bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&shadow_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(&shadow_samp),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(&horizon_dummy_view),
-            },
-        ],
-    });
-    let frame_bg_no_shadow = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("frame-bg-no-shadow"),
-        layout: &frame_bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&shadow_dummy_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(&shadow_samp),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(&horizon_dummy_view),
-            },
-        ],
-    });
-
-    let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("tex-bgl"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 5,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 6,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-        ],
-    });
-
-    // Step 7B: tier-scaled anisotropic filtering (4x Low / 8x Medium / 16x High), clamped to adapter/wgpu limits.
-    let adapter_max_aniso = if gpu.adapter.get_downlevel_capabilities().is_webgpu_compliant() {
-        16.0_f32
-    } else {
-        4.0_f32
-    };
-    let aniso = settings.aniso_for_device(adapter_max_aniso).clamp(1.0, 16.0);
-    let aniso_u16 = (aniso.round() as u16).clamp(1, 16);
-    eprintln!(
-        "sampler anisotropy: tier={} requested={}x adapter_cap={}x active={}x",
-        settings.tier.as_str(),
-        settings.aniso_max,
-        adapter_max_aniso as u16,
-        aniso_u16
-    );
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("albedo-sampler"),
-        address_mode_u: wgpu::AddressMode::ClampToEdge,
-        address_mode_v: wgpu::AddressMode::ClampToEdge,
-        address_mode_w: wgpu::AddressMode::ClampToEdge,
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        mipmap_filter: wgpu::FilterMode::Linear,
-        anisotropy_clamp: aniso_u16,
-        ..Default::default()
-    });
-    // Equirect globe/collar: U must wrap at lon 0/360. NAC/lander keep ClampToEdge.
-    let globe_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("globe-equirect-sampler"),
-        address_mode_u: wgpu::AddressMode::Repeat,
-        address_mode_v: wgpu::AddressMode::ClampToEdge,
-        address_mode_w: wgpu::AddressMode::ClampToEdge,
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        mipmap_filter: wgpu::FilterMode::Linear,
-        anisotropy_clamp: aniso_u16,
-        ..Default::default()
-    });
-    // Toroidal descent terrain sampler: Repeat U+V for seamless hex-tiled regolith micro-surface
-    // with tier-scaled hardware anisotropy (albedo_tex samples inside aproned tile interiors).
-    let terrain_repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("terrain-repeat-aniso-sampler"),
-        address_mode_u: wgpu::AddressMode::Repeat,
-        address_mode_v: wgpu::AddressMode::Repeat,
-        address_mode_w: wgpu::AddressMode::ClampToEdge,
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        mipmap_filter: wgpu::FilterMode::Linear,
-        anisotropy_clamp: aniso_u16,
-        ..Default::default()
-    });
-
-    let detail_neutral = make_solid_detail_view(device, queue)?;
-    // §4.1 freeze: legacy UV detail_albedo_512 multiply stays off (speckled the NAC strip).
-    let detail_path = req.assets_root.join("lunar/reiner-gamma/detail_albedo_512.png");
-    let legacy_detail_strength = 0.0_f32;
-    let _detail_nac_view = if detail_path.is_file() && legacy_detail_strength > 0.0 {
-        let (dw, dh, dpix) = load_rgba8(&detail_path)?;
-        eprintln!(
-            "detail albedo {}x{} strength={:.2} tiling={:.1} fade={:.0}..{:.0}m",
-            dw,
-            dh,
-            legacy_detail_strength,
-            settings.detail_tiling,
-            settings.detail_fade_start_m,
-            settings.detail_fade_end_m
+        let use_2cascade_csm = matches!(
+            req.view,
+            LookdevView::LanderPad
+                | LookdevView::LanderPadCrosslit
+                | LookdevView::BoulderField
+                | LookdevView::DescentVfx
+                | LookdevView::DescentPri10m
+                | LookdevView::DescentPri2m
+                | LookdevView::DescentPriCutoff
         );
-        upload_rgba_texture(device, queue, dw, dh, &dpix, "detail_albedo_512")?
-    } else {
-        eprintln!(
-            "detail albedo unused (legacy_strength={:.2}, tier_strength={:.2}, present={})",
-            legacy_detail_strength,
-            settings.detail_strength,
-            detail_path.is_file()
-        );
-        make_solid_detail_view(device, queue)?
-    };
+        let shadow_res = self.shadow_res;
+        let shadow_tex_w = if use_2cascade_csm { shadow_res * 2 } else { shadow_res };
+        let shadow_view = if use_2cascade_csm {
+            &self.shadow_view_csm
+        } else {
+            &self.shadow_view_single
+        };
+        let mut frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frame-bg"),
+            layout: &self.frame_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(shadow_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.shadow_samp) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.horizon_dummy_view) },
+            ],
+        });
+        let frame_bg_no_shadow = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frame-bg-no-shadow"),
+            layout: &self.frame_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.shadow_dummy_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.shadow_samp) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.horizon_dummy_view) },
+            ],
+        });
 
-    // Neutral PBR maps for terrain / plume (non-lander). OpenGL flat normal = (0.5,0.5,1).
-    let metallic_zero = make_solid_rgba_view(device, queue, [0, 0, 0, 255], "metallic-zero")?;
-    let roughness_half = make_solid_rgba_view(device, queue, [128, 128, 128, 255], "roughness-half")?;
-    // NAC-derived detail for satellite imagery outside the sharp NAC patch.
-    // Bound on the unused terrain roughness slot. NOVA_SURFACE_DETAIL=0 disables it.
-    // §4.1 freeze: tiled residual / micro / detail-normal bump stay off. Do not retune up.
-    let surface_detail_path = req
-        .assets_root
-        .join("lunar/reiner-gamma/detail_albedo_surface_512.png");
-    let surface_detail_off = true;
-    let (micro_regolith_packed_view, micro_regolith_normal_view) = {
-        let dir = req.assets_root.join("lunar/micro_regolith");
-        let p_packed = dir.join("regolith_micro_height_ao_albedo.png");
-        let p_norm = dir.join("regolith_micro_normal.png");
-        if p_packed.is_file() && p_norm.is_file() {
-            let (pw, ph, ppx) = load_rgba8(&p_packed)?;
-            let (nw, nh, npx) = load_rgba8(&p_norm)?;
-            eprintln!(
-                "micro regolith hex-tile textures loaded: packed {}x{} normal {}x{} (full mipmap chain)",
-                pw, ph, nw, nh
+        let tex_bgl = &self.tex_bgl;
+        let sampler = &self.sampler;
+        let globe_sampler = &self.globe_sampler;
+        let terrain_repeat_sampler = &self.terrain_repeat_sampler;
+        let detail_neutral = &self.detail_neutral;
+        let metallic_zero = &self.metallic_zero;
+        let roughness_half = &self.roughness_half;
+        let normal_flat = &self.normal_flat;
+        let micro_regolith_packed_view = &self.micro_regolith_packed_view;
+        let surface_detail_view = &self.surface_detail_view;
+        let surface_detail_strength = 0.0_f32;
+        let globe_normal = &self.globe_normal;
+        let frame_bgl = &self.frame_bgl;
+        let shadow_samp = &self.shadow_samp;
+        let shadow_dummy_view = &self.shadow_dummy_view;
+        let horizon_dummy_view = &self.horizon_dummy_view;
+        let uniform_buffer = &self.uniform_buffer;
+        let pipeline = &self.pipeline;
+        let stencil_mask_pipeline = &self.stencil_mask_pipeline;
+        let underlay_pipeline = &self.underlay_pipeline;
+        let plume_pipeline = &self.plume_pipeline;
+        let shadow_pipeline = &self.shadow_pipeline;
+
+        let mut material_bgs = self.base_material_bgs.clone();
+        {
+            let mut glow_mat = MaterialUniforms::plume();
+            glow_mat.lighting_mode = 4.0;
+            glow_mat.plume_throttle = if matches!(req.view, LookdevView::DescentPriCutoff) {
+                0.0
+            } else {
+                std::env::var("NOVA_PLUME_THROTTLE")
+                    .ok()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0)
+            };
+            let glow_bg = make_material_bind_group(
+                device,
+                queue,
+                tex_bgl,
+                sampler,
+                &self.plume_albedo_view,
+                detail_neutral,
+                metallic_zero,
+                roughness_half,
+                normal_flat,
+                glow_mat,
+                "engine_glow",
             );
-            (
-                upload_rgba_texture_linear_mipmapped(device, queue, pw, ph, &ppx, false, "regolith_micro_packed")?,
-                upload_rgba_texture_linear_mipmapped(device, queue, nw, nh, &npx, true, "regolith_micro_normal")?,
-            )
-        } else {
-            eprintln!("micro regolith textures not found under {}; using neutral fallback", dir.display());
-            (
-                make_solid_rgba_view(device, queue, [128, 255, 128, 128], "regolith_micro_packed_fallback")?,
-                make_solid_rgba_view(device, queue, [128, 128, 255, 255], "regolith_micro_normal_fallback")?,
-            )
+            material_bgs.insert("engine_glow".into(), glow_bg);
         }
-    };
-    let surface_detail_view = micro_regolith_normal_view;
-    let surface_detail_strength = 0.0_f32;
-    let _ = (surface_detail_off, surface_detail_path.is_file());
-    let normal_flat = make_solid_rgba_view(device, queue, [128, 128, 255, 255], "normal-flat")?;
-    let globe_normal = load_globe_normal_view(device, queue, req.assets_root);
-
-    // Material bind groups — spacecraft loads base color + metallic + roughness + OpenGL normals.
-    // Broken ORM maps are not used (PLAN.md §14 / §21).
-    let mut material_bgs: std::collections::HashMap<String, wgpu::BindGroup> =
-        std::collections::HashMap::new();
-    let lander_tex_dir = req.assets_root.join("lander/textures");
-    for (mat, path) in &lander.albedo_paths {
-        let stem = mat.as_str(); // M-1_A or M-1_B
-        let metallic_path = lander_tex_dir.join(format!("{stem}_Metallic.png"));
-        let roughness_path = lander_tex_dir.join(format!("{stem}_Roughness.png"));
-        let normal_path = lander_tex_dir.join(format!("{stem}_Normal_OpenGL.png"));
-        let metallic_view = if metallic_path.is_file() {
-            let (w, h, px) = load_rgba8(&metallic_path)?;
-            upload_rgba_texture_linear(device, queue, w, h, &px, &format!("{stem}_metallic"))?
-        } else {
-            eprintln!("missing metallic map for {stem}; using 0");
-            make_solid_rgba_view(device, queue, [0, 0, 0, 255], &format!("{stem}_metallic_missing"))?
-        };
-        let roughness_view = if roughness_path.is_file() {
-            let (w, h, px) = load_rgba8(&roughness_path)?;
-            upload_rgba_texture_linear(device, queue, w, h, &px, &format!("{stem}_roughness"))?
-        } else {
-            make_solid_rgba_view(device, queue, [140, 140, 140, 255], &format!("{stem}_rough_missing"))?
-        };
-        let normal_view = if normal_path.is_file() {
-            let (w, h, px) = load_rgba8(&normal_path)?;
-            upload_rgba_texture_linear(device, queue, w, h, &px, &format!("{stem}_normal"))?
-        } else {
-            make_solid_rgba_view(device, queue, [128, 128, 255, 255], &format!("{stem}_normal_missing"))?
-        };
-        let bg = make_albedo_bind_group(
-            device,
-            queue,
-            &tex_bgl,
-            &sampler,
-            path,
-            &detail_neutral,
-            &metallic_view,
-            &roughness_view,
-            &normal_view,
-            MaterialUniforms::lander(),
-            mat,
-        )?;
-        material_bgs.insert(mat.clone(), bg);
-        eprintln!("lander PBR {stem}: metallic={} roughness={} normal={}", metallic_path.is_file(), roughness_path.is_file(), normal_path.is_file());
-    }
-
-    // Fallback 1x1 grey if a mesh material is missing a map.
-    if !material_bgs.contains_key("fallback") {
-        // Keep off the frames/ output dir: concurrent runs truncated _fallback_albedo.png
-        // there ("unexpected end of file"). /tmp is private to the process.
-        let fallback_path = {
-            let p = std::env::temp_dir().join(format!(
-                "nova_c_fallback_albedo_{}.png",
-                std::process::id()
-            ));
-            let img = RgbaImage::from_pixel(1, 1, image::Rgba([180, 180, 180, 255]));
-            img.save(&p)
-                .map_err(|e| LookdevError::Io(format!("fallback png: {e}")))?;
-            p
-        };
-        let bg = make_albedo_bind_group(
-            device,
-            queue,
-            &tex_bgl,
-            &sampler,
-            &fallback_path,
-            &detail_neutral,
-            &metallic_zero,
-            &roughness_half,
-            &normal_flat,
-            MaterialUniforms::lander(),
-            "fallback",
-        )?;
-        material_bgs.insert("fallback".into(), bg);
-        let _ = std::fs::remove_file(fallback_path);
-    }
-
-    // Plume / engine-glow materials (additive). Glow uses lighting_mode 4.
-    let plume_albedo_view =
-        upload_rgba_texture(device, queue, 1, 1, &[200, 210, 230, 255], "plume_albedo")?;
-    {
-        let plume_bg = make_material_bind_group(
-            device,
-            queue,
-            &tex_bgl,
-            &sampler,
-            &plume_albedo_view,
-            &detail_neutral,
-            &metallic_zero,
-            &roughness_half,
-            &normal_flat,
-            MaterialUniforms::plume(),
-            "vacuum_plume",
-        );
-        material_bgs.insert("vacuum_plume".into(), plume_bg);
-        let mut glow_mat = MaterialUniforms::plume();
-        glow_mat.lighting_mode = 4.0;
-        glow_mat.plume_throttle = if matches!(req.view, LookdevView::DescentPriCutoff) {
-            0.0
-        } else {
-            std::env::var("NOVA_PLUME_THROTTLE")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0)
-        };
-        let glow_bg = make_material_bind_group(
-            device,
-            queue,
-            &tex_bgl,
-            &sampler,
-            &plume_albedo_view,
-            &detail_neutral,
-            &metallic_zero,
-            &roughness_half,
-            &normal_flat,
-            glow_mat,
-            "engine_glow",
-        );
-        material_bgs.insert("engine_glow".into(), glow_bg);
-    }
 
     let mut draws: Vec<DrawItem> = Vec::new();
     // Camera-relative shadow volume center + half-extent (metres). Orbital stays None.
@@ -1921,71 +2323,67 @@ pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, Loo
             // f32 Catmull-Rom bicubic slopes. Do not use the 5760x2880 equirect DEM
             // normal map on the collar when the tile atlas is present.
             // t201: camera-centered toroidal streaming replaces the static 4096 atlas.
-            let toroidal = if use_local_sldem_n {
-                // Multi-face only for wide Descent views (LLO / ~12 km near) where the
-                // frustum crosses cube seams. Pad/close keep RING=8 single-face density.
+            let mut toroidal_active = false;
+            if use_local_sldem_n {
                 let max_faces = match req.view {
                     LookdevView::LowLunarOrbit | LookdevView::LowSunLimb | LookdevView::NearField | LookdevView::NearFieldLowSun => 2,
                     _ => 1,
                 };
-                Some(crate::toroidal::build_ex(
+                let _tor_stats = self.toroidal_cache.update(
                     device,
                     queue,
                     [eye_out.x, eye_out.y, eye_out.z],
                     max_faces,
-                ))
+                );
+                toroidal_active = self.toroidal_cache.height_view().is_some();
+                if toroidal_active {
+                    let faces = self.toroidal_cache.faces().to_vec();
+                    let ring = self.toroidal_cache.ring();
+                    let packed = crate::toroidal::pack_faces_uniform_with_ring(&faces, ring);
+                    toroidal_faces_packed = Some(packed);
+                    let horizon_off = std::env::var("NOVA_HORIZON_OFF").as_deref() == Ok("1");
+                    if !horizon_off && !matches!(req.view, LookdevView::LowLunarOrbit) {
+                        let h_atlas = self.toroidal_cache.height_view().unwrap();
+                        let h_view = self.horizon_runner.ensure_updated(
+                            device,
+                            queue,
+                            h_atlas,
+                            [eye_out.x, eye_out.y, eye_out.z],
+                            [sun_dir.x, sun_dir.y, sun_dir.z],
+                            settings.tier,
+                            ring,
+                            packed as u32,
+                        );
+                        frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("frame-bg-with-horizon"),
+                            layout: &self.frame_bgl,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: self.uniform_buffer.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(shadow_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::Sampler(&self.shadow_samp),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: wgpu::BindingResource::TextureView(h_view),
+                                },
+                            ],
+                        });
+                    }
+                }
+            }
+            let height_tile_atlas = if toroidal_active {
+                self.toroidal_cache.height_view().map(|v| (v.clone(), 1.0_f32, 0.0_f32, 0.0_f32))
             } else {
                 None
             };
-            let mut _horizon_gpu: Option<crate::horizon_map::HorizonMapGpu> = None;
-            if let Some(ref tor) = toroidal {
-                let faces: Vec<usize> = tor.faces[..tor.face_count].to_vec();
-                let packed = crate::toroidal::pack_faces_uniform_with_ring(&faces, tor.ring);
-                toroidal_faces_packed = Some(packed);
-                // Step 8: sparse DEM horizon map over active toroidal L4-L7 pyramid.
-                // Skip on locked 78.9 deg LowLunarOrbit (0-pixel-diff parity) or when NOVA_HORIZON_OFF=1.
-                let horizon_off = std::env::var("NOVA_HORIZON_OFF").as_deref() == Ok("1");
-                if !horizon_off && !matches!(req.view, LookdevView::LowLunarOrbit) {
-                    let mut hcache = crate::horizon_map::HorizonMapCache::default();
-                    let hgpu = crate::horizon_map::compute_horizon_map(
-                        device,
-                        queue,
-                        &tor.height,
-                        [eye_out.x, eye_out.y, eye_out.z],
-                        [sun_dir.x, sun_dir.y, sun_dir.z],
-                        settings.tier,
-                        tor.ring,
-                        packed as u32,
-                        &mut hcache,
-                    );
-                    frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("frame-bg-with-horizon"),
-                        layout: &frame_bgl,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: uniform_buffer.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(&shadow_view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::Sampler(&shadow_samp),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: wgpu::BindingResource::TextureView(&hgpu.view),
-                            },
-                        ],
-                    });
-                    _horizon_gpu = Some(hgpu);
-                }
-            }
-            let height_tile_atlas = toroidal
-                .as_ref()
-                .map(|t| (t.height.clone(), 1.0_f32, 0.0_f32, 0.0_f32));
             let (local_sldem_normal, tile_half, tile_lat0, tile_lon0) = match height_tile_atlas {
                 Some((v, h, la, lo)) => (Some(v), h, la, lo),
                 None => (None, 0.0_f32, site_deg.0 as f32, site_deg.1 as f32),
@@ -2140,12 +2538,10 @@ pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, Loo
                 } else {
                     let collar_albedo = clipmap_albedo_atlas_path()
                         .unwrap_or_else(|| globe.albedo_path.clone());
-                    if let Some(tor) = toroidal.as_ref() {
+                    if toroidal_active && self.toroidal_cache.albedo_view().is_some() {
                         eprintln!(
                             "Descent/LLO collar albedo: toroidal BC1 tiles L0-L7 (static atlas and 16 ppd equirect unused below 150 km)"
                         );
-                        let (aw, ah, apix) = load_rgba8(&collar_albedo)?;
-                        let _ = (aw, ah, apix);
                     } else if clipmap_albedo_atlas_path().is_some() {
                         eprintln!(
                             "Descent/LLO collar albedo: BC1 clipmap atlas (16 ppd equirect unused below 150 km)"
@@ -2155,8 +2551,8 @@ pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, Loo
                             "Descent/LLO collar albedo: still 16 ppd equirect (clipmap albedo atlas missing)"
                         );
                     }
-                    let collar_albedo_view = if let Some(tor) = toroidal.as_ref() {
-                        tor.albedo.clone()
+                    let collar_albedo_view = if toroidal_active {
+                        self.toroidal_cache.albedo_view().unwrap().clone()
                     } else {
                         let (aw, ah, apix) = load_rgba8(&collar_albedo)?;
                         upload_rgba_texture(device, queue, aw, ah, &apix, "collar_albedo_fallback")?
@@ -2360,7 +2756,7 @@ pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, Loo
             let east = DVec3::new(-up.z, 0.0, up.x).normalize();
             let north = up.cross(east).normalize();
             // t157: NAC patch removed; sit the lander on the SLDEM surface now drawn.
-            let ground_h_m = moon_globe::GlobalSldem::load_optional(req.assets_root)
+            let ground_h_m = self.global_sldem.as_ref()
                 .and_then(|g| g.try_height_m(site.1, site.0).map(|h| h as f64))
                 .or_else(|| terrain_nac.as_ref().map(|t| t.reference_elevation_m as f64))
                 .unwrap_or(-1_765.0);
@@ -2566,7 +2962,7 @@ pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, Loo
                     queue,
                     &tex_bgl,
                     &sampler,
-                    &plume_albedo_view,
+                    &self.plume_albedo_view,
                     &detail_neutral,
                     &metallic_zero,
                     &roughness_half,
@@ -2682,299 +3078,105 @@ pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, Loo
         }
     }
 
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("lookdev"),
-        source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("shader.wgsl"))),
-    });
 
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("lookdev-pl"),
-        bind_group_layouts: &[&frame_bgl, &tex_bgl],
-        push_constant_ranges: &[],
-    });
-
-    let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let sample_count = settings.msaa_for_device(false); // offscreen path: no MSAA resolve this slice
-
-    // Depth24PlusStencil8 is a core WebGPU format (Depth32FloatStencil8 needs an
-    // optional feature). Reversed-Z at ~2.5 km still separates ~100 m NAC/LOLA
-    // deltas with 24-bit depth.
-    let depth_format = wgpu::TextureFormat::Depth24PlusStencil8;
-    let stencil_replace = wgpu::StencilFaceState {
-        compare: wgpu::CompareFunction::Always,
-        fail_op: wgpu::StencilOperation::Keep,
-        depth_fail_op: wgpu::StencilOperation::Keep,
-        pass_op: wgpu::StencilOperation::Replace,
-    };
-    let stencil_hide_marked = wgpu::StencilFaceState {
-        compare: wgpu::CompareFunction::NotEqual,
-        fail_op: wgpu::StencilOperation::Keep,
-        depth_fail_op: wgpu::StencilOperation::Keep,
-        pass_op: wgpu::StencilOperation::Keep,
-    };
-
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("lookdev-pipeline"),
-        layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
-            buffers: &[Vertex::layout()],
-            compilation_options: Default::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: color_format,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: None, // lander materials are double-sided
-            front_face: wgpu::FrontFace::Ccw,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: depth_format,
-            depth_write_enabled: true,
-            depth_compare: wgpu::CompareFunction::GreaterEqual, // reversed-Z
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState {
-            count: sample_count,
-            mask: !0,
-            alpha_to_coverage_enabled: false,
-        },
-        multiview: None,
-        cache: None,
-    });
-
-    // NAC coverage prepass: no color, no depth write, depth Always.
-    let stencil_mask_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("lookdev-nac-stencil"),
-        layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
-            buffers: &[Vertex::layout()],
-            compilation_options: Default::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_nac_stencil"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: color_format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::empty(),
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: None,
-            front_face: wgpu::FrontFace::Ccw,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: depth_format,
-            depth_write_enabled: false,
-            depth_compare: wgpu::CompareFunction::Always,
-            stencil: wgpu::StencilState {
-                front: stencil_replace,
-                back: stencil_replace,
-                read_mask: 0xff,
-                write_mask: 0xff,
-            },
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState {
-            count: sample_count,
-            mask: !0,
-            alpha_to_coverage_enabled: false,
-        },
-        multiview: None,
-        cache: None,
-    });
-
-    // Globe / collar: skip pixels already marked as opaque NAC.
-    let underlay_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("lookdev-underlay-stencil"),
-        layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
-            buffers: &[Vertex::layout()],
-            compilation_options: Default::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: color_format,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: None,
-            front_face: wgpu::FrontFace::Ccw,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: depth_format,
-            depth_write_enabled: true,
-            depth_compare: wgpu::CompareFunction::GreaterEqual,
-            stencil: wgpu::StencilState {
-                front: stencil_hide_marked,
-                back: stencil_hide_marked,
-                read_mask: 0xff,
-                write_mask: 0x00,
-            },
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState {
-            count: sample_count,
-            mask: !0,
-            alpha_to_coverage_enabled: false,
-        },
-        multiview: None,
-        cache: None,
-    });
-
-    // Translucent mesh plume: alpha blend, depth-tested against terrain/lander,
-    // no depth write (front and back of the open cone both contribute).
-    let plume_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("lookdev-plume"),
-        layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
-            buffers: &[Vertex::layout()],
-            compilation_options: Default::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: color_format,
-                blend: Some(wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::One,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                    alpha: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::One,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                }),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: None,
-            front_face: wgpu::FrontFace::Ccw,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: depth_format,
-            depth_write_enabled: false,
-            depth_compare: wgpu::CompareFunction::GreaterEqual,
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState {
-            count: sample_count,
-            mask: !0,
-            alpha_to_coverage_enabled: false,
-        },
-        multiview: None,
-        cache: None,
-    });
-
-    let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("lookdev-shadow"),
-        layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_shadow"),
-            buffers: &[Vertex::layout()],
-            compilation_options: Default::default(),
-        },
-        fragment: None,
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: None,
-            front_face: wgpu::FrontFace::Ccw,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: true,
-            depth_compare: wgpu::CompareFunction::LessEqual,
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState::default(),
-        multiview: None,
-        cache: None,
-    });
-
-    // Earth: drawn only when its texture is present.
-    let earth_path = req.assets_root.join(
-        std::env::var("NOVA_EARTH_TEX").unwrap_or_else(|_| crate::earth::BMNG_REL.to_string()),
-    );
-    let cloud_path = req.assets_root.join(
-        std::env::var("NOVA_EARTH_CLOUDS").unwrap_or_else(|_| crate::earth::CLOUDS_REL.to_string()),
-    );
-    let earth_pass = if earth_path.is_file() && cloud_path.is_file() {
-        // PLAN.md §25.8: limb shell 4 steps on Low, 8 on Medium/High.
-        let shell_steps = if matches!(settings.tier, crate::QualityTier::Low) { 4 } else { 8 };
-        let eu = crate::earth::EarthUniforms::build(&sky, view_proj, eye, exposure, shell_steps);
-        match crate::earth::build_earth_pass(device, queue, req.assets_root, color_format, depth_format, &eu) {
-            Ok(p) => Some(p),
-            Err(e) => return Err(LookdevError::Image(e)),
+        // Update cached Earth uniforms for this frame's camera.
+        if let Some(ref earth) = self.earth_pass {
+            let shell_steps = if matches!(settings.tier, crate::QualityTier::Low) { 4 } else { 8 };
+            let eu = crate::earth::EarthUniforms::build(&sky, view_proj, eye, exposure, shell_steps);
+            earth.update_uniforms(queue, &eu);
         }
-    } else {
-        eprintln!("earth texture missing at {earth_path:?} or {cloud_path:?}; Earth not drawn");
-        None
-    };
-    eprintln!("earth sky: {sky_label}");
+        let earth_pass = &self.earth_pass;
 
-    // Real BSC5 starfield: inertial catalog → Moon-fixed at sky.jd_utc.
-    let star_catalog = {
-        let p = req.assets_root.join(crate::stars::BSC5_REL);
-        match crate::stars::load_bsc5(&p) {
-            Ok(c) => {
-                eprintln!(
-                    "stars: loaded {} (V <= {}) from {}",
-                    c.len(),
-                    crate::stars::MAX_VMAG,
-                    p.display()
-                );
-                c
-            }
-            Err(e) => {
-                eprintln!("stars: skipped ({e})");
-                Vec::new()
-            }
+        // Update cached starfield uniforms for this frame's camera.
+        if let Some(ref stars) = self.star_renderer {
+            let is_surface_view = matches!(
+                req.view,
+                LookdevView::LanderPad
+                    | LookdevView::LanderPadCrosslit
+                    | LookdevView::BoulderField
+                    | LookdevView::DescentVfx
+                    | LookdevView::DescentPri10m
+                    | LookdevView::DescentPri2m
+                    | LookdevView::DescentPriCutoff
+            );
+            let nav_override = std::env::var("NOVA_STARS_NAV").as_deref() == Ok("1");
+            let up_eye = Vec3::new(eye_out.x as f32, eye_out.y as f32, eye_out.z as f32).normalize();
+            let sun_above_horizon = sun_dir.dot(up_eye) > 0.0;
+            let star_gain = if is_surface_view && sun_above_horizon && !nav_override { 0.0_f32 } else { 1.0_f32 };
+            stars.update_uniforms(queue, view_proj, [req.width as f32, req.height as f32], star_gain);
         }
-    };
-    let star_pass = if star_catalog.is_empty() {
-        None
-    } else {
-        let instances = crate::stars::instances_at_jd(&star_catalog, sky.jd_utc);
-        let is_surface_view = matches!(
+        let star_pass = &self.star_renderer;
+
+        // Step 4: deterministic GPU-instanced 3D basalt rocks using persistent RockRenderer.
+        let cam_alt_m = (eye_out.length() - MOON_RADIUS_M).max(0.0);
+        let rock_draws = if cam_alt_m < 4_000.0
+            && matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::CloseField)
+        {
+            let site = lookdev_site_deg();
+            let height_src = crate::rocks::DemRockHeightSource {
+                sldem: self.global_sldem.as_ref(),
+                ldem: self.global_ldem.as_ref(),
+                fallback_h_m: -1_765.0,
+            };
+            let shadow_half = shadow_volume.map(|(_, h)| h).unwrap_or(56.0);
+            let mut grouped = crate::rocks::generate_rock_instances(
+                site.0,
+                site.1,
+                eye_out,
+                view_proj,
+                shadow_half,
+                &height_src,
+                4,
+            );
+            let pebbles = crate::rocks::generate_pebble_instances(
+                site.0,
+                site.1,
+                eye_out,
+                view_proj,
+                &height_src,
+                crate::rocks::pebble_cap_for_tier(settings.tier),
+            );
+            grouped.extend(pebbles);
+            self.rock_renderer.upload_instances(device, &grouped)
+        } else {
+            None
+        };
+
+        // Step 9b: Visual-only PRI dust using persistent PriDustRenderer.
+        let pri_dust_draw = if matches!(req.view, LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m) {
+            let up_v = Vec3::new(eye_out.x as f32, eye_out.y as f32, eye_out.z as f32).normalize();
+            let (hat_m, throttle) = match req.view {
+                LookdevView::DescentPri2m => (2.0_f32, 0.60_f32),
+                _ => (10.0_f32, 0.65_f32),
+            };
+            let hit_cam = Vec3::new(
+                uniforms.vfx_origin_cam[0],
+                uniforms.vfx_origin_cam[1],
+                uniforms.vfx_origin_cam[2],
+            );
+            let nozzle_cam = hit_cam + up_v * (hat_m + 0.65);
+            let state = crate::pri_dust::PriDustState {
+                hat_m,
+                throttle,
+                thrust_n: 3100.0 * throttle,
+                nozzle_origin_cam: nozzle_cam,
+                thrust_dir_world: -up_v,
+                hit_point_cam: hit_cam,
+                hit_normal: up_v,
+                sun_dir,
+                exposure,
+                ambient,
+                time_since_cutoff_s: 0.0,
+                pad_contact_load_n: 0.0,
+            };
+            uniforms.pri_glow_params[0] = state.ground_glow_intensity();
+            uniforms.pri_glow_params[1] = state.scour_pressure();
+            self.pri_dust_renderer.prepare_frame(device, queue, view_proj, &state)
+        } else {
+            None
+        };
+
+        let use_post_aa = matches!(
             req.view,
             LookdevView::LanderPad
                 | LookdevView::LanderPadCrosslit
@@ -2984,182 +3186,20 @@ pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, Loo
                 | LookdevView::DescentPri2m
                 | LookdevView::DescentPriCutoff
         );
-        let nav_override = std::env::var("NOVA_STARS_NAV").as_deref() == Ok("1");
-        let up_eye = Vec3::new(eye_out.x as f32, eye_out.y as f32, eye_out.z as f32).normalize();
-        let sun_elev_star = sun_dir.dot(up_eye).clamp(-1.0, 1.0).asin();
-        let star_gain = crate::vfx::star_auto_exposure_gain(sun_elev_star, is_surface_view, nav_override);
-        eprintln!(
-            "stars: {sky_label}; instances={} auto_exposure_gain={:.3} nav_override={}",
-            instances.len(),
-            star_gain,
-            nav_override
-        );
-        Some(crate::stars::build_star_pass_scaled(
-            device,
-            color_format,
-            depth_format,
-            view_proj,
-            [req.width as f32, req.height as f32],
-            &instances,
-            star_gain,
-        ))
-    };
 
-    // Step 4: deterministic GPU-instanced 3D basalt rocks inside 0–400 m rings
-    // when camera is close to the surface (< 4 km alt; 100 km LLO & 12 km near stay pure DEM/WAC).
-    let cam_alt_m = (eye_out.length() - MOON_RADIUS_M).max(0.0);
-    let rock_pass = if cam_alt_m < 4_000.0
-        && matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::CloseField)
-    {
-        let site = lookdev_site_deg();
-        let sldem_rocks = moon_globe::GlobalSldem::load_optional(req.assets_root);
-        let ldem_rocks = moon_globe::GlobalLdem::load_preferred(req.assets_root).ok();
-        let height_src = crate::rocks::DemRockHeightSource {
-            sldem: sldem_rocks.as_ref(),
-            ldem: ldem_rocks.as_ref(),
-            fallback_h_m: -1_765.0,
-        };
-        let shadow_half = shadow_volume.map(|(_, h)| h).unwrap_or(56.0);
-        let rp = crate::rocks::build_rock_pass_for_tier(
-            device,
-            &shader,
-            &frame_bgl,
-            color_format,
-            depth_format,
-            wgpu::TextureFormat::Depth32Float,
-            site.0,
-            site.1,
-            eye_out,
-            view_proj,
-            shadow_half,
-            &height_src,
-            settings.tier,
-        );
-        if let Some(ref r) = rp {
-            eprintln!(
-                "step4 rocks: variants={} total_instances={} cam_alt_m={:.1}",
-                r.variants.len(),
-                r.total_instances,
-                cam_alt_m
-            );
+        let needs_resize = self.offscreen.as_ref().map_or(true, |o| o.width != req.width || o.height != req.height);
+        if needs_resize {
+            self.offscreen = Some(OffscreenTargets::new(
+                device,
+                &self.post_aa_renderer,
+                req.width,
+                req.height,
+                self.color_format,
+                self.depth_format,
+            ));
         }
-        rp
-    } else {
-        None
-    };
+        let offscreen = self.offscreen.as_ref().unwrap();
 
-    // Step 9b: Dedicated visual-only PRI dust veil, ballistic streaks & expanding vacuum plume (< 40 m AGL).
-    let pri_dust_pass = if matches!(req.view, LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m) {
-        let up_v = Vec3::new(eye_out.x as f32, eye_out.y as f32, eye_out.z as f32).normalize();
-        let (hat_m, throttle) = match req.view {
-            LookdevView::DescentPri2m => (2.0_f32, 0.60_f32),
-            _ => (10.0_f32, 0.65_f32),
-        };
-        let hit_cam = Vec3::new(
-            uniforms.vfx_origin_cam[0],
-            uniforms.vfx_origin_cam[1],
-            uniforms.vfx_origin_cam[2],
-        );
-        // Nozzle sits ~0.65 m above footpad plane (hat_m + 0.65 m above impingement hit point).
-        let nozzle_cam = hit_cam + up_v * (hat_m + 0.65);
-        let state = crate::pri_dust::PriDustState {
-            hat_m,
-            throttle,
-            thrust_n: 3100.0 * throttle,
-            nozzle_origin_cam: nozzle_cam,
-            thrust_dir_world: -up_v,
-            hit_point_cam: hit_cam,
-            hit_normal: up_v,
-            sun_dir,
-            exposure,
-            ambient,
-            time_since_cutoff_s: 0.0,
-            pad_contact_load_n: 0.0,
-        };
-        uniforms.pri_glow_params[0] = state.ground_glow_intensity();
-        uniforms.pri_glow_params[1] = state.scour_pressure();
-        let pp = crate::pri_dust::build_pri_dust_pass(device, color_format, depth_format, view_proj, &state);
-        if let Some(ref p) = pp {
-            eprintln!(
-                "step9b pri_dust: instances={} hat={:.1}m throttle={:.2} drive={:.2} glow={:.2} scour={:.2}",
-                p.instance_count,
-                hat_m,
-                throttle,
-                state.active_drive(),
-                state.ground_glow_intensity(),
-                state.scour_pressure()
-            );
-        }
-        pp
-    } else {
-        None
-    };
-
-    let use_post_aa = matches!(
-        req.view,
-        LookdevView::LanderPad
-            | LookdevView::LanderPadCrosslit
-            | LookdevView::BoulderField
-            | LookdevView::DescentVfx
-            | LookdevView::DescentPri10m
-            | LookdevView::DescentPri2m
-            | LookdevView::DescentPriCutoff
-    );
-
-    let color_tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("lookdev-color"),
-        size: wgpu::Extent3d {
-            width: req.width,
-            height: req.height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: color_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let color_view = color_tex.create_view(&Default::default());
-
-    let scene_tex = if use_post_aa {
-        Some(device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("lookdev-scene-pre-aa"),
-            size: wgpu::Extent3d {
-                width: req.width,
-                height: req.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: color_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        }))
-    } else {
-        None
-    };
-    let scene_view = scene_tex.as_ref().map(|t| t.create_view(&Default::default()));
-    let post_aa_pass = scene_view
-        .as_ref()
-        .map(|sv| crate::vfx::build_post_aa_pass(device, sv, color_format));
-
-    let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("lookdev-depth"),
-        size: wgpu::Extent3d {
-            width: req.width,
-            height: req.height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: depth_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
-    let depth_view = depth_tex.create_view(&Default::default());
 
     // Enable sun shadows for descent views; orbital keeps lighting without a local map.
     // Plan step 6: diagnosis showed the gray square inside the patch is the local
@@ -3281,14 +3321,15 @@ pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, Loo
             spass.set_index_buffer(draw.mesh.index_buffer.slice(..), draw.mesh.index_format);
             spass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
         }
-        if let Some(rocks) = rock_pass.as_ref() {
-            spass.set_pipeline(&rocks.shadow_pipeline);
+        if let Some(rocks) = rock_draws.as_ref() {
+            spass.set_pipeline(&self.rock_renderer.shadow_pipeline);
             spass.set_bind_group(0, &frame_bg_no_shadow, &[]);
-            for v in &rocks.variants {
-                spass.set_vertex_buffer(0, v.mesh.vertex_buffer.slice(..));
-                spass.set_vertex_buffer(1, v.instance_buffer.slice(..));
-                spass.set_index_buffer(v.mesh.index_buffer.slice(..), v.mesh.index_format);
-                spass.draw_indexed(0..v.mesh.index_count, 0, 0..v.instance_count);
+            for (vi, ibuf, icount) in &rocks.draws {
+                let mesh = &self.rock_renderer.meshes[*vi];
+                spass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                spass.set_vertex_buffer(1, ibuf.slice(..));
+                spass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
+                spass.draw_indexed(0..mesh.index_count, 0, 0..*icount);
             }
         }
         // Step 9: Cascade 1 (mid-range 280 m craters & boulders) rendered into right half of 2-cascade atlas.
@@ -3321,20 +3362,21 @@ pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, Loo
                 spass.set_index_buffer(draw.mesh.index_buffer.slice(..), draw.mesh.index_format);
                 spass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
             }
-            if let Some(rocks) = rock_pass.as_ref() {
-                spass.set_pipeline(&rocks.shadow_pipeline);
+            if let Some(rocks) = rock_draws.as_ref() {
+                spass.set_pipeline(&self.rock_renderer.shadow_pipeline);
                 spass.set_bind_group(0, &bg_c1, &[]);
-                for v in &rocks.variants {
-                    spass.set_vertex_buffer(0, v.mesh.vertex_buffer.slice(..));
-                    spass.set_vertex_buffer(1, v.instance_buffer.slice(..));
-                    spass.set_index_buffer(v.mesh.index_buffer.slice(..), v.mesh.index_format);
-                    spass.draw_indexed(0..v.mesh.index_count, 0, 0..v.instance_count);
+                for (vi, ibuf, icount) in &rocks.draws {
+                    let mesh = &self.rock_renderer.meshes[*vi];
+                    spass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                    spass.set_vertex_buffer(1, ibuf.slice(..));
+                    spass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
+                    spass.draw_indexed(0..mesh.index_count, 0, 0..*icount);
                 }
             }
         }
     }
 
-    let main_color_view = scene_view.as_ref().unwrap_or(&color_view);
+    let main_color_view = if use_post_aa { &offscreen.scene_view } else { &offscreen.color_view };
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("lookdev-pass"),
@@ -3348,7 +3390,7 @@ pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, Loo
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &depth_view,
+                view: &offscreen.depth_view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(0.0), // reversed-Z clear
                     store: wgpu::StoreOp::Store,
@@ -3407,14 +3449,15 @@ pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, Loo
         }
 
         // 3b) Step 4: GPU-instanced 3D basalt rocks (single draw per variant).
-        if let Some(rocks) = rock_pass.as_ref() {
-            pass.set_pipeline(&rocks.pipeline);
+        if let Some(rocks) = rock_draws.as_ref() {
+            pass.set_pipeline(&self.rock_renderer.pipeline);
             pass.set_bind_group(0, active_frame_bg, &[]);
-            for v in &rocks.variants {
-                pass.set_vertex_buffer(0, v.mesh.vertex_buffer.slice(..));
-                pass.set_vertex_buffer(1, v.instance_buffer.slice(..));
-                pass.set_index_buffer(v.mesh.index_buffer.slice(..), v.mesh.index_format);
-                pass.draw_indexed(0..v.mesh.index_count, 0, 0..v.instance_count);
+            for (vi, ibuf, icount) in &rocks.draws {
+                let mesh = &self.rock_renderer.meshes[*vi];
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_vertex_buffer(1, ibuf.slice(..));
+                pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..*icount);
             }
         }
 
@@ -3429,13 +3472,13 @@ pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, Loo
         }
 
         // 4b) Step 9b: Visual-only PRI dust veil, ballistic streaks & expanding vacuum plume (< 40 m AGL).
-        if let Some(pri) = pri_dust_pass.as_ref() {
-            pass.set_pipeline(&pri.pipeline);
-            pass.set_bind_group(0, &pri.bind_group, &[]);
-            pass.set_vertex_buffer(0, pri.mesh.vertex_buffer.slice(..));
-            pass.set_vertex_buffer(1, pri.instance_buffer.slice(..));
-            pass.set_index_buffer(pri.mesh.index_buffer.slice(..), pri.mesh.index_format);
-            pass.draw_indexed(0..pri.mesh.index_count, 0, 0..pri.instance_count);
+        if let Some((ref ibuf, icount)) = pri_dust_draw {
+            pass.set_pipeline(&self.pri_dust_renderer.pipeline);
+            pass.set_bind_group(0, &self.pri_dust_renderer.bind_group, &[]);
+            pass.set_vertex_buffer(0, self.pri_dust_renderer.mesh.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(1, ibuf.slice(..));
+            pass.set_index_buffer(self.pri_dust_renderer.mesh.index_buffer.slice(..), self.pri_dust_renderer.mesh.index_format);
+            pass.draw_indexed(0..self.pri_dust_renderer.mesh.index_count, 0, 0..icount);
             pass.set_bind_group(0, active_frame_bg, &[]);
         }
 
@@ -3450,11 +3493,11 @@ pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, Loo
     }
 
     // 6) Step 9: Single-pass edge-aware morphological anti-aliasing (surface views; bypassed on LLO for 0-diff).
-    if let Some(aa) = post_aa_pass.as_ref() {
+    if use_post_aa {
         let mut apass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("lookdev-post-aa"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &color_view,
+                view: &offscreen.color_view,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -3465,8 +3508,8 @@ pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, Loo
             occlusion_query_set: None,
             timestamp_writes: None,
         });
-        apass.set_pipeline(&aa.pipeline);
-        apass.set_bind_group(0, &aa.bind_group, &[]);
+        apass.set_pipeline(&self.post_aa_renderer.pipeline);
+        apass.set_bind_group(0, &offscreen.post_aa_bg, &[]);
         apass.draw(0..3, 0..1);
     }
 
@@ -3474,21 +3517,17 @@ pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, Loo
     let unpadded = req.width * 4;
     let padded = (unpadded + align - 1) / align * align;
     let buffer_size = (padded * req.height) as u64;
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("lookdev-readback"),
-        size: buffer_size,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
+    let _ = buffer_size;
+    let readback = &offscreen.readback;
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
-            texture: &color_tex,
+            texture: &offscreen.color_tex,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
         wgpu::TexelCopyBufferInfo {
-            buffer: &readback,
+            buffer: readback,
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(padded),
@@ -3538,8 +3577,8 @@ pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, Loo
             out_png.display(),
             req.width,
             req.height,
-            gpu.adapter_info.name,
-            gpu.adapter_info.backend,
+            self.gpu.adapter_info.name,
+            self.gpu.adapter_info.backend,
             settings.tier.as_str()
         );
     } else {
@@ -3547,20 +3586,31 @@ pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, Loo
             "lookdev: frame ({}x{}) adapter={} backend={:?} tier={}",
             req.width,
             req.height,
-            gpu.adapter_info.name,
-            gpu.adapter_info.backend,
+            self.gpu.adapter_info.name,
+            self.gpu.adapter_info.backend,
             settings.tier.as_str()
         );
     }
 
     let _ = Mat4::IDENTITY; // keep glam Mat4 import used if optimized later
-    Ok(LookdevFrame {
-        rgba: rgba_buf,
-        width: req.width,
-        height: req.height,
-        settings,
-        adapter_name: gpu.adapter_info.name.clone(),
-        backend_name: format!("{:?}", gpu.adapter_info.backend),
-    })
+
+        Ok(LookdevFrame {
+            rgba: rgba_buf,
+            width: req.width,
+            height: req.height,
+            settings,
+            adapter_name: self.gpu.adapter_info.name.clone(),
+            backend_name: format!("{:?}", self.gpu.adapter_info.backend),
+        })
+    }
 }
 
+pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, LookdevError> {
+    let mut session = LookdevSession::new(
+        req.assets_root,
+        req.backend,
+        req.tier_selection,
+        req.manual_tier,
+    )?;
+    session.render_frame(req)
+}

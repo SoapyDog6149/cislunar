@@ -107,3 +107,20 @@ Remove-Item Env:NOVA_LOOKDEV_TIER
    - Zero 2-cascade CSM shadow shimmer, zero yellow-tank/hull acne, grounded 15-deg shadows on `pad_crosslit` & `cutoff`.
    - Smooth PRI transition (`10 m` soft parabolic plume -> `2 m` billowing dust veil engulfing footpads -> `cutoff` clean clear-out).
    - Windows `memmap2::Mmap` file-sharing & long-path stability in `pak.rs`.
+
+---
+
+## 6. Windows DX12 `DynamicDxc` DLL Requirement & MP4 Recording Notes
+
+1. **Matching Windows SDK DXC DLL pair (`1.8.2502.11`):**
+   - `crates/render/src/gpu.rs` configures `wgpu::Dx12Compiler::DynamicDxc` on Windows because FXC fails with `X3511` (unable to unroll `tor_albedo`).
+   - Place the matching **Windows SDK 10.0.26100** `dxcompiler.dll` and `dxil.dll` (**version `1.8.2502.11`**) beside `target\release\lookdev_descent_live.exe` (and `lookdev_frame.exe`).
+   - **Pitfall:** Do **not** mix `dxcompiler.dll` `1.8.2502.11` with an older `dxil.dll` (such as `101.6.2112.13`), which surfaces as a cryptic `Device(Lost)` during pipeline creation. On startup, `GpuContext::init()` prints the resolved DLL paths (or a warning if either DLL is missing).
+
+2. **`Mp4Recorder` stderr logging & muxing already-saved PNGs:**
+   - `lookdev_descent_live` redirects `ffmpeg` stderr to `<out_dir>/ffmpeg_stderr.log` (never an unread pipe) so `Mp4Recorder::finish()` drops `stdin` and finalizes `descent_live.mp4` cleanly with an intact `moov` atom (`-movflags +faststart`).
+   - To mux an existing sequence of PNG frames (`frames/frame_0000.png` .. `frame_0035.png`) into an H.264 MP4 manually:
+     ```powershell
+     ffmpeg -y -framerate 6 -i step10_live\frames\frame_%04d.png -c:v libx264 -pix_fmt yuv420p -preset veryfast -crf 18 -movflags +faststart step10_live\descent_live.mp4
+     ffprobe -v error -show_entries format=duration,size,nb_streams -show_entries stream=codec_name,width,height,nb_frames -of default=noprint_wrappers=1 step10_live\descent_live.mp4
+     ```

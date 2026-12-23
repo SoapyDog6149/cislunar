@@ -359,6 +359,197 @@ pub fn compute_horizon_map(
     }
 }
 
+
+/// Persistent GPU compute pipeline + cached texture for the L4–L7 horizon map.
+/// Compiles `HORIZON_COMPUTE_WGSL` once and re-dispatches only when `HorizonMapCache` invalidates.
+pub struct HorizonMapRunner {
+    bgl: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+    ubuf: wgpu::Buffer,
+    texture: Option<wgpu::Texture>,
+    view: Option<wgpu::TextureView>,
+    width: u32,
+    height: u32,
+    pub cache: HorizonMapCache,
+}
+
+impl HorizonMapRunner {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("horizon-map-compute-cached"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(HORIZON_COMPUTE_WGSL)),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("horizon-bgl-cached"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba32Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("horizon-pl-cached"),
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("horizon-pipe-cached"),
+            layout: Some(&pl),
+            module: &shader,
+            entry_point: Some("cs_horizon"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("horizon-uniforms-cached"),
+            size: std::mem::size_of::<HorizonUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            bgl,
+            pipeline,
+            ubuf,
+            texture: None,
+            view: None,
+            width: 0,
+            height: 0,
+            cache: HorizonMapCache::default(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_updated(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        height_atlas_view: &wgpu::TextureView,
+        camera_world: [f64; 3],
+        sun_dir: [f32; 3],
+        tier: QualityTier,
+        ring: i32,
+        faces_packed: u32,
+    ) -> &wgpu::TextureView {
+        let steps = horizon_steps_for_tier(tier);
+        let cam_alt_m = ((camera_world[0] * camera_world[0]
+            + camera_world[1] * camera_world[1]
+            + camera_world[2] * camera_world[2])
+            .sqrt()
+            - 1_737_400.0)
+            .max(0.0);
+        let base_level: u32 = if cam_alt_m < 40_000.0 { 5 } else { 4 };
+        let face_count = ((faces_packed >> 9) & 7).max(1);
+        let width = face_count * 2 * (ring as u32) * HORIZON_TILE_DIM;
+        let height = 2 * (ring as u32) * HORIZON_TILE_DIM;
+
+        let resized = self.texture.is_none() || self.width != width || self.height != height;
+        if resized {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("horizon-map-l4-l7-cached"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Float,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.texture = Some(texture);
+            self.view = Some(view);
+            self.width = width;
+            self.height = height;
+        }
+
+        let slen = (sun_dir[0] * sun_dir[0] + sun_dir[1] * sun_dir[1] + sun_dir[2] * sun_dir[2])
+            .sqrt()
+            .max(1e-6);
+        let sun_n = [sun_dir[0] / slen, sun_dir[1] / slen, sun_dir[2] / slen];
+
+        if resized || self.cache.needs_recompute(camera_world, sun_n, steps, ring, faces_packed) {
+            let u = HorizonUniforms {
+                camera_pos_world: [
+                    camera_world[0] as f32,
+                    camera_world[1] as f32,
+                    camera_world[2] as f32,
+                    ring as f32,
+                ],
+                sun_dir_world: [sun_n[0], sun_n[1], sun_n[2], steps as f32],
+                faces_packed,
+                face_count,
+                ring_i32: ring,
+                base_level,
+            };
+            queue.write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&u));
+            let view_ref = self.view.as_ref().unwrap();
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("horizon-bg-cached"),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.ubuf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(height_atlas_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(view_ref),
+                    },
+                ],
+            });
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("horizon-enc-cached"),
+            });
+            {
+                let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("horizon-pass-cached"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.pipeline);
+                cpass.set_bind_group(0, &bg, &[]);
+                cpass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+            }
+            queue.submit(std::iter::once(enc.finish()));
+            self.cache.mark_computed(camera_world, sun_n, steps, ring, faces_packed);
+        }
+        self.view.as_ref().unwrap()
+    }
+}
+
 const HORIZON_COMPUTE_WGSL: &str = r#"
 struct HorizonUniforms {
     camera_pos_world: vec4<f32>,

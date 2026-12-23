@@ -679,6 +679,355 @@ pub fn build_ex(
     }
 }
 
+
+/// Per-frame streaming statistics from `ToroidalCache::update`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ToroidalUpdateStats {
+    pub new_height_tiles: usize,
+    pub new_albedo_tiles: usize,
+    pub missing_tiles: usize,
+    pub page_in_ms: f64,
+    pub rebuilt_atlases: bool,
+}
+
+/// Persistent GPU toroidal clipmap cache: opens `.pak` archives and allocates the
+/// height (`L0–L8`) and albedo (`L0–L7`) atlas textures ONCE, then decodes and
+/// uploads only newly-entered toroidal tile slots as the camera moves.
+pub struct ToroidalCache {
+    root: PathBuf,
+    pak_readers: Vec<std::sync::Arc<crate::pak::TilePakReader>>,
+    pak_pool: Option<crate::pak::PakDecodePool>,
+    h_tex: Option<wgpu::Texture>,
+    a_tex: Option<wgpu::Texture>,
+    h_view: Option<wgpu::TextureView>,
+    a_view: Option<wgpu::TextureView>,
+    resident_faces: Vec<usize>,
+    ring: i32,
+    h_slots: std::collections::HashMap<(usize, i32, i32, i32), (i32, i32)>,
+    a_slots: std::collections::HashMap<(usize, i32, i32, i32), (i32, i32)>,
+    neutral_h: Vec<u8>,
+}
+
+impl ToroidalCache {
+    pub fn new() -> Self {
+        let root = tiles_root();
+        let pak_readers = crate::pak::open_env_paks();
+        let pak_pool = if pak_readers.is_empty() {
+            None
+        } else {
+            Some(crate::pak::PakDecodePool::new(pak_readers.clone(), 4))
+        };
+        let mut neutral_h = vec![0u8; (H_APRONED * H_APRONED * 2) as usize];
+        for px in neutral_h.chunks_exact_mut(2) {
+            px[0] = NEUTRAL_HEIGHT_LO;
+            px[1] = NEUTRAL_HEIGHT_HI;
+        }
+        Self {
+            root,
+            pak_readers,
+            pak_pool,
+            h_tex: None,
+            a_tex: None,
+            h_view: None,
+            a_view: None,
+            resident_faces: Vec::new(),
+            ring: 0,
+            h_slots: std::collections::HashMap::new(),
+            a_slots: std::collections::HashMap::new(),
+            neutral_h,
+        }
+    }
+
+    /// Return the opened height `.pak` reader (if any) so `TerrainEval` can reuse it
+    /// without reopening the 17.8 GiB archive.
+    pub fn height_pak_reader(&self) -> Option<std::sync::Arc<crate::pak::TilePakReader>> {
+        self.pak_readers
+            .iter()
+            .find(|r| r.find(crate::pak::TileKey::new(crate::pak::TileKind::HeightR16, 0, 0, 0, 0)).is_some())
+            .cloned()
+    }
+
+    pub fn height_view(&self) -> Option<&wgpu::TextureView> {
+        self.h_view.as_ref()
+    }
+
+    pub fn albedo_view(&self) -> Option<&wgpu::TextureView> {
+        self.a_view.as_ref()
+    }
+
+    pub fn faces(&self) -> &[usize] {
+        &self.resident_faces
+    }
+
+    pub fn ring(&self) -> i32 {
+        self.ring
+    }
+
+    /// Incrementally update resident toroidal pages around `camera_world`.
+    pub fn update(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera_world: [f64; 3],
+        max_faces: usize,
+    ) -> ToroidalUpdateStats {
+        let t0 = std::time::Instant::now();
+        let resident = select_resident_faces(camera_world, max_faces);
+        let face_count = resident.len();
+        let ring = if face_count > 1 { 5 } else { RING };
+
+        let mut stats = ToroidalUpdateStats::default();
+        if self.h_tex.is_none() || self.resident_faces != resident || self.ring != ring {
+            let hw_page = (ring * H_APRONED) as u32;
+            let hw = hw_page * 3 * face_count as u32;
+            let hh = hw_page * 3;
+            let h_tex = create_empty_tex(
+                device,
+                hw,
+                hh,
+                wgpu::TextureFormat::Rg8Unorm,
+                "toroidal_height_l0_l8_cached",
+            );
+            let h_view = h_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let aw_page = (ring * A_STORED) as u32;
+            let aw = aw_page * 3 * face_count as u32;
+            let ah = aw_page * 3;
+            let a_tex = create_empty_tex(
+                device,
+                aw,
+                ah,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                "toroidal_albedo_l0_l7_cached",
+            );
+            let a_view = a_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+            self.h_tex = Some(h_tex);
+            self.h_view = Some(h_view);
+            self.a_tex = Some(a_tex);
+            self.a_view = Some(a_view);
+            self.resident_faces = resident.clone();
+            self.ring = ring;
+            self.h_slots.clear();
+            self.a_slots.clear();
+            stats.rebuilt_atlases = true;
+        }
+
+        // Determine which height and albedo tile slots actually need paging in.
+        let mut h_needed: Vec<(usize, usize, i32, i32, i32)> = Vec::new();
+        let mut a_needed: Vec<(usize, usize, i32, i32, i32)> = Vec::new();
+        let mut pak_keys: Vec<crate::pak::TileKey> = Vec::new();
+
+        for (face_slot, &face) in resident.iter().enumerate() {
+            let (fcu, fcv) = face_uv(face, camera_world);
+            for level in 0..HEIGHT_LEVELS {
+                let n = tiles_per_face(level);
+                let ct_i = ((fcu * n as f64) as i32).clamp(0, n - 1);
+                let ct_j = ((fcv * n as f64) as i32).clamp(0, n - 1);
+                let oi = window_origin_ring(ct_i, n, ring);
+                let oj = window_origin_ring(ct_j, n, ring);
+                let span = ring.min(n);
+                for tj in oj..oj + span {
+                    for ti in oi..oi + span {
+                        let slot_k = (face_slot, level, ti.rem_euclid(ring), tj.rem_euclid(ring));
+                        if self.h_slots.get(&slot_k) != Some(&(ti, tj)) {
+                            h_needed.push((face_slot, face, level, ti, tj));
+                            if self.pak_pool.is_some() {
+                                pak_keys.push(crate::pak::TileKey::new(
+                                    crate::pak::TileKind::HeightR16,
+                                    level as u8,
+                                    face as u8,
+                                    ti as u32,
+                                    tj as u32,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            for level in 0..ALBEDO_LEVELS {
+                let n = tiles_per_face(level);
+                let ct_i = ((fcu * n as f64) as i32).clamp(0, n - 1);
+                let ct_j = ((fcv * n as f64) as i32).clamp(0, n - 1);
+                let oi = window_origin_ring(ct_i, n, ring);
+                let oj = window_origin_ring(ct_j, n, ring);
+                let span = ring.min(n);
+                for tj in oj..oj + span {
+                    for ti in oi..oi + span {
+                        let slot_k = (face_slot, level, ti.rem_euclid(ring), tj.rem_euclid(ring));
+                        if self.a_slots.get(&slot_k) != Some(&(ti, tj)) {
+                            a_needed.push((face_slot, face, level, ti, tj));
+                            if self.pak_pool.is_some() {
+                                for ntj in (tj - 1).max(0)..=(tj + 1).min(n - 1) {
+                                    for nti in (ti - 1).max(0)..=(ti + 1).min(n - 1) {
+                                        pak_keys.push(crate::pak::TileKey::new(
+                                            crate::pak::TileKind::AlbedoBc1,
+                                            level as u8,
+                                            face as u8,
+                                            nti as u32,
+                                            ntj as u32,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut pak_decoded: std::collections::HashMap<crate::pak::TileKey, Vec<u8>> =
+            std::collections::HashMap::new();
+        if let Some(ref pool) = self.pak_pool {
+            if !pak_keys.is_empty() {
+                pak_keys.sort_unstable();
+                pak_keys.dedup();
+                for item in pool.decode_batch_parallel(&pak_keys) {
+                    if let Some(bytes) = item.bytes {
+                        pak_decoded.insert(item.key, bytes);
+                    }
+                }
+            }
+        }
+
+        let hw_page = (ring * H_APRONED) as u32;
+        let level_w = hw_page * 3;
+        if let Some(ref h_tex) = self.h_tex {
+            for (face_slot, face, level, ti, tj) in h_needed {
+                let x_base = (face_slot as u32) * level_w;
+                let sx = x_base
+                    + ((level % 3) * ring * H_APRONED + ti.rem_euclid(ring) * H_APRONED) as u32;
+                let sy = ((level / 3) * ring * H_APRONED + tj.rem_euclid(ring) * H_APRONED) as u32;
+                let h_key = crate::pak::TileKey::new(
+                    crate::pak::TileKind::HeightR16,
+                    level as u8,
+                    face as u8,
+                    ti as u32,
+                    tj as u32,
+                );
+                let h_opt = pak_decoded
+                    .get(&h_key)
+                    .cloned()
+                    .or_else(|| load_height_tile_rg8(&self.root, level, face, ti, tj));
+                match h_opt {
+                    Some(tile) => {
+                        stats.new_height_tiles += 1;
+                        write_tile(queue, h_tex, sx, sy, H_APRONED as u32, H_APRONED as u32, 2, &tile);
+                    }
+                    None => {
+                        stats.missing_tiles += 1;
+                        write_tile(queue, h_tex, sx, sy, H_APRONED as u32, H_APRONED as u32, 2, &self.neutral_h);
+                    }
+                }
+                self.h_slots.insert((face_slot, level, ti.rem_euclid(ring), tj.rem_euclid(ring)), (ti, tj));
+            }
+        }
+
+        let aw_page = (ring * A_STORED) as u32;
+        let a_level_w = aw_page * 3;
+        let stored_n = A_STORED as usize;
+        let tile_n = TILE as usize;
+        let mut stored = vec![0u8; stored_n * stored_n * 4];
+        let mut a_decode_cache: std::collections::HashMap<(usize, i32, i32, i32), Option<Vec<u8>>> =
+            std::collections::HashMap::new();
+        if let Some(ref a_tex) = self.a_tex {
+            for (face_slot, face, level, ti, tj) in a_needed {
+                let n = tiles_per_face(level);
+                let get_a = |cache: &mut std::collections::HashMap<(usize, i32, i32, i32), Option<Vec<u8>>>,
+                             qti: i32,
+                             qtj: i32|
+                 -> Option<Vec<u8>> {
+                    if qti < 0 || qti >= n || qtj < 0 || qtj >= n {
+                        return None;
+                    }
+                    cache
+                        .entry((face, level, qti, qtj))
+                        .or_insert_with(|| {
+                            let a_key = crate::pak::TileKey::new(
+                                crate::pak::TileKind::AlbedoBc1,
+                                level as u8,
+                                face as u8,
+                                qti as u32,
+                                qtj as u32,
+                            );
+                            if let Some(ktx_bytes) = pak_decoded.get(&a_key) {
+                                let p = ktx2_payload_from_bytes(ktx_bytes)?;
+                                return Some(decode_bc1(&p, TILE as usize, TILE as usize));
+                            }
+                            load_albedo_tile(&self.root, level, face, qti, qtj)
+                        })
+                        .clone()
+                };
+                let Some(center) = get_a(&mut a_decode_cache, ti, tj) else {
+                    stats.missing_tiles += 1;
+                    continue;
+                };
+                stats.new_albedo_tiles += 1;
+                for y in 0..tile_n {
+                    let s = y * tile_n * 4;
+                    let d = ((y + 1) * stored_n + 1) * 4;
+                    stored[d..d + tile_n * 4].copy_from_slice(&center[s..s + tile_n * 4]);
+                }
+                for sy in -1..=TILE {
+                    for sx in -1..=TILE {
+                        if sx >= 0 && sy >= 0 && sx < TILE && sy < TILE {
+                            continue;
+                        }
+                        let mut nti = ti;
+                        let mut ntj = tj;
+                        let mut lx = sx;
+                        let mut ly = sy;
+                        if lx < 0 { nti -= 1; lx += TILE; }
+                        if lx >= TILE { nti += 1; lx -= TILE; }
+                        if ly < 0 { ntj -= 1; ly += TILE; }
+                        if ly >= TILE { ntj += 1; ly -= TILE; }
+                        let d = (((sy + 1) as usize) * stored_n + (sx + 1) as usize) * 4;
+                        if let Some(src_tile) = get_a(&mut a_decode_cache, nti, ntj) {
+                            let s = ((ly as usize) * tile_n + lx as usize) * 4;
+                            stored[d..d + 4].copy_from_slice(&src_tile[s..s + 4]);
+                        } else {
+                            let cx = sx.clamp(0, TILE - 1) as usize;
+                            let cy = sy.clamp(0, TILE - 1) as usize;
+                            let s = (cy * tile_n + cx) * 4;
+                            stored[d..d + 4].copy_from_slice(&center[s..s + 4]);
+                        }
+                    }
+                }
+                let x_base = (face_slot as u32) * a_level_w;
+                let px = x_base + ((level % 3) * ring * A_STORED + ti.rem_euclid(ring) * A_STORED) as u32;
+                let py = ((level / 3) * ring * A_STORED + tj.rem_euclid(ring) * A_STORED) as u32;
+                write_tile(queue, a_tex, px, py, A_STORED as u32, A_STORED as u32, 4, &stored);
+                self.a_slots.insert((face_slot, level, ti.rem_euclid(ring), tj.rem_euclid(ring)), (ti, tj));
+            }
+        }
+
+        stats.page_in_ms = t0.elapsed().as_secs_f64() * 1e3;
+        if stats.rebuilt_atlases || stats.new_height_tiles > 0 || stats.new_albedo_tiles > 0 {
+            let face_names: Vec<&str> = resident.iter().map(|&f| FACES[f]).collect();
+            let (cu, cv) = face_uv(resident[0], camera_world);
+            eprintln!(
+                "toroidal cache: faces=[{}] cam_uv=({:.4},{:.4}) ring={} levels=H(L0-L8)/A(L0-L7) paged_in=(h={},a={}) missing={} rebuilt={} in {:.2} ms",
+                face_names.join(","),
+                cu,
+                cv,
+                ring,
+                stats.new_height_tiles,
+                stats.new_albedo_tiles,
+                stats.missing_tiles,
+                stats.rebuilt_atlases,
+                stats.page_in_ms
+            );
+        }
+        stats
+    }
+}
+
+impl Default for ToroidalCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

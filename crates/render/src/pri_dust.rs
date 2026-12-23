@@ -471,6 +471,137 @@ pub fn build_pri_dust_pass(
     })
 }
 
+
+/// Persistent PRI dust pipeline + unit quad mesh (compiles `PRI_DUST_WGSL` once).
+pub struct PriDustRenderer {
+    pub pipeline: wgpu::RenderPipeline,
+    bgl: wgpu::BindGroupLayout,
+    pub mesh: GpuMesh,
+    ubuf: wgpu::Buffer,
+    pub bind_group: wgpu::BindGroup,
+}
+
+impl PriDustRenderer {
+    pub fn new(
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+    ) -> Self {
+        let (verts, idx) = unit_quad();
+        let mesh = GpuMesh::upload(device, &verts, &idx);
+        let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pri-dust-uniforms-cached"),
+            size: std::mem::size_of::<PriUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pri-dust-bgl-cached"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pri-dust-bg-cached"),
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ubuf.as_entire_binding(),
+            }],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pri-dust-shader-cached"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(PRI_DUST_WGSL)),
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pri-dust-pl-cached"),
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pri-dust-pipeline-cached"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_pri"),
+                buffers: &[Vertex::layout(), PriInstance::layout()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_pri"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        Self { pipeline, bgl, mesh, ubuf, bind_group }
+    }
+
+    pub fn prepare_frame(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view_proj: Mat4,
+        state: &PriDustState,
+    ) -> Option<(wgpu::Buffer, u32)> {
+        let _ = &self.bgl;
+        let instances = build_pri_instances(state);
+        if instances.is_empty() {
+            return None;
+        }
+        let u = PriUniforms {
+            view_proj: view_proj.to_cols_array_2d(),
+            sun_dir: [state.sun_dir.x, state.sun_dir.y, state.sun_dir.z, 0.0],
+            up_dir: [state.hit_normal.x, state.hit_normal.y, state.hit_normal.z, 0.0],
+            params: [state.exposure, state.ambient, state.ground_glow_intensity(), state.hat_m],
+        };
+        queue.write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&u));
+        let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pri-dust-instances-frame"),
+            contents: bytemuck::cast_slice(&instances),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        Some((instance_buffer, instances.len() as u32))
+    }
+}
+
 const PRI_DUST_WGSL: &str = r#"
 struct PriUniforms {
     view_proj: mat4x4<f32>,

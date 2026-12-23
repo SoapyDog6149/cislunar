@@ -324,6 +324,58 @@ pub fn build_star_pass_scaled(
     }
 }
 
+
+/// Persistent starfield renderer (compiles `stars.wgsl` and uploads the star instances once).
+pub struct StarRenderer {
+    pub pipeline: wgpu::RenderPipeline,
+    pub bind_group: wgpu::BindGroup,
+    pub mesh: GpuMesh,
+    pub instance_buffer: wgpu::Buffer,
+    pub instance_count: u32,
+    uniform: wgpu::Buffer,
+}
+
+impl StarRenderer {
+    pub fn new(
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        instances: &[StarInstance],
+    ) -> Self {
+        let pass = build_star_pass_scaled(
+            device,
+            color_format,
+            depth_format,
+            Mat4::IDENTITY,
+            [1280.0, 720.0],
+            instances,
+            1.0,
+        );
+        Self {
+            pipeline: pass.pipeline,
+            bind_group: pass.bind_group,
+            mesh: pass.mesh,
+            instance_buffer: pass.instance_buffer,
+            instance_count: pass.instance_count,
+            uniform: pass._uniform,
+        }
+    }
+
+    pub fn update_uniforms(
+        &self,
+        queue: &wgpu::Queue,
+        view_proj: Mat4,
+        viewport: [f32; 2],
+        flux_gain_scale: f32,
+    ) {
+        let uniforms = StarUniforms {
+            view_proj: view_proj.to_cols_array_2d(),
+            params: [viewport[0], viewport[1], STAR_FLUX_GAIN * flux_gain_scale.max(0.0), 0.0],
+        };
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniforms));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

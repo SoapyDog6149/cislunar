@@ -6,7 +6,7 @@ const GLYPH_W: usize = 5;
 const GLYPH_H: usize = 7;
 const SCALE: usize = 2;
 
-// Each glyph is 5 columns × 7 rows, MSB = left. Space and a few symbols included.
+// Each glyph is 5 columns × 7 rows, MSB = left. Space and common symbols included.
 fn glyph(c: u8) -> [u8; 7] {
     match c {
         b'0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
@@ -28,12 +28,14 @@ fn glyph(c: u8) -> [u8; 7] {
         b'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
         b'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
         b'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
         b'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
         b'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
         b'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
         b'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
         b'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
         b'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        b'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
         b'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
         b'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
         b'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
@@ -44,9 +46,14 @@ fn glyph(c: u8) -> [u8; 7] {
         b'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
         b'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
         b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        b',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        b'_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
         b':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
         b'-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
         b'+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        b'=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        b'(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        b')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
         b'/' => [0x01, 0x02, 0x04, 0x04, 0x08, 0x10, 0x10],
         b'%' => [0x19, 0x1A, 0x02, 0x04, 0x08, 0x13, 0x03],
         b' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
@@ -100,11 +107,11 @@ fn draw_text(rgba: &mut [u8], width: u32, x0: i32, y0: i32, text: &str, color: [
     }
 }
 
-fn format_alt(m: f64) -> String {
+fn format_dist(label: &str, m: f64) -> String {
     if m >= 1000.0 {
-        format!("ALT {:>7.2} KM", m / 1000.0)
+        format!("{label} {:>7.2} KM", m / 1000.0)
     } else {
-        format!("ALT {:>7.1} M", m)
+        format!("{label} {:>7.1} M", m)
     }
 }
 
@@ -114,10 +121,10 @@ pub fn burn_telemetry(rgba: &mut [u8], width: u32, telem: &DescentTelemetry) {
     let fg = [230, 255, 230, 255];
     let lines = [
         format!("T {:>6.1} S  {}", telem.time_s, telem.view_label.to_ascii_uppercase()),
-        format_alt(telem.altitude_agl_m),
+        format_dist("ALT", telem.altitude_agl_m),
         format!("VSPEED {:>7.1} M/S", telem.vertical_rate_m_s),
         format!("GS {:>7.1} M/S", telem.groundspeed_m_s),
-        format!("HAT {:>6.1} M  THR {:>3.0}%", telem.lander_hat_m, telem.throttle * 100.0),
+        format!("{}  THR {:>3.0}%", format_dist("HAT", telem.lander_hat_m), telem.throttle * 100.0),
     ];
     let line_h = (GLYPH_H * SCALE + SCALE * 2) as i32;
     let pad = 8i32;
@@ -151,5 +158,34 @@ pub fn burn_telemetry(rgba: &mut [u8], width: u32, telem: &DescentTelemetry) {
             line,
             fg,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hud_glyphs_cover_underscore_dot_and_all_labels() {
+        let fallback = [0x1F; 7];
+        for label in [
+            "LLO_100KM",
+            "NEAR_12KM",
+            "CLOSE_2.5KM",
+            "APPROACH_50M",
+            "PRI_10M",
+            "PRI_2M",
+            "CUTOFF",
+            "ALT 2.50 KM VSPEED -12.3 M/S GS 45.6 M/S HAT 0.0 M THR 100%",
+        ] {
+            for b in label.bytes() {
+                assert_ne!(
+                    glyph(b.to_ascii_uppercase()),
+                    fallback,
+                    "missing bitmap glyph for {:?} in {label:?}",
+                    b as char
+                );
+            }
+        }
     }
 }

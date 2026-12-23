@@ -20,8 +20,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use render::{
-    burn_telemetry, recommended_bake_frames, render_lookdev_frame, sample_descent, GraphicsBackend,
-    LookdevRequest, QualityTier, TierSelection,
+    burn_telemetry, recommended_bake_frames, sample_descent, GraphicsBackend,
+    LookdevRequest, LookdevSession, QualityTier, TierSelection,
 };
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
@@ -245,6 +245,8 @@ struct LiveApp {
     frame_count: usize,
     capture_fps: f64,
     index: usize,
+    session: Option<LookdevSession>,
+    frame_times_ms: Vec<f64>,
     recorder: Option<Mp4Recorder>,
     timing_log: Option<std::fs::File>,
     wall_start: Option<Instant>,
@@ -291,6 +293,26 @@ impl LiveApp {
             telem.vertical_rate_m_s
         );
 
+        let manual_tier = std::env::var("NOVA_LOOKDEV_TIER")
+            .ok()
+            .and_then(|s| QualityTier::parse(&s))
+            .unwrap_or(QualityTier::Medium);
+        if self.session.is_none() {
+            let t_init = Instant::now();
+            let sess = LookdevSession::new(
+                &self.assets,
+                GraphicsBackend::Dx12,
+                TierSelection::Manual,
+                manual_tier,
+            )
+            .map_err(|e| format!("init LookdevSession: {e}"))?;
+            eprintln!(
+                "persistent LookdevSession ready in {:.1} ms (reused across all {} frames)",
+                t_init.elapsed().as_secs_f64() * 1000.0,
+                self.frame_count
+            );
+            self.session = Some(sess);
+        }
         let req = LookdevRequest {
             assets_root: &self.assets,
             out_png: None,
@@ -298,16 +320,18 @@ impl LiveApp {
             height: self.height,
             backend: GraphicsBackend::Dx12,
             tier_selection: TierSelection::Manual,
-            manual_tier: std::env::var("NOVA_LOOKDEV_TIER")
-                .ok()
-                .and_then(|s| QualityTier::parse(&s))
-                .unwrap_or(QualityTier::Medium),
+            manual_tier,
             terrain_stride: 1,
             view,
             camera_override: Some(pose),
         };
 
-        let frame = render_lookdev_frame(req).map_err(|e| format!("render frame {i}: {e}"))?;
+        let frame = self
+            .session
+            .as_mut()
+            .unwrap()
+            .render_frame(req)
+            .map_err(|e| format!("render frame {i}: {e}"))?;
         if self.adapter_name.is_empty() {
             self.adapter_name = frame.adapter_name.clone();
             self.backend_name = frame.backend_name.clone();
@@ -329,6 +353,7 @@ impl LiveApp {
         let mut rgba = frame.rgba;
         burn_telemetry(&mut rgba, self.width, &telem);
         let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.frame_times_ms.push(render_ms);
 
         // Present the same pixels the MP4 will contain.
         if let (Some(window), Some(surface)) = (self.window.clone(), self.surface.as_mut()) {
@@ -400,6 +425,32 @@ impl LiveApp {
                     eprintln!("mp4 finalize failed: {e}");
                     self.fatal = Some(e);
                 }
+            }
+        }
+        if !self.frame_times_ms.is_empty() {
+            let mut sorted = self.frame_times_ms.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let pct = |p: f64| -> f64 {
+                let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+                sorted[idx.min(sorted.len() - 1)]
+            };
+            let p50 = pct(0.50);
+            let p95 = pct(0.95);
+            let p99 = pct(0.99);
+            eprintln!(
+                "persistent-context frame times (n={}): p50={p50:.1} ms p95={p95:.1} ms p99={p99:.1} ms (min={:.1} ms, max={:.1} ms)",
+                sorted.len(),
+                sorted[0],
+                sorted[sorted.len() - 1]
+            );
+            if let Some(log) = self.timing_log.as_mut() {
+                let _ = writeln!(
+                    log,
+                    "# stats_ms n={} p50={p50:.2} p95={p95:.2} p99={p99:.2} min={:.2} max={:.2}",
+                    sorted.len(),
+                    sorted[0],
+                    sorted[sorted.len() - 1]
+                );
             }
         }
         if let Some(mut log) = self.timing_log.take() {
@@ -592,6 +643,8 @@ fn main() {
         frame_count,
         capture_fps,
         index: 0,
+        session: None,
+        frame_times_ms: Vec::new(),
         recorder: None,
         timing_log: Some(timing_log),
         wall_start: None,

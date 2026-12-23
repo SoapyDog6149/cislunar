@@ -32,6 +32,59 @@ pub struct GpuContext {
     pub backend_used: GraphicsBackend,
 }
 
+#[cfg(target_os = "windows")]
+fn find_dll_path(dll_name: &str) -> Option<std::path::PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join(dll_name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let p = cwd.join(dll_name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let p = dir.join(dll_name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn log_windows_dxc_diagnostic() -> (String, String) {
+    let dxc = find_dll_path("dxcompiler.dll");
+    let dxil = find_dll_path("dxil.dll");
+    match (&dxc, &dxil) {
+        (Some(dxc_p), Some(dxil_p)) => {
+            eprintln!(
+                "dx12 DynamicDxc: dxcompiler={} dxil={} (require matching Windows SDK 10.0.26100 / 1.8.2502.11 pair; outdated dxil.dll 101.6.2112.13 causes Device(Lost))",
+                dxc_p.display(),
+                dxil_p.display()
+            );
+            (
+                dxc_p.to_string_lossy().into_owned(),
+                dxil_p.to_string_lossy().into_owned(),
+            )
+        }
+        _ => {
+            eprintln!(
+                "WARNING: dx12 DynamicDxc DLLs incomplete (dxcompiler={:?}, dxil={:?}).                  wgpu will fall back to FXC, which fails X3511 on shader.wgsl or causes Device(Lost)                  if an outdated dxil.dll (101.6.2112.13) is loaded. Place matching Windows SDK                  10.0.26100 (1.8.2502.11) dxcompiler.dll + dxil.dll next to the executable.                  See docs/STEP10_RTX3060_RUNBOOK.md.",
+                dxc, dxil
+            );
+            (String::from("dxcompiler.dll"), String::from("dxil.dll"))
+        }
+    }
+}
+
 impl GpuContext {
     pub fn preferred_backends(requested: GraphicsBackend) -> wgpu::Backends {
         match requested {
@@ -58,16 +111,20 @@ impl GpuContext {
         manual_tier: QualityTier,
     ) -> Result<Self, GpuInitError> {
         let backends = Self::preferred_backends(backend);
+        #[allow(unused_mut)]
         let mut backend_options = wgpu::BackendOptions::default();
         // FXC cannot compile the lookdev fragment shader on the RTX 3060
         // (X3511, unable to unroll the tor_albedo loop). DXC can.
         // wgpu falls back to FXC if dxcompiler.dll / dxil.dll are missing.
         #[cfg(target_os = "windows")]
         {
-            backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::DynamicDxc {
-                dxc_path: String::from("dxcompiler.dll"),
-                dxil_path: String::from("dxil.dll"),
-            };
+            if backends.contains(wgpu::Backends::DX12) {
+                let (dxc_path, dxil_path) = log_windows_dxc_diagnostic();
+                backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::DynamicDxc {
+                    dxc_path,
+                    dxil_path,
+                };
+            }
         }
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends,
@@ -97,8 +154,14 @@ impl GpuContext {
             required_limits: limits.clone(),
             memory_hints: wgpu::MemoryHints::Performance,
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&desc, None))
-            .map_err(|e| GpuInitError::RequestDevice(format!("{e:?}")))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc, None)).map_err(|e| {
+            let hint = if info.backend == wgpu::Backend::Dx12 {
+                " (DX12 hint: ensure matching Windows SDK 10.0.26100 / 1.8.2502.11 dxcompiler.dll + dxil.dll sit beside the exe; see docs/STEP10_RTX3060_RUNBOOK.md)"
+            } else {
+                ""
+            };
+            GpuInitError::RequestDevice(format!("{e:?}{hint}"))
+        })?;
 
         // Silence unused mut if Limits::default is Copy-like.
         let _ = &mut limits;

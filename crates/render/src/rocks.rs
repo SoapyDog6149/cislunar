@@ -989,6 +989,152 @@ pub fn build_rock_pass_for_tier(
     })
 }
 
+
+/// Per-frame GPU instance buffers referencing persistent `RockRenderer` meshes & pipelines.
+pub struct RockFrameDraws {
+    /// Pairs of `(variant_index, instance_buffer, instance_count)`.
+    pub draws: Vec<(usize, wgpu::Buffer, u32)>,
+    pub total_instances: u32,
+}
+
+/// Persistent rock renderer: compiles `vs_rock` / `fs_rock` / `vs_rock_shadow` pipelines
+/// and uploads the 6 basalt/pebble `GpuMesh` variants ONCE.
+pub struct RockRenderer {
+    pub pipeline: wgpu::RenderPipeline,
+    pub shadow_pipeline: wgpu::RenderPipeline,
+    pub meshes: Vec<GpuMesh>,
+}
+
+impl RockRenderer {
+    pub fn new(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        frame_bgl: &wgpu::BindGroupLayout,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        shadow_format: wgpu::TextureFormat,
+    ) -> Self {
+        let mut cpu_variants = build_basalt_variants();
+        cpu_variants.push(build_faceted_rock(4, 0x51A7_0005, [1.05, 0.58, 0.88]));
+        cpu_variants.push(build_faceted_rock(5, 0x51A7_0006, [0.92, 0.65, 1.12]));
+        let meshes: Vec<GpuMesh> = cpu_variants
+            .iter()
+            .map(|cpu| GpuMesh::upload(device, &cpu.vertices, &cpu.indices))
+            .collect();
+
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rock-pipeline-layout-cached"),
+            bind_group_layouts: &[frame_bgl],
+            push_constant_ranges: &[],
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rock-instanced-pipeline-cached"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_rock"),
+                buffers: &[Vertex::layout(), RockInstance::layout()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_rock"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: Some(wgpu::Face::Back),
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::GreaterEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rock-shadow-pipeline-cached"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_rock_shadow"),
+                buffers: &[Vertex::layout(), RockInstance::layout()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_shadow"),
+                targets: &[],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: shadow_format,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        Self {
+            pipeline,
+            shadow_pipeline,
+            meshes,
+        }
+    }
+
+    pub fn upload_instances(
+        &self,
+        device: &wgpu::Device,
+        grouped: &[Vec<RockInstance>],
+    ) -> Option<RockFrameDraws> {
+        let mut draws = Vec::with_capacity(grouped.len());
+        let mut total_instances = 0u32;
+        for (vi, insts) in grouped.iter().enumerate() {
+            if insts.is_empty() || vi >= self.meshes.len() {
+                continue;
+            }
+            let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("rock-instances-frame"),
+                contents: bytemuck::cast_slice(insts),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            total_instances += insts.len() as u32;
+            draws.push((vi, instance_buffer, insts.len() as u32));
+        }
+        if total_instances == 0 {
+            None
+        } else {
+            Some(RockFrameDraws {
+                draws,
+                total_instances,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
