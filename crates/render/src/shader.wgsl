@@ -1674,8 +1674,8 @@ fn eval_micro_shadow_hex(
         max_occ = max(max_occ, clamp(diff, 0.0, 1.0));
         dist *= 2.05;
     }
-    // Step 8c: softer powdery silt self-shadowing (avoids cracked-mud black crush in boulder_field)
-    return 1.0 - max_occ * 0.42 * march_w;
+    // Step 9c: soft powdery lunar silt micro-self-shadowing (boulder cast shadows stay crisp near-black)
+    return 1.0 - max_occ * 0.24 * march_w;
 }
 
 @fragment
@@ -1867,7 +1867,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 lunar_n,
             );
             lunar_n = safe_normalize3(mix(lunar_n, micro_n_world, micro_w), lunar_n);
-            micro_cavity_ao = mix(1.0, clamp(cav, 0.84, 1.0), 0.55 * micro_w);
+            micro_cavity_ao = mix(1.0, clamp(cav, 0.90, 1.0), 0.42 * micro_w);
             let alb_mod = 1.0 + clamp(alb_delta * micro_w, -0.10, 0.10);
             albedo = albedo * alb_mod;
 

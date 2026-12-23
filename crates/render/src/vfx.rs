@@ -546,7 +546,7 @@ fn fs_aa(in: VsOut) -> @location(0) vec4<f32> {
     let lrange = lmax - lmin;
 
     // Strictly preserve pure black sky and low-contrast interior regions (zero blur on logos/sky).
-    if (lmax < 0.005 || lrange < max(0.045, lmax * 0.125)) {
+    if (lmax < 0.005 || lrange < max(0.0312, lmax * 0.095)) {
         return c_m;
     }
 
@@ -588,7 +588,7 @@ fn fs_aa(in: VsOut) -> @location(0) vec4<f32> {
     var done2 = false;
     var lend1 = 0.0;
     var lend2 = 0.0;
-    for (var i = 0; i < 6; i++) {
+    for (var i = 0; i < 10; i++) {
         if (!done1) {
             lend1 = luma_srgb_approx(textureSampleLevel(src_tex, src_samp, uv1, 0.0).rgb) - l_local_avg;
             done1 = abs(lend1) >= grad_scaled;
@@ -637,6 +637,19 @@ pub fn cam_rel_f32(world_pos: DVec3, eye: DVec3) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn both_csm_cascades_c0_and_c1_snap_cleanly_without_shimmer() {
+        let sun = super::Vec3::new(0.45, 0.35, 0.82).normalize();
+        for &(half, slack) in &[(22.0_f32, 48.0_f32), (280.0_f32, 160.0_f32)] {
+            let m0 = super::sun_ortho_light_matrix_snapped(sun, super::Vec3::ZERO, half, slack, 2048);
+            let texel = (2.0 * half) / 2048.0;
+            let shift = super::Vec3::new(texel * 0.18, 0.0, texel * 0.12);
+            let m1 = super::sun_ortho_light_matrix_snapped(sun, shift, half, slack, 2048);
+            let p0 = m0.project_point3(super::Vec3::new(3.0, 1.0, -4.0));
+            let p1 = m1.project_point3(super::Vec3::new(3.0, 1.0, -4.0));
+            assert!((p0.x - p1.x).abs() < 1e-5 && (p0.y - p1.y).abs() < 1e-5, "half={half}: {p0:?} vs {p1:?}");
+        }
+    }
     use super::*;
 
     #[test]
