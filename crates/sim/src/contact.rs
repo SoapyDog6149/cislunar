@@ -589,8 +589,10 @@ mod tests {
         let mut max_pen = 0.0_f64;
         let mut max_fn = 0.0_f64;
         let mut max_swept = 0usize;
-        for _ in 0..1600 {
-            // 8.0 s @ 200 Hz (3200 substeps @ 400 Hz)
+        let mut settle_time_s: Option<f64> = None;
+        let mut calm_ticks = 0usize;
+        for tick in 0..9000 {
+            // Up to 45.0 s @ 200 Hz (18000 substeps @ 400 Hz) until full rest.
             let st = step_200hz_with_400hz_contact(&mut state, &probes, &surface, &[], &params);
             if st.hull_contacts > 0 {
                 hull_contact_ticks += 1;
@@ -606,17 +608,30 @@ mod tests {
                     && state.omega_body.iter().all(|v| v.is_finite()),
                 "NaN/Inf in tip-over state: {state:?}"
             );
+            let spd = norm3(state.vel_mps);
+            let omg = norm3(state.omega_body);
+            if hull_contact_ticks > 20 && spd < 0.05 && omg < 0.05 {
+                calm_ticks += 1;
+                if calm_ticks >= 40 {
+                    settle_time_s = Some((tick + 1) as f64 / 200.0);
+                    break;
+                }
+            } else {
+                calm_ticks = 0;
+            }
         }
         let final_speed = norm3(state.vel_mps);
+        let final_omega = norm3(state.omega_body);
         let final_tilt = state.tilt_deg();
         let (gz, _) = surface.query_enu(state.pos_m[0], state.pos_m[1]);
         let com_clearance = state.pos_m[2] - gz;
         println!(
-            "DROP5 tip_over(24deg,-2.1m/s): hull_ticks={} max_tilt={:.2}deg final_tilt={:.2}deg final_speed={:.4}m/s com_clear={:.3}m max_pen={:.4}m max_fn={:.0}N swept={}",
-            hull_contact_ticks, max_tilt, final_tilt, final_speed, com_clearance, max_pen, max_fn, max_swept
+            "DROP5 tip_over(24deg,-2.1m/s): settle_t={:?}s hull_ticks={} max_tilt={:.2}deg final_tilt={:.2}deg final_speed={:.4}m/s final_omega={:.4}rad/s com_clear={:.3}m max_pen={:.4}m max_fn={:.0}N swept={}",
+            settle_time_s, hull_contact_ticks, max_tilt, final_tilt, final_speed, final_omega, com_clearance, max_pen, max_fn, max_swept
         );
         assert!(hull_contact_ticks > 20, "hull/nozzle backup probes never engaged during tip-over: {hull_contact_ticks}");
         assert!(max_tilt > 45.0, "vehicle did not actually tip past leg stability polygon: max_tilt={max_tilt:.2} deg");
+        assert!(final_speed < 0.05, "vehicle did not reach full rest after tip-over: final_speed={final_speed:.4} m/s");
         assert!(com_clearance > 0.30, "CoM tunneled into terrain: clearance={com_clearance:.3} m");
         assert!(max_pen < 0.10, "excessive penetration during tip-over: {max_pen}");
         assert!(max_fn < 2.0e5, "unbounded contact impulse during tip-over: {max_fn}");

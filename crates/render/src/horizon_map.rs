@@ -140,7 +140,7 @@ pub struct HorizonMapGpu {
     pub steps: u32,
 }
 
-/// Create a 1x1 dummy R32Float horizon texture initialized to -1.5 rad (always lit / no horizon shadow).
+/// Create a 1x1 dummy Rgba32Float horizon texture initialized to (-1.5 rad, 0.0055 rad, 0, 0) (always lit).
 pub fn create_dummy_horizon_view(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("horizon-map-dummy"),
@@ -152,11 +152,11 @@ pub fn create_dummy_horizon_view(device: &wgpu::Device, queue: &wgpu::Queue) -> 
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R32Float,
+        format: wgpu::TextureFormat::Rgba32Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    let val: f32 = -1.5;
+    let val: [f32; 4] = [-1.5, 0.0055, 0.0, 0.0];
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture: &tex,
@@ -167,7 +167,7 @@ pub fn create_dummy_horizon_view(device: &wgpu::Device, queue: &wgpu::Queue) -> 
         bytemuck::bytes_of(&val),
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(4),
+            bytes_per_row: Some(16),
             rows_per_image: Some(1),
         },
         wgpu::Extent3d {
@@ -207,7 +207,7 @@ pub fn compute_horizon_map(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R32Float,
+        format: wgpu::TextureFormat::Rgba32Float,
         usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
@@ -271,7 +271,7 @@ pub fn compute_horizon_map(
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::StorageTexture {
                         access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::R32Float,
+                        format: wgpu::TextureFormat::Rgba32Float,
                         view_dimension: wgpu::TextureViewDimension::D2,
                     },
                     count: None,
@@ -362,7 +362,7 @@ struct HorizonUniforms {
 
 @group(0) @binding(0) var<uniform> u: HorizonUniforms;
 @group(0) @binding(1) var height_tex: texture_2d<f32>;
-@group(0) @binding(2) var horizon_out: texture_storage_2d<r32float, write>;
+@group(0) @binding(2) var horizon_out: texture_storage_2d<rgba32float, write>;
 
 const MOON_RADIUS_M: f32 = 1737400.0;
 const HALF_PI_R: f32 = 2729099.5; // (pi/2) * 1737400.0
@@ -553,6 +553,7 @@ fn cs_horizon(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ratio = d_max / d_min;
 
     var max_elev = -1.5;
+    var best_d_m = d_min;
     for (var k = 0u; k < steps; k++) {
         let t = f32(k) / f32(max(steps - 1u, 1u));
         let d_m = d_min * pow(ratio, t);
@@ -563,11 +564,18 @@ fn cs_horizon(@builtin(global_invocation_id) gid: vec3<u32>) {
             let curv_drop = (d_m * d_m) / (2.0 * MOON_RADIUS_M);
             let dh = (h_s - h0) - curv_drop;
             let elev = atan2(dh, d_m);
-            max_elev = max(max_elev, elev);
+            if (elev > max_elev) {
+                max_elev = elev;
+                best_d_m = d_m;
+            }
         }
     }
 
-    textureStore(horizon_out, vec2<i32>(gx, gy), vec4<f32>(max_elev, 0.0, 0.0, 0.0));
+    // Distance-proportional penumbra half-angle (rad):
+    // 0.00465 rad (0.53 deg solar disc half-angle) + modest distance-proportional softness for km-scale ridges
+    // so far mountain/crater-rim shadows soften over d_occl * tan(0.53 deg) while local shadows stay crisp.
+    let penumbra_rad = 0.00465 + 0.011 * smoothstep(250.0, 5000.0, best_d_m);
+    textureStore(horizon_out, vec2<i32>(gx, gy), vec4<f32>(max_elev, penumbra_rad, best_d_m, 0.0));
 }
 "#;
 
