@@ -42,6 +42,7 @@ struct FrameUniforms {
     light_view_proj_c1: [[f32; 4]; 4],
     csm_vfx_flags: [f32; 4],
     vfx_origin_cam: [f32; 4],
+    pri_glow_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -237,6 +238,10 @@ pub enum LookdevView {
     BoulderField,
     /// Step 9: < 30 m AGL powered descent VFX view (10 m HAT, 65% throttle, blast scour + dust sheet).
     DescentVfx,
+    /// Step 9b: ~10 m AGL active thrust PRI view (expanding vacuum plume + glow pool + grazing dust veil + streaks).
+    DescentPri10m,
+    /// Step 9b: ~2 m AGL heavy radial PRI blowout view (dense forward-scattered veil + upward bounce + irregular scour).
+    DescentPri2m,
     /// Whole Moon displaced by preferred LOLA (LDEM_64 when chunks exist).
     Orbital,
     /// Look-dev camera beside the Moon aimed between the limb and Earth, so the
@@ -1088,6 +1093,46 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             );
             (eye, target, 0.45_f32, 40.0_f32, sun, 0.0083_f32, pad_exp)
         }
+        LookdevView::DescentPri10m => {
+            // Step 9b: 10 m AGL active thrust (65% throttle, 15 deg cross-light) showing plume cone, glow pool, veil & streaks.
+            let lat = lookdev_site_deg().0.to_radians();
+            let lon = lookdev_site_deg().1.to_radians();
+            let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
+            let surface_g = dir * (MOON_RADIUS_M - 1_767.9);
+            let east = DVec3::new(-dir.z, 0.0, dir.x).normalize();
+            let north = dir.cross(east).normalize();
+            let eye = surface_g + dir * 8.5 + east * 25.0 + north * 12.0;
+            let target = surface_g + dir * 7.2;
+            let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
+            let east_f = Vec3::new(east.x as f32, east.y as f32, east.z as f32).normalize();
+            let north_f = Vec3::new(north.x as f32, north.y as f32, north.z as f32).normalize();
+            let elev = 15.0_f32.to_radians();
+            let side = (-east_f * 8.0 + north_f * 16.0).normalize();
+            let sun = (face * elev.sin() + side * elev.cos()).normalize();
+            let exp = crate::vfx::unified_surface_exposure(elev);
+            eprintln!("unified EV exposure: view=DescentPri10m hat=10.0m throttle=0.65 sun_elev=15.0deg exposure={:.3}", exp);
+            (eye, target, 0.45_f32, 42.0_f32, sun, 0.0083_f32, exp)
+        }
+        LookdevView::DescentPri2m => {
+            // Step 9b: 2 m AGL heavy radial PRI blowout (60% throttle, 15 deg cross-light).
+            let lat = lookdev_site_deg().0.to_radians();
+            let lon = lookdev_site_deg().1.to_radians();
+            let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
+            let surface_g = dir * (MOON_RADIUS_M - 1_767.9);
+            let east = DVec3::new(-dir.z, 0.0, dir.x).normalize();
+            let north = dir.cross(east).normalize();
+            let eye = surface_g + dir * 4.2 + east * 17.5 + north * 8.5;
+            let target = surface_g + dir * 3.1;
+            let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
+            let east_f = Vec3::new(east.x as f32, east.y as f32, east.z as f32).normalize();
+            let north_f = Vec3::new(north.x as f32, north.y as f32, north.z as f32).normalize();
+            let elev = 15.0_f32.to_radians();
+            let side = (-east_f * 8.0 + north_f * 16.0).normalize();
+            let sun = (face * elev.sin() + side * elev.cos()).normalize();
+            let exp = crate::vfx::unified_surface_exposure(elev);
+            eprintln!("unified EV exposure: view=DescentPri2m hat=2.0m throttle=0.60 sun_elev=15.0deg exposure={:.3}", exp);
+            (eye, target, 0.35_f32, 42.0_f32, sun, 0.0083_f32, exp)
+        }
         LookdevView::DescentVfx => {
             // Step 9: < 30 m AGL powered descent (HAT = 10.0 m, throttle = 0.65, 15 deg cross-light).
             let lat = lookdev_site_deg().0.to_radians();
@@ -1170,7 +1215,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     // Pad view: camera up must be the local surface normal. World +Y (lunar pole)
     // is ~82 deg from local up at Reiner Gamma, which rolled the frame so the
     // upright lander read as lying on its side and the horizon ran vertically.
-    let cam_up = if matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::NearFieldLowSunUpright) {
+    let cam_up = if matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::NearFieldLowSunUpright) {
         let lat = lookdev_site_deg().0.to_radians();
         let lon = lookdev_site_deg().1.to_radians();
         DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin())
@@ -1238,6 +1283,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         light_view_proj_c1: Mat4::IDENTITY.to_cols_array_2d(),
         csm_vfx_flags: [0.0; 4],
         vfx_origin_cam: [0.0; 4],
+        pri_glow_params: [0.0; 4],
     };
 
     let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1299,6 +1345,8 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             | LookdevView::LanderPadCrosslit
             | LookdevView::BoulderField
             | LookdevView::DescentVfx
+            | LookdevView::DescentPri10m
+            | LookdevView::DescentPri2m
     );
     let shadow_tex_w = if use_2cascade_csm { shadow_res * 2 } else { shadow_res };
     let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -1708,7 +1756,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     let mut toroidal_faces_packed: Option<f32> = None;
 
     match req.view {
-        LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::NearFieldLowSunUpright | LookdevView::LowLunarOrbit | LookdevView::LowSunLimb | LookdevView::CloseField | LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx => {
+        LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::NearFieldLowSunUpright | LookdevView::LowLunarOrbit | LookdevView::LowSunLimb | LookdevView::CloseField | LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m => {
             // Altitude LOD first so Descent can attenuate NAC relief (self-shadow
             // punch was the overcontrasted rectangle, not albedo alone).
             let site_r_approx = MOON_RADIUS_M - 1_765.0;
@@ -2251,28 +2299,40 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             // the surface instead of buried in the terrain (depth-occluded).
             let hover_m = match req.view {
                 LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField => PAD_HOVER_M,
-                LookdevView::DescentVfx => 10.0,
+                LookdevView::DescentVfx | LookdevView::DescentPri10m => 10.0,
+                LookdevView::DescentPri2m => 2.0,
                 _ => 0.0,
             };
             let lander_origin = up * (lander_r + hover_m);
             let ground_origin_cam = crate::vfx::cam_rel_f32(up * lander_r, eye_out);
-            if matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx) {
-                let (scour_s, foot_s, scour_r) = match req.view {
-                    LookdevView::DescentVfx => (0.85_f32, 0.0_f32, 8.5_f32),
-                    LookdevView::LanderPad | LookdevView::LanderPadCrosslit => (0.45_f32, 0.65_f32, 6.5_f32),
-                    _ => (0.0_f32, 0.0_f32, 6.5_f32),
+            if matches!(
+                req.view,
+                LookdevView::LanderPad
+                    | LookdevView::LanderPadCrosslit
+                    | LookdevView::BoulderField
+                    | LookdevView::DescentVfx
+                    | LookdevView::DescentPri10m
+                    | LookdevView::DescentPri2m
+            ) {
+                let (scour_s, foot_s, scour_r, pri_glow) = match req.view {
+                    LookdevView::DescentPri10m | LookdevView::DescentVfx => (0.65_f32, 0.0_f32, 9.0_f32, 0.34_f32),
+                    LookdevView::DescentPri2m => (0.95_f32, 0.0_f32, 7.5_f32, 1.05_f32),
+                    LookdevView::LanderPad | LookdevView::LanderPadCrosslit => (0.35_f32, 0.65_f32, 6.0_f32, 0.0_f32),
+                    _ => (0.0_f32, 0.0_f32, 6.0_f32, 0.0_f32),
                 };
                 uniforms.csm_vfx_flags[1] = scour_s;
                 uniforms.csm_vfx_flags[2] = foot_s;
                 uniforms.csm_vfx_flags[3] = hover_m as f32;
                 uniforms.vfx_origin_cam = [ground_origin_cam.x, ground_origin_cam.y, ground_origin_cam.z, scour_r];
+                uniforms.pri_glow_params = [pri_glow, scour_s, foot_s, hover_m as f32];
             }
             {
                 let c = lander_origin - eye_out;
                 let center_cam = Vec3::new(c.x as f32, c.y as f32, c.z as f32);
                 let half = match req.view {
-                    // Step 9 CSM Cascade 0 tight lander volume (~48 m half-extent).
-                    LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx => 48.0_f32,
+                    // Step 9b CSM Cascade 0 tight 22 m lander volume (2.15 cm/texel) for crisp strut shadows.
+                    LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m => 22.0_f32,
+                    LookdevView::BoulderField => 48.0_f32,
                     // Cover the NAC patch so the ortho does not stamp a smaller dark square.
                     LookdevView::CloseField => 2200.0_f32,
                     // Near/LLO: ortho must cover the visible ground; a tight box reads as a gray square.
@@ -2823,6 +2883,8 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 | LookdevView::LanderPadCrosslit
                 | LookdevView::BoulderField
                 | LookdevView::DescentVfx
+                | LookdevView::DescentPri10m
+                | LookdevView::DescentPri2m
         );
         let nav_override = std::env::var("NOVA_STARS_NAV").as_deref() == Ok("1");
         let up_eye = Vec3::new(eye_out.x as f32, eye_out.y as f32, eye_out.z as f32).normalize();
@@ -2849,7 +2911,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     // when camera is close to the surface (< 4 km alt; 100 km LLO & 12 km near stay pure DEM/WAC).
     let cam_alt_m = (eye_out.length() - MOON_RADIUS_M).max(0.0);
     let rock_pass = if cam_alt_m < 4_000.0
-        && matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::CloseField)
+        && matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::CloseField)
     {
         let site = lookdev_site_deg();
         let sldem_rocks = moon_globe::GlobalSldem::load_optional(req.assets_root);
@@ -2888,38 +2950,49 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         None
     };
 
-    // Step 9: Visual-only GPU-particle dust/ejecta sheet (< 30 m AGL powered descent).
-    let dust_sheet_pass = if matches!(req.view, LookdevView::DescentVfx) {
+    // Step 9b: Dedicated visual-only PRI dust veil, ballistic streaks & expanding vacuum plume (< 40 m AGL).
+    let pri_dust_pass = if matches!(req.view, LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m) {
         let up_v = Vec3::new(eye_out.x as f32, eye_out.y as f32, eye_out.z as f32).normalize();
-        let east_v = Vec3::new(-up_v.z, 0.0, up_v.x).normalize();
-        let north_v = up_v.cross(east_v).normalize();
-        let inp = crate::vfx::DustSheetInputs {
-            hat_m: 10.0,
-            throttle: 0.65,
-            ground_origin_cam: Vec3::new(
-                uniforms.vfx_origin_cam[0],
-                uniforms.vfx_origin_cam[1],
-                uniforms.vfx_origin_cam[2],
-            ),
-            east: east_v,
-            north: north_v,
-            up: up_v,
+        let (hat_m, throttle) = match req.view {
+            LookdevView::DescentPri2m => (2.0_f32, 0.60_f32),
+            _ => (10.0_f32, 0.65_f32),
+        };
+        let hit_cam = Vec3::new(
+            uniforms.vfx_origin_cam[0],
+            uniforms.vfx_origin_cam[1],
+            uniforms.vfx_origin_cam[2],
+        );
+        // Nozzle sits ~0.65 m above footpad plane (hat_m + 0.65 m above impingement hit point).
+        let nozzle_cam = hit_cam + up_v * (hat_m + 0.65);
+        let state = crate::pri_dust::PriDustState {
+            hat_m,
+            throttle,
+            thrust_n: 3100.0 * throttle,
+            nozzle_origin_cam: nozzle_cam,
+            thrust_dir_world: -up_v,
+            hit_point_cam: hit_cam,
+            hit_normal: up_v,
             sun_dir,
             exposure,
-        };
-        let dp = crate::vfx::build_dust_sheet_pass(
-            device,
-            color_format,
-            depth_format,
-            view_proj,
-            Vec3::new(cam_up.x as f32, cam_up.y as f32, cam_up.z as f32),
             ambient,
-            &inp,
-        );
-        if let Some(ref d) = dp {
-            eprintln!("step9 dust sheet: instances={} hat=10.0m throttle=0.65", d.instance_count);
+            time_since_cutoff_s: 0.0,
+            pad_contact_load_n: 0.0,
+        };
+        uniforms.pri_glow_params[0] = state.ground_glow_intensity();
+        uniforms.pri_glow_params[1] = state.scour_pressure();
+        let pp = crate::pri_dust::build_pri_dust_pass(device, color_format, depth_format, view_proj, &state);
+        if let Some(ref p) = pp {
+            eprintln!(
+                "step9b pri_dust: instances={} hat={:.1}m throttle={:.2} drive={:.2} glow={:.2} scour={:.2}",
+                p.instance_count,
+                hat_m,
+                throttle,
+                state.active_drive(),
+                state.ground_glow_intensity(),
+                state.scour_pressure()
+            );
         }
-        dp
+        pp
     } else {
         None
     };
@@ -2930,6 +3003,8 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             | LookdevView::LanderPadCrosslit
             | LookdevView::BoulderField
             | LookdevView::DescentVfx
+            | LookdevView::DescentPri10m
+            | LookdevView::DescentPri2m
     );
 
     let color_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -3018,7 +3093,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         // Depth slack: pad needs lander+nearby craters; close/near need NAC relief
         // (~133 m) plus margin for sun-oblique paths through the volume.
         let depth_slack = match req.view {
-            LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx => 48.0_f32,
+            LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m => 48.0_f32,
             LookdevView::CloseField => 280.0_f32,
             LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::NearFieldLowSunUpright => 420.0_f32,
             LookdevView::LowLunarOrbit | LookdevView::LowSunLimb => 900.0_f32,
@@ -3039,7 +3114,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         uniforms.shadow_enabled = 1.0;
         // Constant bias kept modest; slope-scale lives in sample_shadow (WGSL).
         uniforms.shadow_bias = match (req.view, settings.tier) {
-            (LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx, _) => 0.00055,
+            (LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m, _) => 0.00055,
             (_, crate::QualityTier::Low) => 0.0025,
             _ => 0.0015,
         };
@@ -3092,6 +3167,8 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 | LookdevView::LanderPadCrosslit
                 | LookdevView::BoulderField
                 | LookdevView::DescentVfx
+                | LookdevView::DescentPri10m
+                | LookdevView::DescentPri2m
         );
         if use_2cascade_csm {
             spass.set_viewport(0.0, 0.0, shadow_res as f32, shadow_res as f32, 0.0, 1.0);
@@ -3251,14 +3328,14 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
         }
 
-        // 4b) Step 9: Visual-only GPU-particle dust/ejecta sheet (< 30 m AGL powered descent).
-        if let Some(dust) = dust_sheet_pass.as_ref() {
-            pass.set_pipeline(&dust.pipeline);
-            pass.set_bind_group(0, &dust.bind_group, &[]);
-            pass.set_vertex_buffer(0, dust.mesh.vertex_buffer.slice(..));
-            pass.set_vertex_buffer(1, dust.instance_buffer.slice(..));
-            pass.set_index_buffer(dust.mesh.index_buffer.slice(..), dust.mesh.index_format);
-            pass.draw_indexed(0..dust.mesh.index_count, 0, 0..dust.instance_count);
+        // 4b) Step 9b: Visual-only PRI dust veil, ballistic streaks & expanding vacuum plume (< 40 m AGL).
+        if let Some(pri) = pri_dust_pass.as_ref() {
+            pass.set_pipeline(&pri.pipeline);
+            pass.set_bind_group(0, &pri.bind_group, &[]);
+            pass.set_vertex_buffer(0, pri.mesh.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(1, pri.instance_buffer.slice(..));
+            pass.set_index_buffer(pri.mesh.index_buffer.slice(..), pri.mesh.index_format);
+            pass.draw_indexed(0..pri.mesh.index_count, 0, 0..pri.instance_count);
             pass.set_bind_group(0, active_frame_bg, &[]);
         }
 

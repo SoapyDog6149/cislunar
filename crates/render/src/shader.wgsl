@@ -33,6 +33,8 @@ struct FrameUniforms {
     csm_vfx_flags: vec4<f32>,
     // xyz = camera-relative ground impingement point under lander nozzle, w = scour_radius_m
     vfx_origin_cam: vec4<f32>,
+    // Step 9b: x = ground impingement glow intensity, y = scour_pressure, z = footpad_load, w = hat_m
+    pri_glow_params: vec4<f32>,
 };
 
 struct MaterialUniforms {
@@ -400,6 +402,20 @@ fn sample_shadow_cascade_tile(
     let tan_geom = sqrt(max(1.0 - nd_geom * nd_geom, 0.0)) / nd_geom;
     let bias = (frame.shadow_bias + 0.00072 * min(tan_geom, 6.0)) * bias_scale;
     let recv = max(saturate(ndc.z) - bias, 0.0);
+    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    // Step 9b: Crisp 2x2 bilinear depth compare on tight Cascade 0 (2.15 cm/texel) for razor-sharp
+    // strut/hull shadows matching im3_gold_front.png; 3x3 PCF on wider Cascade 1.
+    if (tile_x_off == 0) {
+        let fpx = uv * vec2<f32>(f32(tile_w), f32(tile_h)) - vec2<f32>(0.5);
+        let bpx = vec2<i32>(i32(floor(fpx.x)), i32(floor(fpx.y)));
+        let frac = fpx - vec2<f32>(bpx);
+        let s00 = select(0.0, 1.0, textureLoad(shadow_map, vec2<i32>(clamp(bpx.x, 0, tile_w - 1), clamp(bpx.y, 0, tile_h - 1)), 0) >= recv);
+        let s10 = select(0.0, 1.0, textureLoad(shadow_map, vec2<i32>(clamp(bpx.x + 1, 0, tile_w - 1), clamp(bpx.y, 0, tile_h - 1)), 0) >= recv);
+        let s01 = select(0.0, 1.0, textureLoad(shadow_map, vec2<i32>(clamp(bpx.x, 0, tile_w - 1), clamp(bpx.y + 1, 0, tile_h - 1)), 0) >= recv);
+        let s11 = select(0.0, 1.0, textureLoad(shadow_map, vec2<i32>(clamp(bpx.x + 1, 0, tile_w - 1), clamp(bpx.y + 1, 0, tile_h - 1)), 0) >= recv);
+        let vis = mix(mix(s00, s10, frac.x), mix(s01, s11, frac.x), frac.y);
+        return vec2<f32>(vis, edge);
+    }
     let base_px = vec2<i32>(i32(uv.x * f32(tile_w)), i32(uv.y * f32(tile_h)));
     var sum = 0.0;
     for (var yi = -1; yi <= 1; yi++) {
@@ -412,7 +428,6 @@ fn sample_shadow_cascade_tile(
             sum += select(0.0, 1.0, closest >= recv);
         }
     }
-    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
     return vec2<f32>(sum / 9.0, edge);
 }
 
@@ -866,39 +881,69 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
 
     let world_pbr = cam_rel + frame.camera_pos_world_f32;
     let up_pbr = safe_normalize3(world_pbr, vec3<f32>(0.0, 1.0, 0.0));
-    let rel_h_m = dot(cam_rel - frame.vfx_origin_cam.xyz, up_pbr) - frame.csm_vfx_flags.w;
+    let p_local = cam_rel - frame.vfx_origin_cam.xyz;
+    let rel_h_m = dot(p_local, up_pbr) - frame.csm_vfx_flags.w;
+    let r_body = length(p_local - up_pbr * dot(p_local, up_pbr));
 
     // Detect authored yellow-gold regions in M-1_A / M-1_B (tanks, upper brackets, footpads).
     let yellow_chroma = (albedo_in.r - albedo_in.b) * 0.65 + (albedo_in.g - albedo_in.b) * 0.35;
-    let is_yellow_gold = smoothstep(0.16, 0.34, yellow_chroma) * smoothstep(0.20, 0.42, albedo_in.r) * smoothstep(0.15, 0.34, albedo_in.g);
+    let is_yellow_gold = smoothstep(0.12, 0.28, yellow_chroma) * smoothstep(0.16, 0.36, albedo_in.r) * smoothstep(0.12, 0.30, albedo_in.g);
+    let is_footpad_zone = 1.0 - smoothstep(0.26, 0.48, rel_h_m);
+    let is_bus_panel_zone = (1.0 - smoothstep(0.98, 1.18, r_body)) * smoothstep(0.88, 1.12, rel_h_m);
+    let is_dark_cell = (1.0 - smoothstep(0.03, 0.10, albedo_lum_in)) * smoothstep(0.50, 0.80, roughness);
+    let is_red_accent = smoothstep(0.18, 0.34, albedo_in.r - max(albedo_in.g, albedo_in.b));
 
-    if (is_yellow_gold > 0.01) {
-        // Footpads sit near the base plane (rel_h_m < 0.38 m): convert to bright brushed silver/titanium.
-        let is_footpad = 1.0 - smoothstep(0.24, 0.44, rel_h_m);
+    if (is_footpad_zone > 0.02) {
+        // Step 9b: Footpads -> bright brushed silver/aluminum (zero copper/tan cast).
+        let silver_pad = vec3<f32>(0.76, 0.78, 0.81);
+        albedo = mix(albedo, silver_pad, is_footpad_zone);
+        metallic = mix(metallic, 0.80, is_footpad_zone);
+        roughness = mix(roughness, 0.28, is_footpad_zone);
+    } else if (is_yellow_gold > 0.01) {
+        // Crinkled metallic Kapton gold foil on spherical tanks & upper gold brackets.
         let gold_foil_albedo = vec3<f32>(0.68, 0.45, 0.11);
-        let silver_pad_albedo = vec3<f32>(0.66, 0.69, 0.72);
-        let target_albedo = mix(gold_foil_albedo, silver_pad_albedo, is_footpad);
-        let target_met = mix(0.94, 0.86, is_footpad);
-        let target_rough = mix(0.23, 0.30, is_footpad);
-
-        albedo = mix(albedo, target_albedo, is_yellow_gold);
-        metallic = mix(metallic, target_met, is_yellow_gold);
-        roughness = mix(roughness, target_rough, is_yellow_gold);
-
-        // Procedural crinkled Kapton MLI normal facets on the gold tanks & upper gold foil brackets.
-        let foil_w = is_yellow_gold * (1.0 - is_footpad);
-        if (foil_w > 0.02) {
-            let p_local = cam_rel - frame.vfx_origin_cam.xyz;
-            let cg = crinkle_foil_grad(p_local);
-            let cg_t = cg - n_mapped * dot(cg, n_mapped);
-            n_mapped = safe_normalize3(n_mapped + cg_t * (0.048 * foil_w), n_mapped);
-        }
+        albedo = mix(albedo, gold_foil_albedo, is_yellow_gold);
+        metallic = mix(metallic, 0.94, is_yellow_gold);
+        roughness = mix(roughness, 0.23, is_yellow_gold);
+        let cg = crinkle_foil_grad(p_local);
+        let cg_t = cg - n_mapped * dot(cg, n_mapped);
+        n_mapped = safe_normalize3(n_mapped + cg_t * (0.048 * is_yellow_gold), n_mapped);
     }
 
-    // Neutral bright leg struts / brushed metal hardware: clean metallic response.
-    let is_neutral_bright = (1.0 - is_yellow_gold) * smoothstep(0.45, 0.72, albedo_lum_in) * smoothstep(0.30, 0.65, metallic_s);
-    if (is_neutral_bright > 0.02) {
-        roughness = mix(roughness, 0.28, is_neutral_bright * 0.65);
+    // Step 9b: Fix black lander hull regression!
+    // Root cause (verified on M-1_A / M-1_B textures):
+    //   (a) M-1_B_Base_color.png authors neutral charcoal carbon-fiber bus panels (sRGB ~0.07, lin ~0.006),
+    //   (b) M-1_A_Metallic.png authors metallic=1.00 across 95% of bus metal, reflecting black vacuum sky.
+    // Convert neutral hexagonal bus panels (excluding red/brown solar cells, gold Kapton tanks, and
+    // colored NASA/US-flag decals) to crisp IM-3 non-metallic white thermal paint (metallic=0.03,
+    // roughness=0.54, albedo ~0.76-0.82 linear) while keeping dark panel seams, rivets, & logos legible.
+    let chroma_in = max(albedo_in.r, max(albedo_in.g, albedo_in.b)) - min(albedo_in.r, min(albedo_in.g, albedo_in.b));
+    let is_neutral_charcoal_panel = is_bus_panel_zone * (1.0 - is_yellow_gold) * (1.0 - is_red_accent)
+        * (1.0 - smoothstep(0.012, 0.032, chroma_in))
+        * (1.0 - smoothstep(0.025, 0.065, albedo_lum_in));
+    if (is_neutral_charcoal_panel > 0.01) {
+        // Preserve micro-seam & rivet darkening (deepest creases < 0.0045 stay subtle gray seams).
+        let seam_shade = mix(0.42, 1.0, smoothstep(0.0025, 0.0075, albedo_lum_in));
+        let white_paint = vec3<f32>(0.77, 0.78, 0.80) * seam_shade;
+        albedo = mix(albedo, white_paint, is_neutral_charcoal_panel);
+        metallic = mix(metallic, 0.03, is_neutral_charcoal_panel);
+        roughness = mix(roughness, 0.54, is_neutral_charcoal_panel);
+    }
+    let white_hull_w = is_bus_panel_zone * (1.0 - is_yellow_gold) * (1.0 - is_red_accent) * (1.0 - is_neutral_charcoal_panel)
+        * (1.0 - smoothstep(0.06, 0.14, chroma_in)) * smoothstep(0.06, 0.22, albedo_lum_in);
+    if (white_hull_w > 0.01) {
+        let lifted = clamp(albedo * 1.15, vec3<f32>(0.0), vec3<f32>(0.84));
+        albedo = mix(albedo, lifted, white_hull_w * 0.75);
+        metallic = mix(metallic, 0.03, white_hull_w);
+        roughness = mix(roughness, 0.52, white_hull_w);
+    }
+
+    // Silver brushed-aluminum landing leg struts outside the bus.
+    let strut_w = (1.0 - is_bus_panel_zone) * (1.0 - is_yellow_gold) * (1.0 - is_footpad_zone) * smoothstep(0.28, 0.60, albedo_lum_in);
+    if (strut_w > 0.01) {
+        albedo = mix(albedo, vec3<f32>(0.76, 0.78, 0.81), strut_w * 0.65);
+        metallic = mix(metallic, 0.80, strut_w);
+        roughness = mix(roughness, 0.28, strut_w);
     }
 
     let albedo_lum = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -909,8 +954,8 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
     let ndotv = max(dot(n_mapped, v), 0.001);
     let shadow = sample_shadow_lander(cam_rel, n, ndotl);
 
-    // Calibrated spacecraft irradiance: crisp sunlit white hull (~210-235 sRGB, zero logo blowout).
-    let sun_diff = mix(SUN_IRRADIANCE * 0.10, SUN_IRRADIANCE * 0.42, smoothstep(0.06, 0.30, albedo_lum));
+    // Calibrated spacecraft irradiance: crisp sunlit white panels (~210-240 sRGB, < 2% clip).
+    let sun_diff = mix(SUN_IRRADIANCE * 0.10, SUN_IRRADIANCE * 0.44, smoothstep(0.06, 0.28, albedo_lum));
     let sun_spec = SUN_IRRADIANCE * 0.44;
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     let d = distribution_ggx(n_mapped, h, roughness);
@@ -921,19 +966,27 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
     let diffuse = kd * albedo / PI;
     let direct = (diffuse * sun_diff + specular * sun_spec) * ndotl * shadow;
 
-    // Physically grounded lunar ground-bounce IBL for metallic foil & silver legs:
-    // downward reflections catch dusty sunlit mare (~0.10-0.14), upward reflections see black space.
+    // Physically grounded lunar ground-bounce IBL for metallic foil, silver legs, & silver footpads.
     let refl = reflect(-v, n_mapped);
     let sun_up_pbr = max(dot(sun, up_pbr), 0.0);
-    let ground_mask = smoothstep(0.18, -0.45, dot(refl, up_pbr));
-    let ground_env = vec3<f32>(0.006) + vec3<f32>(0.135) * ground_mask * (0.35 + 0.65 * sun_up_pbr);
+    let ground_mask = smoothstep(0.25, -0.35, dot(refl, up_pbr));
+    let ground_env = vec3<f32>(0.008) + vec3<f32>(0.18) * ground_mask * (0.35 + 0.65 * sun_up_pbr);
     let f_env = fresnel_schlick(ndotv, f0);
-    let env_spec = f_env * ground_env * (1.0 - roughness * 0.55) * mix(0.25, 1.0, metallic);
+    let env_spec = f_env * ground_env * (1.0 - roughness * 0.50) * mix(0.20, 1.0, metallic);
 
-    // Subtle sunlit grazing sheen on crinkled metals (controlled, no canary blowout).
-    let lit_fill = f0 * (0.14 * sun_spec) * ndotl * shadow * metallic;
+    // Controlled sunlit metallic fill (crinkled gold foil & bright silver struts/footpads).
+    let lit_fill = f0 * (0.18 * sun_spec) * ndotl * shadow * metallic;
     let ambient_diff = albedo * (frame.ambient + 0.002) * (1.0 - metallic);
-    var lit = ambient_diff + env_spec + lit_fill + direct;
+
+    // Step 9b: Subtle warm upward bounce from PRI ground impingement glow onto lower skirt & inner legs.
+    var pri_bounce = vec3<f32>(0.0);
+    if (frame.pri_glow_params.x > 0.001) {
+        let down_facing = clamp(-dot(n_mapped, up_pbr) * 0.65 + 0.35, 0.0, 1.0);
+        let h_fade = 1.0 - smoothstep(0.0, 2.8, max(rel_h_m, 0.0));
+        pri_bounce = albedo * vec3<f32>(1.0, 0.84, 0.62) * (frame.pri_glow_params.x * 0.38 * down_facing * h_fade);
+    }
+
+    var lit = ambient_diff + env_spec + lit_fill + direct + pri_bounce;
 
     // Soft toe on dark dielectrics so solar cells stay near-black with crisp red borders & chevrons.
     let dark_d = (1.0 - metallic) * (1.0 - smoothstep(0.02, 0.22, albedo_lum));
@@ -1827,23 +1880,35 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 micro_shadow = eval_micro_shadow_hex(uv_m, h0_m, px_m, fine_w, sun_t, sun_elev_tan, march_w);
             }
 
-            // Step 9: Physics-driven blast-zone scour darkening & footpad depression decals.
-            // Strictly inactive when csm_vfx_flags.y/z == 0 (100 km LLO untouched).
+            // Step 9b: Organic domain-warped irregular radial scour footprint + footpad depression rims.
+            // Completely replaces the painted straight-spoke pinwheel; strictly inactive when scour/foot == 0.
             let scour_s = frame.csm_vfx_flags.y;
             let foot_s = frame.csm_vfx_flags.z;
             if (scour_s > 0.001 || foot_s > 0.001) {
                 let d_imp = in.cam_rel - frame.vfx_origin_cam.xyz;
                 let imp_e = dot(d_imp, tang_e);
                 let imp_n = dot(d_imp, tang_n);
-                let r_imp = length(vec2<f32>(imp_e, imp_n));
+                let p_imp = vec2<f32>(imp_e, imp_n);
+                let r_imp = length(p_imp);
                 if (scour_s > 0.001) {
-                    let scour_r = max(frame.vfx_origin_cam.w, 2.0);
-                    let ang_imp = atan2(imp_n, imp_e);
-                    let streak = 0.82 + 0.18 * vnoise2(vec2<f32>(ang_imp * 6.0, r_imp * 0.45));
-                    let core_scour = (1.0 - smoothstep(0.6, scour_r, r_imp)) * scour_s * streak;
-                    // Exposed darker sub-surface regolith + radial dust sweep contrast
-                    albedo = albedo * (1.0 - 0.22 * core_scour);
-                    micro_cavity_ao = micro_cavity_ao * (1.0 - 0.10 * core_scour);
+                    let scour_r = max(frame.vfx_origin_cam.w, 2.5);
+                    // Organic domain-warped fBm elongated softly along radial flow (ZERO geometric spokes).
+                    let warp = vec2<f32>(
+                        vnoise2(p_imp * 0.35 + vec2<f32>(4.1, -2.7)),
+                        vnoise2(p_imp * 0.35 + vec2<f32>(-8.3, 6.2)),
+                    ) * 1.45;
+                    let pw = p_imp + warp;
+                    let rw = length(pw);
+                    let u_rad = pw / max(rw, 0.25);
+                    // Anisotropic noise stretched radially (low radial freq, organic tangential variation)
+                    let blotch = 0.5 + 0.5 * vnoise2(u_rad * 2.2 + pw * 0.18);
+                    let fine_sweep = 0.5 + 0.5 * vnoise2(u_rad * 5.5 + pw * 0.42);
+                    let inner_ring = (1.0 - smoothstep(0.4, scour_r * 0.55, rw)) * (0.55 + 0.45 * blotch);
+                    let outer_sweep = smoothstep(scour_r * 0.25, scour_r * 0.65, rw) * (1.0 - smoothstep(scour_r * 0.65, scour_r * 1.35, rw)) * fine_sweep;
+                    // Subtle compacted/darkened core + faintly brightened disturbed dust annulus
+                    let sc_mod = 1.0 - 0.18 * inner_ring * scour_s + 0.05 * outer_sweep * scour_s;
+                    albedo = albedo * sc_mod;
+                    micro_cavity_ao = micro_cavity_ao * (1.0 - 0.08 * inner_ring * scour_s);
                 }
                 if (foot_s > 0.001 && r_imp < 3.5) {
                     // 4 Nova-C footpad contact depressions at (+/-1.32, +/-1.32) m
@@ -2037,6 +2102,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         } else {
             lit = lit_lunar(albedo, lunar_n, sun, view_dir, in.cam_rel);
         }
+        // Step 9b: Dynamic ground impingement glow pool beneath active thruster (< 40 m AGL).
+        if (frame.pri_glow_params.x > 0.001) {
+            let d_g = in.cam_rel - frame.vfx_origin_cam.xyz;
+            let r_g = length(d_g);
+            let pool_r = max(frame.pri_glow_params.w * 0.85, 3.2);
+            let atten = 1.0 / (1.0 + (r_g / pool_r) * (r_g / pool_r) * 2.2);
+            let glow_col = vec3<f32>(1.0, 0.86, 0.66) * (frame.pri_glow_params.x * atten * 0.85);
+            lit += albedo * glow_col;
+        }
         let color = tonemap_filmic(lit * frame.exposure);
         return vec4<f32>(color, tex.a);
     } else {
@@ -2145,7 +2219,15 @@ fn fs_rock(in: VsRockOut) -> @location(0) vec4<f32> {
     photo = photo * mix(0.84, 1.0, graze);
     let shadow = sample_shadow(in.cam_rel, ndotl);
     let gain = SUN_IRRADIANCE * 0.44 * GLOBE_LIGHT_GAIN * close_regolith_lift_gain(1.0);
-    let lit = albedo * (frame.ambient + (1.0 - frame.ambient) * photo * shadow) * gain / PI;
+    var lit = albedo * (frame.ambient + (1.0 - frame.ambient) * photo * shadow) * gain / PI;
+    // Step 9b: Ground impingement glow pool illuminates pebbles & rocks beneath active thruster.
+    if (frame.pri_glow_params.x > 0.001) {
+        let d_gr = in.cam_rel - frame.vfx_origin_cam.xyz;
+        let r_gr = length(d_gr);
+        let pool_r = max(frame.pri_glow_params.w * 0.85, 3.2);
+        let atten = 1.0 / (1.0 + (r_gr / pool_r) * (r_gr / pool_r) * 2.2);
+        lit += albedo * vec3<f32>(1.0, 0.86, 0.66) * (frame.pri_glow_params.x * atten * 0.85);
+    }
     let color = tonemap_filmic(lit * frame.exposure);
     return vec4<f32>(color, 1.0);
 }

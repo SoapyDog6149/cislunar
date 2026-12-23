@@ -12,6 +12,7 @@ mod camera;
 mod earth;
 mod gpu;
 pub mod horizon_map;
+pub mod pri_dust;
 pub mod vfx;
 mod lander;
 mod lookdev;

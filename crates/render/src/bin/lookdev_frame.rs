@@ -27,6 +27,8 @@ fn main() {
         "pad_crosslit" | "crosslit" => LookdevView::LanderPadCrosslit,
         "boulder_field" | "boulders" => LookdevView::BoulderField,
         "descent_vfx" | "descent" | "vfx" => LookdevView::DescentVfx,
+        "descent_pri_10m" | "pri_10m" => LookdevView::DescentPri10m,
+        "descent_pri_2m" | "pri_2m" => LookdevView::DescentPri2m,
         "llo" | "low_orbit" | "lowlunar" => LookdevView::LowLunarOrbit,
         "lowsun_limb" | "orbital_lowsun" | "limb_lowsun" => LookdevView::LowSunLimb,
         "near_lowsun" | "lowsun" | "near15" => LookdevView::NearFieldLowSun,
