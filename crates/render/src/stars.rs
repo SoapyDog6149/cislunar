@@ -205,9 +205,21 @@ pub fn build_star_pass(
     viewport: [f32; 2],
     instances: &[StarInstance],
 ) -> StarPass {
+    build_star_pass_scaled(device, color_format, depth_format, view_proj, viewport, instances, 1.0)
+}
+
+pub fn build_star_pass_scaled(
+    device: &wgpu::Device,
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+    view_proj: Mat4,
+    viewport: [f32; 2],
+    instances: &[StarInstance],
+    flux_gain_scale: f32,
+) -> StarPass {
     let uniforms = StarUniforms {
         view_proj: view_proj.to_cols_array_2d(),
-        params: [viewport[0], viewport[1], STAR_FLUX_GAIN, 0.0],
+        params: [viewport[0], viewport[1], STAR_FLUX_GAIN * flux_gain_scale.max(0.0), 0.0],
     };
     let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("star-uniforms"),
