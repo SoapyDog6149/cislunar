@@ -20,8 +20,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use render::{
-    burn_telemetry, recommended_bake_frames, sample_descent, GraphicsBackend,
-    LookdevRequest, LookdevSession, QualityTier, TierSelection,
+    burn_telemetry, recommended_bake_frames, sample_descent_at, DescentSite, GraphicsBackend,
+    LookdevCameraPose, LookdevRequest, LookdevSession, LookdevView, QualityTier, TierSelection,
 };
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
@@ -282,7 +282,35 @@ impl LiveApp {
         } else {
             i as f64 / (self.frame_count - 1) as f64
         };
-        let (view, pose, telem) = sample_descent(u, self.duration_s);
+        let manual_tier_pre = std::env::var("NOVA_LOOKDEV_TIER")
+            .ok()
+            .and_then(|s| QualityTier::parse(&s))
+            .unwrap_or(QualityTier::Medium);
+        if self.session.is_none() {
+            let t_init = Instant::now();
+            let sess = LookdevSession::new(
+                &self.assets,
+                GraphicsBackend::Dx12,
+                TierSelection::Manual,
+                manual_tier_pre,
+            )
+            .map_err(|e| format!("init LookdevSession: {e}"))?;
+            eprintln!(
+                "persistent LookdevSession ready in {:.1} ms (reused across all {} frames)",
+                t_init.elapsed().as_secs_f64() * 1000.0,
+                self.frame_count
+            );
+            self.session = Some(sess);
+        }
+        let site = if let Some((lat, lon)) = parse_site_env() {
+            let gh = self.session.as_ref().unwrap().sample_ground_h_m(lat, lon);
+            DescentSite { lat_deg: lat, lon_east_deg: lon, ground_h_m: gh }
+        } else {
+            let mut s = DescentSite { lat_deg: 7.5, lon_east_deg: -58.9, ground_h_m: -1_765.0 };
+            s.ground_h_m = self.session.as_ref().unwrap().sample_ground_h_m(s.lat_deg, s.lon_east_deg);
+            s
+        };
+        let (view, pose, telem) = sample_descent_at(u, self.duration_s, site);
         let t0 = Instant::now();
         eprintln!(
             "live {:>2}/{} u={u:.3} alt={:.1}m view={} vspeed={:.1}",
@@ -575,6 +603,64 @@ impl ApplicationHandler for LiveApp {
     }
 }
 
+
+fn parse_site_env() -> Option<(f64, f64)> {
+    let raw = std::env::var("NOVA_DESCENT_SITE").ok()?;
+    let mut parts = raw.split(',');
+    let lat: f64 = parts.next()?.trim().parse().ok()?;
+    let lon: f64 = parts.next()?.trim().parse().ok()?;
+    Some((lat, lon))
+}
+
+fn build_closeup_pose(site: DescentSite) -> LookdevCameraPose {
+    let lat = site.lat_deg.to_radians();
+    let lon = site.lon_east_deg.to_radians();
+    let dir = [lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()];
+    let r = 1_737_400.0 + site.ground_h_m;
+    let sx = dir[0] * r;
+    let sy = dir[1] * r;
+    let sz = dir[2] * r;
+    let elen = (dir[2] * dir[2] + dir[0] * dir[0]).sqrt().max(1e-9);
+    let east = [-dir[2] / elen, 0.0, dir[0] / elen];
+    let north = [
+        dir[1] * east[2] - dir[2] * east[1],
+        dir[2] * east[0] - dir[0] * east[2],
+        dir[0] * east[1] - dir[1] * east[0],
+    ];
+    let eye = [
+        sx + dir[0] * 0.85 + east[0] * 5.6 + north[0] * 3.1,
+        sy + dir[1] * 0.85 + east[1] * 5.6 + north[1] * 3.1,
+        sz + dir[2] * 0.85 + east[2] * 5.6 + north[2] * 3.1,
+    ];
+    let target = [
+        sx + dir[0] * 0.48,
+        sy + dir[1] * 0.48,
+        sz + dir[2] * 0.48,
+    ];
+    let elev = 15.0_f64.to_radians();
+    let side_raw = [
+        -east[0] * 8.0 + north[0] * 16.0,
+        -east[1] * 8.0 + north[1] * 16.0,
+        -east[2] * 8.0 + north[2] * 16.0,
+    ];
+    let slen = (side_raw[0] * side_raw[0] + side_raw[1] * side_raw[1] + side_raw[2] * side_raw[2]).sqrt().max(1e-9);
+    let side = [side_raw[0] / slen, side_raw[1] / slen, side_raw[2] / slen];
+    let sun_dir = [
+        (dir[0] * elev.sin() + side[0] * elev.cos()) as f32,
+        (dir[1] * elev.sin() + side[1] * elev.cos()) as f32,
+        (dir[2] * elev.sin() + side[2] * elev.cos()) as f32,
+    ];
+    LookdevCameraPose {
+        eye: glam::DVec3::from_array(eye),
+        target: glam::DVec3::from_array(target),
+        z_near: 0.15,
+        fovy_deg: 36.0,
+        sun_dir: Some(glam::Vec3::from_array(sun_dir)),
+        ambient: Some(0.0083),
+        exposure: Some(render::vfx::unified_surface_exposure(elev as f32)),
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let assets = args
@@ -657,6 +743,61 @@ fn main() {
         title_base: "Cislunar Step 10 live".into(),
         fatal: None,
     };
+
+    if std::env::var("NOVA_DESCENT_HEADLESS").as_deref() == Ok("1") {
+        for _ in 0..app.frame_count {
+            if let Err(e) = app.render_next() {
+                eprintln!("headless render failed: {e}");
+                app.finish_capture();
+                std::process::exit(1);
+            }
+        }
+        if std::env::var("NOVA_DESCENT_CLOSEUP").as_deref() == Ok("1") {
+            if let Some(sess) = app.session.as_mut() {
+                let site = if let Some((lat, lon)) = parse_site_env() {
+                    DescentSite { lat_deg: lat, lon_east_deg: lon, ground_h_m: sess.sample_ground_h_m(lat, lon) }
+                } else {
+                    let mut s = DescentSite { lat_deg: 7.5, lon_east_deg: -58.9, ground_h_m: -1_765.0 };
+                    s.ground_h_m = sess.sample_ground_h_m(s.lat_deg, s.lon_east_deg);
+                    s
+                };
+                let pose = build_closeup_pose(site);
+                let manual_tier = std::env::var("NOVA_LOOKDEV_TIER")
+                    .ok()
+                    .and_then(|s| QualityTier::parse(&s))
+                    .unwrap_or(QualityTier::Medium);
+                let req = LookdevRequest {
+                    assets_root: &app.assets,
+                    out_png: None,
+                    width: app.width,
+                    height: app.height,
+                    backend: GraphicsBackend::Dx12,
+                    tier_selection: TierSelection::Manual,
+                    manual_tier,
+                    terrain_stride: 1,
+                    view: LookdevView::FootpadCloseup,
+                    camera_override: Some(pose),
+                };
+                match sess.render_frame(req) {
+                    Ok(frame) => {
+                        let p = app.frames_dir.join("footpad_closeup.png");
+                        image::RgbaImage::from_raw(app.width, app.height, frame.rgba)
+                            .expect("closeup rgba")
+                            .save(&p)
+                            .expect("save footpad_closeup.png");
+                        eprintln!("saved footpad closeup -> {}", p.display());
+                    }
+                    Err(e) => eprintln!("footpad closeup failed: {e}"),
+                }
+            }
+        }
+        app.finish_capture();
+        if let Some(err) = app.fatal {
+            eprintln!("headless capture fatal: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let event_loop = EventLoop::new().expect("event loop");
     event_loop.set_control_flow(ControlFlow::Poll);

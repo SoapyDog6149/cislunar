@@ -30,6 +30,7 @@ fn main() {
         "descent_pri_10m" | "pri_10m" => LookdevView::DescentPri10m,
         "descent_pri_2m" | "pri_2m" => LookdevView::DescentPri2m,
         "descent_pri_cutoff" | "pri_cutoff" => LookdevView::DescentPriCutoff,
+        "footpad_closeup" | "closeup" => LookdevView::FootpadCloseup,
         "llo" | "low_orbit" | "lowlunar" => LookdevView::LowLunarOrbit,
         "lowsun_limb" | "orbital_lowsun" | "limb_lowsun" => LookdevView::LowSunLimb,
         "near_lowsun" | "lowsun" | "near15" => LookdevView::NearFieldLowSun,

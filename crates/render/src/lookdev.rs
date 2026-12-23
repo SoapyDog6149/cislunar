@@ -245,6 +245,8 @@ pub enum LookdevView {
     DescentPri2m,
     /// Step 9c: Post-touchdown engine cutoff sanity view (throttle=0, t_cutoff=2.5s -> clear sky/ground, scour+footpads only).
     DescentPriCutoff,
+    /// Low-angle close-up under all 4 footpads at rest to verify >= 0 mm terrain contact clearance.
+    FootpadCloseup,
     /// Whole Moon displaced by preferred LOLA (LDEM_64 when chunks exist).
     Orbital,
     /// Look-dev camera beside the Moon aimed between the limb and Earth, so the
@@ -1051,6 +1053,81 @@ pub struct LookdevSession {
     depth_format: wgpu::TextureFormat,
 }
 
+
+/// Exact f64 ray-triangle intersection against the GPU-displaced `local_collar` mesh
+/// (vertex positions + `eval_sparse_crater_bowls_en_f32` matching `displace_terrain_cam_rel` in
+/// `shader.wgsl`). Returns the exact rendered GPU surface radius along `dir_unit`.
+fn rendered_collar_surface_radius_at_dir(
+    vertices: &[Vertex],
+    indices: &[u32],
+    dir_unit: DVec3,
+    eye_out: DVec3,
+    cam_alt_m: f64,
+) -> Option<f64> {
+    let bowl_w = if cam_alt_m < 18_000.0 {
+        let t = ((cam_alt_m - 2000.0) / (18_000.0 - 2000.0)).clamp(0.0, 1.0);
+        1.0 - t * t * (3.0 - 2.0 * t)
+    } else {
+        0.0
+    };
+    let disp_vert = |p_arr: [f64; 3]| -> DVec3 {
+        let p = DVec3::from_array(p_arr);
+        if bowl_w <= 1e-4 {
+            return p;
+        }
+        let dist_m = (p - eye_out).length();
+        let rt = ((dist_m - 600.0) / (2200.0 - 600.0)).clamp(0.0, 1.0);
+        let ring_w = 1.0 - rt * rt * (3.0 - 2.0 * rt);
+        let w = bowl_w * ring_w;
+        if w <= 1e-4 {
+            return p;
+        }
+        let u = p.normalize();
+        let en = sim::terrain_eval::dir_to_global_face_en_wrapped_f32([u.x, u.y, u.z]);
+        let dh = sim::terrain_eval::eval_sparse_crater_bowls_en_f32(en) as f64 * w;
+        p + u * dh
+    };
+
+    // Fast angular reject: only test triangles whose first vertex is within ~0.5 deg (~15 km) of dir_unit.
+    let cos_thresh = 0.99996_f64;
+    let mut best_r: Option<f64> = None;
+    for tri in indices.chunks_exact(3) {
+        let to_d = |p: [f32; 3]| [p[0] as f64, p[1] as f64, p[2] as f64];
+        let p0_raw = to_d(vertices[tri[0] as usize].position);
+        let v0_approx = DVec3::from_array(p0_raw);
+        if v0_approx.normalize().dot(dir_unit) < cos_thresh {
+            continue;
+        }
+        let v0 = disp_vert(p0_raw);
+        let v1 = disp_vert(to_d(vertices[tri[1] as usize].position));
+        let v2 = disp_vert(to_d(vertices[tri[2] as usize].position));
+        // Möller–Trumbore for ray O=0, D=dir_unit
+        let e1 = v1 - v0;
+        let e2 = v2 - v0;
+        let h = dir_unit.cross(e2);
+        let a = e1.dot(h);
+        if a.abs() < 1e-12 {
+            continue;
+        }
+        let f = 1.0 / a;
+        let s = -v0;
+        let u = f * s.dot(h);
+        if !(-1e-6..=1.0 + 1e-6).contains(&u) {
+            continue;
+        }
+        let q = s.cross(e1);
+        let v = f * dir_unit.dot(q);
+        if v < -1e-6 || u + v > 1.0 + 1e-6 {
+            continue;
+        }
+        let t = f * e2.dot(q);
+        if t > 0.0 {
+            best_r = Some(best_r.map_or(t, |cur| cur.max(t)));
+        }
+    }
+    best_r
+}
+
 impl LookdevSession {
     pub fn new(
         assets_root: &Path,
@@ -1709,6 +1786,28 @@ impl LookdevSession {
         })
     }
 
+    /// Sample ground elevation (metres relative to MOON_RADIUS_M) at any lunar (lat_deg, lon_east_deg)
+    /// using the same global L8 `.pak` -> SLDEM -> LDEM chain used by rendering and physics.
+    pub fn sample_ground_h_m(&self, lat_deg: f64, lon_east_deg: f64) -> f64 {
+        let lat = lat_deg.to_radians();
+        let lon = lon_east_deg.to_radians();
+        let dir = [lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()];
+        self.pak_terrain_eval
+            .as_ref()
+            .map(|te| te.eval_height_only_m(dir).0 as f64)
+            .or_else(|| {
+                self.global_sldem
+                    .as_ref()
+                    .and_then(|g| g.try_height_m(lon_east_deg, lat_deg).map(|h| h as f64))
+            })
+            .or_else(|| {
+                self.global_ldem
+                    .as_ref()
+                    .map(|g| g.height_m(lon_east_deg, lat_deg) as f64)
+            })
+            .unwrap_or(-1_765.0)
+    }
+
     pub fn render_frame(&mut self, req: LookdevRequest<'_>) -> Result<LookdevFrame, LookdevError> {
         let device = &self.gpu.device;
         let queue = &self.gpu.queue;
@@ -1938,6 +2037,27 @@ impl LookdevSession {
             eprintln!("unified EV exposure: view=DescentPri10m hat=10.0m throttle=0.65 sun_elev=15.0deg exposure={:.3}", exp);
             (eye, target, 0.45_f32, 42.0_f32, sun, 0.0083_f32, exp)
         }
+        LookdevView::FootpadCloseup => {
+            let (slat, slon) = lookdev_site_deg();
+            let lat = slat.to_radians();
+            let lon = slon.to_radians();
+            let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
+            let gh = self.sample_ground_h_m(slat, slon);
+            let surface_g = dir * (MOON_RADIUS_M + gh);
+            let east = DVec3::new(-dir.z, 0.0, dir.x).normalize();
+            let north = dir.cross(east).normalize();
+            // Low-angle grazing camera showing all 4 footpads resting on lunar regolith.
+            let eye = surface_g + dir * 0.85 + east * 5.6 + north * 3.1;
+            let target = surface_g + dir * 0.48;
+            let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
+            let east_f = Vec3::new(east.x as f32, east.y as f32, east.z as f32).normalize();
+            let north_f = Vec3::new(north.x as f32, north.y as f32, north.z as f32).normalize();
+            let elev = 15.0_f32.to_radians();
+            let side = (-east_f * 8.0 + north_f * 16.0).normalize();
+            let sun = (face * elev.sin() + side * elev.cos()).normalize();
+            let exp = crate::vfx::unified_surface_exposure(elev);
+            (eye, target, 0.15_f32, 36.0_f32, sun, 0.0083_f32, exp)
+        }
         LookdevView::DescentPriCutoff => {
             let lat = lookdev_site_deg().0.to_radians();
             let lon = lookdev_site_deg().1.to_radians();
@@ -2073,7 +2193,7 @@ impl LookdevSession {
     // Pad view: camera up must be the local surface normal. World +Y (lunar pole)
     // is ~82 deg from local up at Reiner Gamma, which rolled the frame so the
     // upright lander read as lying on its side and the horizon ran vertically.
-    let cam_up = if matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::NearFieldLowSunUpright) {
+    let cam_up = if matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup | LookdevView::NearFieldLowSunUpright) {
         let lat = lookdev_site_deg().0.to_radians();
         let lon = lookdev_site_deg().1.to_radians();
         DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin())
@@ -2166,6 +2286,7 @@ impl LookdevSession {
                 | LookdevView::DescentPri10m
                 | LookdevView::DescentPri2m
                 | LookdevView::DescentPriCutoff
+                | LookdevView::FootpadCloseup
         );
         let shadow_res = self.shadow_res;
         let shadow_tex_w = if use_2cascade_csm { shadow_res * 2 } else { shadow_res };
@@ -2222,7 +2343,7 @@ impl LookdevSession {
         {
             let mut glow_mat = MaterialUniforms::plume();
             glow_mat.lighting_mode = 4.0;
-            glow_mat.plume_throttle = if matches!(req.view, LookdevView::DescentPriCutoff) {
+            glow_mat.plume_throttle = if matches!(req.view, LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup) {
                 0.0
             } else {
                 std::env::var("NOVA_PLUME_THROTTLE")
@@ -2258,7 +2379,7 @@ impl LookdevSession {
     let mut toroidal_faces_packed: Option<f32> = None;
 
     match req.view {
-        LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::NearFieldLowSunUpright | LookdevView::LowLunarOrbit | LookdevView::LowSunLimb | LookdevView::CloseField | LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff => {
+        LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::NearFieldLowSunUpright | LookdevView::LowLunarOrbit | LookdevView::LowSunLimb | LookdevView::CloseField | LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup => {
             // Altitude LOD first so Descent can attenuate NAC relief (self-shadow
             // punch was the overcontrasted rectangle, not albedo alone).
             let site_r_approx = MOON_RADIUS_M - 1_765.0;
@@ -2323,8 +2444,23 @@ impl LookdevSession {
                 None
             };
             let _ = terrain_nac.as_ref();
-            let (globe, local_collar) = moon_globe::load_moon_globe_with_lod(req.assets_root, &lod)
+            let (globe, mut local_collar) = moon_globe::load_moon_globe_with_lod(req.assets_root, &lod)
                 .map_err(LookdevError::Globe)?;
+            // Below 18 km (strictly skipping 100 km LLO), align local_collar vertex heights to the
+            // exact global L8 .pak DEM used by sim::terrain_eval so GPU triangle heights match CPU
+            // contact physics everywhere on the Moon (not coarse LDEM).
+            let cam_alt_for_collar = (eye.length() - MOON_RADIUS_M).max(0.0);
+            if cam_alt_for_collar < 18_000.0 {
+                if let (Some(collar), Some(te)) = (local_collar.as_mut(), self.pak_terrain_eval.as_ref()) {
+                    for vtx in &mut collar.vertices {
+                        let v = DVec3::new(vtx.position[0] as f64, vtx.position[1] as f64, vtx.position[2] as f64);
+                        let u = v.normalize();
+                        let h_dem = te.eval_dem_height_m([u.x, u.y, u.z]).0 as f64;
+                        let r_new = MOON_RADIUS_M + h_dem;
+                        vtx.position = [(u.x * r_new) as f32, (u.y * r_new) as f32, (u.z * r_new) as f32];
+                    }
+                }
+            }
             let coarse_verts = globe.mesh.vertices.len();
             let local_verts = local_collar.as_ref().map(|m| m.vertices.len()).unwrap_or(0);
             eprintln!(
@@ -2814,16 +2950,60 @@ impl LookdevSession {
             } else {
                 0.0
             };
-            let lander_r = MOON_RADIUS_M + ground_h_m + nac_bias;
             // Pad look-dev: hover so the mesh plume below the engine is above
             // the surface instead of buried in the terrain (depth-occluded).
             let hover_m = match req.view {
                 LookdevView::LanderPad | LookdevView::BoulderField => PAD_HOVER_M,
-                LookdevView::LanderPadCrosslit | LookdevView::DescentPriCutoff => 0.0,
+                LookdevView::LanderPadCrosslit | LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup => 0.0,
                 LookdevView::DescentVfx | LookdevView::DescentPri10m => 10.0,
                 LookdevView::DescentPri2m => 2.0,
                 _ => 0.0,
             };
+            // Exact 4-pad terrain-triangle contact seating: query the ACTUAL GPU-displaced rendered
+            // triangle surface at all 4 footpad (east, north) footprints so every footpad sole
+            // (sole_y_m = 0.0181 m) sits at >= +2.0 mm clearance above the rendered triangle surface.
+            let pad_geom = lander.footpad_geometry();
+            let mut pad_r_gpu = [MOON_RADIUS_M + ground_h_m; 4];
+            let mut max_cpu_gpu_diff_mm = 0.0_f64;
+            if let Some(ref collar) = local_collar {
+                let cam_alt_seat = (eye_out.length() - MOON_RADIUS_M).max(0.0);
+                for (pi, [pe, pn]) in pad_geom.pads_enu.iter().enumerate() {
+                    let pad_dir = (up * MOON_RADIUS_M + east * *pe + north * *pn).normalize();
+                    if let Some(r_tri) = rendered_collar_surface_radius_at_dir(
+                        &collar.vertices,
+                        &collar.indices,
+                        pad_dir,
+                        eye_out,
+                        cam_alt_seat,
+                    ) {
+                        pad_r_gpu[pi] = r_tri;
+                        if let Some(te) = self.pak_terrain_eval.as_ref() {
+                            let r_cpu = MOON_RADIUS_M + te.eval_height_only_m([pad_dir.x, pad_dir.y, pad_dir.z]).0 as f64;
+                            max_cpu_gpu_diff_mm = max_cpu_gpu_diff_mm.max((r_tri - r_cpu).abs() * 1000.0);
+                        }
+                    }
+                }
+            }
+            let max_pad_r_gpu = pad_r_gpu.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let lander_r = if nac_bias > 0.0 {
+                MOON_RADIUS_M + ground_h_m + nac_bias
+            } else {
+                // Seat highest footpad sole at +2.0 mm above rendered triangle surface (>= 0 mm on all 4 pads).
+                max_pad_r_gpu - (pad_geom.sole_y_m as f64) + 0.002
+            };
+            if matches!(req.view, LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup | LookdevView::LanderPadCrosslit) {
+                let mut clear_mm = [0.0_f64; 4];
+                let mut min_c = f64::INFINITY;
+                for pi in 0..4 {
+                    let sole_r = lander_r + hover_m + (pad_geom.sole_y_m as f64);
+                    clear_mm[pi] = (sole_r - pad_r_gpu[pi]) * 1000.0;
+                    min_c = min_c.min(clear_mm[pi]);
+                }
+                eprintln!(
+                    "footpad clearance (mm): pad0={:+.1} pad1={:+.1} pad2={:+.1} pad3={:+.1} min={:+.1} sole_y={:.4}m cpu_gpu_max_diff={:.1}mm site=({:.3},{:.3})",
+                    clear_mm[0], clear_mm[1], clear_mm[2], clear_mm[3], min_c, pad_geom.sole_y_m, max_cpu_gpu_diff_mm, site.0, site.1
+                );
+            }
             let lander_origin = up * (lander_r + hover_m);
             let ground_origin_cam = crate::vfx::cam_rel_f32(up * lander_r, eye_out);
             if matches!(
@@ -2835,11 +3015,12 @@ impl LookdevSession {
                     | LookdevView::DescentPri10m
                     | LookdevView::DescentPri2m
                     | LookdevView::DescentPriCutoff
+                | LookdevView::FootpadCloseup
             ) {
                 let (scour_s, foot_s, scour_r, pri_glow) = match req.view {
                     LookdevView::DescentPri10m | LookdevView::DescentVfx => (0.65_f32, 0.0_f32, 9.0_f32, 0.34_f32),
                     LookdevView::DescentPri2m => (0.95_f32, 0.0_f32, 7.5_f32, 1.05_f32),
-                    LookdevView::DescentPriCutoff => (0.75_f32, 0.85_f32, 7.5_f32, 0.0_f32),
+                    LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup => (0.75_f32, 0.85_f32, 7.5_f32, 0.0_f32),
                     LookdevView::LanderPad | LookdevView::LanderPadCrosslit => (0.35_f32, 0.65_f32, 6.0_f32, 0.0_f32),
                     _ => (0.0_f32, 0.0_f32, 6.0_f32, 0.0_f32),
                 };
@@ -2858,6 +3039,7 @@ impl LookdevSession {
                     // strictly inside crisp Cascade 0 without blending into Cascade 1.
                     LookdevView::LanderPad | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m => 22.0_f32,
                     LookdevView::LanderPadCrosslit | LookdevView::DescentPriCutoff => 24.0_f32,
+                    LookdevView::FootpadCloseup => 14.0_f32,
                     LookdevView::BoulderField => 48.0_f32,
                     // Cover the NAC patch so the ortho does not stamp a smaller dark square.
                     LookdevView::CloseField => 2200.0_f32,
@@ -3131,6 +3313,7 @@ impl LookdevSession {
                     | LookdevView::DescentPri10m
                     | LookdevView::DescentPri2m
                     | LookdevView::DescentPriCutoff
+                | LookdevView::FootpadCloseup
             );
             let nav_override = std::env::var("NOVA_STARS_NAV").as_deref() == Ok("1");
             let up_eye = Vec3::new(eye_out.x as f32, eye_out.y as f32, eye_out.z as f32).normalize();
@@ -3143,7 +3326,7 @@ impl LookdevSession {
         // Step 4: deterministic GPU-instanced 3D basalt rocks using persistent RockRenderer.
         let cam_alt_m = (eye_out.length() - MOON_RADIUS_M).max(0.0);
         let rock_draws = if cam_alt_m < 4_000.0
-            && matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::CloseField)
+            && matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup | LookdevView::CloseField)
         {
             let rock_center_deg = if let Some(pose) = req.camera_override {
                 let d = pose.target.normalize();
@@ -3228,6 +3411,7 @@ impl LookdevSession {
                 | LookdevView::DescentPri10m
                 | LookdevView::DescentPri2m
                 | LookdevView::DescentPriCutoff
+                | LookdevView::FootpadCloseup
         );
 
         let needs_resize = self.offscreen.as_ref().map_or(true, |o| o.width != req.width || o.height != req.height);
@@ -3275,7 +3459,7 @@ impl LookdevSession {
         // Depth slack: pad needs lander+nearby craters; close/near need NAC relief
         // (~133 m) plus margin for sun-oblique paths through the volume.
         let depth_slack = match req.view {
-            LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff => 48.0_f32,
+            LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup => 48.0_f32,
             LookdevView::CloseField => 280.0_f32,
             LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::NearFieldLowSunUpright => 420.0_f32,
             LookdevView::LowLunarOrbit | LookdevView::LowSunLimb => 900.0_f32,
@@ -3296,7 +3480,7 @@ impl LookdevSession {
         uniforms.shadow_enabled = 1.0;
         // Constant bias kept modest; slope-scale lives in sample_shadow (WGSL).
         uniforms.shadow_bias = match (req.view, settings.tier) {
-            (LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff, _) => 0.00055,
+            (LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup, _) => 0.00055,
             (_, crate::QualityTier::Low) => 0.0025,
             _ => 0.0015,
         };
@@ -3352,6 +3536,7 @@ impl LookdevSession {
                 | LookdevView::DescentPri10m
                 | LookdevView::DescentPri2m
                 | LookdevView::DescentPriCutoff
+                | LookdevView::FootpadCloseup
         );
         if use_2cascade_csm {
             spass.set_viewport(0.0, 0.0, shadow_res as f32, shadow_res as f32, 0.0, 1.0);

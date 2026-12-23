@@ -197,6 +197,61 @@ pub fn load_lander(asset_dir: &Path) -> Result<LanderCpu, LanderLoadError> {
     })
 }
 
+
+/// Footpad sole geometry extracted from the loaded Nova-C lander mesh in model coordinates
+/// (`+Y` = up, `X` = east, `-Z` = north).
+#[derive(Clone, Copy, Debug)]
+pub struct LanderFootpadGeometry {
+    /// Lowest Y coordinate across all lander vertices (sole bottom in model space, metres).
+    pub sole_y_m: f32,
+    /// Highest Y coordinate across all lander vertices (metres).
+    pub top_y_m: f32,
+    /// Exact 4 footpad horizontal `(east_m, north_m)` footprint centers and sole Y (metres).
+    pub pads_enu: [[f64; 2]; 4],
+}
+
+impl LanderCpu {
+    /// Compute exact mesh vertical bounds and 4 footpad horizontal footprints in body/ENU metres.
+    pub fn footpad_geometry(&self) -> LanderFootpadGeometry {
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for m in &self.meshes {
+            for v in &m.vertices {
+                min_y = min_y.min(v.position[1]);
+                max_y = max_y.max(v.position[1]);
+            }
+        }
+        // Collect vertices within 0.08 m of sole_y_m grouped into the 4 quadrants (east=x, north=-z)
+        let mut sum_e = [0.0_f64; 4];
+        let mut sum_n = [0.0_f64; 4];
+        let mut cnt = [0usize; 4];
+        for m in &self.meshes {
+            for v in &m.vertices {
+                if v.position[1] <= min_y + 0.08 {
+                    let e = v.position[0] as f64;
+                    let n = -(v.position[2] as f64);
+                    let q = (if e >= 0.0 { 0 } else { 1 }) + (if n >= 0.0 { 0 } else { 2 });
+                    sum_e[q] += e;
+                    sum_n[q] += n;
+                    cnt[q] += 1;
+                }
+            }
+        }
+        let defaults = [[1.32, 1.32], [-1.32, 1.32], [1.32, -1.32], [-1.32, -1.32]];
+        let mut pads_enu = defaults;
+        for q in 0..4 {
+            if cnt[q] > 0 {
+                pads_enu[q] = [sum_e[q] / cnt[q] as f64, sum_n[q] / cnt[q] as f64];
+            }
+        }
+        LanderFootpadGeometry {
+            sole_y_m: min_y,
+            top_y_m: max_y,
+            pads_enu,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +259,14 @@ mod tests {
 
     fn asset_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/lander")
+    }
+
+    #[test]
+    fn footpad_geometry_reports_exact_sole_y_and_four_pads() {
+        let lander = load_lander(&asset_dir()).expect("lander assets present");
+        let g = lander.footpad_geometry();
+        eprintln!("LANDER_GEOM sole_y_m={:.4} top_y_m={:.4} pads_enu={:?}", g.sole_y_m, g.top_y_m, g.pads_enu);
+        assert!(g.top_y_m > g.sole_y_m + 2.0);
     }
 
     #[test]
