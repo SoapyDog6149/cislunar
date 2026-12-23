@@ -379,16 +379,60 @@ pub struct DemRockHeightSource<'a> {
 impl<'a> DemRockHeightSource<'a> {
     fn height_only(&self, lat_deg: f64, lon_east_deg: f64) -> f64 {
         let lon = lon_east_deg.rem_euclid(360.0);
-        if let Some(s) = self.sldem {
+        let base_h = if let Some(s) = self.sldem {
             if let Some(h) = s.try_height_m(lon, lat_deg) {
-                return h as f64;
+                h as f64
+            } else if let Some(l) = self.ldem {
+                l.height_m(lon, lat_deg) as f64
+            } else {
+                self.fallback_h_m
             }
-        }
-        if let Some(l) = self.ldem {
-            return l.height_m(lon, lat_deg) as f64;
-        }
-        self.fallback_h_m
+        } else if let Some(l) = self.ldem {
+            l.height_m(lon, lat_deg) as f64
+        } else {
+            self.fallback_h_m
+        };
+        // Step 6 coupling: include identical sparse 5-50 m crater bowl displacement so rocks never float or bury.
+        let lat_r = lat_deg.to_radians();
+        let lon_r = lon.to_radians();
+        let dir = [lat_r.cos() * lon_r.cos(), lat_r.sin(), lat_r.cos() * lon_r.sin()];
+        let site = crate::lookdev::lookdev_site_deg();
+        let en = sim::terrain_eval::dir_to_site_east_north_f32(dir, site.0, site.1);
+        base_h + sim::terrain_eval::eval_sparse_crater_bowls_en_f32(en) as f64
     }
+}
+
+/// Step 6: Convert `collider_rocks_in_bubble` (> 0.20 m boulders inside 0-50 m) into
+/// `sim::contact::BoulderCollider` instances offset by the exact 20-35% visual embed depth.
+pub fn world_rocks_to_boulder_colliders(
+    rocks: &[WorldRock],
+    site_lat_deg: f64,
+    site_lon_east_deg: f64,
+    ref_surface_r_m: f64,
+) -> Vec<sim::contact::BoulderCollider> {
+    let lat = site_lat_deg.to_radians();
+    let lon = site_lon_east_deg.to_radians();
+    let site_dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
+    let east = DVec3::new(-site_dir.z, 0.0, site_dir.x).normalize();
+    let north = site_dir.cross(east).normalize();
+    let site_origin = site_dir * ref_surface_r_m;
+
+    rocks
+        .iter()
+        .filter(|r| r.height_m > COLLIDER_MIN_HEIGHT_M)
+        .map(|r| {
+            let d = r.world_pos - site_origin;
+            let e_m = d.dot(east);
+            let n_m = d.dot(north);
+            let z_m = d.dot(site_dir);
+            sim::contact::BoulderCollider {
+                base_enu_m: [e_m, n_m, z_m],
+                radius_m: (r.scale_m * 0.72) as f64,
+                full_height_m: r.height_m as f64,
+                embed_frac: 0.28,
+            }
+        })
+        .collect()
 }
 
 impl<'a> RockHeightSource for DemRockHeightSource<'a> {

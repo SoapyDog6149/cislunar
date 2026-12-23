@@ -87,13 +87,97 @@ const PI: f32 = 3.141592653589793;
 // Look-dev sun scale: cancels Lambert/PI so sunlit albedo reads near the stills.
 const SUN_IRRADIANCE: f32 = 9.0;
 
+// ---- Step 6: Sparse, weathered 5-50 m crater bowls (exact f32 parity with sim::terrain_eval) ----
+fn hash23_bowl_s6(p: vec2<f32>) -> vec3<f32> {
+    var q = fract(vec3<f32>(p.x, p.y, p.x) * vec3<f32>(0.1031, 0.1030, 0.0973));
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.xxy + q.yzz) * q.zyx);
+}
+
+fn eval_bowl_octave_s6(
+    en_m: vec2<f32>,
+    cell_m: f32,
+    seed_off: vec2<f32>,
+    occupancy: f32,
+    r_min_m: f32,
+    r_max_m: f32,
+) -> f32 {
+    let p = en_m / cell_m + seed_off;
+    let ip = floor(p);
+    let fp = p - ip;
+    var h_sum = 0.0;
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let cell = ip + vec2<f32>(f32(dx), f32(dy));
+            let rnd = hash23_bowl_s6(cell);
+            if (rnd.x > occupancy) {
+                continue;
+            }
+            let rnd2 = hash23_bowl_s6(cell + vec2<f32>(41.3, -27.9));
+            let ctr = vec2<f32>(f32(dx), f32(dy)) + vec2<f32>(0.18 + 0.64 * rnd.y, 0.18 + 0.64 * rnd.z);
+            let v = (fp - ctr) * cell_m;
+            let dist_m = length(v);
+            let r_m = r_min_m + (r_max_m - r_min_m) * (rnd2.x * rnd2.x);
+            if (dist_m > r_m * 1.65) {
+                continue;
+            }
+            let q = dist_m / max(r_m, 0.5);
+            let age = 0.65 + 0.35 * rnd2.y;
+            let depth_m = (2.0 * r_m) * 0.11 * age;
+            let rim_h_m = depth_m * 0.18;
+            if (q < 1.0) {
+                let bowl = (q * q - 1.0) * depth_m;
+                let inner_lip = smoothstep(0.68, 1.0, q) * rim_h_m;
+                h_sum += bowl + inner_lip;
+            } else {
+                let t = clamp((q - 1.0) / 0.65, 0.0, 1.0);
+                let rim = (1.0 - t) * (1.0 - t) * rim_h_m;
+                h_sum += rim;
+            }
+        }
+    }
+    return h_sum;
+}
+
+fn eval_step6_crater_bowls_en(en_m: vec2<f32>) -> f32 {
+    let pad_r = length(en_m);
+    let pad_fade = smoothstep(10.0, 22.0, pad_r);
+    if (pad_fade <= 1e-5) {
+        return 0.0;
+    }
+    let b1 = eval_bowl_octave_s6(en_m, 84.0, vec2<f32>(11.3, -19.7), 0.24, 9.0, 25.0);
+    let b2 = eval_bowl_octave_s6(en_m, 36.0, vec2<f32>(-31.1, 23.4), 0.22, 2.8, 8.5);
+    return (b1 + b2) * pad_fade;
+}
+
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
-    out.clip_pos = frame.view_proj * vec4<f32>(in.position, 1.0);
+    var cam_rel = in.position;
+    // Step 6: displace innermost clipmap ring vertices with sparse 5-50 m weathered crater bowls
+    // when close to the surface (< 18 km; strictly 0.0 at 100 km llo so orbital views stay bit-unchanged).
+    if (material.lighting_mode < 0.5 && material._plume_pad > 0.5) {
+        let cam_alt_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
+        if (cam_alt_m < 18000.0) {
+            let bowl_w = 1.0 - smoothstep(2000.0, 18000.0, cam_alt_m);
+            let dist_m = length(cam_rel);
+            let ring_w = 1.0 - smoothstep(600.0, 2200.0, dist_m);
+            if (bowl_w * ring_w > 0.001) {
+                let world = cam_rel + frame.camera_pos_world_f32;
+                let up_v = safe_normalize3(world, vec3<f32>(0.0, 1.0, 0.0));
+                let east_v = safe_normalize3(vec3<f32>(-up_v.z, 0.0, up_v.x), vec3<f32>(1.0, 0.0, 0.0));
+                let north_v = safe_normalize3(cross(up_v, east_v), vec3<f32>(0.0, 0.0, 1.0));
+                let cam_en = world_to_east_north(frame.camera_pos_world_f32);
+                let en_m = cam_en + vec2<f32>(dot(cam_rel, east_v), dot(cam_rel, north_v));
+                let dh = eval_step6_crater_bowls_en(en_m) * bowl_w * ring_w;
+                cam_rel = cam_rel + up_v * dh;
+            }
+        }
+    }
+    out.clip_pos = frame.view_proj * vec4<f32>(cam_rel, 1.0);
     out.normal = in.normal;
     out.uv = in.uv;
-    out.cam_rel = in.position;
+    out.cam_rel = cam_rel;
     return out;
 }
 
@@ -1242,6 +1326,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // instead of adding to 1.737e6 m world_f32 (which quantizes to 12.5 cm in f32).
             let cam_uv_m = world_to_east_north(frame.camera_pos_world_f32);
             let uv_m = cam_uv_m + vec2<f32>(dot(in.cam_rel, tang_e), dot(in.cam_rel, tang_n));
+            // Step 6: analytical normal slope of the sparse 5-50 m crater bowls (< 2.2 km ring)
+            let bowl_ring_w = (1.0 - smoothstep(600.0, 2200.0, dist_m)) * micro_w;
+            if (bowl_ring_w > 0.002) {
+                let beps = 0.5;
+                let bh_e = (eval_step6_crater_bowls_en(uv_m + vec2<f32>(beps, 0.0)) - eval_step6_crater_bowls_en(uv_m - vec2<f32>(beps, 0.0))) / (2.0 * beps);
+                let bh_n = (eval_step6_crater_bowls_en(uv_m + vec2<f32>(0.0, beps)) - eval_step6_crater_bowls_en(uv_m - vec2<f32>(0.0, beps))) / (2.0 * beps);
+                let bg = (tang_e * bh_e + tang_n * bh_n) * bowl_ring_w;
+                lunar_n = safe_normalize3(lunar_n - (bg - lunar_n * dot(bg, lunar_n)), lunar_n);
+            }
             let px_m = max(dist_m * 0.00105, 0.001);
 
             let fine_w = micro_band_weight(0.55, px_m) * (1.0 - smoothstep(180.0, 1400.0, dist_m));

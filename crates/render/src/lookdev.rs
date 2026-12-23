@@ -244,7 +244,7 @@ pub fn lookdev_includes_nac_for_band(_band: GlobeLodBand) -> bool {
 /// Look-dev site (lat, lon_east) in degrees. Default Reiner Gamma.
 /// t157: NOVA_LOOKDEV_SITE="lat,lon_east" aims the camera and the SLDEM clipmap
 /// at another site (e.g. Copernicus "9.62,339.92").
-fn lookdev_site_deg() -> (f64, f64) {
+pub(crate) fn lookdev_site_deg() -> (f64, f64) {
     if let Ok(v) = std::env::var("NOVA_LOOKDEV_SITE") {
         let parts: Vec<&str> = v.split(',').map(str::trim).collect();
         if parts.len() == 2 {
@@ -1302,7 +1302,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,

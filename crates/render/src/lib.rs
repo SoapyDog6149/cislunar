@@ -16,6 +16,7 @@ mod lookdev;
 mod mesh;
 mod moon_globe;
 pub mod pak;
+pub mod terrain_parity;
 mod plume;
 mod rocks;
 mod settings;

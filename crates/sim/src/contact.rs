@@ -1,0 +1,553 @@
+//! Step 6: 400 Hz sub-stepped lunar surface contact solver (`dt = 2.5 ms`, 2x per 200 Hz sim tick).
+//!
+//! - Per-footpad point/sphere probes + hull/nozzle probes querying `TerrainEval`.
+//! - Inelastic regolith spring-damper + Coulomb static/kinetic friction + swept anti-tunneling.
+//! - Consumes `BoulderCollider` instances matching `rocks::collider_rocks_in_bubble` (0–50 m,
+//!   height > 0.20 m) offset by the exact 20–35% visual embed depth.
+
+use crate::constants::{DRY_MASS_KG, FOOTPADS_BODY_M, IXX_WET_DRY, IYY_WET_DRY, IZZ_WET_DRY, MOON_MU_M3_S2, MOON_RADIUS_M};
+use crate::terrain_eval::{TerrainEval, TileHeightProvider};
+
+/// 400 Hz contact substep (`dt = 2.5 ms`, 2 substeps per 200 Hz physics tick).
+pub const CONTACT_SUBSTEP_DT_S: f64 = 0.0025;
+pub const CONTACT_SUBSTEPS_PER_200HZ_TICK: usize = 2;
+
+/// Local surface-frame rigid-body state (+Z = local up, +X = east, +Y = north).
+#[derive(Clone, Debug)]
+pub struct LanderContactState {
+    pub pos_m: [f64; 3],
+    pub vel_mps: [f64; 3],
+    /// Unit quaternion (w, x, y, z) rotating body frame -> local ENU frame.
+    pub quat: [f64; 4],
+    /// Body-frame angular velocity (rad/s).
+    pub omega_body: [f64; 3],
+    pub mass_kg: f64,
+    pub inertia_body: [f64; 3],
+}
+
+impl LanderContactState {
+    pub fn nova_c_dry(pos_m: [f64; 3], vel_mps: [f64; 3]) -> Self {
+        Self {
+            pos_m,
+            vel_mps,
+            quat: [1.0, 0.0, 0.0, 0.0],
+            omega_body: [0.0, 0.0, 0.0],
+            mass_kg: DRY_MASS_KG,
+            inertia_body: [IXX_WET_DRY.1, IYY_WET_DRY.1, IZZ_WET_DRY.1],
+        }
+    }
+
+    /// Tilt angle of body +Z axis from local +Z up (degrees).
+    pub fn tilt_deg(&self) -> f64 {
+        let up_b = quat_rotate(self.quat, [0.0, 0.0, 1.0]);
+        up_b[2].clamp(-1.0, 1.0).acos().to_degrees()
+    }
+}
+
+/// Spherical/point contact probe attached in body coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct ContactProbe {
+    pub pos_body_m: [f64; 3],
+    pub radius_m: f64,
+    pub is_footpad: bool,
+}
+
+/// Embedded boulder collider matching `rocks::collider_rocks_in_bubble` (> 0.20 m inside 0–50 m).
+#[derive(Clone, Copy, Debug)]
+pub struct BoulderCollider {
+    /// Local ENU position of the rock's surface-contact base (x=east, y=north, z=ground height_m).
+    pub base_enu_m: [f64; 3],
+    /// Horizontal bounding radius (m).
+    pub radius_m: f64,
+    /// Total unembedded rock height (m).
+    pub full_height_m: f64,
+    /// Visual embed fraction in `[0.20, 0.35]` matching `rocks.rs`.
+    pub embed_frac: f64,
+}
+
+impl BoulderCollider {
+    /// Exposed crown height above local terrain after applying the exact 20–35% embed depth.
+    #[inline]
+    pub fn exposed_crown_height_m(&self) -> f64 {
+        self.full_height_m * (1.0 - self.embed_frac.clamp(0.20, 0.35))
+    }
+
+    /// Sphere center in local ENU coordinates representing the exposed boulder crown.
+    #[inline]
+    pub fn crown_sphere(&self) -> ([f64; 3], f64) {
+        let crown_h = self.exposed_crown_height_m();
+        let r = self.radius_m.max(0.15);
+        // Place sphere top at base_z + crown_h
+        let cz = self.base_enu_m[2] + crown_h - r;
+        ([self.base_enu_m[0], self.base_enu_m[1], cz], r)
+    }
+}
+
+/// Regolith contact material parameters.
+#[derive(Clone, Copy, Debug)]
+pub struct RegolithContactParams {
+    pub k_normal_n_per_m: f64,
+    pub c_normal_ns_per_m: f64,
+    pub mu_static: f64,
+    pub mu_kinetic: f64,
+    pub stick_vel_mps: f64,
+    pub gravity_mps2: f64,
+}
+
+impl Default for RegolithContactParams {
+    fn default() -> Self {
+        Self {
+            // Inelastic lunar regolith: stiff enough to prevent > 3 cm sink under 940 kg * 1.62 m/s^2,
+            // heavily damped (zeta ~ 0.9) so touchdown settles without trampoline bounce.
+            k_normal_n_per_m: 1.4e5,
+            c_normal_ns_per_m: 2.2e4,
+            mu_static: 0.72,
+            mu_kinetic: 0.58,
+            stick_vel_mps: 0.04,
+            gravity_mps2: MOON_MU_M3_S2 / (MOON_RADIUS_M * MOON_RADIUS_M),
+        }
+    }
+}
+
+/// Default Nova-C probe set: 4 footpads + engine nozzle + lower tank ring + upper bus safety probes.
+pub fn default_nova_c_probes() -> Vec<ContactProbe> {
+    let mut probes = Vec::with_capacity(9);
+    for &fp in &FOOTPADS_BODY_M {
+        probes.push(ContactProbe {
+            pos_body_m: fp,
+            radius_m: 0.16,
+            is_footpad: true,
+        });
+    }
+    // Engine nozzle exit probe (centerline, above footpad plane)
+    probes.push(ContactProbe {
+        pos_body_m: [0.0, 0.0, -1.45],
+        radius_m: 0.25,
+        is_footpad: false,
+    });
+    // Lower hull/tank probes
+    for &(x, y) in &[(0.85, 0.0), (-0.85, 0.0), (0.0, 0.85), (0.0, -0.85)] {
+        probes.push(ContactProbe {
+            pos_body_m: [x, y, -0.60],
+            radius_m: 0.22,
+            is_footpad: false,
+        });
+    }
+    probes
+}
+
+/// Local surface height & normal query abstraction (satisfied by `TerrainEval` + analytic slopes).
+pub trait LocalSurfaceQuery {
+    /// Returns `(ground_z_m, unit_normal_enu)` at local horizontal `(east_m, north_m)`.
+    fn query_enu(&self, east_m: f64, north_m: f64) -> (f64, [f64; 3]);
+}
+
+/// Adapter binding `TerrainEval` at a landing site to `LocalSurfaceQuery`.
+pub struct TerrainEvalEnuSurface<'a, P: TileHeightProvider> {
+    pub eval: &'a TerrainEval<P>,
+    pub site_dir: [f64; 3],
+    pub east: [f64; 3],
+    pub north: [f64; 3],
+    pub ref_height_m: f64,
+}
+
+impl<'a, P: TileHeightProvider> TerrainEvalEnuSurface<'a, P> {
+    pub fn new(eval: &'a TerrainEval<P>, site_lat_deg: f64, site_lon_east_deg: f64) -> Self {
+        let lat = site_lat_deg.to_radians();
+        let lon = site_lon_east_deg.to_radians();
+        let site_dir = [lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()];
+        let east_raw = [-site_dir[2], 0.0, site_dir[0]];
+        let elen = (east_raw[0] * east_raw[0] + east_raw[2] * east_raw[2]).sqrt().max(1e-12);
+        let east = [east_raw[0] / elen, 0.0, east_raw[2] / elen];
+        let north = cross3(site_dir, east);
+        let ref_h = eval.eval_height_and_normal(site_dir).height_m as f64;
+        Self {
+            eval,
+            site_dir,
+            east,
+            north,
+            ref_height_m: ref_h,
+        }
+    }
+}
+
+impl<'a, P: TileHeightProvider> LocalSurfaceQuery for TerrainEvalEnuSurface<'a, P> {
+    fn query_enu(&self, east_m: f64, north_m: f64) -> (f64, [f64; 3]) {
+        let d_e = east_m / MOON_RADIUS_M;
+        let d_n = north_m / MOON_RADIUS_M;
+        let raw = [
+            self.site_dir[0] + self.east[0] * d_e + self.north[0] * d_n,
+            self.site_dir[1] + self.east[1] * d_e + self.north[1] * d_n,
+            self.site_dir[2] + self.east[2] * d_e + self.north[2] * d_n,
+        ];
+        let l = norm3(raw).max(1e-30);
+        let dir = [raw[0] / l, raw[1] / l, raw[2] / l];
+        let s = self.eval.eval_height_and_normal(dir);
+        let nw = [s.normal_local[0] as f64, s.normal_local[1] as f64, s.normal_local[2] as f64];
+        let n_enu = normalize3([dot3(nw, self.east), dot3(nw, self.north), dot3(nw, self.site_dir)]);
+        ((s.height_m as f64) - self.ref_height_m, n_enu)
+    }
+}
+
+/// Telemetry from a contact step / drop simulation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ContactStepStats {
+    pub active_contacts: usize,
+    pub boulder_contacts: usize,
+    pub max_penetration_m: f64,
+    pub max_normal_force_n: f64,
+    pub swept_clamps: usize,
+}
+
+/// Advance rigid body by one 200 Hz sim tick using 2x 400 Hz contact substeps (`dt = 2.5 ms`).
+pub fn step_200hz_with_400hz_contact<S: LocalSurfaceQuery>(
+    state: &mut LanderContactState,
+    probes: &[ContactProbe],
+    surface: &S,
+    boulders: &[BoulderCollider],
+    params: &RegolithContactParams,
+) -> ContactStepStats {
+    let mut agg = ContactStepStats::default();
+    for _ in 0..CONTACT_SUBSTEPS_PER_200HZ_TICK {
+        let st = step_400hz_substep(state, probes, surface, boulders, params, CONTACT_SUBSTEP_DT_S);
+        agg.active_contacts = agg.active_contacts.max(st.active_contacts);
+        agg.boulder_contacts = agg.boulder_contacts.max(st.boulder_contacts);
+        agg.max_penetration_m = agg.max_penetration_m.max(st.max_penetration_m);
+        agg.max_normal_force_n = agg.max_normal_force_n.max(st.max_normal_force_n);
+        agg.swept_clamps += st.swept_clamps;
+    }
+    agg
+}
+
+fn step_400hz_substep<S: LocalSurfaceQuery>(
+    state: &mut LanderContactState,
+    probes: &[ContactProbe],
+    surface: &S,
+    boulders: &[BoulderCollider],
+    params: &RegolithContactParams,
+    dt: f64,
+) -> ContactStepStats {
+    let mut stats = ContactStepStats::default();
+    let mut f_total = [0.0, 0.0, -state.mass_kg * params.gravity_mps2];
+    let mut tau_world = [0.0, 0.0, 0.0];
+    let omega_world = quat_rotate(state.quat, state.omega_body);
+
+    let mut max_swept_lift = 0.0_f64;
+
+    for probe in probes {
+        let r_world = quat_rotate(state.quat, probe.pos_body_m);
+        let p_world = add3(state.pos_m, r_world);
+        let v_probe = add3(state.vel_mps, cross3(omega_world, r_world));
+
+        // 1. Terrain contact with swept anti-tunneling check
+        let (gz, gnorm) = surface.query_enu(p_world[0], p_world[1]);
+        // Signed distance along surface normal from terrain plane to probe sphere bottom
+        let dz = (p_world[2] - gz) * gnorm[2];
+        let pen = probe.radius_m - dz;
+
+        // Swept anti-tunneling: predict next probe z and clamp if moving rapidly into surface
+        let p_next_z = p_world[2] + v_probe[2] * dt;
+        let next_pen = probe.radius_m - (p_next_z - gz) * gnorm[2];
+        if pen > 0.0 || next_pen > 0.08 {
+            let eff_pen = pen.max(0.0);
+            stats.active_contacts += 1;
+            stats.max_penetration_m = stats.max_penetration_m.max(eff_pen);
+
+            let vn = dot3(v_probe, gnorm);
+            // Unilateral inelastic spring-damper (Fn >= 0)
+            let fn_mag = (params.k_normal_n_per_m * eff_pen - params.c_normal_ns_per_m * vn).max(0.0);
+            stats.max_normal_force_n = stats.max_normal_force_n.max(fn_mag);
+
+            // Tangential velocity for Coulomb static / kinetic friction
+            let v_tang = sub3(v_probe, scale3(gnorm, vn));
+            let vt_speed = norm3(v_tang);
+            let f_fric = if vt_speed > 1e-9 && fn_mag > 0.0 {
+                let mu = if vt_speed < params.stick_vel_mps {
+                    params.mu_static
+                } else {
+                    params.mu_kinetic
+                };
+                // Proportional stick damping capped by Coulomb cone mu * Fn
+                let max_f = mu * fn_mag;
+                let desired_f = (state.mass_kg / (probes.len().max(1) as f64)) * (vt_speed / dt) * 0.65;
+                let f_mag = desired_f.min(max_f);
+                scale3(v_tang, -f_mag / vt_speed)
+            } else {
+                [0.0, 0.0, 0.0]
+            };
+
+            let f_contact = add3(scale3(gnorm, fn_mag), f_fric);
+            f_total = add3(f_total, f_contact);
+            tau_world = add3(tau_world, cross3(r_world, f_contact));
+
+            // Hard swept anti-tunneling positional guard (prevents > 6 cm deep penetration on fast impacts)
+            if eff_pen > 0.06 {
+                max_swept_lift = max_swept_lift.max(eff_pen - 0.06);
+                stats.swept_clamps += 1;
+            }
+        }
+
+        // 2. Embedded boulder collider contacts (> 0.20 m boulders inside 0–50 m bubble)
+        for b in boulders {
+            let (bc, br) = b.crown_sphere();
+            let dvec = sub3(p_world, bc);
+            let dist = norm3(dvec);
+            let sum_r = probe.radius_m + br;
+            if dist < sum_r && dist > 1e-9 {
+                let bnorm = scale3(dvec, 1.0 / dist);
+                // Only engage on upper/side exposed hemisphere above terrain
+                if p_world[2] >= b.base_enu_m[2] - 0.05 {
+                    let bpen = sum_r - dist;
+                    stats.active_contacts += 1;
+                    stats.boulder_contacts += 1;
+                    stats.max_penetration_m = stats.max_penetration_m.max(bpen);
+
+                    let vn = dot3(v_probe, bnorm);
+                    let fn_mag = (params.k_normal_n_per_m * 1.35 * bpen
+                        - params.c_normal_ns_per_m * 1.15 * vn)
+                        .max(0.0);
+                    stats.max_normal_force_n = stats.max_normal_force_n.max(fn_mag);
+
+                    let v_tang = sub3(v_probe, scale3(bnorm, vn));
+                    let vt_speed = norm3(v_tang);
+                    let f_fric = if vt_speed > 1e-9 && fn_mag > 0.0 {
+                        let mu = if vt_speed < params.stick_vel_mps {
+                            params.mu_static
+                        } else {
+                            params.mu_kinetic
+                        };
+                        let f_mag = ((state.mass_kg * 0.25) * (vt_speed / dt) * 0.6).min(mu * fn_mag);
+                        scale3(v_tang, -f_mag / vt_speed)
+                    } else {
+                        [0.0, 0.0, 0.0]
+                    };
+
+                    let f_contact = add3(scale3(bnorm, fn_mag), f_fric);
+                    f_total = add3(f_total, f_contact);
+                    tau_world = add3(tau_world, cross3(r_world, f_contact));
+                }
+            }
+        }
+    }
+
+    // Symplectic Euler integration at 400 Hz (dt = 2.5 ms)
+    let acc = scale3(f_total, 1.0 / state.mass_kg);
+    state.vel_mps = add3(state.vel_mps, scale3(acc, dt));
+    state.pos_m = add3(state.pos_m, scale3(state.vel_mps, dt));
+    if max_swept_lift > 0.0 {
+        state.pos_m[2] += max_swept_lift;
+        if state.vel_mps[2] < 0.0 {
+            state.vel_mps[2] = 0.0;
+        }
+    }
+
+    // Rotational dynamics in body frame: I * d(omega)/dt + omega x (I * omega) = tau_body
+    let tau_body = quat_rotate(quat_conj(state.quat), tau_world);
+    let iw = [
+        state.inertia_body[0] * state.omega_body[0],
+        state.inertia_body[1] * state.omega_body[1],
+        state.inertia_body[2] * state.omega_body[2],
+    ];
+    let gyro = cross3(state.omega_body, iw);
+    let alpha = [
+        (tau_body[0] - gyro[0]) / state.inertia_body[0],
+        (tau_body[1] - gyro[1]) / state.inertia_body[1],
+        (tau_body[2] - gyro[2]) / state.inertia_body[2],
+    ];
+    state.omega_body = add3(state.omega_body, scale3(alpha, dt));
+    // Gentle numerical angular damping only when in ground contact to model regolith pad-shear damping
+    if stats.active_contacts > 0 {
+        let damp = (-0.8 * dt).exp();
+        state.omega_body = scale3(state.omega_body, damp);
+    }
+
+    // Quaternion kinematic integration: dq/dt = 0.5 * q * (0, omega_body)
+    let q = state.quat;
+    let w = state.omega_body;
+    let dq = [
+        0.5 * (-q[1] * w[0] - q[2] * w[1] - q[3] * w[2]),
+        0.5 * (q[0] * w[0] + q[2] * w[2] - q[3] * w[1]),
+        0.5 * (q[0] * w[1] - q[1] * w[2] + q[3] * w[0]),
+        0.5 * (q[0] * w[2] + q[1] * w[1] - q[2] * w[0]),
+    ];
+    let qn = [
+        q[0] + dq[0] * dt,
+        q[1] + dq[1] * dt,
+        q[2] + dq[2] * dt,
+        q[3] + dq[3] * dt,
+    ];
+    let ql = (qn[0] * qn[0] + qn[1] * qn[1] + qn[2] * qn[2] + qn[3] * qn[3]).sqrt().max(1e-12);
+    state.quat = [qn[0] / ql, qn[1] / ql, qn[2] / ql, qn[3] / ql];
+
+    stats
+}
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+#[inline]
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+#[inline]
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+#[inline]
+fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+#[inline]
+fn norm3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+#[inline]
+fn normalize3(a: [f64; 3]) -> [f64; 3] {
+    let l = norm3(a).max(1e-12);
+    scale3(a, 1.0 / l)
+}
+#[inline]
+fn quat_conj(q: [f64; 4]) -> [f64; 4] {
+    [q[0], -q[1], -q[2], -q[3]]
+}
+#[inline]
+fn quat_rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let qv = [q[1], q[2], q[3]];
+    let t = scale3(cross3(qv, v), 2.0);
+    add3(add3(v, scale3(t, q[0])), cross3(qv, t))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SlopedPlaneSurface {
+        slope_x: f64, // dz/dx = tan(slope_rad)
+    }
+
+    impl LocalSurfaceQuery for SlopedPlaneSurface {
+        fn query_enu(&self, east_m: f64, _north_m: f64) -> (f64, [f64; 3]) {
+            let z = self.slope_x * east_m;
+            let n = normalize3([-self.slope_x, 0.0, 1.0]);
+            (z, n)
+        }
+    }
+
+    #[test]
+    fn drop_test_1_flat_mare_clean_touchdown() {
+        let surface = SlopedPlaneSurface { slope_x: 1.0_f64.to_radians().tan() }; // 1 deg (< 2 deg)
+        let probes = default_nova_c_probes();
+        let params = RegolithContactParams::default();
+        // Footpads at z_body = -1.92 m, radius 0.16 m -> touchdown at pos_z ~ 2.08 m; drop from +1.0 m above ground
+        let mut state = LanderContactState::nova_c_dry([0.0, 0.0, 3.08], [0.0, 0.0, -1.2]);
+        let mut max_pen = 0.0_f64;
+        let mut max_fn = 0.0_f64;
+        for _ in 0..800 {
+            // 4.0 s @ 200 Hz (1600 substeps @ 400 Hz)
+            let st = step_200hz_with_400hz_contact(&mut state, &probes, &surface, &[], &params);
+            max_pen = max_pen.max(st.max_penetration_m);
+            max_fn = max_fn.max(st.max_normal_force_n);
+        }
+        let speed = norm3(state.vel_mps);
+        let tilt = state.tilt_deg();
+        println!(
+            "DROP1 flat_mare(1 deg): final_z={:.3}m speed={:.4}m/s tilt={:.2}deg max_pen={:.4}m max_fn={:.0}N",
+            state.pos_m[2], speed, tilt, max_pen, max_fn
+        );
+        assert!(speed < 0.02, "lander did not settle: speed={speed}");
+        assert!(tilt < 2.5, "excessive tilt on flat mare: {tilt}");
+        assert!(max_pen < 0.07, "excessive penetration: {max_pen}");
+        assert!(state.pos_m[2] > 1.95 && state.pos_m[2] < 2.20, "bad settled height: {}", state.pos_m[2]);
+    }
+
+    #[test]
+    fn drop_test_2_crater_wall_12deg_slope() {
+        let slope_deg = 12.0_f64;
+        let surface = SlopedPlaneSurface { slope_x: slope_deg.to_radians().tan() };
+        let probes = default_nova_c_probes();
+        let params = RegolithContactParams::default();
+        let mut state = LanderContactState::nova_c_dry([0.0, 0.0, 2.95], [0.0, 0.0, -1.0]);
+        let mut max_pen = 0.0_f64;
+        for _ in 0..1000 {
+            // 5.0 s @ 200 Hz
+            let st = step_200hz_with_400hz_contact(&mut state, &probes, &surface, &[], &params);
+            max_pen = max_pen.max(st.max_penetration_m);
+        }
+        let speed = norm3(state.vel_mps);
+        let tilt = state.tilt_deg();
+        println!(
+            "DROP2 crater_wall(12 deg): final_pos=({:.2},{:.2},{:.2})m speed={:.4}m/s tilt={:.2}deg max_pen={:.4}m",
+            state.pos_m[0], state.pos_m[1], state.pos_m[2], speed, tilt, max_pen
+        );
+        assert!(speed < 0.05, "downhill slide not arrested by Coulomb friction: speed={speed}");
+        assert!((tilt - slope_deg).abs() < 3.0, "lander should align with 12 deg wall, got {tilt:.2} deg");
+        assert!(max_pen < 0.08, "tunneling on sloped wall: max_pen={max_pen}");
+    }
+
+    #[test]
+    fn drop_test_3_straddling_embedded_boulder() {
+        let surface = SlopedPlaneSurface { slope_x: 0.0 };
+        let probes = default_nova_c_probes();
+        let params = RegolithContactParams::default();
+        // 0.60 m boulder embedded 28% -> exposed crown height = 0.432 m under the (+1.32, +1.32) footpad
+        let boulder = BoulderCollider {
+            base_enu_m: [1.32, 1.32, 0.0],
+            radius_m: 0.38,
+            full_height_m: 0.60,
+            embed_frac: 0.28,
+        };
+        let mut state = LanderContactState::nova_c_dry([0.0, 0.0, 3.00], [0.0, 0.0, -0.9]);
+        let mut boulder_hits = 0usize;
+        let mut max_pen = 0.0_f64;
+        for _ in 0..900 {
+            let st = step_200hz_with_400hz_contact(&mut state, &probes, &surface, &[boulder], &params);
+            boulder_hits += st.boulder_contacts;
+            max_pen = max_pen.max(st.max_penetration_m);
+        }
+        let speed = norm3(state.vel_mps);
+        let tilt = state.tilt_deg();
+        println!(
+            "DROP3 embedded_boulder(h=0.60m,embed=28%,crown={:.3}m): hits={boulder_hits} final_speed={:.4}m/s tilt={:.2}deg max_pen={:.4}m",
+            boulder.exposed_crown_height_m(), speed, tilt, max_pen
+        );
+        assert!(boulder_hits > 100, "footpad did not engage boulder collider");
+        assert!(tilt > 4.0 && tilt < 22.0, "expected realistic boulder-induced tilt, got {tilt:.2} deg");
+        assert!(speed < 0.05, "lander did not settle on boulder: speed={speed}");
+        assert!(max_pen < 0.07, "excessive interpenetration: {max_pen}");
+    }
+
+    #[test]
+    fn drop_test_4_lateral_drift_coulomb_arrest() {
+        let surface = SlopedPlaneSurface { slope_x: 0.0 };
+        let probes = default_nova_c_probes();
+        let params = RegolithContactParams::default();
+        // 1.5 m/s lateral drift + -0.8 m/s vertical touchdown
+        let mut state = LanderContactState::nova_c_dry([0.0, 0.0, 2.55], [1.5, 0.0, -0.8]);
+        let mut max_tilt = 0.0_f64;
+        let mut max_pen = 0.0_f64;
+        for _ in 0..1000 {
+            let st = step_200hz_with_400hz_contact(&mut state, &probes, &surface, &[], &params);
+            max_tilt = max_tilt.max(state.tilt_deg());
+            max_pen = max_pen.max(st.max_penetration_m);
+        }
+        let final_lat = (state.vel_mps[0].hypot(state.vel_mps[1])).abs();
+        let final_tilt = state.tilt_deg();
+        println!(
+            "DROP4 lateral_drift(1.5m/s): slide_dist={:.2}m final_lat_v={:.4}m/s peak_tilt={:.2}deg final_tilt={:.2}deg max_pen={:.4}m",
+            state.pos_m[0], final_lat, max_tilt, final_tilt, max_pen
+        );
+        assert!(final_lat < 0.02, "lateral drift not arrested: {final_lat}");
+        assert!(state.pos_m[0] > 0.25 && state.pos_m[0] < 3.5, "unexpected slide distance: {}", state.pos_m[0]);
+        assert!(max_tilt > 1.0 && final_tilt < 5.0, "expected realistic pitch rocking then upright settle: peak={max_tilt:.2} final={final_tilt:.2}");
+        assert!(max_pen < 0.07, "tunneling during lateral drift: {max_pen}");
+    }
+}
