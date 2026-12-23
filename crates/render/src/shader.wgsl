@@ -520,8 +520,18 @@ fn sample_height_bicubic(uv: vec2<f32>) -> f32 {
 // --- t201 camera-centered toroidal clipmap rings ---
 // normal_tex: height pages, RING x RING aproned 264 tiles per level, levels L0..L8 stacked vertically.
 // albedo_tex: albedo pages, RING x RING tiles of 258 (256 + 1 px apron) per level, L0..L7 stacked.
-// frame._pad_local_n = cube face index loaded for the camera (0..5: +X -X +Y -Y +Z -Z).
-const TOR_RING: i32 = 8;
+// frame._pad_local_n = packed faces (0..2/3..5/6..8), count (9..11), ring (12..15).
+// Default RING=8; dual-face atlases encode ring in _pad_local_n bits 12..15.
+const TOR_RING_DEFAULT: i32 = 8;
+
+fn tor_ring() -> i32 {
+    let packed = u32(frame._pad_local_n);
+    let r = i32((packed >> 12u) & 15u);
+    if (r >= 1 && r <= 8) {
+        return r;
+    }
+    return TOR_RING_DEFAULT;
+}
 
 fn tor_face_of(p: vec3<f32>) -> i32 {
     let ax = abs(p.x);
@@ -554,10 +564,11 @@ fn tor_face_uv(face: i32, p: vec3<f32>) -> vec2<f32> {
 }
 
 fn tor_origin(cam_tile: i32, n: i32) -> i32 {
-    if (n <= TOR_RING) {
+    let ring = tor_ring();
+    if (n <= ring) {
         return 0;
     }
-    return clamp(cam_tile - TOR_RING / 2, 0, n - TOR_RING);
+    return clamp(cam_tile - ring / 2, 0, n - ring);
 }
 
 struct TorLoc {
@@ -567,48 +578,66 @@ struct TorLoc {
     slot: vec2<i32>,
 }
 
+// Resident face slot (0..) for a cube face, or -1 if that face was not streamed.
+fn tor_face_slot(face: i32) -> i32 {
+    let packed = u32(frame._pad_local_n);
+    let count = i32((packed >> 9u) & 7u);
+    for (var i = 0; i < count; i++) {
+        let f = i32((packed >> u32(i * 3)) & 7u);
+        if (f == face) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 // Locate a face-uv sample at a level. ok=false when the tile is outside the camera window
-// or the point lies on another cube face.
+// or the point lies on a cube face that was not streamed.
 fn tor_locate(level: i32, face: i32, uv: vec2<f32>) -> TorLoc {
     var out: TorLoc;
     out.ok = false;
     out.local = vec2<f32>(0.0);
     out.slot = vec2<i32>(0);
-    let loaded = i32(frame._pad_local_n + 0.5);
-    if (face != loaded) {
+    let face_slot = tor_face_slot(face);
+    if (face_slot < 0) {
         return out;
     }
     let n = i32(1u << u32(level));
     let px = clamp(uv, vec2<f32>(0.0), vec2<f32>(0.999999)) * f32(n * 256);
     let tile = vec2<i32>(i32(floor(px.x / 256.0)), i32(floor(px.y / 256.0)));
     let cam = frame.camera_pos_world_f32;
-    let cuv = tor_face_uv(loaded, cam);
+    // Window origin is recentred per resident face from the camera's UV on that face.
+    let cuv = tor_face_uv(face, cam);
     let ct = vec2<i32>(
         clamp(i32(cuv.x * f32(n)), 0, n - 1),
         clamp(i32(cuv.y * f32(n)), 0, n - 1),
     );
     let org = vec2<i32>(tor_origin(ct.x, n), tor_origin(ct.y, n));
-    let span = min(TOR_RING, n);
+    let ring = tor_ring();
+    let span = min(ring, n);
     if (tile.x < org.x || tile.y < org.y || tile.x >= org.x + span || tile.y >= org.y + span) {
         return out;
     }
     out.ok = true;
     out.local = px - vec2<f32>(tile) * 256.0;
-    out.slot = vec2<i32>(tile.x % TOR_RING, tile.y % TOR_RING);
+    out.slot = vec2<i32>(tile.x % ring, tile.y % ring);
     return out;
 }
 
-fn tor_height_texel(level: i32, slot: vec2<i32>, local_apron: vec2<i32>) -> f32 {
+fn tor_height_texel(level: i32, face: i32, slot: vec2<i32>, local_apron: vec2<i32>) -> f32 {
+    let face_slot = max(tor_face_slot(face), 0);
+    let ring = tor_ring();
+    let level_w = 3 * ring * 264;
     let c = vec2<i32>(
-        (level % 3) * TOR_RING * 264 + slot.x * 264 + clamp(local_apron.x, 0, 263),
-        (level / 3) * TOR_RING * 264 + slot.y * 264 + clamp(local_apron.y, 0, 263),
+        face_slot * level_w + (level % 3) * ring * 264 + slot.x * 264 + clamp(local_apron.x, 0, 263),
+        (level / 3) * ring * 264 + slot.y * 264 + clamp(local_apron.y, 0, 263),
     );
     let rg = textureLoad(normal_tex, c, 0).rg;
     let u = round(rg.r * 255.0) + round(rg.g * 255.0) * 256.0;
     return u * (20000.0 / 65535.0) - 10000.0;
 }
 
-fn tor_height_bicubic(level: i32, loc: TorLoc) -> f32 {
+fn tor_height_bicubic(level: i32, face: i32, loc: TorLoc) -> f32 {
     // stored coordinate: interior starts at apron 4
     let xy = loc.local + vec2<f32>(4.0) - vec2<f32>(0.5);
     let base = vec2<i32>(i32(floor(xy.x)), i32(floor(xy.y)));
@@ -616,32 +645,35 @@ fn tor_height_bicubic(level: i32, loc: TorLoc) -> f32 {
     var rows: array<f32, 4>;
     for (var j = 0; j < 4; j++) {
         let rr = base.y + j - 1;
-        let p0 = tor_height_texel(level, loc.slot, vec2<i32>(base.x - 1, rr));
-        let p1 = tor_height_texel(level, loc.slot, vec2<i32>(base.x + 0, rr));
-        let p2 = tor_height_texel(level, loc.slot, vec2<i32>(base.x + 1, rr));
-        let p3 = tor_height_texel(level, loc.slot, vec2<i32>(base.x + 2, rr));
+        let p0 = tor_height_texel(level, face, loc.slot, vec2<i32>(base.x - 1, rr));
+        let p1 = tor_height_texel(level, face, loc.slot, vec2<i32>(base.x + 0, rr));
+        let p2 = tor_height_texel(level, face, loc.slot, vec2<i32>(base.x + 1, rr));
+        let p3 = tor_height_texel(level, face, loc.slot, vec2<i32>(base.x + 2, rr));
         rows[j] = catmull_rom_1d(p0, p1, p2, p3, f.x);
     }
     return catmull_rom_1d(rows[0], rows[1], rows[2], rows[3], f.y);
 }
 
-fn tor_albedo_texel(level: i32, slot: vec2<i32>, stored: vec2<i32>) -> vec3<f32> {
+fn tor_albedo_texel(level: i32, face: i32, slot: vec2<i32>, stored: vec2<i32>) -> vec3<f32> {
+    let face_slot = max(tor_face_slot(face), 0);
+    let ring = tor_ring();
+    let level_w = 3 * ring * 258;
     let c = vec2<i32>(
-        (level % 3) * TOR_RING * 258 + slot.x * 258 + clamp(stored.x, 0, 257),
-        (level / 3) * TOR_RING * 258 + slot.y * 258 + clamp(stored.y, 0, 257),
+        face_slot * level_w + (level % 3) * ring * 258 + slot.x * 258 + clamp(stored.x, 0, 257),
+        (level / 3) * ring * 258 + slot.y * 258 + clamp(stored.y, 0, 257),
     );
     return textureLoad(albedo_tex, c, 0).rgb;
 }
 
-fn tor_albedo_bilinear(level: i32, loc: TorLoc) -> vec3<f32> {
+fn tor_albedo_bilinear(level: i32, face: i32, loc: TorLoc) -> vec3<f32> {
     // stored coordinate: interior starts at apron 1; texel centers at +0.5
     let xy = loc.local + vec2<f32>(1.0) - vec2<f32>(0.5);
     let base = vec2<i32>(i32(floor(xy.x)), i32(floor(xy.y)));
     let f = xy - vec2<f32>(base);
-    let c00 = tor_albedo_texel(level, loc.slot, base);
-    let c10 = tor_albedo_texel(level, loc.slot, base + vec2<i32>(1, 0));
-    let c01 = tor_albedo_texel(level, loc.slot, base + vec2<i32>(0, 1));
-    let c11 = tor_albedo_texel(level, loc.slot, base + vec2<i32>(1, 1));
+    let c00 = tor_albedo_texel(level, face, loc.slot, base);
+    let c10 = tor_albedo_texel(level, face, loc.slot, base + vec2<i32>(1, 0));
+    let c01 = tor_albedo_texel(level, face, loc.slot, base + vec2<i32>(0, 1));
+    let c11 = tor_albedo_texel(level, face, loc.slot, base + vec2<i32>(1, 1));
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
@@ -668,10 +700,10 @@ fn tor_normal(p: vec3<f32>) -> vec3<f32> {
     let loc = tor_locate(level, face, uv);
     let n_face = f32(256u << u32(level));
     let step = 1.0 / n_face; // one texel in face uv
-    let h_e = tor_height_bicubic(level, tor_locate_offset(level, face, uv, vec2<f32>(step, 0.0)));
-    let h_w = tor_height_bicubic(level, tor_locate_offset(level, face, uv, vec2<f32>(-step, 0.0)));
-    let h_n = tor_height_bicubic(level, tor_locate_offset(level, face, uv, vec2<f32>(0.0, -step)));
-    let h_s = tor_height_bicubic(level, tor_locate_offset(level, face, uv, vec2<f32>(0.0, step)));
+    let h_e = tor_height_bicubic(level, face, tor_locate_offset(level, face, uv, vec2<f32>(step, 0.0)));
+    let h_w = tor_height_bicubic(level, face, tor_locate_offset(level, face, uv, vec2<f32>(-step, 0.0)));
+    let h_n = tor_height_bicubic(level, face, tor_locate_offset(level, face, uv, vec2<f32>(0.0, -step)));
+    let h_s = tor_height_bicubic(level, face, tor_locate_offset(level, face, uv, vec2<f32>(0.0, step)));
     let texel_m = (3.14159265 * 0.5 * MOON_RADIUS_M) / n_face;
     let slope_e = clamp((h_e - h_w) / max(2.0 * texel_m, 1.0), -1.5, 1.5);
     let slope_n = clamp((h_n - h_s) / max(2.0 * texel_m, 1.0), -1.5, 1.5);
@@ -749,13 +781,19 @@ fn tor_dv_world(face: i32, uv: vec2<f32>, step: f32) -> vec3<f32> {
     return t / l;
 }
 
+// Pre-Step-3: kill BC1 RGB565 green/magenta chroma drift at low altitude.
+fn desaturate_bc1_albedo(albedo: vec3<f32>) -> vec3<f32> {
+    let lum = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return mix(vec3<f32>(lum), albedo, 0.12);
+}
+
 fn tor_albedo(p: vec3<f32>) -> vec4<f32> {
     let face = tor_face_of(p);
     let uv = tor_face_uv(face, p);
     for (var l = 7; l >= 0; l--) {
         let loc = tor_locate(l, face, uv);
         if (loc.ok) {
-            return vec4<f32>(tor_albedo_bilinear(l, loc), 1.0);
+            return vec4<f32>(tor_albedo_bilinear(l, face, loc), 1.0);
         }
     }
     return vec4<f32>(0.5, 0.5, 0.5, 1.0);
@@ -800,13 +838,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             vec2<f32>(0.0), vec2<f32>(1.0));
         site_albedo = true;
     }
-    // t201: explicit LOD 0. Implicit-derivative textureSample can return NaN
-    // when screen-space UV derivatives are non-finite; level 0 does not use them.
-    var tex = textureSampleLevel(albedo_tex, albedo_samp, albedo_uv, 0.0);
+    // Pre-Step-3: explicit clamped LOD from screen-space UV derivatives (avoids
+    // NaN from implicit derivatives while allowing mipped orbital sampling).
+    let albedo_dims = vec2<f32>(textureDimensions(albedo_tex));
+    let max_mip = f32(max(textureNumLevels(albedo_tex), 1u) - 1u);
+    let ddx_tex = ddx_uv * albedo_dims;
+    let ddy_tex = ddy_uv * albedo_dims;
+    let lod_raw = 0.5 * log2(max(max(dot(ddx_tex, ddx_tex), dot(ddy_tex, ddy_tex)), 1e-12));
+    let lod = clamp(lod_raw, 0.0, max_mip);
+    var tex = textureSampleLevel(albedo_tex, albedo_samp, albedo_uv, lod);
     if (frame.local_n_half_deg > 0.5 && material.lighting_mode < 0.5 && material._plume_pad > 0.5) {
         tex = tor_albedo(in.cam_rel + frame.camera_pos_world_f32);
     }
     var albedo = tex.rgb;
+    // Pre-Step-3: Rec.709 desaturation on toroidal BC1 / site albedo paths.
+    if (frame.local_n_half_deg > 0.5 && material.lighting_mode < 0.5) {
+        albedo = desaturate_bc1_albedo(albedo);
+    }
     let dist_m = length(in.cam_rel);
     let mode = material.lighting_mode;
 

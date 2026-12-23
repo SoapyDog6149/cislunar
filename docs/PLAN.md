@@ -188,9 +188,9 @@ At startup, query `AdapterInfo` / device limits to select a tier (overridable in
 - [x] Locked baseline captures across `100 km`, `12 km`, and `0 m` confirming stable terrain and clean orbital limb/crater geometry.
 
 #### Pre-Step-3 shader polish (immediate)
-- [ ] **Kill low-altitude `BC1` green/magenta splotches:** In `shader.wgsl`, desaturate sampled `BC1` albedo toward Rec.709 luminance (`let lum = dot(albedo, vec3f(0.2126, 0.7152, 0.0722)); albedo = mix(vec3f(lum), albedo, 0.12);` or `0.0`) to eliminate `RGB565` endpoint quantization drift at low altitudes.
-- [ ] **Multi-face frustum streaming:** Include visible adjacent cube faces in the toroidal streamer when the frustum crosses a face seam to close right-limb seams.
-- [ ] **Finite clamped explicit LOD:** Pass `clamp(lod, 0.0, max_mip)` into `textureSampleLevel` so orbital views stay crisp without grazing aliasing.
+- [x] **Kill low-altitude `BC1` green/magenta splotches:** In `shader.wgsl`, desaturate sampled `BC1` albedo toward Rec.709 luminance (`let lum = dot(albedo, vec3f(0.2126, 0.7152, 0.0722)); albedo = mix(vec3f(lum), albedo, 0.12);` or `0.0`) to eliminate `RGB565` endpoint quantization drift at low altitudes.
+- [x] **Multi-face frustum streaming:** Include visible adjacent cube faces in the toroidal streamer when the frustum crosses a face seam to close right-limb seams.
+- [x] **Finite clamped explicit LOD:** Pass `clamp(lod, 0.0, max_mip)` into `textureSampleLevel` so orbital views stay crisp without grazing aliasing.
 
 #### Step 3 — Physically based lunar lighting, exposure & tone-mapping (`shader.wgsl`)
 - [ ] **Lunar photometric BRDF:** Lommel–Seeliger–Lambert / Hapke regolith model with bounded opposition surge (backscatter near zero phase) and suppressed grazing specular sheen so slopes read as dusty regolith rather than plastic.

@@ -84,10 +84,14 @@ pub fn tiles_per_face(level: i32) -> i32 {
 
 /// Window origin so the RING window is centred on cam_tile, clamped to the face.
 pub fn window_origin(cam_tile: i32, n: i32) -> i32 {
-    if n <= RING {
+    window_origin_ring(cam_tile, n, RING)
+}
+
+pub fn window_origin_ring(cam_tile: i32, n: i32, ring: i32) -> i32 {
+    if n <= ring {
         return 0;
     }
-    (cam_tile - RING / 2).clamp(0, n - RING)
+    (cam_tile - ring / 2).clamp(0, n - ring)
 }
 
 fn ktx2_payload(path: &Path) -> Option<Vec<u8>> {
@@ -178,10 +182,127 @@ fn load_albedo_tile(root: &Path, level: i32, face: usize, ti: i32, tj: i32) -> O
     Some(decode_bc1(&p, TILE as usize, TILE as usize))
 }
 
+/// Max cube faces packed side-by-side in one atlas (2 keeps width ≤ 16384).
+pub const MAX_RESIDENT_FACES: usize = 2;
+
+/// Edge UV margin that pulls in an adjacent face for seam coverage.
+const SEAM_UV_MARGIN: f64 = 0.20;
+
 pub struct ToroidalTextures {
     pub height: wgpu::TextureView,
     pub albedo: wgpu::TextureView,
+    /// Packed resident face indices (0..5). Unused slots are 0x7.
+    pub faces: [usize; MAX_RESIDENT_FACES],
+    pub face_count: usize,
+    /// Primary camera face (faces[0]).
     pub face: usize,
+    /// Effective RING used for this atlas (8 single-face, 5 dual-face under 8192 limit).
+    pub ring: i32,
+}
+
+/// Pack face indices + count + ring into a f32-safe integer for `FrameUniforms._pad_local_n`.
+/// Layout: bits 0..2/3..5/6..8 = face0/1/2 (7=empty), 9..11 = count, 12..15 = ring.
+pub fn pack_faces_uniform(faces: &[usize]) -> f32 {
+    pack_faces_uniform_with_ring(faces, RING)
+}
+
+pub fn pack_faces_uniform_with_ring(faces: &[usize], ring: i32) -> f32 {
+    let count = faces.len().min(3);
+    let mut v = (count as u32) << 9;
+    for i in 0..3 {
+        let f = if i < count { (faces[i] as u32) & 7 } else { 7 };
+        v |= f << (3 * i);
+    }
+    v |= ((ring as u32) & 0xf) << 12;
+    v as f32
+}
+
+/// Faces that share an edge with `face` when the camera UV is within `SEAM_UV_MARGIN` of that edge.
+fn edge_neighbor_faces(face: usize, u: f64, v: f64) -> Vec<usize> {
+    // Neighbour table: (u0, u1, v0, v1) → adjacent face index.
+    // Matches bake_native_albedo_bc1 / face_uv conventions.
+    let (u0, u1, v0, v1) = match face {
+        0 => (4, 5, 2, 3), // +X: u0→+Z, u1→-Z, v0→+Y, v1→-Y
+        1 => (5, 4, 2, 3), // -X: u0→-Z, u1→+Z, v0→+Y, v1→-Y
+        2 => (1, 0, 5, 4), // +Y: u0→-X, u1→+X, v0→-Z, v1→+Z  (v decreases north in face_uv)
+        3 => (1, 0, 4, 5), // -Y
+        4 => (1, 0, 2, 3), // +Z: u0→-X, u1→+X, v0→+Y, v1→-Y
+        _ => (0, 1, 2, 3), // -Z: u0→+X, u1→-X, v0→+Y, v1→-Y
+    };
+    let mut out = Vec::new();
+    if u < SEAM_UV_MARGIN {
+        out.push(u0);
+    }
+    if u > 1.0 - SEAM_UV_MARGIN {
+        out.push(u1);
+    }
+    if v < SEAM_UV_MARGIN {
+        out.push(v0);
+    }
+    if v > 1.0 - SEAM_UV_MARGIN {
+        out.push(v1);
+    }
+    out
+}
+
+fn normalize3(p: [f64; 3]) -> [f64; 3] {
+    let n = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1e-30);
+    [p[0] / n, p[1] / n, p[2] / n]
+}
+
+/// Select primary + seam-adjacent faces (capped at `max_faces`) for frustum seam coverage.
+pub fn select_resident_faces(camera_world: [f64; 3], max_faces: usize) -> Vec<usize> {
+    let max_faces = max_faces.clamp(1, MAX_RESIDENT_FACES);
+    let primary = face_of(camera_world);
+    let (u, v) = face_uv(primary, camera_world);
+    let mut faces = vec![primary];
+    for n in edge_neighbor_faces(primary, u, v) {
+        if !faces.contains(&n) {
+            faces.push(n);
+        }
+    }
+    // Limb samples: offset the camera direction in local east/north/up so a wide
+    // orbital frustum that grazes a cube edge still pulls the adjacent face.
+    let cam = normalize3(camera_world);
+    // Build a crude tangent frame.
+    let up = if cam[1].abs() < 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let east = normalize3([
+        up[1] * cam[2] - up[2] * cam[1],
+        up[2] * cam[0] - up[0] * cam[2],
+        up[0] * cam[1] - up[1] * cam[0],
+    ]);
+    let north = normalize3([
+        cam[1] * east[2] - cam[2] * east[1],
+        cam[2] * east[0] - cam[0] * east[2],
+        cam[0] * east[1] - cam[1] * east[0],
+    ]);
+    const LIMB: f64 = 0.55;
+    for (e, n) in [
+        (LIMB, 0.0),
+        (-LIMB, 0.0),
+        (0.0, LIMB),
+        (0.0, -LIMB),
+        (LIMB, LIMB),
+        (-LIMB, LIMB),
+        (LIMB, -LIMB),
+        (-LIMB, -LIMB),
+    ] {
+        let p = normalize3([
+            cam[0] + east[0] * e + north[0] * n,
+            cam[1] + east[1] * e + north[1] * n,
+            cam[2] + east[2] * e + north[2] * n,
+        ]);
+        let f = face_of(p);
+        if !faces.contains(&f) {
+            faces.push(f);
+        }
+    }
+    faces.truncate(max_faces);
+    faces
 }
 
 fn create_empty_tex(
@@ -238,20 +359,43 @@ fn write_tile(
     );
 }
 
-/// Build camera-centred toroidal pages for the cube face under camera_world.
+/// Build camera-centred toroidal pages for the cube face(s) under camera_world.
 /// Streams one tile at a time via `queue.write_texture` to avoid large
-/// transient CPU staging buffers.
+/// transient CPU staging buffers. When the camera UV sits near a cube edge
+/// (or a wide limb sample crosses a seam), packs a second resident face
+/// side-by-side so the shader can close right-limb seams.
+///
+/// Dual-face atlases use `RING=5` so width stays ≤ 8192 (llvmpipe / many mobile
+/// limits). Single-face keeps full `RING=8`.
 pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, camera_world: [f64; 3]) -> ToroidalTextures {
+    build_ex(device, queue, camera_world, MAX_RESIDENT_FACES)
+}
+
+pub fn build_ex(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    camera_world: [f64; 3],
+    max_faces: usize,
+) -> ToroidalTextures {
     let root = tiles_root();
-    let face = face_of(camera_world);
-    let (cu, cv) = face_uv(face, camera_world);
+    let resident = select_resident_faces(camera_world, max_faces);
+    let face_count = resident.len();
+    let ring = if face_count > 1 { 5 } else { RING };
+    let primary = resident[0];
+    let (cu, cv) = face_uv(primary, camera_world);
     let mut missing = 0usize;
     let mut height_tiles = 0usize;
     let mut albedo_tiles = 0usize;
 
-    let hw_page = (RING * H_APRONED) as u32;
-    let hw = hw_page * 3;
-    let hh = hw_page * 3; // 3x3 grid of level pages
+    let hw_page = (ring * H_APRONED) as u32;
+    let level_w = hw_page * 3;
+    let level_h = hw_page * 3; // 3x3 grid of level pages
+    let hw = level_w * face_count as u32;
+    let hh = level_h;
+    assert!(
+        hw <= 8192 && hh <= 8192,
+        "toroidal atlas {hw}x{hh} exceeds 8192 limit (faces={face_count} ring={ring})"
+    );
     let h_tex = create_empty_tex(
         device,
         hw,
@@ -265,25 +409,30 @@ pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, camera_world: [f64; 3])
         px[1] = NEUTRAL_HEIGHT_HI;
     }
 
-    for level in 0..HEIGHT_LEVELS {
-        let n = tiles_per_face(level);
-        let ct_i = ((cu * n as f64) as i32).clamp(0, n - 1);
-        let ct_j = ((cv * n as f64) as i32).clamp(0, n - 1);
-        let oi = window_origin(ct_i, n);
-        let oj = window_origin(ct_j, n);
-        let span = RING.min(n);
-        for tj in oj..oj + span {
-            for ti in oi..oi + span {
-                let sx = ((level % 3) * RING * H_APRONED + ti.rem_euclid(RING) * H_APRONED) as u32;
-                let sy = ((level / 3) * RING * H_APRONED + tj.rem_euclid(RING) * H_APRONED) as u32;
-                match load_height_tile_rg8(&root, level, face, ti, tj) {
-                    Some(tile) => {
-                        height_tiles += 1;
-                        write_tile(queue, &h_tex, sx, sy, H_APRONED as u32, H_APRONED as u32, 2, &tile);
-                    }
-                    None => {
-                        missing += 1;
-                        write_tile(queue, &h_tex, sx, sy, H_APRONED as u32, H_APRONED as u32, 2, &neutral_h);
+    for (face_slot, &face) in resident.iter().enumerate() {
+        let (fcu, fcv) = face_uv(face, camera_world);
+        let x_base = (face_slot as u32) * level_w;
+        for level in 0..HEIGHT_LEVELS {
+            let n = tiles_per_face(level);
+            let ct_i = ((fcu * n as f64) as i32).clamp(0, n - 1);
+            let ct_j = ((fcv * n as f64) as i32).clamp(0, n - 1);
+            let oi = window_origin_ring(ct_i, n, ring);
+            let oj = window_origin_ring(ct_j, n, ring);
+            let span = ring.min(n);
+            for tj in oj..oj + span {
+                for ti in oi..oi + span {
+                    let sx = x_base
+                        + ((level % 3) * ring * H_APRONED + ti.rem_euclid(ring) * H_APRONED) as u32;
+                    let sy = ((level / 3) * ring * H_APRONED + tj.rem_euclid(ring) * H_APRONED) as u32;
+                    match load_height_tile_rg8(&root, level, face, ti, tj) {
+                        Some(tile) => {
+                            height_tiles += 1;
+                            write_tile(queue, &h_tex, sx, sy, H_APRONED as u32, H_APRONED as u32, 2, &tile);
+                        }
+                        None => {
+                            missing += 1;
+                            write_tile(queue, &h_tex, sx, sy, H_APRONED as u32, H_APRONED as u32, 2, &neutral_h);
+                        }
                     }
                 }
             }
@@ -291,9 +440,15 @@ pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, camera_world: [f64; 3])
     }
     let height = h_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let aw_page = (RING * A_STORED) as u32;
-    let aw = aw_page * 3;
-    let ah = aw_page * 3; // 3x3 grid of level pages
+    let aw_page = (ring * A_STORED) as u32;
+    let a_level_w = aw_page * 3;
+    let a_level_h = aw_page * 3;
+    let aw = a_level_w * face_count as u32;
+    let ah = a_level_h;
+    assert!(
+        aw <= 8192 && ah <= 8192,
+        "toroidal albedo atlas {aw}x{ah} exceeds 8192 limit (faces={face_count} ring={ring})"
+    );
     let a_tex = create_empty_tex(
         device,
         aw,
@@ -305,97 +460,123 @@ pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, camera_world: [f64; 3])
     let tile_n = TILE as usize;
     let mut stored = vec![0u8; stored_n * stored_n * 4];
 
-    for level in 0..ALBEDO_LEVELS {
-        let n = tiles_per_face(level);
-        let ct_i = ((cu * n as f64) as i32).clamp(0, n - 1);
-        let ct_j = ((cv * n as f64) as i32).clamp(0, n - 1);
-        let oi = window_origin(ct_i, n);
-        let oj = window_origin(ct_j, n);
-        let span = RING.min(n);
-        let mut cache: std::collections::HashMap<(i32, i32), Option<Vec<u8>>> =
-            std::collections::HashMap::new();
-        fn get_albedo<'a>(
-            root: &Path,
-            level: i32,
-            face: usize,
-            n: i32,
-            ti: i32,
-            tj: i32,
-            cache: &'a mut std::collections::HashMap<(i32, i32), Option<Vec<u8>>>,
-        ) -> Option<&'a [u8]> {
-            if ti < 0 || ti >= n || tj < 0 || tj >= n {
-                return None;
-            }
-            cache
-                .entry((ti, tj))
-                .or_insert_with(|| load_albedo_tile(root, level, face, ti, tj))
-                .as_deref()
-        }
-        for tj in oj..oj + span {
-            for ti in oi..oi + span {
-                let Some(center) = get_albedo(&root, level, face, n, ti, tj, &mut cache).map(|s| s.to_vec()) else {
-                    missing += 1;
-                    continue;
-                };
-                albedo_tiles += 1;
-                for y in 0..tile_n {
-                    let s = y * tile_n * 4;
-                    let d = ((y + 1) * stored_n + 1) * 4;
-                    stored[d..d + tile_n * 4].copy_from_slice(&center[s..s + tile_n * 4]);
+    for (face_slot, &face) in resident.iter().enumerate() {
+        let (fcu, fcv) = face_uv(face, camera_world);
+        let x_base = (face_slot as u32) * a_level_w;
+        for level in 0..ALBEDO_LEVELS {
+            let n = tiles_per_face(level);
+            let ct_i = ((fcu * n as f64) as i32).clamp(0, n - 1);
+            let ct_j = ((fcv * n as f64) as i32).clamp(0, n - 1);
+            let oi = window_origin_ring(ct_i, n, ring);
+            let oj = window_origin_ring(ct_j, n, ring);
+            let span = ring.min(n);
+            let mut cache: std::collections::HashMap<(i32, i32), Option<Vec<u8>>> =
+                std::collections::HashMap::new();
+            fn get_albedo<'a>(
+                root: &Path,
+                level: i32,
+                face: usize,
+                n: i32,
+                ti: i32,
+                tj: i32,
+                cache: &'a mut std::collections::HashMap<(i32, i32), Option<Vec<u8>>>,
+            ) -> Option<&'a [u8]> {
+                if ti < 0 || ti >= n || tj < 0 || tj >= n {
+                    return None;
                 }
-                for sy in -1..=TILE {
-                    for sx in -1..=TILE {
-                        let edge = sx < 0 || sy < 0 || sx >= TILE || sy >= TILE;
-                        if !edge {
-                            continue;
-                        }
-                        let mut nti = ti;
-                        let mut ntj = tj;
-                        let mut lx = sx;
-                        let mut ly = sy;
-                        if lx < 0 {
-                            nti -= 1;
-                            lx += TILE;
-                        }
-                        if lx >= TILE {
-                            nti += 1;
-                            lx -= TILE;
-                        }
-                        if ly < 0 {
-                            ntj -= 1;
-                            ly += TILE;
-                        }
-                        if ly >= TILE {
-                            ntj += 1;
-                            ly -= TILE;
-                        }
-                        let d = (((sy + 1) as usize) * stored_n + (sx + 1) as usize) * 4;
-                        if let Some(src_tile) = get_albedo(&root, level, face, n, nti, ntj, &mut cache) {
-                            let s = ((ly as usize) * tile_n + lx as usize) * 4;
-                            stored[d..d + 4].copy_from_slice(&src_tile[s..s + 4]);
-                        } else {
-                            // Face boundary or missing neighbour: clamp to center's own edge pixel
-                            // rather than wrapping to the opposite side.
-                            let cx = sx.clamp(0, TILE - 1) as usize;
-                            let cy = sy.clamp(0, TILE - 1) as usize;
-                            let s = (cy * tile_n + cx) * 4;
-                            stored[d..d + 4].copy_from_slice(&center[s..s + 4]);
+                cache
+                    .entry((ti, tj))
+                    .or_insert_with(|| load_albedo_tile(root, level, face, ti, tj))
+                    .as_deref()
+            }
+            for tj in oj..oj + span {
+                for ti in oi..oi + span {
+                    let Some(center) =
+                        get_albedo(&root, level, face, n, ti, tj, &mut cache).map(|s| s.to_vec())
+                    else {
+                        missing += 1;
+                        continue;
+                    };
+                    albedo_tiles += 1;
+                    for y in 0..tile_n {
+                        let s = y * tile_n * 4;
+                        let d = ((y + 1) * stored_n + 1) * 4;
+                        stored[d..d + tile_n * 4].copy_from_slice(&center[s..s + tile_n * 4]);
+                    }
+                    for sy in -1..=TILE {
+                        for sx in -1..=TILE {
+                            let edge = sx < 0 || sy < 0 || sx >= TILE || sy >= TILE;
+                            if !edge {
+                                continue;
+                            }
+                            let mut nti = ti;
+                            let mut ntj = tj;
+                            let mut lx = sx;
+                            let mut ly = sy;
+                            if lx < 0 {
+                                nti -= 1;
+                                lx += TILE;
+                            }
+                            if lx >= TILE {
+                                nti += 1;
+                                lx -= TILE;
+                            }
+                            if ly < 0 {
+                                ntj -= 1;
+                                ly += TILE;
+                            }
+                            if ly >= TILE {
+                                ntj += 1;
+                                ly -= TILE;
+                            }
+                            let d = (((sy + 1) as usize) * stored_n + (sx + 1) as usize) * 4;
+                            if let Some(src_tile) =
+                                get_albedo(&root, level, face, n, nti, ntj, &mut cache)
+                            {
+                                let s = ((ly as usize) * tile_n + lx as usize) * 4;
+                                stored[d..d + 4].copy_from_slice(&src_tile[s..s + 4]);
+                            } else {
+                                let cx = sx.clamp(0, TILE - 1) as usize;
+                                let cy = sy.clamp(0, TILE - 1) as usize;
+                                let s = (cy * tile_n + cx) * 4;
+                                stored[d..d + 4].copy_from_slice(&center[s..s + 4]);
+                            }
                         }
                     }
+                    let px = x_base
+                        + ((level % 3) * ring * A_STORED + ti.rem_euclid(ring) * A_STORED) as u32;
+                    let py =
+                        ((level / 3) * ring * A_STORED + tj.rem_euclid(ring) * A_STORED) as u32;
+                    write_tile(queue, &a_tex, px, py, A_STORED as u32, A_STORED as u32, 4, &stored);
                 }
-                let px = ((level % 3) * RING * A_STORED + ti.rem_euclid(RING) * A_STORED) as u32;
-                let py = ((level / 3) * RING * A_STORED + tj.rem_euclid(RING) * A_STORED) as u32;
-                write_tile(queue, &a_tex, px, py, A_STORED as u32, A_STORED as u32, 4, &stored);
             }
         }
     }
     let albedo = a_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
+    let mut faces_arr = [7usize; MAX_RESIDENT_FACES];
+    for (i, &f) in resident.iter().enumerate() {
+        faces_arr[i] = f;
+    }
+    let face_names: Vec<&str> = resident.iter().map(|&f| FACES[f]).collect();
     eprintln!(
-        "toroidal streaming: face={} cam_uv=({:.4},{:.4}) ring={} height L0-L8 tiles={} albedo L0-L7 tiles={} missing={} (static 4096 atlas not bound)",
-        FACES[face], cu, cv, RING, height_tiles, albedo_tiles, missing
+        "toroidal streaming: faces=[{}] cam_uv=({:.4},{:.4}) ring={} height L0-L8 tiles={} albedo L0-L7 tiles={} missing={} (static 4096 atlas not bound)",
+        face_names.join(","),
+        cu,
+        cv,
+        ring,
+        height_tiles,
+        albedo_tiles,
+        missing
     );
-    ToroidalTextures { height, albedo, face }
+    ToroidalTextures {
+        height,
+        albedo,
+        faces: faces_arr,
+        face_count,
+        face: primary,
+        ring,
+    }
 }
 
 #[cfg(test)]
@@ -433,5 +614,33 @@ mod tests {
             let (u, v) = face_uv(f, [0.0, 0.0, 0.0]);
             assert!(u.is_finite() && v.is_finite());
         }
+    }
+
+    #[test]
+    fn pack_faces_uniform_roundtrip_layout() {
+        let packed = pack_faces_uniform_with_ring(&[5, 0], 5) as u32;
+        assert_eq!(packed & 7, 5);
+        assert_eq!((packed >> 3) & 7, 0);
+        assert_eq!((packed >> 9) & 7, 2);
+        assert_eq!((packed >> 12) & 0xf, 5);
+    }
+
+    #[test]
+    fn select_resident_faces_includes_primary() {
+        // Reiner Gamma ≈ face -Z; near-center UV should still include primary.
+        let p = [0.5146037728568094, 0.13199688610611687, -0.84720704613443];
+        let faces = select_resident_faces(p, 2);
+        assert_eq!(faces[0], face_of(p));
+        assert!(!faces.is_empty());
+        assert!(faces.len() <= MAX_RESIDENT_FACES);
+    }
+
+    #[test]
+    fn select_resident_faces_pulls_neighbor_near_edge() {
+        // Point on +X face near u=0 edge should pull +Z.
+        let p = [1.0, 0.05, 0.95];
+        let faces = select_resident_faces(p, 2);
+        assert_eq!(faces[0], 0);
+        assert!(faces.len() >= 2, "expected seam neighbour, got {faces:?}");
     }
 }

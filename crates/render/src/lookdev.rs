@@ -1410,6 +1410,8 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     let mut local_n_half_deg = 0.0_f32;
     let mut local_n_center_lat = 0.0_f32;
     let mut local_n_center_lon = 0.0_f32;
+    // Packed toroidal resident-face uniform (set when toroidal streaming is active).
+    let mut toroidal_faces_packed: Option<f32> = None;
 
     match req.view {
         LookdevView::NearField | LookdevView::LowLunarOrbit | LookdevView::CloseField | LookdevView::LanderPad => {
@@ -1499,10 +1501,26 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             // normal map on the collar when the tile atlas is present.
             // t201: camera-centered toroidal streaming replaces the static 4096 atlas.
             let toroidal = if use_local_sldem_n {
-                Some(crate::toroidal::build(device, queue, [eye_out.x, eye_out.y, eye_out.z]))
+                // Multi-face only for wide Descent views (LLO / ~12 km near) where the
+                // frustum crosses cube seams. Pad/close keep RING=8 single-face density.
+                let max_faces = match req.view {
+                    LookdevView::LowLunarOrbit | LookdevView::NearField => 2,
+                    _ => 1,
+                };
+                Some(crate::toroidal::build_ex(
+                    device,
+                    queue,
+                    [eye_out.x, eye_out.y, eye_out.z],
+                    max_faces,
+                ))
             } else {
                 None
             };
+            if let Some(ref tor) = toroidal {
+                let faces: Vec<usize> = tor.faces[..tor.face_count].to_vec();
+                toroidal_faces_packed =
+                    Some(crate::toroidal::pack_faces_uniform_with_ring(&faces, tor.ring));
+            }
             let height_tile_atlas = toroidal
                 .as_ref()
                 .map(|t| (t.height.clone(), 1.0_f32, 0.0_f32, 0.0_f32));
@@ -2499,8 +2517,13 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     uniforms.local_n_center_lat = local_n_center_lat;
     uniforms.local_n_center_lon = local_n_center_lon;
     if local_n_half_deg > 0.5 {
-        let face = crate::toroidal::face_of([eye_out.x, eye_out.y, eye_out.z]);
-        uniforms._pad_local_n = face as f32;
+        if let Some(packed) = toroidal_faces_packed {
+            uniforms._pad_local_n = packed;
+            eprintln!("toroidal resident faces packed={}", packed as u32);
+        } else {
+            let face = crate::toroidal::face_of([eye_out.x, eye_out.y, eye_out.z]);
+            uniforms._pad_local_n = crate::toroidal::pack_faces_uniform(&[face]);
+        }
     }
     if local_n_half_deg > 0.5 {
         eprintln!(
