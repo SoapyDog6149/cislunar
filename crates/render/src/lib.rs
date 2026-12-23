@@ -15,6 +15,7 @@ mod lander;
 mod lookdev;
 mod mesh;
 mod moon_globe;
+pub mod pak;
 mod plume;
 mod rocks;
 mod settings;
@@ -37,7 +38,7 @@ pub use rocks::{
     COLLIDER_MIN_HEIGHT_M, PAD_CLEARANCE_RADIUS_M, ROCK_SCATTER_MAX_RADIUS_M,
 };
 pub use plume::{engine_glow_quads, nested_mesh_plume, volumetric_bounds_cone, NozzleAssumptions};
-pub use settings::{PlumeMode, RenderSettings};
+pub use settings::{PlumeMode, RenderSettings, StreamingPreset};
 pub use terrain::{
     load_nasa_reiner_heightfield, build_nac_albedo_matched_feathered, load_nasa_reiner_heightfield_moon_centered,
     load_nasa_reiner_plane_dev_fallback, HeightGrid, HeightMeta, HeightfieldMeshOptions,

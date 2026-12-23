@@ -94,8 +94,7 @@ pub fn window_origin_ring(cam_tile: i32, n: i32, ring: i32) -> i32 {
     (cam_tile - ring / 2).clamp(0, n - ring)
 }
 
-fn ktx2_payload(path: &Path) -> Option<Vec<u8>> {
-    let b = std::fs::read(path).ok()?;
+fn ktx2_payload_from_bytes(b: &[u8]) -> Option<Vec<u8>> {
     if b.len() < 104 || b[0] != 0xAB || &b[1..4] != b"KTX" {
         return None;
     }
@@ -106,6 +105,11 @@ fn ktx2_payload(path: &Path) -> Option<Vec<u8>> {
         return None;
     }
     Some(b[off..end].to_vec())
+}
+
+fn ktx2_payload(path: &Path) -> Option<Vec<u8>> {
+    let b = std::fs::read(path).ok()?;
+    ktx2_payload_from_bytes(&b)
 }
 
 fn tile_path(root: &Path, kind: &str, level: i32, face: usize, ti: i32, tj: i32) -> PathBuf {
@@ -371,6 +375,18 @@ pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, camera_world: [f64; 3])
     build_ex(device, queue, camera_world, MAX_RESIDENT_FACES)
 }
 
+/// Build toroidal textures honoring a Step 5 `StreamingPreset` (PLAN.md §4 tier budgets).
+pub fn build_with_preset(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    camera_world: [f64; 3],
+    preset: crate::StreamingPreset,
+) -> ToroidalTextures {
+    // Clamp resident faces so atlas width stays within 8192 px wgpu texture limit.
+    let max_faces = preset.max_resident_faces.clamp(1, 2);
+    build_ex(device, queue, camera_world, max_faces)
+}
+
 pub fn build_ex(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -386,6 +402,65 @@ pub fn build_ex(
     let mut missing = 0usize;
     let mut height_tiles = 0usize;
     let mut albedo_tiles = 0usize;
+
+    // Step 5: if NOVA_TILES_PAK is set, decode resident height & albedo tiles in parallel
+    // on background CPU worker threads (zero main-thread zstd/IO stalls).
+    let env_paks = crate::pak::open_env_paks();
+    let mut pak_decoded: std::collections::HashMap<crate::pak::TileKey, Vec<u8>> =
+        std::collections::HashMap::new();
+    if !env_paks.is_empty() {
+        let mut keys = Vec::new();
+        for &face in &resident {
+            let (fcu, fcv) = face_uv(face, camera_world);
+            for level in 0..HEIGHT_LEVELS {
+                let n = tiles_per_face(level);
+                let ct_i = ((fcu * n as f64) as i32).clamp(0, n - 1);
+                let ct_j = ((fcv * n as f64) as i32).clamp(0, n - 1);
+                let oi = window_origin_ring(ct_i, n, ring);
+                let oj = window_origin_ring(ct_j, n, ring);
+                let span = ring.min(n);
+                for tj in oj..oj + span {
+                    for ti in oi..oi + span {
+                        keys.push(crate::pak::TileKey::new(
+                            crate::pak::TileKind::HeightR16,
+                            level as u8,
+                            face as u8,
+                            ti as u32,
+                            tj as u32,
+                        ));
+                    }
+                }
+            }
+            for level in 0..ALBEDO_LEVELS {
+                let n = tiles_per_face(level);
+                let ct_i = ((fcu * n as f64) as i32).clamp(0, n - 1);
+                let ct_j = ((fcv * n as f64) as i32).clamp(0, n - 1);
+                let oi = window_origin_ring(ct_i, n, ring);
+                let oj = window_origin_ring(ct_j, n, ring);
+                let span = ring.min(n);
+                for tj in (oj - 1).max(0)..(oj + span + 1).min(n) {
+                    for ti in (oi - 1).max(0)..(oi + span + 1).min(n) {
+                        keys.push(crate::pak::TileKey::new(
+                            crate::pak::TileKind::AlbedoBc1,
+                            level as u8,
+                            face as u8,
+                            ti as u32,
+                            tj as u32,
+                        ));
+                    }
+                }
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let pool = crate::pak::PakDecodePool::new(env_paks, 4);
+        let batch = pool.decode_batch_parallel(&keys);
+        for item in batch {
+            if let Some(bytes) = item.bytes {
+                pak_decoded.insert(item.key, bytes);
+            }
+        }
+    }
 
     let hw_page = (ring * H_APRONED) as u32;
     let level_w = hw_page * 3;
@@ -424,7 +499,18 @@ pub fn build_ex(
                     let sx = x_base
                         + ((level % 3) * ring * H_APRONED + ti.rem_euclid(ring) * H_APRONED) as u32;
                     let sy = ((level / 3) * ring * H_APRONED + tj.rem_euclid(ring) * H_APRONED) as u32;
-                    match load_height_tile_rg8(&root, level, face, ti, tj) {
+                    let h_key = crate::pak::TileKey::new(
+                        crate::pak::TileKind::HeightR16,
+                        level as u8,
+                        face as u8,
+                        ti as u32,
+                        tj as u32,
+                    );
+                    let h_opt = pak_decoded
+                        .get(&h_key)
+                        .cloned()
+                        .or_else(|| load_height_tile_rg8(&root, level, face, ti, tj));
+                    match h_opt {
                         Some(tile) => {
                             height_tiles += 1;
                             write_tile(queue, &h_tex, sx, sy, H_APRONED as u32, H_APRONED as u32, 2, &tile);
@@ -474,6 +560,7 @@ pub fn build_ex(
                 std::collections::HashMap::new();
             fn get_albedo<'a>(
                 root: &Path,
+                pak_decoded: &std::collections::HashMap<crate::pak::TileKey, Vec<u8>>,
                 level: i32,
                 face: usize,
                 n: i32,
@@ -486,13 +573,26 @@ pub fn build_ex(
                 }
                 cache
                     .entry((ti, tj))
-                    .or_insert_with(|| load_albedo_tile(root, level, face, ti, tj))
+                    .or_insert_with(|| {
+                        let a_key = crate::pak::TileKey::new(
+                            crate::pak::TileKind::AlbedoBc1,
+                            level as u8,
+                            face as u8,
+                            ti as u32,
+                            tj as u32,
+                        );
+                        if let Some(ktx_bytes) = pak_decoded.get(&a_key) {
+                            let p = ktx2_payload_from_bytes(ktx_bytes)?;
+                            return Some(decode_bc1(&p, TILE as usize, TILE as usize));
+                        }
+                        load_albedo_tile(root, level, face, ti, tj)
+                    })
                     .as_deref()
             }
             for tj in oj..oj + span {
                 for ti in oi..oi + span {
                     let Some(center) =
-                        get_albedo(&root, level, face, n, ti, tj, &mut cache).map(|s| s.to_vec())
+                        get_albedo(&root, &pak_decoded, level, face, n, ti, tj, &mut cache).map(|s| s.to_vec())
                     else {
                         missing += 1;
                         continue;
@@ -531,7 +631,7 @@ pub fn build_ex(
                             }
                             let d = (((sy + 1) as usize) * stored_n + (sx + 1) as usize) * 4;
                             if let Some(src_tile) =
-                                get_albedo(&root, level, face, n, nti, ntj, &mut cache)
+                                get_albedo(&root, &pak_decoded, level, face, n, nti, ntj, &mut cache)
                             {
                                 let s = ((ly as usize) * tile_n + lx as usize) * 4;
                                 stored[d..d + 4].copy_from_slice(&src_tile[s..s + 4]);
