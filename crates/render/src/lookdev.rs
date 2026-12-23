@@ -1053,11 +1053,15 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let lat = lookdev_site_deg().0.to_radians();
             let lon = lookdev_site_deg().1.to_radians();
             let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
-            let site_r = MOON_RADIUS_M - 1_765.0;
+            // Step 9d: LanderPadCrosslit sits directly on the SLDEM surface (hover=0.0) so its
+            // 15-deg cross-lit shadow sweeps cleanly across the sunlit regolith in frame;
+            // LanderPad keeps PAD_HOVER_M (14.0 m) so step9c_pad.png stays unchanged.
+            let is_crosslit = matches!(req.view, LookdevView::LanderPadCrosslit);
+            let site_r = if is_crosslit { MOON_RADIUS_M - 1_767.9 } else { MOON_RADIUS_M - 1_765.0 };
             let surface = dir * site_r;
             let east = DVec3::new(-dir.z, 0.0, dir.x).normalize();
             let north = dir.cross(east).normalize();
-            let hover = PAD_HOVER_M;
+            let hover = if is_crosslit { 0.0 } else { PAD_HOVER_M };
             let mid = hover + 2.2; // mid-body
             // ~18 m out, slightly above mid-body; look at mid-body (not under the feet).
             let eye = surface + dir * (mid + 3.5) + east * 16.0 + north * 8.0;
@@ -2320,12 +2324,24 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     .map(|t| format!("{:.1}", t.reference_elevation_m))
                     .unwrap_or_else(|| "off".into())
             );
-            let lander_r = MOON_RADIUS_M + ground_h_m + terrain::NAC_ZFIGHT_BIAS_M;
+            // Step 9d: NAC patch is not drawn (lookdev_includes_nac_for_band == false), so adding
+            // NAC_ZFIGHT_BIAS_M (2.0 m) floated the landed lander 2.0 m above SLDEM, detaching its
+            // 15-deg shadow by 2.0 / tan(15 deg) = 7.46 m in DescentPriCutoff (and 16 m = 59.7 m in
+            // LanderPadCrosslit). Only keep NAC_ZFIGHT_BIAS_M + PAD_HOVER_M on LanderPad/BoulderField
+            // so step9c_pad.png stays bit-for-bit unchanged.
+            let nac_bias = if lookdev_includes_nac_for_band(lod.band)
+                || matches!(req.view, LookdevView::LanderPad | LookdevView::BoulderField)
+            {
+                terrain::NAC_ZFIGHT_BIAS_M
+            } else {
+                0.0
+            };
+            let lander_r = MOON_RADIUS_M + ground_h_m + nac_bias;
             // Pad look-dev: hover so the mesh plume below the engine is above
             // the surface instead of buried in the terrain (depth-occluded).
             let hover_m = match req.view {
-                LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField => PAD_HOVER_M,
-                LookdevView::DescentPriCutoff => 0.0,
+                LookdevView::LanderPad | LookdevView::BoulderField => PAD_HOVER_M,
+                LookdevView::LanderPadCrosslit | LookdevView::DescentPriCutoff => 0.0,
                 LookdevView::DescentVfx | LookdevView::DescentPri10m => 10.0,
                 LookdevView::DescentPri2m => 2.0,
                 _ => 0.0,
@@ -2359,8 +2375,11 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 let c = lander_origin - eye_out;
                 let center_cam = Vec3::new(c.x as f32, c.y as f32, c.z as f32);
                 let half = match req.view {
-                    // Step 9b CSM Cascade 0 tight 22 m lander volume (2.15 cm/texel) for crisp strut shadows.
-                    LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff => 22.0_f32,
+                    // Step 9b/9d CSM Cascade 0 tight lander volume: 22 m on LanderPad (unchanged),
+                    // 24 m on 15-deg cross-lit / cutoff views so the full 16.4 m bus shadow stays
+                    // strictly inside crisp Cascade 0 without blending into Cascade 1.
+                    LookdevView::LanderPad | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m => 22.0_f32,
+                    LookdevView::LanderPadCrosslit | LookdevView::DescentPriCutoff => 24.0_f32,
                     LookdevView::BoulderField => 48.0_f32,
                     // Cover the NAC patch so the ortho does not stamp a smaller dark square.
                     LookdevView::CloseField => 2200.0_f32,

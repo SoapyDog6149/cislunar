@@ -204,13 +204,13 @@ pub fn build_pri_instances(state: &PriDustState) -> Vec<PriInstance> {
         let t = (i as f32 + 0.5) / (cone_slices as f32);
         let dist = t * plume_len;
         let pos = state.nozzle_origin_cam + plume_axis * dist;
-        // Parabolic Prandtl-Meyer vacuum flare (curved bell profile, NOT straight ruler cone).
-        let rad = 0.24 + 0.16 * dist + 0.038 * dist * dist;
-        // Physical inverse-square axial density falloff + soft ground-intersection fade.
-        let axial_inv2 = 1.0 / (1.0 + 0.52 * dist).powi(2);
-        let ground_fade = ((plume_len - dist) / 1.4).clamp(0.0, 1.0).powf(0.75);
+        // Parabolic Prandtl-Meyer vacuum flare (wider, softer flared lower bell near ground contact).
+        let rad = 0.24 + 0.19 * dist + 0.062 * dist * dist;
+        // Physical inverse-square axial density falloff + softer ground-intersection fade.
+        let axial_inv2 = 1.0 / (1.0 + 0.56 * dist).powi(2);
+        let ground_fade = ((plume_len - dist) / 2.4).clamp(0.0, 1.0).powf(0.85);
         // Delicate translucent vacuum exhaust (brightest near bell, wispy/near-transparent mid-to-lower).
-        let opacity = (0.095 + 0.055 * close_boost)
+        let opacity = (0.085 + 0.050 * close_boost)
             * axial_inv2
             * (0.30 + 0.70 * ground_fade)
             * state.throttle.clamp(0.0, 1.0);
@@ -225,7 +225,7 @@ pub fn build_pri_instances(state: &PriDustState) -> Vec<PriInstance> {
 
     // 2) Churned impingement core dust ring directly beneath nozzle & lower legs (softens center,
     //    veils footpads & lower struts at < 5 m AGL with warm nozzle bounce + bright-gray dust).
-    let core_count: u32 = 96;
+    let core_count: u32 = 128;
     for i in 0..core_count {
         let u0 = hash_u32(i * 4 + 31);
         let u1 = hash_u32(i * 4 + 67);
@@ -234,23 +234,23 @@ pub fn build_pri_instances(state: &PriDustState) -> Vec<PriInstance> {
 
         let ang = u0 * std::f32::consts::TAU;
         let radial = (east * ang.cos() + north * ang.sin()).normalize();
-        // Annular + filled churned cloud around stagnation zone (0.2 m .. 4.2 m)
-        let r_m = (0.25 + u1.powf(0.85) * (2.6 + 1.8 * close_boost)) * (0.85 + 0.30 * u2);
-        // Billows up around footpads & lower struts (0.12 m .. 1.35 m at 2 m AGL)
-        let h_m = 0.14 + u2 * (0.45 + 0.90 * close_boost);
+        // Annular + filled churned cloud around stagnation zone & footpad ring (0.25 m .. 5.2 m)
+        let r_m = (0.25 + u1.powf(0.82) * (2.8 + 2.2 * close_boost)) * (0.85 + 0.30 * u2);
+        // Billows up around footpads & lower struts (0.16 m .. 1.95 m at 2 m AGL so footpads feel partially engulfed)
+        let h_m = 0.16 + u2 * (0.50 + 1.30 * close_boost);
         let pos = state.hit_point_cam + radial * r_m + up * h_m;
 
-        let radius = (0.85 + 1.35 * u3) * (0.75 + 0.55 * close_boost);
-        let aspect = 1.25 + 0.75 * u1; // Soft billowing puffs, NOT speed-lines
-        let r_t = (r_m / 4.8).clamp(0.0, 1.0);
-        let opacity = (0.09 + 0.22 * close_boost) * (1.0 - r_t * 0.55) * drive;
+        let radius = (0.95 + 1.50 * u3) * (0.78 + 0.60 * close_boost);
+        let aspect = 1.25 + 0.70 * u1; // Soft billowing puffs, NOT speed-lines
+        let r_t = (r_m / 5.2).clamp(0.0, 1.0);
+        let opacity = (0.11 + 0.27 * close_boost) * (1.0 - r_t * 0.50) * drive;
         let sun_dot = radial.dot(state.sun_dir);
         let scatter = 0.65 + 0.55 * (0.5 + 0.5 * sun_dot);
 
         out.push(PriInstance {
             pos_radius: [pos.x, pos.y, pos.z, radius],
             dir_aspect: [radial.x, radial.y, radial.z, aspect],
-            params: [opacity.min(0.42), scatter, 0.0, r_t * 0.35],
+            params: [opacity.min(0.48), scatter, 0.0, r_t * 0.35],
         });
     }
 
@@ -278,7 +278,7 @@ pub fn build_pri_instances(state: &PriDustState) -> Vec<PriInstance> {
         // Low-angle grazing blanket (~2 to 8 deg, loft 0.15 m .. 1.5 m, strictly below horizon)
         let loft_tan = 0.024 + 0.042 * u2;
         let wave = ((a_w * 4.0 + r_m * 0.35).sin() * 0.5 + 0.5) * 0.14 * r_t;
-        let h_m = (0.12 + (r_m - r_ring).max(0.0) * loft_tan + wave).min(0.85);
+        let h_m = (0.15 + (r_m - r_ring).max(0.0) * loft_tan + wave + 0.28 * close_boost * (1.0 - r_t)).min(1.18);
         let tang = up.cross(base_radial).normalize_or_zero();
         let jitter = tang * ((u3 - 0.5) * (1.8 + 4.0 * r_t));
         let pos = state.hit_point_cam + base_radial * r_m + jitter + up * h_m;
@@ -287,7 +287,7 @@ pub fn build_pri_instances(state: &PriDustState) -> Vec<PriInstance> {
         let radius = (0.80 + 1.35 * r_t) * (0.70 + 0.45 * u4) * (0.85 + 0.35 * close_boost);
         let aspect = 1.35 + 1.05 * u3;
         let radial_fade = (1.0 - r_t).powf(1.45);
-        let opacity = (0.12 + 0.18 * close_boost) * (0.60 + 0.40 * u2) * radial_fade * drive * asym.min(1.3);
+        let opacity = (0.13 + 0.22 * close_boost) * (0.60 + 0.40 * u2) * radial_fade * drive * asym.min(1.3);
 
         let sun_dot = base_radial.dot(state.sun_dir);
         let scatter = 0.55 + 0.60 * (0.5 + 0.5 * sun_dot).powf(1.3);
@@ -569,9 +569,9 @@ fn fs_pri(in: VsOut) -> @location(0) vec4<f32> {
     let kind = in.kind_rt.x;
     if (kind > 1.5) {
         // Squared transverse Gaussian feathering + soft axial falloff -> zero razor-sharp cone edges.
-        let trans_gauss = exp(-in.uv.y * in.uv.y * 4.2);
+        let trans_gauss = exp(-in.uv.y * in.uv.y * 5.8);
         let axial_soft = (1.0 - in.uv.x * in.uv.x);
-        let radial_edge = pow(1.0 - r2, 1.8);
+        let radial_edge = pow(1.0 - r2, 2.25);
         let a = clamp(in.color_alpha.a * trans_gauss * axial_soft * radial_edge, 0.0, 0.45);
         if (a < 0.001) {
             discard;

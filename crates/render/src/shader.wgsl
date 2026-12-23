@@ -982,8 +982,8 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
     var pri_bounce = vec3<f32>(0.0);
     if (frame.pri_glow_params.x > 0.001) {
         let down_facing = clamp(-dot(n_mapped, up_pbr) * 0.65 + 0.35, 0.0, 1.0);
-        let h_fade = 1.0 - smoothstep(0.0, 2.8, max(rel_h_m, 0.0));
-        pri_bounce = albedo * vec3<f32>(1.0, 0.84, 0.62) * (frame.pri_glow_params.x * 0.38 * down_facing * h_fade);
+        let h_fade = 1.0 - smoothstep(0.0, frame.pri_glow_params.w + 2.6, max(rel_h_m, 0.0));
+        pri_bounce = albedo * vec3<f32>(1.0, 0.82, 0.58) * (frame.pri_glow_params.x * 0.52 * down_facing * h_fade);
     }
 
     var lit = ambient_diff + env_spec + lit_fill + direct + pri_bounce;
