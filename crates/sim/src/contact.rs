@@ -133,6 +133,14 @@ pub fn default_nova_c_probes() -> Vec<ContactProbe> {
             is_footpad: false,
         });
     }
+    // Upper bus / top-deck safety probes (catch full tip-over past 60 deg)
+    for &(x, y) in &[(0.72, 0.0), (-0.72, 0.0), (0.0, 0.72), (0.0, -0.72)] {
+        probes.push(ContactProbe {
+            pos_body_m: [x, y, 1.55],
+            radius_m: 0.22,
+            is_footpad: false,
+        });
+    }
     probes
 }
 
@@ -194,6 +202,7 @@ impl<'a, P: TileHeightProvider> LocalSurfaceQuery for TerrainEvalEnuSurface<'a, 
 pub struct ContactStepStats {
     pub active_contacts: usize,
     pub boulder_contacts: usize,
+    pub hull_contacts: usize,
     pub max_penetration_m: f64,
     pub max_normal_force_n: f64,
     pub swept_clamps: usize,
@@ -212,6 +221,7 @@ pub fn step_200hz_with_400hz_contact<S: LocalSurfaceQuery>(
         let st = step_400hz_substep(state, probes, surface, boulders, params, CONTACT_SUBSTEP_DT_S);
         agg.active_contacts = agg.active_contacts.max(st.active_contacts);
         agg.boulder_contacts = agg.boulder_contacts.max(st.boulder_contacts);
+        agg.hull_contacts = agg.hull_contacts.max(st.hull_contacts);
         agg.max_penetration_m = agg.max_penetration_m.max(st.max_penetration_m);
         agg.max_normal_force_n = agg.max_normal_force_n.max(st.max_normal_force_n);
         agg.swept_clamps += st.swept_clamps;
@@ -251,6 +261,9 @@ fn step_400hz_substep<S: LocalSurfaceQuery>(
         if pen > 0.0 || next_pen > 0.08 {
             let eff_pen = pen.max(0.0);
             stats.active_contacts += 1;
+            if !probe.is_footpad {
+                stats.hull_contacts += 1;
+            }
             stats.max_penetration_m = stats.max_penetration_m.max(eff_pen);
 
             let vn = dot3(v_probe, gnorm);
@@ -269,7 +282,7 @@ fn step_400hz_substep<S: LocalSurfaceQuery>(
                 };
                 // Proportional stick damping capped by Coulomb cone mu * Fn
                 let max_f = mu * fn_mag;
-                let desired_f = (state.mass_kg / (probes.len().max(1) as f64)) * (vt_speed / dt) * 0.65;
+                let desired_f = (state.mass_kg * 0.25) * (vt_speed / dt) * 0.65;
                 let f_mag = desired_f.min(max_f);
                 scale3(v_tang, -f_mag / vt_speed)
             } else {
@@ -300,6 +313,9 @@ fn step_400hz_substep<S: LocalSurfaceQuery>(
                     let bpen = sum_r - dist;
                     stats.active_contacts += 1;
                     stats.boulder_contacts += 1;
+                    if !probe.is_footpad {
+                        stats.hull_contacts += 1;
+                    }
                     stats.max_penetration_m = stats.max_penetration_m.max(bpen);
 
                     let vn = dot3(v_probe, bnorm);
@@ -325,6 +341,10 @@ fn step_400hz_substep<S: LocalSurfaceQuery>(
                     let f_contact = add3(scale3(bnorm, fn_mag), f_fric);
                     f_total = add3(f_total, f_contact);
                     tau_world = add3(tau_world, cross3(r_world, f_contact));
+                    if bpen > 0.06 {
+                        max_swept_lift = max_swept_lift.max(bpen - 0.06);
+                        stats.swept_clamps += 1;
+                    }
                 }
             }
         }
@@ -549,5 +569,56 @@ mod tests {
         assert!(state.pos_m[0] > 0.25 && state.pos_m[0] < 3.5, "unexpected slide distance: {}", state.pos_m[0]);
         assert!(max_tilt > 1.0 && final_tilt < 5.0, "expected realistic pitch rocking then upright settle: peak={max_tilt:.2} final={final_tilt:.2}");
         assert!(max_pen < 0.07, "tunneling during lateral drift: {max_pen}");
+    }
+
+    #[test]
+    fn drop_test_5_tip_over_hull_nozzle_catch() {
+        // Steep 24 deg slope + 2.6 m/s downhill lateral velocity + initial roll-over rate
+        // forces CoM outside the leg stability polygon so hull/nozzle backup probes catch the vehicle.
+        let slope_deg = 24.0_f64;
+        let surface = SlopedPlaneSurface {
+            slope_x: slope_deg.to_radians().tan(),
+        };
+        let probes = default_nova_c_probes();
+        let params = RegolithContactParams::default();
+        // Start above sloped ground with downhill lateral drift & tip-over angular rate
+        let mut state = LanderContactState::nova_c_dry([0.0, 0.0, 2.85], [-2.1, 0.0, -0.8]);
+        state.omega_body = [0.0, -0.48, 0.0];
+        let mut hull_contact_ticks = 0usize;
+        let mut max_tilt = 0.0_f64;
+        let mut max_pen = 0.0_f64;
+        let mut max_fn = 0.0_f64;
+        let mut max_swept = 0usize;
+        for _ in 0..1600 {
+            // 8.0 s @ 200 Hz (3200 substeps @ 400 Hz)
+            let st = step_200hz_with_400hz_contact(&mut state, &probes, &surface, &[], &params);
+            if st.hull_contacts > 0 {
+                hull_contact_ticks += 1;
+            }
+            max_tilt = max_tilt.max(state.tilt_deg());
+            max_pen = max_pen.max(st.max_penetration_m);
+            max_fn = max_fn.max(st.max_normal_force_n);
+            max_swept += st.swept_clamps;
+            assert!(
+                state.pos_m.iter().all(|v| v.is_finite())
+                    && state.vel_mps.iter().all(|v| v.is_finite())
+                    && state.quat.iter().all(|v| v.is_finite())
+                    && state.omega_body.iter().all(|v| v.is_finite()),
+                "NaN/Inf in tip-over state: {state:?}"
+            );
+        }
+        let final_speed = norm3(state.vel_mps);
+        let final_tilt = state.tilt_deg();
+        let (gz, _) = surface.query_enu(state.pos_m[0], state.pos_m[1]);
+        let com_clearance = state.pos_m[2] - gz;
+        println!(
+            "DROP5 tip_over(24deg,-2.1m/s): hull_ticks={} max_tilt={:.2}deg final_tilt={:.2}deg final_speed={:.4}m/s com_clear={:.3}m max_pen={:.4}m max_fn={:.0}N swept={}",
+            hull_contact_ticks, max_tilt, final_tilt, final_speed, com_clearance, max_pen, max_fn, max_swept
+        );
+        assert!(hull_contact_ticks > 20, "hull/nozzle backup probes never engaged during tip-over: {hull_contact_ticks}");
+        assert!(max_tilt > 45.0, "vehicle did not actually tip past leg stability polygon: max_tilt={max_tilt:.2} deg");
+        assert!(com_clearance > 0.30, "CoM tunneled into terrain: clearance={com_clearance:.3} m");
+        assert!(max_pen < 0.10, "excessive penetration during tip-over: {max_pen}");
+        assert!(max_fn < 2.0e5, "unbounded contact impulse during tip-over: {max_fn}");
     }
 }

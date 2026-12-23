@@ -1029,6 +1029,8 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                 eprintln!("lookdev pad sun: key-light (camera hemisphere)");
                 (face * 0.45 + east_f * 0.85 + north_f * 0.40).normalize()
             };
+            // Look-dev override: pad_crosslit (15 deg cross-lit) uses EV 3.60 vs pad 2.70.
+            // Runtime auto-exposure / unified EV policy is deferred to Step 9.
             let pad_exp = if matches!(req.view, LookdevView::LanderPadCrosslit) {
                 3.60_f32
             } else {
@@ -1044,7 +1046,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             let surface = dir * site_r;
             let east = DVec3::new(-dir.z, 0.0, dir.x).normalize();
             let north = dir.cross(east).normalize();
-            // Low camera angle (~1.8 m eye height) at ground level looking outward across boulder clusters
+            // Low camera angle (~1.8 m eye height above true SLDEM ground -1767.9 m) looking across boulder clusters.
             let surface_g = dir * (MOON_RADIUS_M - 1_767.9);
             let eye = surface_g + dir * 1.8 + east * 18.0 + north * 6.0;
             let target = surface_g + dir * 1.1 + east * 62.0 + north * 22.0;
@@ -1342,7 +1344,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 6,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: true },
                     view_dimension: wgpu::TextureViewDimension::D2,
@@ -1353,8 +1355,21 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         ],
     });
 
-    // Phase 2: anisotropy_clamp = 16 for terrain height/albedo sampling.
-    let aniso = 16.0_f32;
+    // Step 7B: tier-scaled anisotropic filtering (4x Low / 8x Medium / 16x High), clamped to adapter/wgpu limits.
+    let adapter_max_aniso = if gpu.adapter.get_downlevel_capabilities().is_webgpu_compliant() {
+        16.0_f32
+    } else {
+        4.0_f32
+    };
+    let aniso = settings.aniso_for_device(adapter_max_aniso).clamp(1.0, 16.0);
+    let aniso_u16 = (aniso.round() as u16).clamp(1, 16);
+    eprintln!(
+        "sampler anisotropy: tier={} requested={}x adapter_cap={}x active={}x",
+        settings.tier.as_str(),
+        settings.aniso_max,
+        adapter_max_aniso as u16,
+        aniso_u16
+    );
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("albedo-sampler"),
         address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -1363,11 +1378,10 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         mipmap_filter: wgpu::FilterMode::Linear,
-        anisotropy_clamp: aniso as u16,
+        anisotropy_clamp: aniso_u16,
         ..Default::default()
     });
     // Equirect globe/collar: U must wrap at lon 0/360. NAC/lander keep ClampToEdge.
-    // Same aniso=16 path feeds textureSampleGrad height slopes in the terrain shader.
     let globe_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("globe-equirect-sampler"),
         address_mode_u: wgpu::AddressMode::Repeat,
@@ -1376,7 +1390,20 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         mipmap_filter: wgpu::FilterMode::Linear,
-        anisotropy_clamp: aniso as u16,
+        anisotropy_clamp: aniso_u16,
+        ..Default::default()
+    });
+    // Toroidal descent terrain sampler: Repeat U+V for seamless hex-tiled regolith micro-surface
+    // with tier-scaled hardware anisotropy (albedo_tex samples inside aproned tile interiors).
+    let terrain_repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("terrain-repeat-aniso-sampler"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::FilterMode::Linear,
+        anisotropy_clamp: aniso_u16,
         ..Default::default()
     });
 
@@ -1735,8 +1762,8 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                         let mut m = MaterialUniforms::underlay(&settings);
                         m.detail_strength = 0.0;
                         m.detail_tiling = 0.0;
-                        m.site_lat_deg = local_n_center_lat;
-                        m.site_lon_east_deg = local_n_center_lon;
+                        m.site_lat_deg = lookdev_site_deg().0 as f32;
+                        m.site_lon_east_deg = lookdev_site_deg().1 as f32;
                         // Flat albedo: use fragment DEM normals when bound so relief reads.
                         // _plume_pad also selects the globe grade. DEM-normal-off keeps the
                         // grade on; the bound flat placeholder makes the shader use vertex normals.
@@ -1766,8 +1793,8 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                         let mut m = MaterialUniforms::underlay(&settings);
                         m.detail_strength = surface_detail_strength;
                         m.detail_tiling = 4096.0;
-                        m.site_lat_deg = local_n_center_lat;
-                        m.site_lon_east_deg = local_n_center_lon;
+                        m.site_lat_deg = lookdev_site_deg().0 as f32;
+                        m.site_lon_east_deg = lookdev_site_deg().1 as f32;
                         // Keep globe grade when only DEM normals are disabled.
                         m._plume_pad = 1.0;
                         m
@@ -1817,8 +1844,11 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                             let mut m = MaterialUniforms::underlay(&settings);
                             m.detail_strength = 0.0;
                             m.detail_tiling = 0.0;
-                            m.site_lat_deg = local_n_center_lat;
-                            m.site_lon_east_deg = local_n_center_lon;
+                            // Anchor site_lat/lon to the actual landing site (not toroidal dummy 0,0)
+                            // so world_to_east_north stays sub-millimeter near the pad and matches sim::terrain_eval.
+                            let (slat, slon) = lookdev_site_deg();
+                            m.site_lat_deg = slat as f32;
+                            m.site_lon_east_deg = slon as f32;
                             // Flat albedo diag: keep DEM normals when available so shape reads.
                             // DEM-normal-off keeps this grade flag; flat placeholder -> vertex normals.
                             m._plume_pad = if diag_dem_n_off {
@@ -1860,7 +1890,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                         device,
                         queue,
                         &tex_bgl,
-                        &globe_sampler,
+                        &terrain_repeat_sampler,
                         &collar_albedo_view,
                         detail_wac100,
                         &micro_regolith_packed_view,
@@ -1872,8 +1902,9 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                             m.detail_strength = 0.0;
                             m.detail_tiling = 4096.0;
                             m.surround_half_extent_m = wac100_half_f;
-                            m.site_lat_deg = local_n_center_lat;
-                            m.site_lon_east_deg = local_n_center_lon;
+                            let (slat, slon) = lookdev_site_deg();
+                            m.site_lat_deg = slat as f32;
+                            m.site_lon_east_deg = slon as f32;
                             // Keep collar grade when only DEM normals are disabled.
                             m._plume_pad = 1.0;
                             m

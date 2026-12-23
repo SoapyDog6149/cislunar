@@ -150,30 +150,62 @@ fn eval_step6_crater_bowls_en(en_m: vec2<f32>) -> f32 {
     return (b1 + b2) * pad_fade;
 }
 
-@vertex
-fn vs_main(in: VsIn) -> VsOut {
-    var out: VsOut;
-    var cam_rel = in.position;
-    // Step 6: displace innermost clipmap ring vertices with sparse 5-50 m weathered crater bowls
-    // when close to the surface (< 18 km; strictly 0.0 at 100 km llo so orbital views stay bit-unchanged).
+// Shared vertex displacement for both main pass and shadow pass (Step 6 bowls + Step 7A clipmap geomorphing).
+// Strictly inactive at >= 18 km (100 km LLO stays bit-unchanged).
+fn displace_terrain_cam_rel(in_pos: vec3<f32>) -> vec3<f32> {
+    var cam_rel = in_pos;
     if (material.lighting_mode < 0.5 && material._plume_pad > 0.5) {
         let cam_alt_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
         if (cam_alt_m < 18000.0) {
+            let world = cam_rel + frame.camera_pos_world_f32;
+            let up_v = safe_normalize3(world, vec3<f32>(0.0, 1.0, 0.0));
+            var dh = 0.0;
+
+            // Step 7A: Clipmap ring-margin vertex elevation geomorphing (outer 14% of each ring).
+            // Strictly 0.0 inside the un-morphed inner 72% collision/landing zone (< 0.01 m CPU parity).
+            var l8_margin_fade = 1.0;
+            if (frame.local_n_half_deg > 0.5) {
+                let face = tor_face_of(world);
+                let uv = tor_face_uv(face, world);
+                let lvl = tor_height_level(world);
+                if (lvl > 0) {
+                    let morph = tor_ring_margin_blend(lvl, face, uv);
+                    if (lvl == 8) {
+                        l8_margin_fade = 1.0 - morph;
+                    }
+                    if (morph > 0.001) {
+                        let loc_f = tor_locate(lvl, face, uv);
+                        let loc_c = tor_locate(lvl - 1, face, uv);
+                        if (loc_f.ok && loc_c.ok) {
+                            let h_fine = tor_height_bicubic(lvl, face, loc_f);
+                            let h_coarse = tor_height_bicubic(lvl - 1, face, loc_c);
+                            dh += (h_coarse - h_fine) * morph;
+                        }
+                    }
+                }
+            }
+
+            // Step 6: sparse 5-50 m weathered crater bowls, smoothly morphed at L8 ring margin.
             let bowl_w = 1.0 - smoothstep(2000.0, 18000.0, cam_alt_m);
             let dist_m = length(cam_rel);
-            let ring_w = 1.0 - smoothstep(600.0, 2200.0, dist_m);
+            let ring_w = (1.0 - smoothstep(600.0, 2200.0, dist_m)) * l8_margin_fade;
             if (bowl_w * ring_w > 0.001) {
-                let world = cam_rel + frame.camera_pos_world_f32;
-                let up_v = safe_normalize3(world, vec3<f32>(0.0, 1.0, 0.0));
                 let east_v = safe_normalize3(vec3<f32>(-up_v.z, 0.0, up_v.x), vec3<f32>(1.0, 0.0, 0.0));
                 let north_v = safe_normalize3(cross(up_v, east_v), vec3<f32>(0.0, 0.0, 1.0));
                 let cam_en = world_to_east_north(frame.camera_pos_world_f32);
                 let en_m = cam_en + vec2<f32>(dot(cam_rel, east_v), dot(cam_rel, north_v));
-                let dh = eval_step6_crater_bowls_en(en_m) * bowl_w * ring_w;
-                cam_rel = cam_rel + up_v * dh;
+                dh += eval_step6_crater_bowls_en(en_m) * bowl_w * ring_w;
             }
+            cam_rel = cam_rel + up_v * dh;
         }
     }
+    return cam_rel;
+}
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    var out: VsOut;
+    let cam_rel = displace_terrain_cam_rel(in.position);
     out.clip_pos = frame.view_proj * vec4<f32>(cam_rel, 1.0);
     out.normal = in.normal;
     out.uv = in.uv;
@@ -181,10 +213,11 @@ fn vs_main(in: VsIn) -> VsOut {
     return out;
 }
 
-// Depth-only pass for the sun shadow map (same vertex layout).
+// Depth-only pass for the sun shadow map (shares terrain displacement so vs_shadow matches vs_main).
 @vertex
 fn vs_shadow(in: VsIn) -> @builtin(position) vec4<f32> {
-    return frame.light_view_proj * vec4<f32>(in.position, 1.0);
+    let cam_rel = displace_terrain_cam_rel(in.position);
+    return frame.light_view_proj * vec4<f32>(cam_rel, 1.0);
 }
 
 @fragment
@@ -910,6 +943,46 @@ fn tor_albedo_bilinear(level: i32, face: i32, loc: TorLoc) -> vec3<f32> {
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
+fn clamp_finite_vec2(v: vec2<f32>, max_len: f32) -> vec2<f32> {
+    if (!is_finite_f32(v.x) || !is_finite_f32(v.y)) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let l2 = dot(v, v);
+    if (!is_finite_f32(l2) || l2 <= max_len * max_len) {
+        return v;
+    }
+    return v * (max_len * inverseSqrt(l2));
+}
+
+// Step 7A: Smooth [0..1] geomorph blend across the outer 14% margin of each clipmap ring.
+// Strictly 0.0 inside the un-morphed inner 72% (preserves < 1 cm CPU terrain_eval parity).
+fn tor_ring_margin_blend(level: i32, face: i32, uv: vec2<f32>) -> f32 {
+    if (level <= 0) {
+        return 0.0;
+    }
+    let n = i32(1u << u32(level));
+    let ring = tor_ring();
+    if (n <= ring) {
+        return 0.0;
+    }
+    let span = min(ring, n);
+    let cam = frame.camera_pos_world_f32;
+    let cuv = tor_face_uv(face, cam);
+    let ct = vec2<i32>(
+        clamp(i32(cuv.x * f32(n)), 0, n - 1),
+        clamp(i32(cuv.y * f32(n)), 0, n - 1),
+    );
+    let org = vec2<i32>(tor_origin(ct.x, n), tor_origin(ct.y, n));
+    let tf = clamp(uv, vec2<f32>(0.0), vec2<f32>(0.999999)) * f32(n);
+    let d_lo_x = select(999.0, tf.x - f32(org.x), org.x > 0);
+    let d_hi_x = select(999.0, f32(org.x + span) - tf.x, org.x + span < n);
+    let d_lo_y = select(999.0, tf.y - f32(org.y), org.y > 0);
+    let d_hi_y = select(999.0, f32(org.y + span) - tf.y, org.y + span < n);
+    let edge_tiles = min(min(d_lo_x, d_hi_x), min(d_lo_y, d_hi_y));
+    let margin_tiles = max(f32(span) * 0.14, 0.35);
+    return 1.0 - smoothstep(0.0, margin_tiles, edge_tiles);
+}
+
 // Finest resident height level at world point p, or -1.
 fn tor_height_level(p: vec3<f32>) -> i32 {
     let face = tor_face_of(p);
@@ -922,17 +995,9 @@ fn tor_height_level(p: vec3<f32>) -> i32 {
     return -1;
 }
 
-fn tor_normal(p: vec3<f32>) -> vec3<f32> {
-    let up = normalize(p);
-    let level = tor_height_level(p);
-    if (level < 0) {
-        return up;
-    }
-    let face = tor_face_of(p);
-    let uv = tor_face_uv(face, p);
-    let loc = tor_locate(level, face, uv);
+fn tor_normal_at_level(level: i32, face: i32, uv: vec2<f32>, up: vec3<f32>) -> vec3<f32> {
     let n_face = f32(256u << u32(level));
-    let step = 1.0 / n_face; // one texel in face uv
+    let step = 1.0 / n_face;
     let h_e = tor_height_bicubic(level, face, tor_locate_offset(level, face, uv, vec2<f32>(step, 0.0)));
     let h_w = tor_height_bicubic(level, face, tor_locate_offset(level, face, uv, vec2<f32>(-step, 0.0)));
     let h_n = tor_height_bicubic(level, face, tor_locate_offset(level, face, uv, vec2<f32>(0.0, -step)));
@@ -940,12 +1005,6 @@ fn tor_normal(p: vec3<f32>) -> vec3<f32> {
     let texel_m = (3.14159265 * 0.5 * MOON_RADIUS_M) / n_face;
     let slope_e = clamp((h_e - h_w) / max(2.0 * texel_m, 1.0), -1.5, 1.5);
     let slope_n = clamp((h_n - h_s) / max(2.0 * texel_m, 1.0), -1.5, 1.5);
-    let r = max(length(p), 1.0);
-    let lat = asin(clamp(p.y / r, -1.0, 1.0));
-    let lon = atan2(p.z, p.x);
-    let east = vec3<f32>(-sin(lon), 0.0, cos(lon));
-    let north = vec3<f32>(-sin(lat) * cos(lon), cos(lat), -sin(lat) * sin(lon));
-    // Face u axis is not exactly east on every face; use world-space finite offsets instead.
     let du = tor_du_world(face, uv, step);
     let dv = tor_dv_world(face, uv, step);
     var n = up - du * slope_e - dv * slope_n;
@@ -958,6 +1017,27 @@ fn tor_normal(p: vec3<f32>) -> vec3<f32> {
         return up;
     }
     return n;
+}
+
+fn tor_normal(p: vec3<f32>) -> vec3<f32> {
+    let up = normalize(p);
+    let level = tor_height_level(p);
+    if (level < 0) {
+        return up;
+    }
+    let face = tor_face_of(p);
+    let uv = tor_face_uv(face, p);
+    let n_fine = tor_normal_at_level(level, face, uv, up);
+    // Step 7A: geomorph normals across outer 14% ring margin below 18 km (100 km LLO stays bit-unchanged).
+    let cam_alt_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
+    if (cam_alt_m < 18000.0 && level > 0) {
+        let morph = tor_ring_margin_blend(level, face, uv);
+        if (morph > 0.001 && tor_locate(level - 1, face, uv).ok) {
+            let n_coarse = tor_normal_at_level(level - 1, face, uv, up);
+            return safe_normalize3(mix(n_fine, n_coarse, morph), n_fine);
+        }
+    }
+    return n_fine;
 }
 
 fn tor_locate_offset(level: i32, face: i32, uv: vec2<f32>, d: vec2<f32>) -> TorLoc {
@@ -1020,13 +1100,61 @@ fn desaturate_bc1_albedo(albedo: vec3<f32>) -> vec3<f32> {
     return mix(vec3<f32>(lum), albedo, 0.12);
 }
 
-fn tor_albedo(p: vec3<f32>) -> vec4<f32> {
+fn tor_albedo_aniso(
+    level: i32,
+    face: i32,
+    loc: TorLoc,
+    uv: vec2<f32>,
+    ddx_cam_rel: vec3<f32>,
+    ddy_cam_rel: vec3<f32>,
+) -> vec3<f32> {
+    let face_slot = max(tor_face_slot(face), 0);
+    let ring = tor_ring();
+    let level_w = 3 * ring * 258;
+    let dims = vec2<f32>(textureDimensions(albedo_tex));
+    let tile_org = vec2<f32>(
+        f32(face_slot * level_w + (level % 3) * ring * 258 + loc.slot.x * 258),
+        f32((level / 3) * ring * 258 + loc.slot.y * 258),
+    );
+    // Interior starts at apron 1; clamp safely inside [1.0, 257.0] so anisotropic taps stay inside the 1-px apron.
+    let stored_px = tile_org + clamp(loc.local, vec2<f32>(0.0), vec2<f32>(256.0)) + vec2<f32>(1.0);
+    let atlas_uv = stored_px / dims;
+
+    let n_face = f32(256u << u32(level));
+    let step = 1.0 / n_face;
+    let du = tor_du_world(face, uv, step);
+    let dv = tor_dv_world(face, uv, step);
+    let texels_per_m = n_face / (3.14159265 * 0.5 * MOON_RADIUS_M);
+    // Clamp derivatives to <= 0.45 texels in atlas UV so hardware aniso never crosses tile apron borders.
+    let max_grad_px = 0.45;
+    let dx_px = clamp_finite_vec2(vec2<f32>(dot(ddx_cam_rel, du), -dot(ddx_cam_rel, dv)) * texels_per_m, max_grad_px);
+    let dy_px = clamp_finite_vec2(vec2<f32>(dot(ddy_cam_rel, du), -dot(ddy_cam_rel, dv)) * texels_per_m, max_grad_px);
+    return textureSampleGrad(albedo_tex, albedo_samp, atlas_uv, dx_px / dims, dy_px / dims).rgb;
+}
+
+fn tor_albedo(p: vec3<f32>, ddx_cam_rel: vec3<f32>, ddy_cam_rel: vec3<f32>) -> vec4<f32> {
     let face = tor_face_of(p);
     let uv = tor_face_uv(face, p);
+    let cam_alt_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
+    let use_aniso = cam_alt_m < 18000.0;
     for (var l = 7; l >= 0; l--) {
         let loc = tor_locate(l, face, uv);
         if (loc.ok) {
-            return vec4<f32>(tor_albedo_bilinear(l, face, loc), 1.0);
+            if (!use_aniso) {
+                return vec4<f32>(tor_albedo_bilinear(l, face, loc), 1.0);
+            }
+            let c_fine = tor_albedo_aniso(l, face, loc, uv, ddx_cam_rel, ddy_cam_rel);
+            if (l > 0) {
+                let morph = tor_ring_margin_blend(l, face, uv);
+                if (morph > 0.001) {
+                    let loc_c = tor_locate(l - 1, face, uv);
+                    if (loc_c.ok) {
+                        let c_coarse = tor_albedo_aniso(l - 1, face, loc_c, uv, ddx_cam_rel, ddy_cam_rel);
+                        return vec4<f32>(mix(c_fine, c_coarse, morph), 1.0);
+                    }
+                }
+            }
+            return vec4<f32>(c_fine, 1.0);
         }
     }
     return vec4<f32>(0.5, 0.5, 0.5, 1.0);
@@ -1118,25 +1246,38 @@ struct RegolithMicroSample {
     normal_ts: vec3<f32>,
 };
 
-fn sample_hex_regolith_layer(uv_m: vec2<f32>, tile_m: f32, px_m: f32) -> RegolithMicroSample {
-    let uv = uv_m / tile_m;
+fn sample_hex_regolith_layer(
+    uv_m: vec2<f32>,
+    tile_m: f32,
+    duv_dx_m: vec2<f32>,
+    duv_dy_m: vec2<f32>,
+) -> RegolithMicroSample {
+    let inv_tile = 1.0 / max(tile_m, 0.05);
+    let uv = uv_m * inv_tile;
     let hx = hex_grid_cells(uv);
-    let grad_step = clamp(px_m / max(tile_m, 0.05), 1e-5, 0.25);
-    let ddx = vec2<f32>(grad_step, 0.0);
-    let ddy = vec2<f32>(0.0, grad_step);
+    // Finite, clamped anisotropic screen-space gradients rotated into each hex cell's local UV frame.
+    let gx = clamp_finite_vec2(duv_dx_m * inv_tile, 0.25);
+    let gy = clamp_finite_vec2(duv_dy_m * inv_tile, 0.25);
 
     let r0 = hex_cell_uv_rot(uv, hx.c0);
     let r1 = hex_cell_uv_rot(uv, hx.c1);
     let r2 = hex_cell_uv_rot(uv, hx.c2);
 
-    let p0 = textureSampleGrad(metallic_tex, albedo_samp, r0.xy, ddx, ddy);
-    let p1 = textureSampleGrad(metallic_tex, albedo_samp, r1.xy, ddx, ddy);
-    let p2 = textureSampleGrad(metallic_tex, albedo_samp, r2.xy, ddx, ddy);
+    let g0x = vec2<f32>(gx.x * r0.z - gx.y * r0.w, gx.x * r0.w + gx.y * r0.z);
+    let g0y = vec2<f32>(gy.x * r0.z - gy.y * r0.w, gy.x * r0.w + gy.y * r0.z);
+    let g1x = vec2<f32>(gx.x * r1.z - gx.y * r1.w, gx.x * r1.w + gx.y * r1.z);
+    let g1y = vec2<f32>(gy.x * r1.z - gy.y * r1.w, gy.x * r1.w + gy.y * r1.z);
+    let g2x = vec2<f32>(gx.x * r2.z - gx.y * r2.w, gx.x * r2.w + gx.y * r2.z);
+    let g2y = vec2<f32>(gy.x * r2.z - gy.y * r2.w, gy.x * r2.w + gy.y * r2.z);
+
+    let p0 = textureSampleGrad(metallic_tex, albedo_samp, r0.xy, g0x, g0y);
+    let p1 = textureSampleGrad(metallic_tex, albedo_samp, r1.xy, g1x, g1y);
+    let p2 = textureSampleGrad(metallic_tex, albedo_samp, r2.xy, g2x, g2y);
     let packed = p0 * hx.w.x + p1 * hx.w.y + p2 * hx.w.z;
 
-    let n0_raw = textureSampleGrad(roughness_tex, albedo_samp, r0.xy, ddx, ddy).xyz * 2.0 - 1.0;
-    let n1_raw = textureSampleGrad(roughness_tex, albedo_samp, r1.xy, ddx, ddy).xyz * 2.0 - 1.0;
-    let n2_raw = textureSampleGrad(roughness_tex, albedo_samp, r2.xy, ddx, ddy).xyz * 2.0 - 1.0;
+    let n0_raw = textureSampleGrad(roughness_tex, albedo_samp, r0.xy, g0x, g0y).xyz * 2.0 - 1.0;
+    let n1_raw = textureSampleGrad(roughness_tex, albedo_samp, r1.xy, g1x, g1y).xyz * 2.0 - 1.0;
+    let n2_raw = textureSampleGrad(roughness_tex, albedo_samp, r2.xy, g2x, g2y).xyz * 2.0 - 1.0;
 
     let n0 = vec3<f32>(n0_raw.x * r0.z + n0_raw.y * r0.w, -n0_raw.x * r0.w + n0_raw.y * r0.z, n0_raw.z);
     let n1 = vec3<f32>(n1_raw.x * r1.z + n1_raw.y * r1.w, -n1_raw.x * r1.w + n1_raw.y * r1.z, n1_raw.z);
@@ -1249,9 +1390,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ddy_tex = ddy_uv * albedo_dims;
     let lod_raw = 0.5 * log2(max(max(dot(ddx_tex, ddx_tex), dot(ddy_tex, ddy_tex)), 1e-12));
     let lod = clamp(lod_raw, 0.0, max_mip);
+    let cam_alt_albedo_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
     var tex = textureSampleLevel(albedo_tex, albedo_samp, albedo_uv, lod);
+    if (cam_alt_albedo_m < 18000.0 && !(frame.local_n_half_deg > 0.5 && material.lighting_mode < 0.5 && material._plume_pad > 0.5)) {
+        let s_ddx = clamp_finite_vec2(ddx_uv, 0.25);
+        let s_ddy = clamp_finite_vec2(ddy_uv, 0.25);
+        tex = textureSampleGrad(albedo_tex, albedo_samp, albedo_uv, s_ddx, s_ddy);
+    }
     if (frame.local_n_half_deg > 0.5 && material.lighting_mode < 0.5 && material._plume_pad > 0.5) {
-        tex = tor_albedo(in.cam_rel + frame.camera_pos_world_f32);
+        tex = tor_albedo(in.cam_rel + frame.camera_pos_world_f32, ddx_cam_rel, ddy_cam_rel);
     }
     var albedo = tex.rgb;
     // Pre-Step-3: Rec.709 desaturation on toroidal BC1 / site albedo paths.
@@ -1335,19 +1482,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let bg = (tang_e * bh_e + tang_n * bh_n) * bowl_ring_w;
                 lunar_n = safe_normalize3(lunar_n - (bg - lunar_n * dot(bg, lunar_n)), lunar_n);
             }
+            // Step 7B: true finite clamped screen-space tangent derivatives for hardware anisotropic filtering.
+            let duv_dx_m = clamp_finite_vec2(vec2<f32>(dot(ddx_cam_rel, tang_e), dot(ddx_cam_rel, tang_n)), 6.0);
+            let duv_dy_m = clamp_finite_vec2(vec2<f32>(dot(ddy_cam_rel, tang_e), dot(ddy_cam_rel, tang_n)), 6.0);
+            let px_minor = max(min(length(duv_dx_m), length(duv_dy_m)), max(dist_m * 0.00055, 0.001));
             let px_m = max(dist_m * 0.00105, 0.001);
 
-            let fine_w = micro_band_weight(0.55, px_m) * (1.0 - smoothstep(180.0, 1400.0, dist_m));
-            let macro_s = sample_hex_regolith_layer(uv_m, 14.0, px_m);
-            var n_ts = vec3<f32>(macro_s.normal_ts.xy * 0.72, macro_s.normal_ts.z);
+            let fine_w = micro_band_weight(0.65, px_minor) * (1.0 - smoothstep(220.0, 1500.0, dist_m));
+            let macro_s = sample_hex_regolith_layer(uv_m, 14.0, duv_dx_m, duv_dy_m);
+            var n_ts = vec3<f32>(macro_s.normal_ts.xy * 0.76, macro_s.normal_ts.z);
             var cav = macro_s.cavity_ao;
             var alb_delta = macro_s.albedo_mod * 0.85;
             var h0_m = macro_s.height * 0.075;
 
             if (fine_w > 0.005) {
-                let fine_s = sample_hex_regolith_layer(uv_m + vec2<f32>(3.7, -5.1), 2.4, px_m);
+                let fine_s = sample_hex_regolith_layer(uv_m + vec2<f32>(3.7, -5.1), 2.4, duv_dx_m, duv_dy_m);
                 n_ts = safe_normalize3(
-                    vec3<f32>(n_ts.xy + fine_s.normal_ts.xy * 0.58 * fine_w, n_ts.z * fine_s.normal_ts.z),
+                    vec3<f32>(n_ts.xy + fine_s.normal_ts.xy * 0.56 * fine_w, n_ts.z * fine_s.normal_ts.z),
                     vec3<f32>(0.0, 0.0, 1.0),
                 );
                 cav = mix(cav, min(cav, fine_s.cavity_ao), 0.55 * fine_w);
@@ -1364,7 +1515,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let alb_mod = 1.0 + clamp(alb_delta * micro_w, -0.10, 0.10);
             albedo = albedo * alb_mod;
 
-            let march_w = (1.0 - smoothstep(45.0, 200.0, dist_m)) * micro_w;
+            let march_w = (1.0 - smoothstep(85.0, 320.0, dist_m)) * micro_w;
             let sun_up = dot(sun, up_m);
             if (march_w > 0.002 && sun_up > 0.02) {
                 let sun_t = vec2<f32>(dot(sun, tang_e), dot(sun, tang_n));
@@ -1621,13 +1772,15 @@ fn fs_rock(in: VsRockOut) -> @location(0) vec4<f32> {
         n = safe_normalize3(base_n - tang_g * (0.14 * stone_w), base_n);
     }
 
-    // Tight contact darkening at the rock-regolith fillet + subtle +up-weighted lunar dust coating.
-    let contact_ao = mix(1.0 - in.tint_ao.w * 0.85, 1.0, smoothstep(-0.30, 0.16, in.local_y));
-    let dust_w = smoothstep(0.35, 0.88, dot(n, up_dir)) * 0.28;
-    // Pale-to-mid weathered gray lunar anorthosite/basalt (~1.25-1.45x mare dust) so sunlit boulder
-    // faces pop crisply against dusty regolith while shadowed faces stay pitch black.
-    let dust_albedo = vec3<f32>(0.085, 0.085, 0.085);
-    var base_albedo = mix(in.tint_ao.rgb * 0.88, dust_albedo, dust_w);
+    // Step 7C: tight rock-to-regolith contact AO + lower embedded dust skirt + +up lunar dust coat.
+    let contact_ao = mix(1.0 - in.tint_ao.w * 0.92, 1.0, smoothstep(-0.36, 0.24, in.local_y));
+    let lower_skirt = (1.0 - smoothstep(-0.34, 0.18, in.local_y)) * 0.42;
+    let top_dust = smoothstep(0.35, 0.88, dot(n, up_dir)) * 0.30;
+    let dust_w = clamp(top_dust + lower_skirt, 0.0, 0.65);
+    // Weathered mid-gray lunar basalt close to regolith dust luminance so front-lit rocks sit
+    // anchored rather than chalky, while keeping crisp sunlit/shadow contrast under cross-light.
+    let dust_albedo = vec3<f32>(0.064, 0.064, 0.064);
+    var base_albedo = mix(in.tint_ao.rgb * 0.72, dust_albedo, dust_w);
     let r_lum = dot(base_albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
     let r_lum_c = GLOBE_PIVOT * pow(max(r_lum, 1e-5) / GLOBE_PIVOT, GLOBE_CONTRAST);
     base_albedo = base_albedo * (r_lum_c / max(r_lum, 1e-5));

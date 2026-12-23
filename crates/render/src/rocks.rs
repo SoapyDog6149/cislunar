@@ -138,11 +138,11 @@ const RINGS: [RingSpec; 3] = [
     RingSpec {
         id: 1,
         r_min: 15.0,
-        r_max: 140.0,
-        cell_m: 7.5,
-        scale_min: 0.38,
-        scale_max: 1.45,
-        base_prob: 0.26,
+        r_max: 195.0,
+        cell_m: 6.4,
+        scale_min: 0.44,
+        scale_max: 1.50,
+        base_prob: 0.34,
     },
     RingSpec {
         id: 2,
@@ -555,9 +555,10 @@ pub fn generate_world_rocks<H: RockHeightSource>(
                 let local_q = Quat::from_euler(glam::EulerRot::YXZ, yaw, pitch, roll_a);
                 let rot_quat = (tangent_rot * local_q).normalize();
 
-                // Basalt / anorthosite albedo variation slightly darker & lighter than background regolith.
+                // Step 7C: weathered mid-gray lunar basalt close to (or modestly above) regolith dust
+                // so front-lit rocks sit grounded without reading chalky/pasted-on.
                 let u_albedo = hash_f32(hash_cell(ring.id, ix, iz, 9));
-                let shade = 0.052 + 0.072 * (u_albedo * u_albedo);
+                let shade = 0.042 + 0.054 * (u_albedo * u_albedo);
 
                 rocks.push(WorldRock {
                     world_pos,
@@ -601,7 +602,7 @@ pub fn generate_world_rocks<H: RockHeightSource>(
                                 (hash_f32(hs ^ 7) - 0.5) * 0.6,
                             ))
                             .normalize();
-                        let c_shade = 0.048 + 0.070 * hash_f32(hs ^ 8);
+                        let c_shade = 0.040 + 0.050 * hash_f32(hs ^ 8);
                         rocks.push(WorldRock {
                             world_pos: c_pos,
                             dist_site_m: hd,
@@ -673,7 +674,7 @@ pub fn generate_rock_instances<H: RockHeightSource>(
         out[r.variant].push(RockInstance {
             pos_scale: [cam_rel.x, cam_rel.y, cam_rel.z, r.scale_m],
             rot_quat: [r.rot_quat.x, r.rot_quat.y, r.rot_quat.z, r.rot_quat.w],
-            tint_ao: [r.shade, r.shade, r.shade, 0.55],
+            tint_ao: [r.shade, r.shade, r.shade, 0.68],
         });
     }
 
