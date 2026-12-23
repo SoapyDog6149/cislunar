@@ -1,4 +1,4 @@
-//! Standalone preview binary for the Cislunar Phase 4 UI prototype.
+//! Standalone preview binary for the Cislunar Phase 4 UI shell.
 //!
 //! Run with:
 //! `cargo run -p ui --bin cislunar-ui-preview`
@@ -7,6 +7,7 @@
 //! `cargo run -p ui --bin cislunar-ui-preview -- --mission-config`
 //! `cargo run -p ui --bin cislunar-ui-preview -- --config-orbit`
 //! `cargo run -p ui --bin cislunar-ui-preview -- --config-customize`
+//! `cargo run -p ui --bin cislunar-ui-preview -- --settings`
 //! `cargo run -p ui --bin cislunar-ui-preview -- --scenario-loading`
 //! `cargo run -p ui --bin cislunar-ui-preview -- --demo-tour`
 
@@ -41,6 +42,7 @@ fn main() -> eframe::Result<()> {
 
     let args: Vec<String> = std::env::args().collect();
     let start_demo_tour = args.iter().any(|arg| arg == "--demo-tour");
+    let start_settings = args.iter().any(|arg| arg == "--settings");
     let start_main_menu = args.iter().any(|arg| arg == "--main-menu");
     let start_config_orbit = args.iter().any(|arg| arg == "--config-orbit");
     let start_config_customize = args.iter().any(|arg| arg == "--config-customize");
@@ -56,6 +58,8 @@ fn main() -> eframe::Result<()> {
                 CislunarUiApp::start_demo_tour()
             } else if start_loading {
                 CislunarUiApp::start_at_scenario_loading()
+            } else if start_settings {
+                CislunarUiApp::start_at_settings()
             } else if start_config_customize {
                 CislunarUiApp::start_at_config_customize()
             } else if start_config_orbit {

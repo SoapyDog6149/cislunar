@@ -778,7 +778,8 @@ impl MissionConfigState {
         }
     }
 
-    fn subsolar_lon_deg_from_epoch(&self) -> f64 {
+    /// Subsolar selenographic `(lat_deg, lon_deg)` derived from the current `EPOCH / UTC`.
+    fn subsolar_lat_lon_from_epoch(&self) -> (f64, f64) {
         let jd = utc_to_julian_date(
             self.epoch_year,
             self.epoch_month,
@@ -789,35 +790,39 @@ impl MissionConfigState {
         const SYNODIC_DAYS: f64 = 29.530_588_853;
         const REF_NEW_MOON_JD: f64 = 2_451_550.259_72;
         let phase = ((jd - REF_NEW_MOON_JD) / SYNODIC_DAYS).rem_euclid(1.0);
-        let subsolar_lon = (180.0 - phase * 360.0).rem_euclid(360.0);
-        if subsolar_lon > 180.0 {
-            subsolar_lon - 360.0
-        } else {
-            subsolar_lon
-        }
+        let subsolar_lon = wrap_lon_180(180.0 - phase * 360.0);
+
+        // Approximate subsolar selenographic latitude (±1.5424° lunar obliquity to the ecliptic).
+        let days_j2000 = jd - 2_451_545.0;
+        let omega_deg = (125.04452 - 0.052_953_764_8 * days_j2000).rem_euclid(360.0);
+        let sun_ecl_lon = (280.460 + 0.985_647_4 * days_j2000).rem_euclid(360.0);
+        let subsolar_lat = 1.5424 * (sun_ecl_lon - omega_deg).to_radians().sin();
+        (subsolar_lat, subsolar_lon)
     }
 
     /// Subsolar `(lat, lon)` used for lighting the 3D orbital Moon globe.
     fn globe_sun_lat_lon(&self) -> (f64, f64) {
         if self.illum_manual_override {
-            // Position sun relative to the active pin so manual solar elevation sweeps the terminator visibly.
+            // Sweep the terminator relative to the active pin when Manual Override is enabled.
             let elev = (self.solar_elevation_deg as f64).clamp(-89.0, 89.0);
             let subsolar_lon = wrap_lon_180(self.manual_lon_deg - (90.0 - elev));
             (self.manual_lat_deg * 0.25, subsolar_lon)
         } else {
-            (1.5, self.subsolar_lon_deg_from_epoch())
+            self.subsolar_lat_lon_from_epoch()
         }
     }
 
-    /// Lightweight synodic-period approximation of solar elevation at the active coordinates.
+    /// Recompute solar elevation at the active coordinates from the true subsolar point.
     pub fn recompute_solar_elevation(&mut self) {
         if self.illum_manual_override {
             return;
         }
-        let subsolar_lon = self.subsolar_lon_deg_from_epoch();
+        let (subsolar_lat, subsolar_lon) = self.subsolar_lat_lon_from_epoch();
         let lat_r = self.manual_lat_deg.to_radians();
+        let slat_r = subsolar_lat.to_radians();
         let dlon_r = (self.manual_lon_deg - subsolar_lon).to_radians();
-        let sin_elev = (lat_r.cos() * dlon_r.cos()).clamp(-1.0, 1.0);
+        let sin_elev = (lat_r.sin() * slat_r.sin() + lat_r.cos() * slat_r.cos() * dlon_r.cos())
+            .clamp(-1.0, 1.0);
         self.solar_elevation_deg = sin_elev.asin().to_degrees() as f32;
     }
 
@@ -2106,6 +2111,11 @@ fn draw_site_card(ui: &mut Ui, state: &mut MissionConfigState) {
                     out_w,
                     out_h,
                 );
+                let orbit_opt = if state.start_phase == StartPhase::SpawnInOrbit {
+                    Some(&state.orbital)
+                } else {
+                    None
+                };
                 paint_lunar_globe_3d(
                     &mp,
                     map_rect,
@@ -2117,6 +2127,7 @@ fn draw_site_card(ui: &mut Ui, state: &mut MissionConfigState) {
                     state.manual_pin_active,
                     state.manual_lat_deg,
                     state.manual_lon_deg,
+                    orbit_opt,
                     toggle_rect,
                 );
             }
@@ -2431,6 +2442,61 @@ fn sample_bilinear_gray(img: &DecodedImage, u: f64, v: f64) -> f64 {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn vec_to_cam(wx: f64, wy: f64, wz: f64, view_lat_deg: f64, view_lon_deg: f64) -> (f64, f64, f64) {
+    let vlat = view_lat_deg.to_radians();
+    let vlon = view_lon_deg.to_radians();
+    let (slat, clat) = vlat.sin_cos();
+    let (slon, clon) = vlon.sin_cos();
+    let x1 = wx * clon - wz * slon;
+    let z1 = wx * slon + wz * clon;
+    let nx = x1;
+    let ny = wy * clat - z1 * slat;
+    let nz = wy * slat + z1 * clat;
+    (nx, ny, nz)
+}
+
+/// Map physical orbital altitude (km) to a legible visual radius ratio (>= 1.0 outside limb).
+fn visual_orbit_radius(alt_km: f64) -> f64 {
+    if alt_km < 0.0 {
+        (1.0 + alt_km / 1737.4).clamp(0.45, 1.0)
+    } else {
+        (1.0 + 0.14 + (alt_km / 1000.0).sqrt() * 0.18).min(1.85)
+    }
+}
+
+/// Project a Keplerian orbital point at true anomaly `nu_rad` into camera-space `(cx, cy, cz)`
+/// scaled by `visual_orbit_radius`.
+fn orbital_point_cam(
+    orb: &OrbitalElements,
+    nu_rad: f64,
+    view_lat_deg: f64,
+    view_lon_deg: f64,
+) -> (f64, f64, f64) {
+    const LUNAR_RADIUS_KM: f64 = 1737.4;
+    let a = orb.semi_major_axis_km.max(100.0);
+    let e = orb.eccentricity.clamp(0.0, 0.95);
+    let r_km = a * (1.0 - e * e) / (1.0 + e * nu_rad.cos()).max(0.05);
+    let vis_r = visual_orbit_radius(r_km - LUNAR_RADIUS_KM);
+
+    let inc = orb.inclination_deg.to_radians();
+    let raan = orb.raan_deg.to_radians();
+    let argp = orb.arg_perilune_deg.to_radians();
+    let u = argp + nu_rad;
+
+    let (s_raan, c_raan) = raan.sin_cos();
+    let (s_inc, c_inc) = inc.sin_cos();
+    let (s_u, c_u) = u.sin_cos();
+
+    // Standard inertial frame: +X toward (0°N, 0°E), +Y toward (0°N, 90°E), +Z toward North Pole.
+    let ix = c_raan * c_u - s_raan * s_u * c_inc;
+    let iy = s_raan * c_u + c_raan * s_u * c_inc;
+    let iz = s_u * s_inc;
+
+    // Map to globe frame: wx = east (+Y), wy = north (+Z), wz = sub-Earth (+X).
+    let (nx, ny, nz) = vec_to_cam(iy, iz, ix, view_lat_deg, view_lon_deg);
+    (nx * vis_r, ny * vis_r, nz * vis_r)
+}
+
 fn paint_lunar_globe_3d(
     painter: &egui::Painter,
     rect: Rect,
@@ -2442,6 +2508,7 @@ fn paint_lunar_globe_3d(
     show_pin: bool,
     pin_lat_deg: f64,
     pin_lon_deg: f64,
+    orbit: Option<&OrbitalElements>,
     avoid_rect: Rect,
 ) {
     painter.rect_filled(rect, RADIUS, Color32::from_rgb(7, 10, 15));
@@ -2452,12 +2519,7 @@ fn paint_lunar_globe_3d(
         Color32::WHITE,
     );
 
-    // Subtle limb hairline for crisp silhouette definition.
-    painter.circle_stroke(
-        center,
-        radius,
-        Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(180, 195, 214, 48)),
-    );
+    // No decorative white limb circle stroke: the anti-aliased sunlit limb reads naturally against space.
 
     // Reserve clearance around toggle overlay and active pin marker so labels never crowd them.
     let mut placed: Vec<Rect> = vec![avoid_rect.expand(4.0_f32)];
@@ -2473,6 +2535,28 @@ fn paint_lunar_globe_3d(
     } else {
         None
     };
+
+    // Draw back-side (occluded) orbital arc behind the Moon disc.
+    if let Some(orb) = orbit {
+        const SEGMENTS: usize = 96;
+        let back_stroke = Stroke::new(0.85_f32, Color32::from_rgba_unmultiplied(38, 140, 206, 62));
+        for i in 0..SEGMENTS {
+            if i % 2 == 1 {
+                continue;
+            }
+            let nu0 = (i as f64 / SEGMENTS as f64) * std::f64::consts::TAU;
+            let nu1 = ((i + 1) as f64 / SEGMENTS as f64) * std::f64::consts::TAU;
+            let (x0, y0, z0) = orbital_point_cam(orb, nu0, view_lat_deg, view_lon_deg);
+            let (x1, y1, z1) = orbital_point_cam(orb, nu1, view_lat_deg, view_lon_deg);
+            let occ0 = z0 < 0.0 && (x0 * x0 + y0 * y0) < 1.0;
+            let occ1 = z1 < 0.0 && (x1 * x1 + y1 * y1) < 1.0;
+            if occ0 || occ1 {
+                let p0 = Pos2::new(center.x + x0 as f32 * radius, center.y - y0 as f32 * radius);
+                let p1 = Pos2::new(center.x + x1 as f32 * radius, center.y - y1 as f32 * radius);
+                painter.line_segment([p0, p1], back_stroke);
+            }
+        }
+    }
 
     // Projected cartographic labels strictly inside the visible Moon disc (`radius * 0.92`).
     let label_disc = Some((center, radius * 0.92_f32));
@@ -2505,6 +2589,63 @@ fn paint_lunar_globe_3d(
             rect,
             label_disc,
             &mut placed,
+        );
+    }
+
+    // Draw front-side (visible) orbital arc + Ap / Pe / true anomaly markers.
+    if let Some(orb) = orbit {
+        const SEGMENTS: usize = 96;
+        let front_stroke = Stroke::new(1.6_f32, ACCENT_HOVER);
+        for i in 0..SEGMENTS {
+            let nu0 = (i as f64 / SEGMENTS as f64) * std::f64::consts::TAU;
+            let nu1 = ((i + 1) as f64 / SEGMENTS as f64) * std::f64::consts::TAU;
+            let (x0, y0, z0) = orbital_point_cam(orb, nu0, view_lat_deg, view_lon_deg);
+            let (x1, y1, z1) = orbital_point_cam(orb, nu1, view_lat_deg, view_lon_deg);
+            let occ0 = z0 < 0.0 && (x0 * x0 + y0 * y0) < 1.0;
+            let occ1 = z1 < 0.0 && (x1 * x1 + y1 * y1) < 1.0;
+            if !occ0 && !occ1 {
+                let p0 = Pos2::new(center.x + x0 as f32 * radius, center.y - y0 as f32 * radius);
+                let p1 = Pos2::new(center.x + x1 as f32 * radius, center.y - y1 as f32 * radius);
+                painter.line_segment([p0, p1], front_stroke);
+            }
+        }
+
+        let markers = [
+            ("Pe", 0.0_f64, Color32::from_rgb(132, 214, 174)),
+            ("Ap", std::f64::consts::PI, Color32::from_rgb(232, 201, 122)),
+            ("v", orb.true_anomaly_deg.to_radians(), TEXT_PRIMARY),
+        ];
+        for (lbl, nu, col) in markers {
+            let (cx, cy, cz) = orbital_point_cam(orb, nu, view_lat_deg, view_lon_deg);
+            let occluded = cz < 0.0 && (cx * cx + cy * cy) < 1.0;
+            if !occluded {
+                let mp = Pos2::new(center.x + cx as f32 * radius, center.y - cy as f32 * radius);
+                if rect.shrink(3.0_f32).contains(mp) {
+                    painter.circle_filled(mp, 3.0_f32, col);
+                    painter.circle_stroke(mp, 3.0_f32, Stroke::new(0.8_f32, Color32::from_rgb(10, 14, 19)));
+                    if lbl != "v" {
+                        draw_halo_label(
+                            painter,
+                            mp,
+                            lbl,
+                            true,
+                            8.0_f32,
+                            col,
+                            rect,
+                            None,
+                            &mut placed,
+                        );
+                    }
+                }
+            }
+        }
+
+        painter.text(
+            Pos2::new(rect.left() + 8.0_f32, rect.bottom() - 6.0_f32),
+            Align2::LEFT_BOTTOM,
+            "orbit alt scaled",
+            FontId::monospace(8.0_f32),
+            Color32::from_rgba_unmultiplied(170, 182, 196, 155),
         );
     }
 
@@ -2825,6 +2966,55 @@ fn draw_situation_card(ui: &mut Ui, state: &mut MissionConfigState) {
                     state.orbital.sync_from_ae();
                 }
             }
+
+            // Non-blocking orbital reachability & subsurface perilune warnings.
+            let warn_stroke = Stroke::new(1.0_f32, Color32::from_rgb(201, 138, 58));
+            let warn_fill = Color32::from_rgba_unmultiplied(110, 68, 22, 46);
+            let warn_fg = Color32::from_rgb(232, 198, 122);
+            if state.orbital.perilune_alt_km < 0.0 {
+                ui.add_space(6.0_f32);
+                egui::Frame::NONE
+                    .fill(warn_fill)
+                    .stroke(warn_stroke)
+                    .corner_radius(RADIUS)
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "[!] Subsurface perilune ({:.1} km): impacting trajectory",
+                                state.orbital.perilune_alt_km
+                            ))
+                            .monospace()
+                            .size(9.5_f32)
+                            .color(warn_fg),
+                        );
+                    });
+            }
+            let has_target = state.selected_site_idx.is_some() || state.manual_pin_active;
+            if has_target {
+                let inc_deg = state.orbital.inclination_deg;
+                let i_eff = if inc_deg > 90.0 { 180.0 - inc_deg } else { inc_deg };
+                let req_lat = state.manual_lat_deg.abs();
+                if req_lat > i_eff + 0.05 {
+                    ui.add_space(5.0_f32);
+                    egui::Frame::NONE
+                        .fill(warn_fill)
+                        .stroke(warn_stroke)
+                        .corner_radius(RADIUS)
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "[!] Inclination {:.1}° cannot overfly {:.2}° lat (needs ≥ {:.1}°; plane change required)",
+                                    inc_deg, state.manual_lat_deg, req_lat
+                                ))
+                                .monospace()
+                                .size(9.5_f32)
+                                .color(warn_fg),
+                            );
+                        });
+                }
+            }
         }
     });
 }
@@ -2851,7 +3041,7 @@ fn draw_illumination_card(ui: &mut Ui, state: &mut MissionConfigState) {
         ui.add_space(4.0_f32);
 
         let diag_w = ui.available_width().max(120.0_f32);
-        let (diag_rect, _) = ui.allocate_exact_size(Vec2::new(diag_w, 64.0_f32), Sense::hover());
+        let (diag_rect, _) = ui.allocate_exact_size(Vec2::new(diag_w, 92.0_f32), Sense::hover());
         paint_sun_diagram(&ui.painter_at(diag_rect), diag_rect, state.solar_elevation_deg);
 
         ui.add_space(4.0_f32);
@@ -2866,90 +3056,187 @@ fn draw_illumination_card(ui: &mut Ui, state: &mut MissionConfigState) {
 }
 
 fn paint_sun_diagram(painter: &egui::Painter, rect: Rect, elevation_deg: f32) {
-    painter.rect_filled(rect, RADIUS, Color32::from_rgb(12, 16, 22));
+    let sky_bg = Color32::from_rgb(11, 15, 20);
+    painter.rect_filled(rect, RADIUS, sky_bg);
 
-    let horizon_y = rect.bottom() - 14.0_f32;
-    let cx = rect.left() + rect.width() * 0.48_f32;
-    let arc_r = (rect.height() - 24.0_f32).max(20.0_f32);
+    let horizon_y = rect.bottom() - 24.0_f32;
+    let cx = rect.left() + rect.width() * 0.34_f32;
+    let arc_r = (horizon_y - rect.top() - 12.0_f32).clamp(28.0_f32, 54.0_f32);
+    let sun_color = Color32::from_rgb(232, 201, 122); // #E8C97A warm muted amber
 
-    let arc_stroke = Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34));
-    let mut arc_pts = Vec::with_capacity(25);
-    for i in 0..=24 {
-        let t = i as f32 / 24.0_f32;
-        let a = std::f32::consts::PI * (1.0_f32 - t);
-        arc_pts.push(Pos2::new(cx + a.cos() * arc_r, horizon_y - a.sin() * arc_r));
+    // Dark lunar regolith ground strip below horizon.
+    let ground_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 1.0_f32, horizon_y),
+        Pos2::new(rect.right() - 1.0_f32, rect.bottom() - 1.0_f32),
+    );
+    let is_day = elevation_deg >= 0.0_f32;
+    let ground_col = if is_day {
+        Color32::from_rgb(38, 42, 48)
+    } else {
+        Color32::from_rgb(22, 27, 36)
+    };
+    painter.rect_filled(ground_rect, 0.0_f32, ground_col);
+
+    // Subtle dashed 0°–90° elevation arc + tick marks (0°, 30°, 60°, 90°).
+    let arc_stroke = Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(180, 194, 212, 68));
+    for seg in 0..18 {
+        if seg % 2 == 1 {
+            continue;
+        }
+        let a0 = std::f32::consts::PI - (seg as f32 / 18.0_f32) * std::f32::consts::FRAC_PI_2;
+        let a1 = std::f32::consts::PI - ((seg + 1) as f32 / 18.0_f32) * std::f32::consts::FRAC_PI_2;
+        let p0 = Pos2::new(cx + a0.cos() * arc_r, horizon_y - a0.sin() * arc_r);
+        let p1 = Pos2::new(cx + a1.cos() * arc_r, horizon_y - a1.sin() * arc_r);
+        painter.line_segment([p0, p1], arc_stroke);
     }
-    painter.add(Shape::line(arc_pts, arc_stroke));
+    for tick_deg in [0_i32, 30, 60, 90] {
+        let a = std::f32::consts::PI - (tick_deg as f32).to_radians();
+        let inner = Pos2::new(cx + a.cos() * (arc_r - 3.0_f32), horizon_y - a.sin() * (arc_r - 3.0_f32));
+        let outer = Pos2::new(cx + a.cos() * (arc_r + 3.0_f32), horizon_y - a.sin() * (arc_r + 3.0_f32));
+        painter.line_segment([inner, outer], Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(200, 210, 224, 95)));
+    }
 
-    let crater_lip_x = cx - 4.0_f32;
-    let crater_h = 8.5_f32;
+    // Shaped lunar ridge / crater lip seated on the horizon.
+    let crest_x = cx + 6.0_f32;
+    let crest_h = 13.0_f32;
     let ridge_pts = vec![
-        Pos2::new(cx - 26.0_f32, horizon_y),
-        Pos2::new(cx - 16.0_f32, horizon_y - 4.5_f32),
-        Pos2::new(crater_lip_x, horizon_y - crater_h),
-        Pos2::new(cx + 6.0_f32, horizon_y - 2.0_f32),
-        Pos2::new(cx + 12.0_f32, horizon_y),
+        Pos2::new(crest_x - 28.0_f32, horizon_y),
+        Pos2::new(crest_x - 16.0_f32, horizon_y - 6.0_f32),
+        Pos2::new(crest_x, horizon_y - crest_h),
+        Pos2::new(crest_x + 9.0_f32, horizon_y - 4.5_f32),
+        Pos2::new(crest_x + 18.0_f32, horizon_y),
     ];
     painter.add(Shape::convex_polygon(
         ridge_pts.clone(),
-        Color32::from_rgb(44, 50, 58),
+        if is_day {
+            Color32::from_rgb(56, 62, 70)
+        } else {
+            Color32::from_rgb(30, 35, 44)
+        },
         Stroke::NONE,
     ));
     painter.add(Shape::line(
         ridge_pts,
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(210, 218, 228, 120)),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(210, 218, 228, 125)),
     ));
 
-    let clamped = elevation_deg.clamp(-10.0_f32, 90.0_f32);
-    if clamped > 0.2_f32 {
-        let elev_r = clamped.to_radians();
+    if is_day {
+        let clamped_el = elevation_deg.clamp(0.0_f32, 90.0_f32);
+        let elev_r = clamped_el.to_radians();
         let sun_a = std::f32::consts::PI - elev_r;
         let sun_pos = Pos2::new(cx + sun_a.cos() * arc_r, horizon_y - sun_a.sin() * arc_r);
 
-        let cot = (elev_r.cos() / elev_r.sin().max(0.05_f32)).max(0.0_f32);
-        let shadow_len = (crater_h * cot).min(rect.right() - crater_lip_x - 6.0_f32);
-        let shadow_end = Pos2::new(crater_lip_x + shadow_len, horizon_y);
-
+        // Grazing ray across ridge crest and shadow wedge scaled by cot(elevation).
+        let cot = (elev_r.cos() / elev_r.sin().max(0.06_f32)).max(0.0_f32);
+        let shadow_len = (crest_h * cot).min(rect.right() - crest_x - 8.0_f32);
+        let shadow_tip = Pos2::new(crest_x + shadow_len, horizon_y);
         painter.line_segment(
-            [sun_pos, shadow_end],
-            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(234, 236, 239, 95)),
+            [sun_pos, shadow_tip],
+            Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(232, 201, 122, 125)),
         );
+        let wedge = vec![
+            Pos2::new(crest_x, horizon_y - crest_h),
+            Pos2::new(crest_x, horizon_y),
+            shadow_tip,
+        ];
+        painter.add(Shape::convex_polygon(
+            wedge,
+            Color32::from_rgba_unmultiplied(5, 7, 11, 185),
+            Stroke::NONE,
+        ));
         painter.rect_filled(
             Rect::from_min_max(
-                Pos2::new(crater_lip_x, horizon_y - 0.5_f32),
-                Pos2::new(shadow_end.x, horizon_y + 4.0_f32),
+                Pos2::new(crest_x, horizon_y),
+                Pos2::new(shadow_tip.x, horizon_y + 5.0_f32),
             ),
             0.0_f32,
-            Color32::from_rgba_unmultiplied(4, 6, 9, 230),
+            Color32::from_rgba_unmultiplied(4, 6, 9, 235),
         );
 
-        painter.circle_filled(sun_pos, 4.0_f32, TEXT_PRIMARY);
-        painter.circle_stroke(
-            sun_pos,
-            6.0_f32,
-            Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(234, 236, 239, 100)),
+        // Crisp amber Sun disc with 8 short radial tick rays (zero neon glow).
+        for k in 0..8 {
+            let ray_a = (k as f32) * std::f32::consts::FRAC_PI_4;
+            let r0 = 6.2_f32;
+            let r1 = 8.6_f32;
+            painter.line_segment(
+                [
+                    Pos2::new(sun_pos.x + ray_a.cos() * r0, sun_pos.y + ray_a.sin() * r0),
+                    Pos2::new(sun_pos.x + ray_a.cos() * r1, sun_pos.y + ray_a.sin() * r1),
+                ],
+                Stroke::new(1.0_f32, sun_color),
+            );
+        }
+        painter.circle_filled(sun_pos, 4.4_f32, sun_color);
+
+        let phase_tag = if clamped_el < 10.0_f32 {
+            "LOW GRAZING"
+        } else if clamped_el < 24.0_f32 {
+            "MID SUN"
+        } else {
+            "HIGH SUN"
+        };
+        painter.text(
+            Pos2::new(rect.right() - 10.0_f32, rect.top() + 14.0_f32),
+            Align2::RIGHT_CENTER,
+            format!("EL +{clamped_el:.1}°"),
+            FontId::monospace(10.5_f32),
+            sun_color,
+        );
+        painter.text(
+            Pos2::new(rect.right() - 10.0_f32, rect.top() + 28.0_f32),
+            Align2::RIGHT_CENTER,
+            phase_tag,
+            FontId::monospace(8.5_f32),
+            TEXT_MUTED,
         );
     } else {
-        let night_x = cx - arc_r * 0.92_f32;
-        let night_y = horizon_y + 6.0_f32;
+        // Lunar night: Sun clearly below the horizon line with dashed vertical connector.
+        let night_pos = Pos2::new(cx - arc_r * 0.68_f32, horizon_y + 12.0_f32);
+        let top_pt = Pos2::new(night_pos.x, horizon_y);
+        painter.line_segment(
+            [top_pt, Pos2::new(night_pos.x, night_pos.y - 4.5_f32)],
+            Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(150, 166, 188, 120)),
+        );
         painter.circle_stroke(
-            Pos2::new(night_x, night_y),
-            3.5_f32,
-            Stroke::new(1.0_f32, TEXT_MUTED),
+            night_pos,
+            4.2_f32,
+            Stroke::new(1.1_f32, Color32::from_rgb(138, 152, 174)),
         );
         painter.rect_filled(
             Rect::from_min_max(
-                Pos2::new(rect.left() + 6.0_f32, horizon_y),
-                Pos2::new(rect.right() - 6.0_f32, horizon_y + 4.0_f32),
+                Pos2::new(rect.left() + 1.0_f32, horizon_y),
+                Pos2::new(rect.right() - 1.0_f32, horizon_y + 5.0_f32),
             ),
             0.0_f32,
-            Color32::from_rgba_unmultiplied(4, 6, 9, 230),
+            Color32::from_rgba_unmultiplied(6, 9, 14, 175),
+        );
+        painter.text(
+            Pos2::new(rect.right() - 10.0_f32, rect.top() + 14.0_f32),
+            Align2::RIGHT_CENTER,
+            format!("EL {elevation_deg:.1}°"),
+            FontId::monospace(10.5_f32),
+            Color32::from_rgb(164, 178, 198),
+        );
+        painter.text(
+            Pos2::new(rect.right() - 10.0_f32, rect.top() + 28.0_f32),
+            Align2::RIGHT_CENTER,
+            "BELOW HORIZON",
+            FontId::monospace(8.5_f32),
+            TEXT_MUTED,
         );
     }
 
+    // Crisp HORIZON line & label.
     painter.line_segment(
-        [Pos2::new(rect.left() + 6.0_f32, horizon_y), Pos2::new(rect.right() - 6.0_f32, horizon_y)],
-        Stroke::new(1.0_f32, HAIRLINE_STRONG),
+        [Pos2::new(rect.left() + 4.0_f32, horizon_y), Pos2::new(rect.right() - 4.0_f32, horizon_y)],
+        Stroke::new(1.1_f32, HAIRLINE_STRONG),
+    );
+    painter.text(
+        Pos2::new(rect.right() - 10.0_f32, ground_rect.bottom() - 8.0_f32),
+        Align2::RIGHT_CENTER,
+        "HORIZON",
+        FontId::monospace(8.0_f32),
+        Color32::from_rgba_unmultiplied(186, 196, 210, 145),
     );
     painter.rect_stroke(rect, RADIUS, Stroke::new(1.0_f32, HAIRLINE), StrokeKind::Inside);
 }

@@ -15,6 +15,7 @@ use contracts::{LoaderHandle, ScenarioManifest, Settings, VehicleManifest};
 use mock::{MockLoader, StartPhase, curated_apollo_slides, default_scenario, default_vehicle};
 use screens::boot::{BootAction, BootSplashState};
 use screens::config::{ConfigAction, CustomizeTab, MapZoomMode, MissionConfigState, RightScrollTarget};
+use screens::settings::{SettingsAction, SettingsState};
 use screens::hud::HudAction;
 use screens::loading::{LoadingAction, ScenarioLoadingState};
 use screens::menu::{MainMenuState, MenuAction};
@@ -34,6 +35,7 @@ pub enum AppState {
     BootLoading,
     MainMenu,
     MissionConfig,
+    Settings,
     ScenarioLoading,
     InGame,
 }
@@ -47,6 +49,7 @@ pub struct CislunarUiApp {
     pub boot_splash: BootSplashState,
     pub menu_state: MainMenuState,
     pub config_state: MissionConfigState,
+    pub settings_state: SettingsState,
     pub loading_state: ScenarioLoadingState,
     pub boot_loader: MockLoader,
     pub scenario_loader: MockLoader,
@@ -81,6 +84,7 @@ impl CislunarUiApp {
             boot_splash: BootSplashState::new(curated_apollo_slides()),
             menu_state: MainMenuState::default(),
             config_state,
+            settings_state: SettingsState::default(),
             loading_state: ScenarioLoadingState::default(),
             boot_loader: MockLoader::boot_default(),
             scenario_loader: MockLoader::scenario_default(),
@@ -134,6 +138,13 @@ impl CislunarUiApp {
         app.config_state.customize_open = true;
         app.config_state.customize_tab = CustomizeTab::Overview;
         app.state = AppState::MissionConfig;
+        app
+    }
+
+    /// Start directly on the X-Plane 12-inspired `Settings` screen (`--settings`).
+    pub fn start_at_settings() -> Self {
+        let mut app = Self::new();
+        app.state = AppState::Settings;
         app
     }
 
@@ -376,10 +387,11 @@ impl eframe::App for CislunarUiApp {
                         MenuAction::NewMission => {
                             self.state = AppState::MissionConfig;
                         }
-                        MenuAction::LoadSavedState
-                        | MenuAction::GuidedTutorials
-                        | MenuAction::Settings => {
+                        MenuAction::LoadSavedState | MenuAction::GuidedTutorials => {
                             self.state = AppState::MissionConfig;
+                        }
+                        MenuAction::Settings => {
+                            self.state = AppState::Settings;
                         }
                         MenuAction::Quit => {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -397,6 +409,12 @@ impl eframe::App for CislunarUiApp {
                         self.state = AppState::ScenarioLoading;
                     }
                     ConfigAction::None => {}
+                },
+                AppState::Settings => match screens::settings::show(ui, &mut self.settings_state) {
+                    SettingsAction::BackToMenu => {
+                        self.state = AppState::MainMenu;
+                    }
+                    SettingsAction::Applied | SettingsAction::None => {}
                 },
                 AppState::ScenarioLoading => {
                     self.scenario_loader.tick(raw_dt_s);
