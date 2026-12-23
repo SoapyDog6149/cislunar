@@ -35,6 +35,7 @@ struct Mp4Recorder {
     width: u32,
     height: u32,
     frames_written: usize,
+    stderr_log: PathBuf,
 }
 
 impl Mp4Recorder {
@@ -47,6 +48,8 @@ impl Mp4Recorder {
         }
         let path = out_dir.join("descent_live.mp4");
         let ffmpeg = find_ffmpeg()?;
+        let stderr_log = std::fs::File::create(out_dir.join("ffmpeg_stderr.log"))
+            .map_err(|e| format!("create ffmpeg_stderr.log: {e}"))?;
         let size = format!("{width}x{height}");
         let fps_s = format!("{fps:.3}");
         let mut child = Command::new(&ffmpeg)
@@ -77,7 +80,10 @@ impl Mp4Recorder {
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            // Log to a file, not a pipe. A piped stderr that nobody reads fills
+            // its buffer, ffmpeg blocks writing to it, and finish()'s wait() then
+            // deadlocks (seen on Windows after the last frame).
+            .stderr(Stdio::from(stderr_log))
             .spawn()
             .map_err(|e| {
                 format!(
@@ -104,6 +110,7 @@ impl Mp4Recorder {
             width,
             height,
             frames_written: 0,
+            stderr_log: out_dir.join("ffmpeg_stderr.log"),
         })
     }
 
@@ -138,9 +145,7 @@ impl Mp4Recorder {
             .map_err(|e| format!("wait ffmpeg: {e}"))?;
         if !status.success() {
             let mut err = String::new();
-            if let Some(mut s) = self.child.stderr.take() {
-                let _ = std::io::Read::read_to_string(&mut s, &mut err);
-            }
+            let _ = std::fs::read_to_string(&self.stderr_log).map(|s| err = s);
             let tail = if err.len() > 2000 {
                 &err[err.len() - 2000..]
             } else {
