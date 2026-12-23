@@ -120,10 +120,17 @@ impl Bilinear2dSolver {
         let g_mci = (-r0.normalized()).scale(g_plane);
 
         let mut x = guess;
+        x[3] = x[3].max(1.0);
         let mdot = thrust / (isp * G0_M_S2);
+        // Scale position (m) and velocity (m/s) residuals independently so the
+        // linear system and stopping criteria do not mix incompatible units.
+        const POS_SCALE_M: f64 = 50.0;
+        const VEL_SCALE_M_S: f64 = 0.5;
+        let scales = [POS_SCALE_M, POS_SCALE_M, VEL_SCALE_M_S, VEL_SCALE_M_S];
 
         for _ in 0..self.max_iter {
-            let (a, b, c, t_go) = (x[0], x[1], x[2], x[3].max(1.0));
+            x[3] = x[3].max(1.0);
+            let (a, b, c, t_go) = (x[0], x[1], x[2], x[3]);
             let sign = -1.0;
             // Map bilinear to a 3D primer in plane: p = sign*(1+c t) e_d + sign*(a+b t) e_l
             let p0 = e_d.scale(sign) + e_l.scale(sign * a);
@@ -137,14 +144,15 @@ impl Bilinear2dSolver {
             let xl = dr_vec.dot(e_l);
             let vd = v_f.dot(e_d);
             let vl = v_f.dot(e_l);
-            let res = [
+            let res_raw = [
                 xd - target_downrange_m,
                 xl - target_lift_m,
                 vd - target_vd_m_s,
                 vl - target_vl_m_s,
             ];
-            let err = res.iter().map(|e| e * e).sum::<f64>().sqrt();
-            if err < 5.0 {
+            let r_err = (res_raw[0].powi(2) + res_raw[1].powi(2)).sqrt();
+            let v_err = (res_raw[2].powi(2) + res_raw[3].powi(2)).sqrt();
+            if r_err < 5.0 && v_err < 0.5 {
                 return Some(Bilinear2dSolution {
                     a,
                     b,
@@ -156,14 +164,20 @@ impl Bilinear2dSolver {
                     e_normal: e_n,
                 });
             }
-            // FD Jacobian 4×4
+            let f0 = [
+                res_raw[0] / scales[0],
+                res_raw[1] / scales[1],
+                res_raw[2] / scales[2],
+                res_raw[3] / scales[3],
+            ];
+            // Scaled FD Jacobian 4×4; x[3] is clamped >= 1.0 before FD and
+            // perturbed positively so column 3 never collapses to zero.
             let mut j = [[0.0; 4]; 4];
-            let f0 = res;
             for k in 0..4 {
                 let mut xp = x;
                 let step = 1e-5 * (1.0 + xp[k].abs());
                 xp[k] += step;
-                let (a2, b2, c2, t2) = (xp[0], xp[1], xp[2], xp[3].max(1.0));
+                let (a2, b2, c2, t2) = (xp[0], xp[1], xp[2], xp[3]);
                 let p0b = e_d.scale(sign) + e_l.scale(sign * a2);
                 let pdot0b = e_d.scale(sign * c2) + e_l.scale(sign * b2);
                 let (dvb, drb) = thrust_integrals_gl4(p0b, pdot0b, t2, mass0, thrust, mdot);
@@ -171,10 +185,10 @@ impl Bilinear2dSolver {
                 let r_fb = r0 + v0.scale(t2) + g_mci.scale(0.5 * t2 * t2) + drb;
                 let drb_vec = r_fb - r0;
                 let fp = [
-                    drb_vec.dot(e_d) - target_downrange_m,
-                    drb_vec.dot(e_l) - target_lift_m,
-                    v_fb.dot(e_d) - target_vd_m_s,
-                    v_fb.dot(e_l) - target_vl_m_s,
+                    (drb_vec.dot(e_d) - target_downrange_m) / scales[0],
+                    (drb_vec.dot(e_l) - target_lift_m) / scales[1],
+                    (v_fb.dot(e_d) - target_vd_m_s) / scales[2],
+                    (v_fb.dot(e_l) - target_vl_m_s) / scales[3],
                 ];
                 for i in 0..4 {
                     j[i][k] = (fp[i] - f0[i]) / step;

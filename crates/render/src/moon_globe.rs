@@ -455,7 +455,10 @@ impl RegionalSldem {
         let bytes = std::fs::read(&raw_path).map_err(|e| {
             MoonGlobeError::Missing(format!("read SLDEM raw {raw_path:?}: {e}"))
         })?;
-        let expected = (cols as usize) * (rows as usize) * 2;
+        let expected = (cols as usize)
+            .checked_mul(rows as usize)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| MoonGlobeError::Decode("SLDEM global dimensions overflow".into()))?;
         if bytes.len() != expected {
             return Err(MoonGlobeError::Decode(format!(
                 "SLDEM raw size {} != expected {expected}",
@@ -591,10 +594,18 @@ impl GlobalSldem {
         let rows = meta["rows"].as_u64().ok_or_else(|| MoonGlobeError::Decode("rows".into()))? as u32;
         let scale_m = meta["scale_m"].as_f64().unwrap_or(0.5);
         let nodata = meta["nodata"].as_i64().unwrap_or(-32768) as i16;
-        let lon_west_edge_deg = meta["lon_west_edge_deg"].as_f64().unwrap();
-        let lat_north_edge_deg = meta["lat_north_edge_deg"].as_f64().unwrap();
-        let deg_per_px_lon = meta["deg_per_px_lon"].as_f64().unwrap();
-        let deg_per_px_lat = meta["deg_per_px_lat"].as_f64().unwrap();
+        let lon_west_edge_deg = meta["lon_west_edge_deg"]
+            .as_f64()
+            .ok_or_else(|| MoonGlobeError::Decode("lon_west_edge_deg".into()))?;
+        let lat_north_edge_deg = meta["lat_north_edge_deg"]
+            .as_f64()
+            .ok_or_else(|| MoonGlobeError::Decode("lat_north_edge_deg".into()))?;
+        let deg_per_px_lon = meta["deg_per_px_lon"]
+            .as_f64()
+            .ok_or_else(|| MoonGlobeError::Decode("deg_per_px_lon".into()))?;
+        let deg_per_px_lat = meta["deg_per_px_lat"]
+            .as_f64()
+            .ok_or_else(|| MoonGlobeError::Decode("deg_per_px_lat".into()))?;
         let lat_min_deg = meta["lat_min_deg"].as_f64().unwrap_or(-60.0);
         let lat_max_deg = meta["lat_max_deg"].as_f64().unwrap_or(60.0);
         let raw_path = json_path.with_extension("i16");

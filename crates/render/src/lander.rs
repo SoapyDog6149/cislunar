@@ -74,74 +74,114 @@ pub fn load_lander(asset_dir: &Path) -> Result<LanderCpu, LanderLoadError> {
     let mut meshes = Vec::new();
     let mut albedo_paths = Vec::new();
 
-    for node in document.nodes() {
+    fn visit_node(
+        node: &gltf::Node,
+        parent: glam::Mat4,
+        buffers: &[gltf::buffer::Data],
+        asset_dir: &Path,
+        meshes: &mut Vec<CpuMesh>,
+        albedo_paths: &mut Vec<(String, std::path::PathBuf)>,
+    ) -> Result<(), LanderLoadError> {
         let name = node.name().unwrap_or("");
         if name == DISCARDED_GROUND_NODE {
-            continue;
+            return Ok(());
         }
-        let Some(mesh) = node.mesh() else { continue };
-        for primitive in mesh.primitives() {
-            if primitive.mode() != Mode::Triangles {
-                return Err(LanderLoadError::Unsupported(format!(
-                    "non-triangle mode in {name}"
-                )));
-            }
-            let reader = primitive.reader(|b| Some(&buffers[b.index()]));
-            let positions: Vec<[f32; 3]> = reader
-                .read_positions()
-                .ok_or_else(|| LanderLoadError::Gltf(format!("no POSITION on {name}")))?
-                .collect();
-            let normals: Vec<[f32; 3]> = match reader.read_normals() {
-                Some(iter) => iter.collect(),
-                None => std::iter::repeat_n([0.0, 1.0, 0.0], positions.len()).collect(),
-            };
-            let uvs: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
-                Some(tc) => tc.into_f32().collect(),
-                None => std::iter::repeat_n([0.0, 0.0], positions.len()).collect(),
-            };
-            let indices: Vec<u32> = match reader.read_indices() {
-                Some(idx) => idx.into_u32().collect(),
-                None => (0..positions.len() as u32).collect(),
-            };
+        let local = glam::Mat4::from_cols_array_2d(&node.transform().matrix());
+        let world = parent * local;
+        let normal_mat = glam::Mat3::from_mat4(world).inverse().transpose();
 
-            let material_name = primitive
-                .material()
-                .name()
-                .unwrap_or("lander")
-                .to_string();
-            // Skip any material that still points at Moon_Surface maps if a node slipped through.
-            if material_name.eq_ignore_ascii_case("Moon") {
-                continue;
-            }
+        if let Some(mesh) = node.mesh() {
+            for primitive in mesh.primitives() {
+                if primitive.mode() != Mode::Triangles {
+                    return Err(LanderLoadError::Unsupported(format!(
+                        "non-triangle mode in {name}"
+                    )));
+                }
+                let reader = primitive.reader(|b| buffers.get(b.index()).map(|d| d.0.as_slice()));
+                let positions: Vec<[f32; 3]> = reader
+                    .read_positions()
+                    .ok_or_else(|| LanderLoadError::Gltf(format!("no POSITION on {name}")))?
+                    .collect();
+                let normals: Vec<[f32; 3]> = match reader.read_normals() {
+                    Some(iter) => iter.collect(),
+                    None => std::iter::repeat_n([0.0, 1.0, 0.0], positions.len()).collect(),
+                };
+                let uvs: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
+                    Some(tc) => tc.into_f32().collect(),
+                    None => std::iter::repeat_n([0.0, 0.0], positions.len()).collect(),
+                };
+                let indices: Vec<u32> = match reader.read_indices() {
+                    Some(idx) => idx.into_u32().collect(),
+                    None => (0..positions.len() as u32).collect(),
+                };
+                let vert_count = positions.len() as u32;
+                if indices.iter().any(|&ix| ix >= vert_count) {
+                    return Err(LanderLoadError::Gltf(format!(
+                        "index out of bounds in {name} (vertices={vert_count})"
+                    )));
+                }
 
-            let mut vertices = Vec::with_capacity(positions.len());
-            for i in 0..positions.len() {
-                vertices.push(Vertex {
-                    position: positions[i],
-                    normal: normals[i],
-                    uv: uvs[i],
+                let material_name = primitive
+                    .material()
+                    .name()
+                    .unwrap_or("lander")
+                    .to_string();
+                if material_name.eq_ignore_ascii_case("Moon") {
+                    continue;
+                }
+
+                let mut vertices = Vec::with_capacity(positions.len());
+                for i in 0..positions.len() {
+                    let p = world.transform_point3(glam::Vec3::from_array(positions[i]));
+                    let n_raw = normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+                    let n_t = normal_mat * glam::Vec3::from_array(n_raw);
+                    let n = if n_t.length_squared() > 1e-12 {
+                        n_t.normalize()
+                    } else {
+                        glam::Vec3::Y
+                    };
+                    let uv = uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+                    vertices.push(Vertex {
+                        position: p.to_array(),
+                        normal: n.to_array(),
+                        uv,
+                    });
+                }
+
+                let albedo_file = match material_name.as_str() {
+                    "M-1_A" => Some("textures/M-1_A_Base_color.png"),
+                    "M-1_B" => Some("textures/M-1_B_Base_color.png"),
+                    _ => None,
+                };
+                if let Some(rel) = albedo_file {
+                    let path = asset_dir.join(rel);
+                    if path.is_file()
+                        && !albedo_paths.iter().any(|(m, _)| m == &material_name)
+                    {
+                        albedo_paths.push((material_name.clone(), path));
+                    }
+                }
+
+                meshes.push(CpuMesh {
+                    vertices,
+                    indices,
+                    material: material_name,
                 });
             }
+        }
+        for child in node.children() {
+            visit_node(&child, world, buffers, asset_dir, meshes, albedo_paths)?;
+        }
+        Ok(())
+    }
 
-            let albedo_file = match material_name.as_str() {
-                "M-1_A" => Some("textures/M-1_A_Base_color.png"),
-                "M-1_B" => Some("textures/M-1_B_Base_color.png"),
-                _ => None,
-            };
-            if let Some(rel) = albedo_file {
-                let path = asset_dir.join(rel);
-                if path.is_file()
-                    && !albedo_paths.iter().any(|(m, _)| m == &material_name)
-                {
-                    albedo_paths.push((material_name.clone(), path));
-                }
-            }
-
-            meshes.push(CpuMesh {
-                vertices,
-                indices,
-                material: material_name,
-            });
+    if let Some(scene) = document.default_scene().or_else(|| document.scenes().next()) {
+        for node in scene.nodes() {
+            visit_node(&node, glam::Mat4::IDENTITY, &buffers, asset_dir, &mut meshes, &mut albedo_paths)?;
+        }
+    } else {
+        for node in document.nodes() {
+            visit_node(&node, glam::Mat4::IDENTITY, &buffers, asset_dir, &mut meshes, &mut albedo_paths)?;
         }
     }
 

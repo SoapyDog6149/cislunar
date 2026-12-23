@@ -132,9 +132,11 @@ pub fn rate_damp_torque(state: &VehicleState, k_rate: f64) -> Vec3<Body> {
 
 /// Allocate a body-torque demand onto RCS thruster throttles using the six
 /// signed couples. Linear blend of ±L/±M/±N unit couples; saturates at 1.
-pub fn allocate_rcs_torque(layout: &RcsLayout, tau_cmd: Vec3<Body>) -> Vec<f64> {
-    // Measure unit-couple torque magnitudes at wet-ish CG z=0.12 for scaling.
-    let cg = crate::frames::Position(Vec3::<Body>::new(0.0, 0.0, 0.12));
+pub fn allocate_rcs_torque(
+    layout: &RcsLayout,
+    tau_cmd: Vec3<Body>,
+    cg: crate::frames::Position<Body>,
+) -> Vec<f64> {
     let measure = |throttle: Vec<f64>| crate::actuators::rcs_torque_body(layout, &throttle, cg).0;
 
     let px = measure(couples::plus_tau_x(layout));
@@ -214,7 +216,7 @@ pub fn command_from_mode(
     match mode {
         PilotMode::Sas => {
             let tau = rate_damp_torque(state, gains.k_rate);
-            let rcs = allocate_rcs_torque(layout, tau);
+            let rcs = allocate_rcs_torque(layout, tau, mp.cg_body);
             ActuatorCommand {
                 main_throttle: 0.0,
                 gimbal: GimbalAngles::default(),
@@ -230,7 +232,7 @@ pub fn command_from_mode(
             ActuatorCommand {
                 main_throttle: manual.main_throttle,
                 gimbal: manual.gimbal,
-                rcs_throttle: allocate_rcs_torque(layout, tau),
+                rcs_throttle: allocate_rcs_torque(layout, tau, mp.cg_body),
             }
         }
         PilotMode::Manual => {
@@ -245,7 +247,7 @@ pub fn command_from_mode(
             ActuatorCommand {
                 main_throttle: manual.main_throttle,
                 gimbal: manual.gimbal,
-                rcs_throttle: allocate_rcs_torque(layout, tau),
+                rcs_throttle: allocate_rcs_torque(layout, tau, mp.cg_body),
             }
         }
         PilotMode::AutoPvg => {
@@ -253,7 +255,7 @@ pub fn command_from_mode(
                 .map(|a| a.as_quaternion())
                 .unwrap_or(state.attitude);
             let tau = attitude_torque_cmd(state, q_cmd, gains, mp.inertia);
-            let rcs = allocate_rcs_torque(layout, tau);
+            let rcs = allocate_rcs_torque(layout, tau, mp.cg_body);
             let thrust = if main_throttle > 0.0 {
                 crate::dynamics::main_thrust_n(main_throttle)
             } else {

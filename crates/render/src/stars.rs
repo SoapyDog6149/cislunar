@@ -89,17 +89,25 @@ pub fn load_bsc5(path: &Path) -> Result<Vec<CatalogStar>, String> {
     let mut out = Vec::with_capacity(9000);
     for line in reader.lines() {
         let line = line.map_err(|e| format!("read {path:?}: {e}"))?;
-        if line.len() < 107 {
+        let bytes = line.as_bytes();
+        if bytes.len() < 107 {
             continue;
         }
-        let rah = line[75..77].trim();
-        let ram = line[77..79].trim();
-        let ras = line[79..83].trim();
-        let des = line.as_bytes().get(83).copied().unwrap_or(b' ') as char;
-        let ded = line[84..86].trim();
-        let dem = line[86..88].trim();
-        let desec = line[88..90].trim();
-        let vmag_s = line[102..107].trim();
+        let field = |a: usize, b: usize| -> &str {
+            bytes
+                .get(a..b)
+                .and_then(|sl| std::str::from_utf8(sl).ok())
+                .unwrap_or("")
+                .trim()
+        };
+        let rah = field(75, 77);
+        let ram = field(77, 79);
+        let ras = field(79, 83);
+        let des = bytes.get(83).copied().unwrap_or(b' ') as char;
+        let ded = field(84, 86);
+        let dem = field(86, 88);
+        let desec = field(88, 90);
+        let vmag_s = field(102, 107);
         if rah.is_empty() || ded.is_empty() || vmag_s.is_empty() {
             continue;
         }
@@ -204,7 +212,7 @@ pub fn build_star_pass(
     let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("star-uniforms"),
         contents: bytemuck::bytes_of(&uniforms),
-        usage: wgpu::BufferUsages::UNIFORM,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
     let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("star-instances"),
