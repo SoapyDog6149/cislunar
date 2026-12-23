@@ -39,7 +39,7 @@ fn main() {
 
     let req = LookdevRequest {
         assets_root: &assets,
-        out_png: &out,
+        out_png: Some(&out),
         width: 1280,
         height: 720,
         backend: GraphicsBackend::Dx12,
@@ -51,6 +51,7 @@ fn main() {
             .unwrap_or(QualityTier::Medium),
         terrain_stride: stride,
         view,
+        camera_override: None,
     };
 
     match render_lookdev_png(req) {

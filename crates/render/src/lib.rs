@@ -16,6 +16,8 @@ pub mod pri_dust;
 pub mod vfx;
 mod lander;
 mod lookdev;
+mod descent_path;
+mod telem_overlay;
 mod mesh;
 mod moon_globe;
 pub mod pak;
@@ -30,7 +32,9 @@ mod toroidal;
 pub use camera::{look_at_camera_relative, perspective_reversed_z};
 pub use gpu::{GpuContext, GpuInitError};
 pub use lander::{load_lander, DISCARDED_GROUND_NODE};
-pub use lookdev::{lookdev_includes_nac_for_band, render_lookdev_png, LookdevError, LookdevRequest, LookdevView};
+pub use lookdev::{lookdev_includes_nac_for_band, render_lookdev_frame, render_lookdev_png, LookdevCameraPose, LookdevError, LookdevFrame, LookdevRequest, LookdevView};
+pub use descent_path::{recommended_bake_frames, sample_descent, DescentTelemetry};
+pub use telem_overlay::burn_telemetry;
 pub use moon_globe::{
     assemble_ldem64, load_moon_globe, load_moon_globe_with_lod, select_globe_lod, GlobalDemKind,
     GlobalLdem, GlobalLdem16, GlobeLod, GlobeLodBand, LocalDenseOpts, SphereMeshOptions,
@@ -141,7 +145,7 @@ mod tests {
             .join("../../target/lookdev_orbital_test_frame.png");
         let req = LookdevRequest {
             assets_root: &assets,
-            out_png: &out,
+            out_png: Some(&out),
             width: 640,
             height: 360,
             backend: GraphicsBackend::Dx12,
@@ -149,6 +153,7 @@ mod tests {
             manual_tier: QualityTier::Low,
             terrain_stride: 4,
             view: LookdevView::Orbital,
+        camera_override: None,
         };
         match render_lookdev_png(req) {
             Ok(_) => {
@@ -167,7 +172,7 @@ mod tests {
             .join("../../target/lookdev_test_frame.png");
         let req = LookdevRequest {
             assets_root: &assets,
-            out_png: &out,
+            out_png: Some(&out),
             width: 640,
             height: 360,
             backend: GraphicsBackend::Dx12, // resolves to Vulkan off Windows
@@ -176,6 +181,7 @@ mod tests {
             // Stride 4 => 8 m posts over the full 4 km extent (still true-scale patch).
             terrain_stride: 4,
             view: LookdevView::NearField,
+        camera_override: None,
         };
         match render_lookdev_png(req) {
             Ok(settings) => {

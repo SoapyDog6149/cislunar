@@ -1,0 +1,155 @@
+//! Tiny 5x7 bitmap font for burning Step 10 telemetry into RGBA frames.
+
+use crate::descent_path::DescentTelemetry;
+
+const GLYPH_W: usize = 5;
+const GLYPH_H: usize = 7;
+const SCALE: usize = 2;
+
+// Each glyph is 5 columns × 7 rows, MSB = left. Space and a few symbols included.
+fn glyph(c: u8) -> [u8; 7] {
+    match c {
+        b'0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        b'1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        b'3' => [0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E],
+        b'4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        b'5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        b'6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        b'7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        b'8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        b'9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        b'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        b'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        b'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        b'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
+        b'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        b'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        b'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        b'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        b'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        b'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        b'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        b'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        b'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        b'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        b'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        b'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        b'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        b'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        b'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        b'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        b'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        b':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        b'-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        b'+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        b'/' => [0x01, 0x02, 0x04, 0x04, 0x08, 0x10, 0x10],
+        b'%' => [0x19, 0x1A, 0x02, 0x04, 0x08, 0x13, 0x03],
+        b' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        _ => [0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F],
+    }
+}
+
+fn put_pixel(rgba: &mut [u8], width: u32, x: i32, y: i32, color: [u8; 4]) {
+    if x < 0 || y < 0 {
+        return;
+    }
+    let x = x as u32;
+    let y = y as u32;
+    let height = (rgba.len() as u32) / (width * 4);
+    if x >= width || y >= height {
+        return;
+    }
+    let i = ((y * width + x) * 4) as usize;
+    rgba[i] = color[0];
+    rgba[i + 1] = color[1];
+    rgba[i + 2] = color[2];
+    rgba[i + 3] = color[3];
+}
+
+fn draw_char(rgba: &mut [u8], width: u32, x0: i32, y0: i32, c: u8, color: [u8; 4]) {
+    let rows = glyph(c.to_ascii_uppercase());
+    for (row, bits) in rows.iter().enumerate() {
+        for col in 0..GLYPH_W {
+            if (bits >> (GLYPH_W - 1 - col)) & 1 == 1 {
+                for sy in 0..SCALE {
+                    for sx in 0..SCALE {
+                        put_pixel(
+                            rgba,
+                            width,
+                            x0 + (col * SCALE + sx) as i32,
+                            y0 + (row * SCALE + sy) as i32,
+                            color,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_text(rgba: &mut [u8], width: u32, x0: i32, y0: i32, text: &str, color: [u8; 4]) {
+    let mut x = x0;
+    for b in text.bytes() {
+        draw_char(rgba, width, x, y0, b, color);
+        x += (GLYPH_W * SCALE + SCALE) as i32;
+    }
+}
+
+fn format_alt(m: f64) -> String {
+    if m >= 1000.0 {
+        format!("ALT {:>7.2} KM", m / 1000.0)
+    } else {
+        format!("ALT {:>7.1} M", m)
+    }
+}
+
+/// Burn basic telemetry into the top-left of an RGBA8 frame (also captured in recordings).
+pub fn burn_telemetry(rgba: &mut [u8], width: u32, telem: &DescentTelemetry) {
+    let bg = [0, 0, 0, 180];
+    let fg = [230, 255, 230, 255];
+    let lines = [
+        format!("T {:>6.1} S  {}", telem.time_s, telem.view_label.to_ascii_uppercase()),
+        format_alt(telem.altitude_agl_m),
+        format!("VSPEED {:>7.1} M/S", telem.vertical_rate_m_s),
+        format!("GS {:>7.1} M/S", telem.groundspeed_m_s),
+        format!("HAT {:>6.1} M  THR {:>3.0}%", telem.lander_hat_m, telem.throttle * 100.0),
+    ];
+    let line_h = (GLYPH_H * SCALE + SCALE * 2) as i32;
+    let pad = 8i32;
+    let box_w = 46 * (GLYPH_W * SCALE + SCALE) as i32;
+    let box_h = pad * 2 + lines.len() as i32 * line_h;
+    for y in 0..box_h {
+        for x in 0..box_w {
+            let px = pad + x;
+            let py = pad + y;
+            // translucent panel
+            if px >= 0 && py >= 0 {
+                let xu = px as u32;
+                let yu = py as u32;
+                let height = (rgba.len() as u32) / (width * 4);
+                if xu < width && yu < height {
+                    let i = ((yu * width + xu) * 4) as usize;
+                    let a = bg[3] as u16;
+                    rgba[i] = ((rgba[i] as u16 * (255 - a) + bg[0] as u16 * a) / 255) as u8;
+                    rgba[i + 1] = ((rgba[i + 1] as u16 * (255 - a) + bg[1] as u16 * a) / 255) as u8;
+                    rgba[i + 2] = ((rgba[i + 2] as u16 * (255 - a) + bg[2] as u16 * a) / 255) as u8;
+                }
+            }
+        }
+    }
+    for (i, line) in lines.iter().enumerate() {
+        draw_text(
+            rgba,
+            width,
+            pad * 2,
+            pad * 2 + i as i32 * line_h,
+            line,
+            fg,
+        );
+    }
+}

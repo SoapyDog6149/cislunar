@@ -276,9 +276,23 @@ pub(crate) fn lookdev_site_deg() -> (f64, f64) {
     (terrain::REINER_LAT_DEG, terrain::REINER_LON_EAST_DEG)
 }
 
+/// Optional world-space camera override for continuous descent replay.
+/// When set, replaces the view's baked eye/target/near/fovy (and optionally sun/ambient/exposure).
+#[derive(Clone, Copy, Debug)]
+pub struct LookdevCameraPose {
+    pub eye: glam::DVec3,
+    pub target: glam::DVec3,
+    pub z_near: f32,
+    pub fovy_deg: f32,
+    pub sun_dir: Option<glam::Vec3>,
+    pub ambient: Option<f32>,
+    pub exposure: Option<f32>,
+}
+
 pub struct LookdevRequest<'a> {
     pub assets_root: &'a Path,
-    pub out_png: &'a Path,
+    /// When Some, write the PNG. When None, only return RGBA via render_lookdev_frame.
+    pub out_png: Option<&'a Path>,
     pub width: u32,
     pub height: u32,
     pub backend: GraphicsBackend,
@@ -287,7 +301,21 @@ pub struct LookdevRequest<'a> {
     /// Heightfield post stride. 1 = full 2 m NAC grid; tests may use 4–8.
     pub terrain_stride: u32,
     pub view: LookdevView,
+    /// Continuous descent / animation camera. None keeps the view baked camera.
+    pub camera_override: Option<LookdevCameraPose>,
 }
+
+/// Offscreen look-dev frame result (RGBA8 + adapter metadata).
+pub struct LookdevFrame {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub settings: RenderSettings,
+    pub adapter_name: String,
+    pub backend_name: String,
+}
+
+
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DrawRole {
@@ -887,6 +915,10 @@ fn load_globe_normal_view(
 
 /// Render one look-dev PNG. Soft-fails with `is_no_adapter` when no Vulkan/DX12 device exists.
 pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, LookdevError> {
+    Ok(render_lookdev_frame(req)?.settings)
+}
+
+pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, LookdevError> {
     if req.width == 0 || req.height == 0 {
         return Err(LookdevError::Image("invalid zero render target dimensions".into()));
     }
@@ -1225,6 +1257,20 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             (eye, target, (MOON_RADIUS_M * 0.05) as f32, 35.0_f32, sun, 0.0083_f32, 2.40_f32)
         }
     };
+    let (eye, target, z_near, fovy_deg, sun_dir, ambient, exposure) =
+        if let Some(pose) = req.camera_override {
+            (
+                pose.eye,
+                pose.target,
+                pose.z_near,
+                pose.fovy_deg,
+                pose.sun_dir.unwrap_or(sun_dir),
+                pose.ambient.unwrap_or(ambient),
+                pose.exposure.unwrap_or(exposure),
+            )
+        } else {
+            (eye, target, z_near, fovy_deg, sun_dir, ambient, exposure)
+        };
     // Diagnostic only: NOVA_DIAG_EXPOSURE overrides the view exposure for this
     // frame. Unset leaves every view's production exposure unchanged.
     let exposure = match std::env::var("NOVA_DIAG_EXPOSURE") {
@@ -3477,25 +3523,44 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     drop(data);
     readback.unmap();
 
-    let img = RgbaImage::from_raw(req.width, req.height, rgba)
+    let rgba_buf = rgba;
+    let img = RgbaImage::from_raw(req.width, req.height, rgba_buf.clone())
         .ok_or_else(|| LookdevError::Image("rgba buffer size mismatch".into()))?;
-    if let Some(parent) = req.out_png.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| LookdevError::Io(format!("mkdir {parent:?}: {e}")))?;
+    if let Some(out_png) = req.out_png {
+        if let Some(parent) = out_png.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| LookdevError::Io(format!("mkdir {parent:?}: {e}")))?;
+        }
+        img.save(out_png)
+            .map_err(|e| LookdevError::Io(format!("save {}: {e}", out_png.display())))?;
+        eprintln!(
+            "lookdev: wrote {} ({}x{}) adapter={} backend={:?} tier={}",
+            out_png.display(),
+            req.width,
+            req.height,
+            gpu.adapter_info.name,
+            gpu.adapter_info.backend,
+            settings.tier.as_str()
+        );
+    } else {
+        eprintln!(
+            "lookdev: frame ({}x{}) adapter={} backend={:?} tier={}",
+            req.width,
+            req.height,
+            gpu.adapter_info.name,
+            gpu.adapter_info.backend,
+            settings.tier.as_str()
+        );
     }
-    img.save(req.out_png)
-        .map_err(|e| LookdevError::Io(format!("save {}: {e}", req.out_png.display())))?;
-
-    eprintln!(
-        "lookdev: wrote {} ({}x{}) adapter={} backend={:?} tier={}",
-        req.out_png.display(),
-        req.width,
-        req.height,
-        gpu.adapter_info.name,
-        gpu.adapter_info.backend,
-        settings.tier.as_str()
-    );
 
     let _ = Mat4::IDENTITY; // keep glam Mat4 import used if optimized later
-    Ok(settings)
+    Ok(LookdevFrame {
+        rgba: rgba_buf,
+        width: req.width,
+        height: req.height,
+        settings,
+        adapter_name: gpu.adapter_info.name.clone(),
+        backend_name: format!("{:?}", gpu.adapter_info.backend),
+    })
 }
+
