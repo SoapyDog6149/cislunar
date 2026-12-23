@@ -440,7 +440,8 @@ pub fn build_heightfield_mesh_moon_centered(
     lola: Option<&GlobalLdem>,
     sldem: Option<&RegionalSldem>,
 ) -> Result<(CpuMesh, f32, f32, f32), TerrainError> {
-    let sldem_global = GlobalSldem::load_optional(Path::new("/workspace/nova-c-im3/assets"));
+    let assets_root = std::env::var("NOVA_ASSETS_ROOT").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("assets"));
+    let sldem_global = GlobalSldem::load_optional(&assets_root);
     let stride = opts.stride.max(1);
     let cols = grid.meta.cols;
     let rows = grid.meta.rows;

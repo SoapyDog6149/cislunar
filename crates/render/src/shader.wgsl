@@ -660,7 +660,9 @@ fn tor_height_texel(level: i32, slot: vec2<i32>, local_apron: vec2<i32>) -> f32 
         (level % 3) * TOR_RING * 264 + slot.x * 264 + clamp(local_apron.x, 0, 263),
         (level / 3) * TOR_RING * 264 + slot.y * 264 + clamp(local_apron.y, 0, 263),
     );
-    return textureLoad(normal_tex, c, 0).r;
+    let rg = textureLoad(normal_tex, c, 0).rg;
+    let u = round(rg.r * 255.0) + round(rg.g * 255.0) * 256.0;
+    return u * (20000.0 / 65535.0) - 10000.0;
 }
 
 fn tor_height_bicubic(level: i32, loc: TorLoc) -> f32 {

@@ -479,7 +479,7 @@ fn upload_r16float_heights(
 /// (assemble_height_atlas_from_tiles.py -> .f32 + .json). Heights are metres.
 fn clipmap_albedo_atlas_path() -> Option<std::path::PathBuf> {
     let prefix = std::env::var("NOVA_ALBEDO_TILE_ATLAS")
-        .unwrap_or_else(|_| "/workspace/nova-c-im3-phase2-wac/clipmap_albedo_atlas".into());
+        .unwrap_or_else(|_| "assets/clipmap_albedo_atlas".into());
     let png = std::path::PathBuf::from(format!("{prefix}.png"));
     if png.is_file() {
         Some(png)
@@ -493,7 +493,7 @@ fn load_height_tile_atlas_view(
     queue: &wgpu::Queue,
 ) -> Option<(wgpu::TextureView, f32, f32, f32)> {
     let prefix = std::env::var("NOVA_HEIGHT_TILE_ATLAS")
-        .unwrap_or_else(|_| "/workspace/nova-c-im3-phase2-wac/clipmap_height_atlas".into());
+        .unwrap_or_else(|_| "assets/clipmap_height_atlas".into());
     let f32_path = std::path::PathBuf::from(format!("{prefix}.f32"));
     let json_path = std::path::PathBuf::from(format!("{prefix}.json"));
     if !f32_path.is_file() || !json_path.is_file() {

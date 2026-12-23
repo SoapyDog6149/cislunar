@@ -398,7 +398,7 @@ impl RegionalSldem {
                 .join("nova-c-im3-lighting-pass")
                 .join("sldem")
                 .join("reiner_sldem_512ppd_20deg.json"),
-            PathBuf::from("/workspace/nova-c-im3-lighting-pass/sldem/reiner_sldem_512ppd_20deg.json"),
+            assets_root.join("sldem").join("reiner_sldem_512ppd_20deg.json"),
         ];
         for c in candidates {
             if c.is_file() {
@@ -543,7 +543,7 @@ impl GlobalSldem {
             }
         }
         let candidates = [
-            PathBuf::from("/workspace/nova-c-im3-lighting-pass/sldem/sldem2015_512ppd_60n60s.json"),
+            assets_root.join("sldem").join("sldem2015_512ppd_60n60s.json"),
             assets_root
                 .join("..")
                 .join("..")

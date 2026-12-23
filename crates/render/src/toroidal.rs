@@ -1,6 +1,9 @@
 //! Camera-centered toroidal streaming of cubemap clipmap tiles.
 //!
-//! Height: L0-L8 R16Unorm 264x264 tiles (256 + 4 px apron), decoded to f32 metres.
+//! Height: L0-L8 R16Unorm 264x264 tiles (256 + 4 px apron), uploaded losslessly
+//! as `Rg8Unorm` (little-endian low/high bytes of the 16-bit unorm height,
+//! decoded in WGSL to `[-10000, +10000]` m at uniform 0.305 m resolution with
+//! zero optional wgpu features).
 //! Albedo: L0-L7 BC1 sRGB 256x256 tiles, decoded to RGBA and given a 1 px apron
 //! copied from neighbour tiles so bilinear filtering never crosses a toroidal slot.
 //!
@@ -18,8 +21,35 @@ pub const A_STORED: i32 = 258;
 pub const HEIGHT_LEVELS: i32 = 9;
 pub const ALBEDO_LEVELS: i32 = 8;
 
+/// R16Unorm value representing ~0.0 m in [-10000, +10000] m (32768 -> +0.15 m).
+const NEUTRAL_HEIGHT_LO: u8 = 0x00;
+const NEUTRAL_HEIGHT_HI: u8 = 0x80;
+
 const FACES: [&str; 6] = ["+X", "-X", "+Y", "-Y", "+Z", "-Z"];
-const ROOT: &str = "/workspace/nova-c-im3-phase2-wac/tiles";
+
+/// Resolve toroidal tile root: `NOVA_TILES_ROOT`, else relative `assets/tiles`.
+pub fn tiles_root() -> PathBuf {
+    if let Ok(p) = std::env::var("NOVA_TILES_ROOT") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    PathBuf::from("assets/tiles")
+}
+
+/// Encode a height in metres `[-10000, +10000]` into little-endian R16Unorm bytes
+/// stored in an `Rg8Unorm` texel.
+pub fn encode_height_m_to_rg8(h_m: f32) -> [u8; 2] {
+    let norm = ((h_m + 10_000.0) / 20_000.0).clamp(0.0, 1.0);
+    let u = (norm * 65_535.0).round() as u16;
+    [(u & 0xff) as u8, (u >> 8) as u8]
+}
+
+/// Decode an `Rg8Unorm` texel back into metres, matching `tor_height_texel` in WGSL.
+pub fn decode_height_rg8_to_m(rg: [u8; 2]) -> f32 {
+    let u = (rg[0] as f32) + (rg[1] as f32) * 256.0;
+    u * (20_000.0 / 65_535.0) - 10_000.0
+}
 
 pub fn face_of(p: [f64; 3]) -> usize {
     let (ax, ay, az) = (p[0].abs(), p[1].abs(), p[2].abs());
@@ -36,7 +66,7 @@ pub fn face_of(p: [f64; 3]) -> usize {
 
 /// Face uv in [0,1], matching bake_native_albedo_bc1.face_dirs.
 pub fn face_uv(face: usize, p: [f64; 3]) -> (f64, f64) {
-    let (ax, ay, az) = (p[0].abs(), p[1].abs(), p[2].abs());
+    let (ax, ay, az) = (p[0].abs().max(1e-30), p[1].abs().max(1e-30), p[2].abs().max(1e-30));
     let (uc, vc) = match face {
         0 => (-p[2] / ax, p[1] / ax),
         1 => (p[2] / ax, p[1] / ax),
@@ -45,7 +75,7 @@ pub fn face_uv(face: usize, p: [f64; 3]) -> (f64, f64) {
         4 => (p[0] / az, p[1] / az),
         _ => (-p[0] / az, p[1] / az),
     };
-    ((uc + 1.0) * 0.5, (1.0 - vc) * 0.5)
+    (((uc + 1.0) * 0.5).clamp(0.0, 1.0), ((1.0 - vc) * 0.5).clamp(0.0, 1.0))
 }
 
 pub fn tiles_per_face(level: i32) -> i32 {
@@ -65,35 +95,30 @@ fn ktx2_payload(path: &Path) -> Option<Vec<u8>> {
     if b.len() < 104 || b[0] != 0xAB || &b[1..4] != b"KTX" {
         return None;
     }
-    let off = u64::from_le_bytes(b[80..88].try_into().ok()?) as usize;
-    let len = u64::from_le_bytes(b[88..96].try_into().ok()?) as usize;
-    if off + len > b.len() {
+    let off = usize::try_from(u64::from_le_bytes(b[80..88].try_into().ok()?)).ok()?;
+    let len = usize::try_from(u64::from_le_bytes(b[88..96].try_into().ok()?)).ok()?;
+    let end = off.checked_add(len)?;
+    if end > b.len() {
         return None;
     }
-    Some(b[off..off + len].to_vec())
+    Some(b[off..end].to_vec())
 }
 
-fn tile_path(kind: &str, level: i32, face: usize, ti: i32, tj: i32) -> PathBuf {
-    Path::new(ROOT)
-        .join(kind)
+fn tile_path(root: &Path, kind: &str, level: i32, face: usize, ti: i32, tj: i32) -> PathBuf {
+    root.join(kind)
         .join(format!("L{level}"))
         .join(format!("face_{}", FACES[face]))
         .join(format!("{ti}_{tj}.ktx2"))
 }
 
-/// Height tile as f32 metres, 264x264.
-fn load_height_tile(level: i32, face: usize, ti: i32, tj: i32) -> Option<Vec<f32>> {
-    let p = ktx2_payload(&tile_path("height_r16", level, face, ti, tj))?;
-    let n = (H_APRONED * H_APRONED) as usize;
-    if p.len() < n * 2 {
+/// Height tile as raw little-endian R16Unorm bytes (264x264 x 2 bytes).
+fn load_height_tile_rg8(root: &Path, level: i32, face: usize, ti: i32, tj: i32) -> Option<Vec<u8>> {
+    let p = ktx2_payload(&tile_path(root, "height_r16", level, face, ti, tj))?;
+    let want = (H_APRONED as usize) * (H_APRONED as usize) * 2;
+    if p.len() < want {
         return None;
     }
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let u = u16::from_le_bytes([p[i * 2], p[i * 2 + 1]]);
-        out.push(u as f32 / 65535.0 * 20000.0 - 10000.0);
-    }
-    Some(out)
+    Some(p[..want].to_vec())
 }
 
 fn rgb565(c: u16) -> [i32; 3] {
@@ -148,8 +173,8 @@ fn decode_bc1(data: &[u8], w: usize, h: usize) -> Vec<u8> {
     out
 }
 
-fn load_albedo_tile(level: i32, face: usize, ti: i32, tj: i32) -> Option<Vec<u8>> {
-    let p = ktx2_payload(&tile_path("albedo_bc1", level, face, ti, tj))?;
+fn load_albedo_tile(root: &Path, level: i32, face: usize, ti: i32, tj: i32) -> Option<Vec<u8>> {
+    let p = ktx2_payload(&tile_path(root, "albedo_bc1", level, face, ti, tj))?;
     Some(decode_bc1(&p, TILE as usize, TILE as usize))
 }
 
@@ -159,75 +184,87 @@ pub struct ToroidalTextures {
     pub face: usize,
 }
 
-fn f32_to_f16_bits_local(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let mut exp = (((bits >> 23) & 0xff) as i32) - 127 + 15;
-    let mant = bits & 0x7f_ffff;
-    if exp <= 0 {
-        if exp < -10 {
-            return sign;
-        }
-        let m = (mant | 0x800000) >> (1 - exp);
-        let half = (m >> 13) + if m & 0x1fff != 0 { 1 } else { 0 };
-        return sign | half as u16;
-    }
-    if exp >= 0x1f {
-        return sign | 0x7c00;
-    }
-    let half_mant = (mant >> 13) + if mant & 0x1fff != 0 { 1 } else { 0 };
-    if half_mant > 0x3ff {
-        exp += 1;
-        if exp >= 0x1f {
-            return sign | 0x7c00;
-        }
-        return sign | ((exp as u16) << 10);
-    }
-    sign | ((exp as u16) << 10) | (half_mant as u16)
-}
-
-fn make_tex(
+fn create_empty_tex(
     device: &wgpu::Device,
-    queue: &wgpu::Queue,
     w: u32,
     h: u32,
     format: wgpu::TextureFormat,
-    bpp: u32,
-    bytes: &[u8],
     label: &str,
-) -> wgpu::TextureView {
-    let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-    let t = device.create_texture(&wgpu::TextureDescriptor {
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
-        size,
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
-    });
+    })
+}
+
+fn write_tile(
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    bpp: u32,
+    bytes: &[u8],
+) {
     queue.write_texture(
-        wgpu::TexelCopyTextureInfo { texture: &t, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x, y, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        },
         bytes,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpp * w), rows_per_image: Some(h) },
-        size,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(bpp * w),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
     );
-    t.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 /// Build camera-centred toroidal pages for the cube face under camera_world.
+/// Streams one tile at a time via `queue.write_texture` to avoid large
+/// transient CPU staging buffers.
 pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, camera_world: [f64; 3]) -> ToroidalTextures {
+    let root = tiles_root();
     let face = face_of(camera_world);
     let (cu, cv) = face_uv(face, camera_world);
     let mut missing = 0usize;
     let mut height_tiles = 0usize;
     let mut albedo_tiles = 0usize;
 
-    let hw_page = (RING * H_APRONED) as usize;
+    let hw_page = (RING * H_APRONED) as u32;
     let hw = hw_page * 3;
     let hh = hw_page * 3; // 3x3 grid of level pages
-    let mut hbuf = vec![0f32; hw * hh];
+    let h_tex = create_empty_tex(
+        device,
+        hw,
+        hh,
+        wgpu::TextureFormat::Rg8Unorm,
+        "toroidal_height_l0_l8",
+    );
+    let mut neutral_h = vec![0u8; (H_APRONED * H_APRONED * 2) as usize];
+    for px in neutral_h.chunks_exact_mut(2) {
+        px[0] = NEUTRAL_HEIGHT_LO;
+        px[1] = NEUTRAL_HEIGHT_HI;
+    }
+
     for level in 0..HEIGHT_LEVELS {
         let n = tiles_per_face(level);
         let ct_i = ((cu * n as f64) as i32).clamp(0, n - 1);
@@ -237,34 +274,37 @@ pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, camera_world: [f64; 3])
         let span = RING.min(n);
         for tj in oj..oj + span {
             for ti in oi..oi + span {
-                let Some(tile) = load_height_tile(level, face, ti, tj) else {
-                    missing += 1;
-                    continue;
-                };
-                height_tiles += 1;
-                let sx = ((level % 3) * RING * H_APRONED + ti.rem_euclid(RING) * H_APRONED) as usize;
-                let sy = ((level / 3) * RING * H_APRONED + tj.rem_euclid(RING) * H_APRONED) as usize;
-                for y in 0..H_APRONED as usize {
-                    let dst = (sy + y) * hw + sx;
-                    let src = y * H_APRONED as usize;
-                    hbuf[dst..dst + H_APRONED as usize]
-                        .copy_from_slice(&tile[src..src + H_APRONED as usize]);
+                let sx = ((level % 3) * RING * H_APRONED + ti.rem_euclid(RING) * H_APRONED) as u32;
+                let sy = ((level / 3) * RING * H_APRONED + tj.rem_euclid(RING) * H_APRONED) as u32;
+                match load_height_tile_rg8(&root, level, face, ti, tj) {
+                    Some(tile) => {
+                        height_tiles += 1;
+                        write_tile(queue, &h_tex, sx, sy, H_APRONED as u32, H_APRONED as u32, 2, &tile);
+                    }
+                    None => {
+                        missing += 1;
+                        write_tile(queue, &h_tex, sx, sy, H_APRONED as u32, H_APRONED as u32, 2, &neutral_h);
+                    }
                 }
             }
         }
     }
-    let mut hbytes = vec![0u8; hbuf.len() * 2];
-    for (i, &v) in hbuf.iter().enumerate() {
-        let bits = f32_to_f16_bits_local(v);
-        hbytes[i * 2] = (bits & 0xff) as u8;
-        hbytes[i * 2 + 1] = (bits >> 8) as u8;
-    }
-    let height = make_tex(device, queue, hw as u32, hh as u32, wgpu::TextureFormat::R16Float, 2, &hbytes, "toroidal_height_l0_l8");
+    let height = h_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let aw_page = (RING * A_STORED) as usize;
+    let aw_page = (RING * A_STORED) as u32;
     let aw = aw_page * 3;
     let ah = aw_page * 3; // 3x3 grid of level pages
-    let mut abuf = vec![0u8; aw * ah * 4];
+    let a_tex = create_empty_tex(
+        device,
+        aw,
+        ah,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        "toroidal_albedo_l0_l7",
+    );
+    let stored_n = A_STORED as usize;
+    let tile_n = TILE as usize;
+    let mut stored = vec![0u8; stored_n * stored_n * 4];
+
     for level in 0..ALBEDO_LEVELS {
         let n = tiles_per_face(level);
         let ct_i = ((cu * n as f64) as i32).clamp(0, n - 1);
@@ -272,33 +312,36 @@ pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, camera_world: [f64; 3])
         let oi = window_origin(ct_i, n);
         let oj = window_origin(ct_j, n);
         let span = RING.min(n);
-        let mut cache: std::collections::HashMap<(i32, i32), Vec<u8>> = std::collections::HashMap::new();
-        let mut get = |ti: i32, tj: i32, cache: &mut std::collections::HashMap<(i32, i32), Vec<u8>>| {
-            let ti = ti.clamp(0, n - 1);
-            let tj = tj.clamp(0, n - 1);
-            if !cache.contains_key(&(ti, tj)) {
-                if let Some(t) = load_albedo_tile(level, face, ti, tj) {
-                    cache.insert((ti, tj), t);
-                }
+        let mut cache: std::collections::HashMap<(i32, i32), Option<Vec<u8>>> =
+            std::collections::HashMap::new();
+        fn get_albedo<'a>(
+            root: &Path,
+            level: i32,
+            face: usize,
+            n: i32,
+            ti: i32,
+            tj: i32,
+            cache: &'a mut std::collections::HashMap<(i32, i32), Option<Vec<u8>>>,
+        ) -> Option<&'a [u8]> {
+            if ti < 0 || ti >= n || tj < 0 || tj >= n {
+                return None;
             }
-            cache.get(&(ti, tj)).cloned()
-        };
+            cache
+                .entry((ti, tj))
+                .or_insert_with(|| load_albedo_tile(root, level, face, ti, tj))
+                .as_deref()
+        }
         for tj in oj..oj + span {
             for ti in oi..oi + span {
-                let Some(center) = get(ti, tj, &mut cache) else {
+                let Some(center) = get_albedo(&root, level, face, n, ti, tj, &mut cache).map(|s| s.to_vec()) else {
                     missing += 1;
                     continue;
                 };
                 albedo_tiles += 1;
-                let stored_n = A_STORED as usize;
-                let tile_n = TILE as usize;
-                let mut stored = vec![0u8; stored_n * stored_n * 4];
                 for y in 0..tile_n {
-                    for x in 0..tile_n {
-                        let s = (y * tile_n + x) * 4;
-                        let d = ((y + 1) * stored_n + (x + 1)) * 4;
-                        stored[d..d + 4].copy_from_slice(&center[s..s + 4]);
-                    }
+                    let s = y * tile_n * 4;
+                    let d = ((y + 1) * stored_n + 1) * 4;
+                    stored[d..d + tile_n * 4].copy_from_slice(&center[s..s + tile_n * 4]);
                 }
                 for sy in -1..=TILE {
                     for sx in -1..=TILE {
@@ -310,32 +353,85 @@ pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, camera_world: [f64; 3])
                         let mut ntj = tj;
                         let mut lx = sx;
                         let mut ly = sy;
-                        if lx < 0 { nti -= 1; lx += TILE; }
-                        if lx >= TILE { nti += 1; lx -= TILE; }
-                        if ly < 0 { ntj -= 1; ly += TILE; }
-                        if ly >= TILE { ntj += 1; ly -= TILE; }
-                        let src_tile = get(nti, ntj, &mut cache).unwrap_or_else(|| center.clone());
-                        let s = ((ly as usize) * tile_n + lx as usize) * 4;
+                        if lx < 0 {
+                            nti -= 1;
+                            lx += TILE;
+                        }
+                        if lx >= TILE {
+                            nti += 1;
+                            lx -= TILE;
+                        }
+                        if ly < 0 {
+                            ntj -= 1;
+                            ly += TILE;
+                        }
+                        if ly >= TILE {
+                            ntj += 1;
+                            ly -= TILE;
+                        }
                         let d = (((sy + 1) as usize) * stored_n + (sx + 1) as usize) * 4;
-                        stored[d..d + 4].copy_from_slice(&src_tile[s..s + 4]);
+                        if let Some(src_tile) = get_albedo(&root, level, face, n, nti, ntj, &mut cache) {
+                            let s = ((ly as usize) * tile_n + lx as usize) * 4;
+                            stored[d..d + 4].copy_from_slice(&src_tile[s..s + 4]);
+                        } else {
+                            // Face boundary or missing neighbour: clamp to center's own edge pixel
+                            // rather than wrapping to the opposite side.
+                            let cx = sx.clamp(0, TILE - 1) as usize;
+                            let cy = sy.clamp(0, TILE - 1) as usize;
+                            let s = (cy * tile_n + cx) * 4;
+                            stored[d..d + 4].copy_from_slice(&center[s..s + 4]);
+                        }
                     }
                 }
-                let px = ((level % 3) * RING * A_STORED + ti.rem_euclid(RING) * A_STORED) as usize;
-                let py = ((level / 3) * RING * A_STORED + tj.rem_euclid(RING) * A_STORED) as usize;
-                for y in 0..stored_n {
-                    let dst = ((py + y) * aw + px) * 4;
-                    let src = y * stored_n * 4;
-                    let len = stored_n * 4;
-                    abuf[dst..dst + len].copy_from_slice(&stored[src..src + len]);
-                }
+                let px = ((level % 3) * RING * A_STORED + ti.rem_euclid(RING) * A_STORED) as u32;
+                let py = ((level / 3) * RING * A_STORED + tj.rem_euclid(RING) * A_STORED) as u32;
+                write_tile(queue, &a_tex, px, py, A_STORED as u32, A_STORED as u32, 4, &stored);
             }
         }
     }
-    let albedo = make_tex(device, queue, aw as u32, ah as u32, wgpu::TextureFormat::Rgba8UnormSrgb, 4, &abuf, "toroidal_albedo_l0_l7");
+    let albedo = a_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
     eprintln!(
         "toroidal streaming: face={} cam_uv=({:.4},{:.4}) ring={} height L0-L8 tiles={} albedo L0-L7 tiles={} missing={} (static 4096 atlas not bound)",
         FACES[face], cu, cv, RING, height_tiles, albedo_tiles, missing
     );
     ToroidalTextures { height, albedo, face }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn height_rg8_precision_across_full_range() {
+        // Uniform R16Unorm step across [-10000, +10000] m is 20000 / 65535 ~= 0.3052 m,
+        // so round-trip error must stay <= 0.16 m everywhere (vs ~4-8 m for R16Float at ±9000 m).
+        let samples = [
+            -10_000.0_f32,
+            -9_500.3,
+            -8_192.5,
+            -4_096.25,
+            -100.1,
+            0.0,
+            0.5,
+            1_234.7,
+            8_192.5,
+            9_500.3,
+            10_000.0,
+        ];
+        for h in samples {
+            let rg = encode_height_m_to_rg8(h);
+            let dec = decode_height_rg8_to_m(rg);
+            let err = (dec - h).abs();
+            assert!(err <= 0.16, "height {h} m decoded to {dec} m (err {err} m)");
+        }
+    }
+
+    #[test]
+    fn face_uv_handles_zero_vector_without_nan() {
+        for f in 0..6 {
+            let (u, v) = face_uv(f, [0.0, 0.0, 0.0]);
+            assert!(u.is_finite() && v.is_finite());
+        }
+    }
 }
