@@ -1,0 +1,820 @@
+//! Step 4: Deterministic GPU-instanced 3D basalt rock & boulder scatter.
+//!
+//! Instances are hashed deterministically from integer cell coordinates in
+//! concentric rings (0–400 m) anchored to the site tangent frame, weighted by
+//! L8 DEM slope and crater-rim convexity, with a clearance radius around the
+//! lander pad so no boulder clips the landing legs.
+//!
+//! The pure CPU world-space generator (`generate_world_rocks`, `collider_rocks_in_bubble`)
+//! is exposed so Step 6 physics can promote boulders taller than 0.20 m inside 0–50 m
+//! into analytic sphere/capsule colliders without duplicating scatter math.
+
+use bytemuck::{Pod, Zeroable};
+use glam::{DVec3, Mat4, Quat, Vec3, Vec4};
+use wgpu::util::DeviceExt;
+
+use crate::mesh::{CpuMesh, GpuMesh, Vertex};
+use crate::moon_globe::{GlobalLdem, GlobalSldem, MOON_RADIUS_M};
+
+/// Exclusion radius around the lander center (m) so rocks never clip legs/nozzle.
+pub const PAD_CLEARANCE_RADIUS_M: f64 = 4.5;
+
+/// Outer scatter radius (m) per PLAN.md §7 Step 4.
+pub const ROCK_SCATTER_MAX_RADIUS_M: f64 = 400.0;
+
+/// Step 6 default collider promotion bubble radius (m).
+pub const COLLIDER_BUBBLE_RADIUS_M: f64 = 50.0;
+
+/// Step 6 default minimum boulder height for collider promotion (m).
+pub const COLLIDER_MIN_HEIGHT_M: f32 = 0.20;
+
+/// Altitude below which micro-relief reaches 100% weight (m).
+pub const MICRO_RELIEF_FULL_ALT_M: f32 = 2_000.0;
+
+/// Altitude above which micro-relief is 0% (pure NASA DEM/WAC) (m).
+pub const MICRO_RELIEF_ZERO_ALT_M: f32 = 18_000.0;
+
+/// Smooth altitude blend matching shader.wgsl `micro_relief_altitude_weight`.
+pub fn micro_relief_altitude_weight(cam_alt_m: f32) -> f32 {
+    let t = ((cam_alt_m - MICRO_RELIEF_FULL_ALT_M)
+        / (MICRO_RELIEF_ZERO_ALT_M - MICRO_RELIEF_FULL_ALT_M))
+        .clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    1.0 - smooth
+}
+
+/// Pure CPU world-space rock instance shared by Step 4 GPU instancing and Step 6 physics colliders.
+#[derive(Clone, Copy, Debug)]
+pub struct WorldRock {
+    /// Moon-centered world position (m).
+    pub world_pos: DVec3,
+    /// Horizontal distance from site center (m).
+    pub dist_site_m: f64,
+    /// Uniform mesh scale (m).
+    pub scale_m: f32,
+    /// Effective bounding radius (m) for sphere/capsule collider promotion.
+    pub radius_m: f32,
+    /// Exposed height above regolith surface (m) for Step 6 `> 0.20 m` collider gating.
+    pub height_m: f32,
+    /// World-space orientation quaternion.
+    pub rot_quat: Quat,
+    /// Faceted basalt variant index (`0..4`).
+    pub variant: usize,
+    /// Neutral linear basalt albedo shade.
+    pub shade: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct RockInstance {
+    /// Camera-relative position (xyz) and uniform scale (w).
+    pub pos_scale: [f32; 4],
+    /// Unit quaternion orientation (x, y, z, w).
+    pub rot_quat: [f32; 4],
+    /// Linear basalt albedo tint (xyz) and contact AO strength (w).
+    pub tint_ao: [f32; 4],
+}
+
+impl RockInstance {
+    pub fn layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<RockInstance>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 16,
+                    shader_location: 4,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 5,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ],
+        }
+    }
+}
+
+pub struct RockVariantDraw {
+    pub mesh: GpuMesh,
+    pub instance_buffer: wgpu::Buffer,
+    pub instance_count: u32,
+}
+
+pub struct RockPass {
+    pub pipeline: wgpu::RenderPipeline,
+    pub shadow_pipeline: wgpu::RenderPipeline,
+    pub variants: Vec<RockVariantDraw>,
+    pub total_instances: u32,
+}
+
+#[derive(Clone, Copy)]
+struct RingSpec {
+    id: u64,
+    r_min: f64,
+    r_max: f64,
+    cell_m: f64,
+    scale_min: f32,
+    scale_max: f32,
+    base_prob: f32,
+}
+
+const RINGS: [RingSpec; 3] = [
+    RingSpec {
+        id: 0,
+        r_min: 0.0,
+        r_max: 48.0,
+        cell_m: 2.6,
+        scale_min: 0.055,
+        scale_max: 0.34,
+        base_prob: 0.24,
+    },
+    RingSpec {
+        id: 1,
+        r_min: 48.0,
+        r_max: 160.0,
+        cell_m: 9.0,
+        scale_min: 0.28,
+        scale_max: 1.05,
+        base_prob: 0.18,
+    },
+    RingSpec {
+        id: 2,
+        r_min: 160.0,
+        r_max: ROCK_SCATTER_MAX_RADIUS_M,
+        cell_m: 22.0,
+        scale_min: 0.75,
+        scale_max: 2.30,
+        base_prob: 0.14,
+    },
+];
+
+/// Approximate vertical axis scale per basalt variant for exposed height computation.
+const VARIANT_AXIS_SCALES: [[f32; 3]; 4] = [
+    [1.18, 0.72, 0.96],
+    [1.32, 0.68, 0.88],
+    [1.05, 0.82, 1.15],
+    [1.40, 0.62, 1.08],
+];
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hash_f32(seed: u64) -> f32 {
+    ((splitmix64(seed) >> 40) as f32) * (1.0 / 16_777_216.0)
+}
+
+fn hash_cell(ring_id: u64, ix: i64, iz: i64, channel: u64) -> u64 {
+    let a = ring_id.wrapping_mul(0x517cc1b727220a95);
+    let b = (ix as u64).wrapping_mul(0x2545f4914f6cdd1d);
+    let c = (iz as u64).wrapping_mul(0x94d049bb133111eb);
+    let d = channel.wrapping_mul(0x9e3779b97f4a7c15);
+    splitmix64(a ^ b.rotate_left(17) ^ c.rotate_left(37) ^ d)
+}
+
+/// Build 4 procedural faceted basalt rock variants (80, 128, 160, 192 tris; all within 80–250 tris).
+pub fn build_basalt_variants() -> Vec<CpuMesh> {
+    let seeds: [u64; 4] = [0x1101, 0x2202, 0x3303, 0x4404];
+    (0..4u32)
+        .map(|kind| build_faceted_rock(kind, seeds[kind as usize], VARIANT_AXIS_SCALES[kind as usize]))
+        .collect()
+}
+
+fn build_faceted_rock(kind: u32, seed: u64, axis_scale: [f32; 3]) -> CpuMesh {
+    let (mut pts, mut tris) = match kind {
+        0 => {
+            let (p, t) = base_icosahedron();
+            subdivide_sphere(&p, &t, 1) // 20 * 4 = 80 tris
+        }
+        1 => {
+            let (p, t) = base_dipyramid(4);
+            subdivide_sphere(&p, &t, 2) // 8 * 16 = 128 tris
+        }
+        2 => {
+            let (p, t) = base_dipyramid(5);
+            subdivide_sphere(&p, &t, 2) // 10 * 16 = 160 tris
+        }
+        _ => {
+            let (p, t) = base_dipyramid(6);
+            subdivide_sphere(&p, &t, 2) // 12 * 16 = 192 tris
+        }
+    };
+
+    let mut planes: Vec<(Vec3, f32)> = Vec::with_capacity(6);
+    for i in 0..6u64 {
+        let theta = hash_f32(seed ^ (i * 13 + 1)) * std::f32::consts::TAU;
+        let z = hash_f32(seed ^ (i * 13 + 2)) * 2.0 - 1.0;
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        let n = Vec3::new(r * theta.cos(), z, r * theta.sin()).normalize();
+        let d = 0.68 + 0.24 * hash_f32(seed ^ (i * 13 + 3));
+        planes.push((n, d));
+    }
+
+    for (idx, p) in pts.iter_mut().enumerate() {
+        let dir = p.normalize();
+        let mut disp = 1.0_f32;
+        for (pi, (pn, pd)) in planes.iter().enumerate() {
+            let proj = dir.dot(*pn);
+            if proj > *pd {
+                disp = disp.min(*pd / proj);
+            }
+            let ridge = ((dir.dot(*pn) * 3.1 + (pi as f32) * 1.7).sin()).abs();
+            disp *= 0.94 + 0.11 * ridge;
+        }
+        let jitter = 0.92 + 0.16 * hash_f32(seed ^ ((idx as u64 + 1) * 97));
+        let mut q = dir * (disp * jitter);
+        q = Vec3::new(q.x * axis_scale[0], q.y * axis_scale[1], q.z * axis_scale[2]);
+        if q.y < -0.35 {
+            q.y = -0.35 + (q.y + 0.35) * 0.35;
+        }
+        *p = q;
+    }
+
+    let mut vertices = Vec::with_capacity(tris.len() * 3);
+    let mut indices = Vec::with_capacity(tris.len() * 3);
+    for (ti, [i0, i1, i2]) in tris.drain(..).enumerate() {
+        let p0 = pts[i0];
+        let p1 = pts[i1];
+        let p2 = pts[i2];
+        let mut n = (p1 - p0).cross(p2 - p0);
+        if n.length_squared() < 1e-10 {
+            n = Vec3::Y;
+        } else {
+            n = n.normalize();
+        }
+        let c = (p0 + p1 + p2) * (1.0 / 3.0);
+        let (a, b, d) = if n.dot(c) < 0.0 {
+            n = -n;
+            (p0, p2, p1)
+        } else {
+            (p0, p1, p2)
+        };
+        let base = (ti * 3) as u32;
+        for q in [a, b, d] {
+            vertices.push(Vertex {
+                position: q.to_array(),
+                normal: n.to_array(),
+                uv: [q.x * 0.5 + 0.5, q.y],
+            });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2]);
+    }
+
+    CpuMesh {
+        vertices,
+        indices,
+        material: format!("basalt_rock_{kind}"),
+    }
+}
+
+fn base_icosahedron() -> (Vec<Vec3>, Vec<[usize; 3]>) {
+    let t = (1.0_f32 + 5.0_f32.sqrt()) * 0.5;
+    let pts = vec![
+        Vec3::new(-1.0, t, 0.0).normalize(),
+        Vec3::new(1.0, t, 0.0).normalize(),
+        Vec3::new(-1.0, -t, 0.0).normalize(),
+        Vec3::new(1.0, -t, 0.0).normalize(),
+        Vec3::new(0.0, -1.0, t).normalize(),
+        Vec3::new(0.0, 1.0, t).normalize(),
+        Vec3::new(0.0, -1.0, -t).normalize(),
+        Vec3::new(0.0, 1.0, -t).normalize(),
+        Vec3::new(t, 0.0, -1.0).normalize(),
+        Vec3::new(t, 0.0, 1.0).normalize(),
+        Vec3::new(-t, 0.0, -1.0).normalize(),
+        Vec3::new(-t, 0.0, 1.0).normalize(),
+    ];
+    let tris = vec![
+        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+        [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+        [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+    ];
+    (pts, tris)
+}
+
+fn base_dipyramid(sides: usize) -> (Vec<Vec3>, Vec<[usize; 3]>) {
+    let mut pts = Vec::with_capacity(sides + 2);
+    pts.push(Vec3::Y);
+    pts.push(-Vec3::Y);
+    for i in 0..sides {
+        let a = (i as f32) * std::f32::consts::TAU / (sides as f32);
+        pts.push(Vec3::new(a.cos(), 0.0, a.sin()));
+    }
+    let mut tris = Vec::with_capacity(sides * 2);
+    for i in 0..sides {
+        let cur = 2 + i;
+        let nxt = 2 + (i + 1) % sides;
+        tris.push([0, nxt, cur]);
+        tris.push([1, cur, nxt]);
+    }
+    (pts, tris)
+}
+
+fn subdivide_sphere(pts: &[Vec3], tris: &[[usize; 3]], levels: u32) -> (Vec<Vec3>, Vec<[usize; 3]>) {
+    let mut cur_pts = pts.to_vec();
+    let mut cur_tris = tris.to_vec();
+    for _ in 0..levels {
+        let mut mid_cache = std::collections::HashMap::<(usize, usize), usize>::new();
+        let mut next_tris = Vec::with_capacity(cur_tris.len() * 4);
+        let mut midpoint = |a: usize, b: usize, pts_v: &mut Vec<Vec3>| -> usize {
+            let key = if a < b { (a, b) } else { (b, a) };
+            if let Some(&idx) = mid_cache.get(&key) {
+                return idx;
+            }
+            let m = (pts_v[a] + pts_v[b]).normalize();
+            let idx = pts_v.len();
+            pts_v.push(m);
+            mid_cache.insert(key, idx);
+            idx
+        };
+        for &[i0, i1, i2] in &cur_tris {
+            let a = midpoint(i0, i1, &mut cur_pts);
+            let b = midpoint(i1, i2, &mut cur_pts);
+            let c = midpoint(i2, i0, &mut cur_pts);
+            next_tris.push([i0, a, c]);
+            next_tris.push([i1, b, a]);
+            next_tris.push([i2, c, b]);
+            next_tris.push([a, b, c]);
+        }
+        cur_tris = next_tris;
+    }
+    (cur_pts, cur_tris)
+}
+
+/// Height + L8 slope + crater-rim convexity callback for deterministic rock placement.
+pub trait RockHeightSource {
+    /// Returns `(height_m, slope_mag, rim_convexity)` at `(lat_deg, lon_east_deg)`.
+    fn sample(&self, lat_deg: f64, lon_east_deg: f64) -> (f64, f32, f32);
+}
+
+pub struct DemRockHeightSource<'a> {
+    pub sldem: Option<&'a GlobalSldem>,
+    pub ldem: Option<&'a GlobalLdem>,
+    pub fallback_h_m: f64,
+}
+
+impl<'a> DemRockHeightSource<'a> {
+    fn height_only(&self, lat_deg: f64, lon_east_deg: f64) -> f64 {
+        let lon = lon_east_deg.rem_euclid(360.0);
+        if let Some(s) = self.sldem {
+            if let Some(h) = s.try_height_m(lon, lat_deg) {
+                return h as f64;
+            }
+        }
+        if let Some(l) = self.ldem {
+            return l.height_m(lon, lat_deg) as f64;
+        }
+        self.fallback_h_m
+    }
+}
+
+impl<'a> RockHeightSource for DemRockHeightSource<'a> {
+    fn sample(&self, lat_deg: f64, lon_east_deg: f64) -> (f64, f32, f32) {
+        let h0 = self.height_only(lat_deg, lon_east_deg);
+        let step_m = 60.0_f64;
+        let dlat = (step_m / MOON_RADIUS_M).to_degrees();
+        let cos_lat = lat_deg.to_radians().cos().abs().max(0.1);
+        let dlon = dlat / cos_lat;
+        let he = self.height_only(lat_deg, lon_east_deg + dlon);
+        let hw = self.height_only(lat_deg, lon_east_deg - dlon);
+        let hn = self.height_only(lat_deg + dlat, lon_east_deg);
+        let hs = self.height_only(lat_deg - dlat, lon_east_deg);
+        let gx = (he - hw) / (2.0 * step_m);
+        let gy = (hn - hs) / (2.0 * step_m);
+        let slope = (gx * gx + gy * gy).sqrt() as f32;
+        let mean_nb = 0.25 * (he + hw + hn + hs);
+        let rim = ((h0 - mean_nb) / step_m).max(0.0) as f32;
+        (h0, slope, rim)
+    }
+}
+
+/// Pure CPU deterministic world-space rock generator (Step 4 render & Step 6 collider source of truth).
+///
+/// Generates all rocks inside `[0, max_radius_m.min(ROCK_SCATTER_MAX_RADIUS_M)]` excluding
+/// `PAD_CLEARANCE_RADIUS_M`, with deterministic world positions, bounding radii, exposed heights,
+/// orientations, and variants.
+pub fn generate_world_rocks<H: RockHeightSource>(
+    site_lat_deg: f64,
+    site_lon_east_deg: f64,
+    max_radius_m: f64,
+    height_src: &H,
+    variant_count: usize,
+) -> Vec<WorldRock> {
+    let mut rocks = Vec::new();
+    if variant_count == 0 || max_radius_m <= PAD_CLEARANCE_RADIUS_M {
+        return rocks;
+    }
+
+    let clamp_r = max_radius_m.min(ROCK_SCATTER_MAX_RADIUS_M);
+    let lat0 = site_lat_deg.to_radians();
+    let lon0 = site_lon_east_deg.to_radians();
+    let up0 = DVec3::new(lat0.cos() * lon0.cos(), lat0.sin(), lat0.cos() * lon0.sin());
+    let east0 = DVec3::new(-up0.z, 0.0, up0.x).normalize();
+    let north0 = up0.cross(east0).normalize();
+    let site_h0 = height_src.sample(site_lat_deg, site_lon_east_deg).0;
+    let site_surface = up0 * (MOON_RADIUS_M + site_h0);
+
+    let tangent_rot = Quat::from_rotation_arc(
+        Vec3::Y,
+        Vec3::new(up0.x as f32, up0.y as f32, up0.z as f32).normalize(),
+    );
+
+    for ring in RINGS {
+        if ring.r_min >= clamp_r {
+            continue;
+        }
+        let ring_limit = ring.r_max.min(clamp_r);
+        let max_idx = (ring_limit / ring.cell_m).ceil() as i64;
+        for iz in -max_idx..=max_idx {
+            for ix in -max_idx..=max_idx {
+                let jx = hash_f32(hash_cell(ring.id, ix, iz, 1)) as f64 - 0.5;
+                let jz = hash_f32(hash_cell(ring.id, ix, iz, 2)) as f64 - 0.5;
+                let e_m = (ix as f64 + 0.5 + jx * 0.85) * ring.cell_m;
+                let n_m = (iz as f64 + 0.5 + jz * 0.85) * ring.cell_m;
+                let dist_site = (e_m * e_m + n_m * n_m).sqrt();
+
+                if dist_site < PAD_CLEARANCE_RADIUS_M
+                    || dist_site < ring.r_min
+                    || dist_site > ring_limit
+                {
+                    continue;
+                }
+
+                let approx_world = site_surface + east0 * e_m + north0 * n_m;
+                let dir = approx_world.normalize();
+                let lat_deg = dir.y.clamp(-1.0, 1.0).asin().to_degrees();
+                let lon_deg = dir.z.atan2(dir.x).to_degrees().rem_euclid(360.0);
+
+                let (h_m, slope, rim) = height_src.sample(lat_deg, lon_deg);
+                let slope_boost = 1.0 + 3.0 * slope.clamp(0.0, 0.35) + 4.0 * rim.clamp(0.0, 0.25);
+                let prob = (ring.base_prob * slope_boost).clamp(0.0, 0.85);
+                let roll = hash_f32(hash_cell(ring.id, ix, iz, 3));
+                if roll >= prob {
+                    continue;
+                }
+
+                // Distance scale-out over the outer 15% of each ring so rocks never pop.
+                let fade_start = ring.r_max * 0.85;
+                let ring_fade = if dist_site <= fade_start {
+                    1.0_f32
+                } else {
+                    (1.0 - ((dist_site - fade_start) / (ring.r_max - fade_start)) as f32)
+                        .clamp(0.0, 1.0)
+                };
+                if ring_fade <= 0.02 {
+                    continue;
+                }
+
+                let u_scale = hash_f32(hash_cell(ring.id, ix, iz, 4));
+                let scale_m = (ring.scale_min
+                    + (ring.scale_max - ring.scale_min) * (u_scale * u_scale * u_scale))
+                    * ring_fade;
+
+                let variant = (hash_cell(ring.id, ix, iz, 8) as usize) % variant_count;
+                let ax = VARIANT_AXIS_SCALES[variant % VARIANT_AXIS_SCALES.len()];
+                // Exposed height above ground: top of rock (ax[1]*scale) + 0.16*scale embed offset.
+                let height_m = scale_m * (ax[1] + 0.16);
+                let radius_m = scale_m * ax[0].max(ax[2]);
+
+                let world_pos = dir * (MOON_RADIUS_M + h_m + (scale_m as f64) * 0.16);
+
+                let yaw = hash_f32(hash_cell(ring.id, ix, iz, 5)) * std::f32::consts::TAU;
+                let pitch = (hash_f32(hash_cell(ring.id, ix, iz, 6)) - 0.5) * 0.45;
+                let roll_a = (hash_f32(hash_cell(ring.id, ix, iz, 7)) - 0.5) * 0.45;
+                let local_q = Quat::from_euler(glam::EulerRot::YXZ, yaw, pitch, roll_a);
+                let rot_quat = (tangent_rot * local_q).normalize();
+
+                let shade = 0.024 + 0.020 * hash_f32(hash_cell(ring.id, ix, iz, 9));
+
+                rocks.push(WorldRock {
+                    world_pos,
+                    dist_site_m: dist_site,
+                    scale_m,
+                    radius_m,
+                    height_m,
+                    rot_quat,
+                    variant,
+                    shade,
+                });
+            }
+        }
+    }
+
+    rocks
+}
+
+/// Step 6 collider helper: return deterministic rocks taller than `min_height_m` inside
+/// `0..=bubble_radius_m` (defaults: `COLLIDER_BUBBLE_RADIUS_M = 50 m`, `COLLIDER_MIN_HEIGHT_M = 0.20 m`).
+pub fn collider_rocks_in_bubble<H: RockHeightSource>(
+    site_lat_deg: f64,
+    site_lon_east_deg: f64,
+    bubble_radius_m: f64,
+    min_height_m: f32,
+    height_src: &H,
+) -> Vec<WorldRock> {
+    generate_world_rocks(site_lat_deg, site_lon_east_deg, bubble_radius_m, height_src, 4)
+        .into_iter()
+        .filter(|r| r.height_m > min_height_m)
+        .collect()
+}
+
+/// Convert deterministic `WorldRock`s into frustum-culled GPU `RockInstance`s grouped by variant.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_rock_instances<H: RockHeightSource>(
+    site_lat_deg: f64,
+    site_lon_east_deg: f64,
+    eye_world: DVec3,
+    view_proj: Mat4,
+    shadow_half_extent_m: f32,
+    height_src: &H,
+    variant_count: usize,
+) -> Vec<Vec<RockInstance>> {
+    let mut out = vec![Vec::new(); variant_count];
+    if variant_count == 0 {
+        return out;
+    }
+
+    let world_rocks = generate_world_rocks(
+        site_lat_deg,
+        site_lon_east_deg,
+        ROCK_SCATTER_MAX_RADIUS_M,
+        height_src,
+        variant_count,
+    );
+    let shadow_keep_r = (shadow_half_extent_m as f64) * 1.15;
+
+    for r in world_rocks {
+        let cam_rel_d = r.world_pos - eye_world;
+        let cam_rel = Vec3::new(cam_rel_d.x as f32, cam_rel_d.y as f32, cam_rel_d.z as f32);
+
+        let in_shadow_box = r.dist_site_m <= shadow_keep_r;
+        if !in_shadow_box && !in_frustum_sphere(view_proj, cam_rel, r.radius_m * 1.4) {
+            continue;
+        }
+
+        out[r.variant].push(RockInstance {
+            pos_scale: [cam_rel.x, cam_rel.y, cam_rel.z, r.scale_m],
+            rot_quat: [r.rot_quat.x, r.rot_quat.y, r.rot_quat.z, r.rot_quat.w],
+            tint_ao: [r.shade, r.shade, r.shade, 0.55],
+        });
+    }
+
+    out
+}
+
+fn in_frustum_sphere(view_proj: Mat4, center: Vec3, radius: f32) -> bool {
+    let clip = view_proj * Vec4::new(center.x, center.y, center.z, 1.0);
+    if clip.w <= -radius {
+        return false;
+    }
+    let w = clip.w.abs().max(1e-4) + radius * 2.5;
+    clip.x.abs() <= w && clip.y.abs() <= w
+}
+
+/// Build GPU instanced rock pass sharing `shader.wgsl`'s `FrameUniforms` and lighting.
+#[allow(clippy::too_many_arguments)]
+pub fn build_rock_pass(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    frame_bgl: &wgpu::BindGroupLayout,
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+    shadow_format: wgpu::TextureFormat,
+    site_lat_deg: f64,
+    site_lon_east_deg: f64,
+    eye_world: DVec3,
+    view_proj: Mat4,
+    shadow_half_extent_m: f32,
+    height_src: &dyn RockHeightSource,
+) -> Option<RockPass> {
+    let cpu_variants = build_basalt_variants();
+    struct DynHeight<'a>(&'a dyn RockHeightSource);
+    impl<'a> RockHeightSource for DynHeight<'a> {
+        fn sample(&self, lat_deg: f64, lon_east_deg: f64) -> (f64, f32, f32) {
+            self.0.sample(lat_deg, lon_east_deg)
+        }
+    }
+    let grouped = generate_rock_instances(
+        site_lat_deg,
+        site_lon_east_deg,
+        eye_world,
+        view_proj,
+        shadow_half_extent_m,
+        &DynHeight(height_src),
+        cpu_variants.len(),
+    );
+
+    let total_instances: u32 = grouped.iter().map(|v| v.len() as u32).sum();
+    if total_instances == 0 {
+        return None;
+    }
+
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("rock-pipeline-layout"),
+        bind_group_layouts: &[frame_bgl],
+        push_constant_ranges: &[],
+    });
+
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("rock-instanced-pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_rock"),
+            buffers: &[Vertex::layout(), RockInstance::layout()],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_rock"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: Some(wgpu::Face::Back),
+            front_face: wgpu::FrontFace::Ccw,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_format,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::GreaterEqual,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    });
+
+    let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("rock-shadow-pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_rock_shadow"),
+            buffers: &[Vertex::layout(), RockInstance::layout()],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_shadow"),
+            targets: &[],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            front_face: wgpu::FrontFace::Ccw,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: shadow_format,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    });
+
+    let mut variants = Vec::with_capacity(cpu_variants.len());
+    for (cpu, insts) in cpu_variants.into_iter().zip(grouped.into_iter()) {
+        if insts.is_empty() {
+            continue;
+        }
+        let mesh = GpuMesh::upload(device, &cpu.vertices, &cpu.indices);
+        let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("rock-instances"),
+            contents: bytemuck::cast_slice(&insts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        variants.push(RockVariantDraw {
+            mesh,
+            instance_buffer,
+            instance_count: insts.len() as u32,
+        });
+    }
+
+    Some(RockPass {
+        pipeline,
+        shadow_pipeline,
+        variants,
+        total_instances,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FlatHeight {
+        h: f64,
+        slope: f32,
+        rim: f32,
+    }
+    impl RockHeightSource for FlatHeight {
+        fn sample(&self, _lat: f64, _lon: f64) -> (f64, f32, f32) {
+            (self.h, self.slope, self.rim)
+        }
+    }
+
+    #[test]
+    fn rock_variants_within_plan_triangle_budget() {
+        let variants = build_basalt_variants();
+        assert_eq!(variants.len(), 4);
+        for v in &variants {
+            let tris = v.indices.len() / 3;
+            assert!(
+                (80..=250).contains(&tris),
+                "variant {} has {} tris (expected 80..=250)",
+                v.material,
+                tris
+            );
+            for vert in &v.vertices {
+                let n = Vec3::from_array(vert.normal);
+                assert!(n.is_finite() && (n.length() - 1.0).abs() < 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn rock_scatter_is_deterministic_respects_clearance_and_weights_slope() {
+        let lat = 7.585_f64;
+        let lon = 301.275_f64;
+        let lat_r = lat.to_radians();
+        let lon_r = lon.to_radians();
+        let up = DVec3::new(lat_r.cos() * lon_r.cos(), lat_r.sin(), lat_r.cos() * lon_r.sin());
+        let eye = up * (MOON_RADIUS_M - 1765.0 + 10.0);
+        let vp = Mat4::IDENTITY;
+
+        let flat = FlatHeight { h: -1765.0, slope: 0.0, rim: 0.0 };
+        let rim = FlatHeight { h: -1765.0, slope: 0.25, rim: 0.15 };
+
+        let a = generate_rock_instances(lat, lon, eye, vp, 500.0, &flat, 4);
+        let b = generate_rock_instances(lat, lon, eye, vp, 500.0, &flat, 4);
+        let c = generate_rock_instances(lat, lon, eye, vp, 500.0, &rim, 4);
+
+        let count_a: usize = a.iter().map(|v| v.len()).sum();
+        let count_b: usize = b.iter().map(|v| v.len()).sum();
+        let count_c: usize = c.iter().map(|v| v.len()).sum();
+        assert!(count_a > 50, "expected rocks in 0..400m rings, got {count_a}");
+        assert_eq!(count_a, count_b, "rock scatter must be deterministic");
+        assert!(count_c > count_a, "rim/slope density ({count_c}) should exceed flat mare ({count_a})");
+
+        assert_eq!(a[0][0].pos_scale, b[0][0].pos_scale);
+        let site_center = up * (MOON_RADIUS_M - 1765.0);
+        for v in &a {
+            for inst in v {
+                let world = eye + DVec3::new(inst.pos_scale[0] as f64, inst.pos_scale[1] as f64, inst.pos_scale[2] as f64);
+                let delta = world - site_center;
+                let horiz = (delta - up * delta.dot(up)).length();
+                assert!(horiz >= PAD_CLEARANCE_RADIUS_M - 0.05);
+                assert!(horiz <= ROCK_SCATTER_MAX_RADIUS_M + 0.5);
+            }
+        }
+
+        // Step 6 collider bubble API parity check: all returned rocks > 0.20 m and <= 50 m
+        let colliders = collider_rocks_in_bubble(
+            lat,
+            lon,
+            COLLIDER_BUBBLE_RADIUS_M,
+            COLLIDER_MIN_HEIGHT_M,
+            &rim,
+        );
+        assert!(!colliders.is_empty(), "expected >0.20 m boulders in 0..50 m bubble");
+        for r in &colliders {
+            assert!(r.height_m > COLLIDER_MIN_HEIGHT_M);
+            assert!(r.dist_site_m >= PAD_CLEARANCE_RADIUS_M && r.dist_site_m <= COLLIDER_BUBBLE_RADIUS_M);
+        }
+    }
+
+    #[test]
+    fn micro_relief_altitude_fade_zero_at_100km_full_below_2km() {
+        assert_eq!(micro_relief_altitude_weight(0.0), 1.0);
+        assert_eq!(micro_relief_altitude_weight(2_000.0), 1.0);
+        let mid = micro_relief_altitude_weight(10_000.0);
+        assert!(mid > 0.45 && mid < 0.55, "mid weight={mid}");
+        assert_eq!(micro_relief_altitude_weight(18_000.0), 0.0);
+        assert_eq!(micro_relief_altitude_weight(100_000.0), 0.0);
+    }
+}

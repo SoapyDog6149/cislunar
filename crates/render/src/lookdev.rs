@@ -2486,6 +2486,48 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         ))
     };
 
+    // Step 4: deterministic GPU-instanced 3D basalt rocks inside 0–400 m rings
+    // when camera is close to the surface (< 4 km alt; 100 km LLO & 12 km near stay pure DEM/WAC).
+    let cam_alt_m = (eye_out.length() - MOON_RADIUS_M).max(0.0);
+    let rock_pass = if cam_alt_m < 4_000.0
+        && matches!(req.view, LookdevView::LanderPad | LookdevView::CloseField)
+    {
+        let site = lookdev_site_deg();
+        let sldem_rocks = moon_globe::GlobalSldem::load_optional(req.assets_root);
+        let ldem_rocks = moon_globe::GlobalLdem::load_preferred(req.assets_root).ok();
+        let height_src = crate::rocks::DemRockHeightSource {
+            sldem: sldem_rocks.as_ref(),
+            ldem: ldem_rocks.as_ref(),
+            fallback_h_m: -1_765.0,
+        };
+        let shadow_half = shadow_volume.map(|(_, h)| h).unwrap_or(56.0);
+        let rp = crate::rocks::build_rock_pass(
+            device,
+            &shader,
+            &frame_bgl,
+            color_format,
+            depth_format,
+            wgpu::TextureFormat::Depth32Float,
+            site.0,
+            site.1,
+            eye_out,
+            view_proj,
+            shadow_half,
+            &height_src,
+        );
+        if let Some(ref r) = rp {
+            eprintln!(
+                "step4 rocks: variants={} total_instances={} cam_alt_m={:.1}",
+                r.variants.len(),
+                r.total_instances,
+                cam_alt_m
+            );
+        }
+        rp
+    } else {
+        None
+    };
+
     let color_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("lookdev-color"),
         size: wgpu::Extent3d {
@@ -2616,6 +2658,16 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             spass.set_index_buffer(draw.mesh.index_buffer.slice(..), draw.mesh.index_format);
             spass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
         }
+        if let Some(rocks) = rock_pass.as_ref() {
+            spass.set_pipeline(&rocks.shadow_pipeline);
+            spass.set_bind_group(0, &frame_bg_no_shadow, &[]);
+            for v in &rocks.variants {
+                spass.set_vertex_buffer(0, v.mesh.vertex_buffer.slice(..));
+                spass.set_vertex_buffer(1, v.instance_buffer.slice(..));
+                spass.set_index_buffer(v.mesh.index_buffer.slice(..), v.mesh.index_format);
+                spass.draw_indexed(0..v.mesh.index_count, 0, 0..v.instance_count);
+            }
+        }
     }
 
     {
@@ -2687,6 +2739,18 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(draw.mesh.index_buffer.slice(..), draw.mesh.index_format);
             pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
+        }
+
+        // 3b) Step 4: GPU-instanced 3D basalt rocks (single draw per variant).
+        if let Some(rocks) = rock_pass.as_ref() {
+            pass.set_pipeline(&rocks.pipeline);
+            pass.set_bind_group(0, active_frame_bg, &[]);
+            for v in &rocks.variants {
+                pass.set_vertex_buffer(0, v.mesh.vertex_buffer.slice(..));
+                pass.set_vertex_buffer(1, v.instance_buffer.slice(..));
+                pass.set_index_buffer(v.mesh.index_buffer.slice(..), v.mesh.index_format);
+                pass.draw_indexed(0..v.mesh.index_count, 0, 0..v.instance_count);
+            }
         }
 
         // 4) Mesh plume: alpha blended, depth test on, depth write off, so the

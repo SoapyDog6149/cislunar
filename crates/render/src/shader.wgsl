@@ -819,6 +819,79 @@ fn tor_albedo(p: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(0.5, 0.5, 0.5, 1.0);
 }
 
+// ---- Step 4: < 18 km distance-filtered 4-octave world-space regolith micro-relief ----
+// Smoothly blends 0% at 18 km camera altitude to 100% below 2 km, keeping 100 km LLO
+// 100% pure NASA DEM/WAC. Uses analytical 3D quintic value-noise gradients and screen-space
+// Nyquist attenuation so high frequencies fade cleanly with distance (no shimmer/grain).
+fn micro_relief_altitude_weight() -> f32 {
+    let cam_alt_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
+    return 1.0 - smoothstep(2000.0, 18000.0, cam_alt_m);
+}
+
+fn hash31_micro(p: vec3<f32>) -> f32 {
+    var q = fract(p * vec3<f32>(0.1031, 0.1030, 0.0973));
+    q += dot(q, q.yxz + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+fn vnoise3_grad(p: vec3<f32>) -> vec4<f32> {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+
+    let a = hash31_micro(i + vec3<f32>(0.0, 0.0, 0.0));
+    let b = hash31_micro(i + vec3<f32>(1.0, 0.0, 0.0));
+    let c = hash31_micro(i + vec3<f32>(0.0, 1.0, 0.0));
+    let d = hash31_micro(i + vec3<f32>(1.0, 1.0, 0.0));
+    let e = hash31_micro(i + vec3<f32>(0.0, 0.0, 1.0));
+    let f1 = hash31_micro(i + vec3<f32>(1.0, 0.0, 1.0));
+    let g = hash31_micro(i + vec3<f32>(0.0, 1.0, 1.0));
+    let h = hash31_micro(i + vec3<f32>(1.0, 1.0, 1.0));
+
+    let k0 = a;
+    let k1 = b - a;
+    let k2 = c - a;
+    let k3 = e - a;
+    let k4 = a - b - c + d;
+    let k5 = a - c - e + g;
+    let k6 = a - b - e + f1;
+    let k7 = -a + b + c - d + e - f1 - g + h;
+
+    let val = k0 + k1 * u.x + k2 * u.y + k3 * u.z
+        + k4 * u.x * u.y + k5 * u.y * u.z + k6 * u.z * u.x
+        + k7 * u.x * u.y * u.z;
+    let gx = du.x * (k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z);
+    let gy = du.y * (k2 + k5 * u.z + k4 * u.x + k7 * u.z * u.x);
+    let gz = du.z * (k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y);
+    return vec4<f32>(val * 2.0 - 1.0, gx * 2.0, gy * 2.0, gz * 2.0);
+}
+
+fn eval_regolith_micro_relief(cam_rel: vec3<f32>, fw_cam_rel: vec3<f32>, dist_m: f32) -> vec4<f32> {
+    let cam_wrap = frame.camera_pos_world_f32 - floor(frame.camera_pos_world_f32 / 1024.0) * 1024.0;
+    let p_anchor = cam_rel + cam_wrap;
+    let px_m = max(length(fw_cam_rel), dist_m * 0.0012);
+
+    var val_sum = 0.0;
+    var grad_sum = vec3<f32>(0.0);
+
+    let lambdas = array<f32, 4>(10.0, 2.0, 0.25, 0.025);
+    let val_amps = array<f32, 4>(0.055, 0.045, 0.032, 0.022);
+    let slope_amps = array<f32, 4>(0.13, 0.11, 0.095, 0.075);
+
+    for (var i = 0; i < 4; i++) {
+        let lam = lambdas[i];
+        let oct_fade = 1.0 - smoothstep(lam * 0.22, lam * 0.85, px_m);
+        if (oct_fade > 0.002) {
+            let q = p_anchor / lam + vec3<f32>(f32(i) * 17.31, f32(i) * 9.73, f32(i) * 23.17);
+            let ng = vnoise3_grad(q);
+            val_sum += ng.x * val_amps[i] * oct_fade;
+            grad_sum += ng.yzw * (slope_amps[i] * oct_fade);
+        }
+    }
+    return vec4<f32>(val_sum, grad_sum);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Uniform-control-flow screen-space derivatives hoisted before any branch.
@@ -923,6 +996,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     if (surface_detail_active(mode)) {
         lunar_n = perturb_surface_detail_normal(lunar_n, in.cam_rel, dist_m);
+    }
+
+    // Step 4: < 18 km altitude-faded 4-octave world-space regolith micro-relief.
+    // Strictly 0% at >= 18 km (100 km LLO stays 100% pure NASA DEM/WAC).
+    if (mode < 1.5) {
+        let micro_w = micro_relief_altitude_weight();
+        if (micro_w > 0.0001) {
+            let mr = eval_regolith_micro_relief(in.cam_rel, fw_cam_rel, dist_m);
+            let tang_g = mr.yzw - lunar_n * dot(mr.yzw, lunar_n);
+            lunar_n = safe_normalize3(lunar_n - tang_g * micro_w, lunar_n);
+            let alb_mod = 1.0 + clamp(mr.x * micro_w, -0.12, 0.12);
+            albedo = albedo * alb_mod;
+        }
     }
 
     // Grazing-horizon guard (t190): when the shading normal turns away from the
@@ -1095,4 +1181,68 @@ fn fs_nac_stencil(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
     return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+}
+
+// ---- Step 4: Deterministic GPU-instanced 3D faceted basalt rocks ----
+struct RockInstIn {
+    @location(3) pos_scale: vec4<f32>,
+    @location(4) rot_quat: vec4<f32>,
+    @location(5) tint_ao: vec4<f32>,
+};
+
+struct VsRockOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) cam_rel: vec3<f32>,
+    @location(2) tint_ao: vec4<f32>,
+    @location(3) local_y: f32,
+};
+
+fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+@vertex
+fn vs_rock(in: VsIn, inst: RockInstIn) -> VsRockOut {
+    var out: VsRockOut;
+    let world_local = quat_rotate(inst.rot_quat, in.position * inst.pos_scale.w);
+    let cam_rel = inst.pos_scale.xyz + world_local;
+    out.clip_pos = frame.view_proj * vec4<f32>(cam_rel, 1.0);
+    out.normal = safe_normalize3(quat_rotate(inst.rot_quat, in.normal), vec3<f32>(0.0, 1.0, 0.0));
+    out.cam_rel = cam_rel;
+    out.tint_ao = inst.tint_ao;
+    out.local_y = in.uv.y;
+    return out;
+}
+
+@vertex
+fn vs_rock_shadow(in: VsIn, inst: RockInstIn) -> @builtin(position) vec4<f32> {
+    let world_local = quat_rotate(inst.rot_quat, in.position * inst.pos_scale.w);
+    let cam_rel = inst.pos_scale.xyz + world_local;
+    return frame.light_view_proj * vec4<f32>(cam_rel, 1.0);
+}
+
+@fragment
+fn fs_rock(in: VsRockOut) -> @location(0) vec4<f32> {
+    let n = safe_normalize3(in.normal, vec3<f32>(0.0, 1.0, 0.0));
+    let sun = normalize(frame.sun_dir_world);
+    let view_dir = normalize(-in.cam_rel);
+
+    let contact_ao = mix(1.0 - in.tint_ao.w, 1.0, smoothstep(-0.35, 0.28, in.local_y));
+    let albedo = in.tint_ao.rgb * contact_ao;
+
+    let ndotl = max(dot(n, sun), 0.0);
+    let ndotv = max(dot(n, view_dir), 0.001);
+    let ls = ndotl / max(ndotl + ndotv, 0.001);
+    var photo = mix(ndotl, ls, GLOBE_LS_MIX);
+    let phase = lunar_phase_angle(sun, view_dir);
+    photo = photo * lunar_opposition_surge(phase);
+    let graze = pow(ndotl, 0.15);
+    photo = photo * mix(0.82, 1.0, graze);
+    let shadow = sample_shadow(in.cam_rel, ndotl);
+    let gain = SUN_IRRADIANCE * 0.44 * GLOBE_LIGHT_GAIN;
+    let lit = albedo * (frame.ambient + (1.0 - frame.ambient) * photo * shadow) * gain / PI;
+    let color = tonemap_filmic(lit * frame.exposure);
+    return vec4<f32>(color, 1.0);
 }

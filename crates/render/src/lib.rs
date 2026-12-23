@@ -16,6 +16,7 @@ mod lookdev;
 mod mesh;
 mod moon_globe;
 mod plume;
+mod rocks;
 mod settings;
 mod stars;
 mod terrain;
@@ -29,6 +30,11 @@ pub use moon_globe::{
     assemble_ldem64, load_moon_globe, load_moon_globe_with_lod, select_globe_lod, GlobalDemKind,
     GlobalLdem, GlobalLdem16, GlobeLod, GlobeLodBand, LocalDenseOpts, SphereMeshOptions,
     LDEM16_IMG_REL, LDEM64_MANIFEST_REL, MOON_RADIUS_M, NEAR_ALT_M, ORBITAL_ALT_M,
+};
+pub use rocks::{
+    collider_rocks_in_bubble, generate_world_rocks, micro_relief_altitude_weight,
+    DemRockHeightSource, RockHeightSource, WorldRock, COLLIDER_BUBBLE_RADIUS_M,
+    COLLIDER_MIN_HEIGHT_M, PAD_CLEARANCE_RADIUS_M, ROCK_SCATTER_MAX_RADIUS_M,
 };
 pub use plume::{engine_glow_quads, nested_mesh_plume, volumetric_bounds_cone, NozzleAssumptions};
 pub use settings::{PlumeMode, RenderSettings};
