@@ -208,10 +208,148 @@ fn run_bench(pak_path: &Path, samples: usize, workers: usize) {
     );
 }
 
+fn run_verify(pak_path: &Path, workers: usize, spot_diff_l8: Option<&Path>) {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    let t0 = Instant::now();
+    let reader = Arc::new(TilePakReader::open(pak_path).expect("open pak"));
+    let total = reader.entry_count();
+    println!(
+        "VERIFY {} entries={} size={:.3} GB workers={workers}",
+        pak_path.display(),
+        total,
+        reader.file_bytes() as f64 / 1e9
+    );
+
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let ok_count = Arc::new(AtomicUsize::new(0));
+    let err_count = Arc::new(AtomicUsize::new(0));
+    let height_count = Arc::new(AtomicUsize::new(0));
+    let albedo_count = Arc::new(AtomicUsize::new(0));
+    let total_raw_bytes = Arc::new(AtomicU64::new(0));
+    let ktx2_magic: [u8; 12] = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A];
+
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let r = Arc::clone(&reader);
+        let idx = Arc::clone(&next_idx);
+        let ok = Arc::clone(&ok_count);
+        let err = Arc::clone(&err_count);
+        let hc = Arc::clone(&height_count);
+        let ac = Arc::clone(&albedo_count);
+        let trb = Arc::clone(&total_raw_bytes);
+        handles.push(thread::spawn(move || loop {
+            let start = idx.fetch_add(256, Ordering::Relaxed);
+            if start >= total {
+                break;
+            }
+            let end = (start + 256).min(total);
+            for i in start..end {
+                let Some(entry) = r.entry_at(i) else {
+                    err.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                match r.read_and_decode(entry.key) {
+                    Ok(Some(data)) => {
+                        let valid = if data.len() != entry.raw_len as usize {
+                            false
+                        } else if entry.key.kind_u8() == TileKind::HeightR16 as u8 {
+                            hc.fetch_add(1, Ordering::Relaxed);
+                            data.len() == HEIGHT_TILE_RAW_BYTES
+                        } else if entry.key.kind_u8() == TileKind::AlbedoBc1 as u8 {
+                            ac.fetch_add(1, Ordering::Relaxed);
+                            data.len() >= 12 && data[..12] == ktx2_magic
+                        } else {
+                            false
+                        };
+                        if valid {
+                            ok.fetch_add(1, Ordering::Relaxed);
+                            trb.fetch_add(data.len() as u64, Ordering::Relaxed);
+                        } else {
+                            eprintln!("VERIFY FAIL payload mismatch at idx={i} key={:?} len={} expected={}", entry.key, data.len(), entry.raw_len);
+                            err.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Ok(None) => {
+                        eprintln!("VERIFY FAIL missing key at idx={i} key={:?}", entry.key);
+                        err.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        eprintln!("VERIFY FAIL decode error at idx={i} key={:?}: {e}", entry.key);
+                        err.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let ok = ok_count.load(Ordering::Relaxed);
+    let errs = err_count.load(Ordering::Relaxed);
+    let hc = height_count.load(Ordering::Relaxed);
+    let ac = albedo_count.load(Ordering::Relaxed);
+    let raw_b = total_raw_bytes.load(Ordering::Relaxed);
+    println!(
+        "VERIFY RESULT {} ok={ok}/{total} errors={errs} height={hc} albedo={ac} total_raw={} B ({:.3} GB) in {:.2}s",
+        pak_path.display(),
+        raw_b,
+        raw_b as f64 / 1e9,
+        t0.elapsed().as_secs_f64()
+    );
+    if errs > 0 || ok != total {
+        std::process::exit(1);
+    }
+
+    if let Some(l8_dir) = spot_diff_l8 {
+        // Stratified >= 200 L8 tiles across all 6 cube faces:
+        // 4 corners + 12 seam-edge tiles + 20 interior tiles = 36 per face = 216 tiles total
+        let coords: [(u32, u32); 36] = [
+            // 4 corners
+            (0, 0), (255, 0), (0, 255), (255, 255),
+            // 12 seam edges (top/bottom/left/right)
+            (1, 0), (64, 0), (191, 0),
+            (1, 255), (128, 255), (254, 255),
+            (0, 1), (0, 128), (0, 254),
+            (255, 1), (255, 128), (255, 254),
+            // 20 stratified interior tiles
+            (17, 23), (32, 96), (48, 200), (64, 64), (80, 160),
+            (99, 13), (111, 222), (127, 127), (128, 128), (140, 45),
+            (155, 180), (170, 90), (185, 240), (192, 64), (205, 150),
+            (215, 30), (225, 210), (235, 115), (244, 199), (250, 50),
+        ];
+        let mut checked = 0usize;
+        let mut mismatches = 0usize;
+        for (fi, face) in FACES.iter().enumerate() {
+            for &(ti, tj) in &coords {
+                let ktx_path = l8_dir.join(format!("face_{face}")).join(format!("{ti}_{tj}.ktx2"));
+                let file_bytes = std::fs::read(&ktx_path).unwrap_or_else(|e| {
+                    panic!("spot-diff read {} failed: {e}", ktx_path.display())
+                });
+                let expected = &file_bytes[file_bytes.len() - HEIGHT_TILE_RAW_BYTES..];
+                let key = TileKey::new(TileKind::HeightR16, 8, fi as u8, ti, tj);
+                let decoded = reader
+                    .read_and_decode(key)
+                    .expect("decode error")
+                    .expect("tile missing in pak");
+                if decoded.as_slice() != expected {
+                    eprintln!("SPOT-DIFF MISMATCH face={face} ({ti},{tj})");
+                    mismatches += 1;
+                }
+                checked += 1;
+            }
+        }
+        println!("SPOT-DIFF L8 checked={checked} mismatches={mismatches} (6 faces x 36 stratified corner/seam/interior tiles)");
+        if mismatches > 0 {
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 2 {
-        eprintln!("Usage: pak_tiles <pack-height|pack-albedo|bench> ...");
+        eprintln!("Usage: pak_tiles <pack-height|pack-albedo|bench|verify> ...");
         std::process::exit(2);
     }
     let cmd = args[0].as_str();
@@ -248,6 +386,11 @@ fn main() {
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(2000);
             run_bench(&pak, samples, workers);
+        }
+        "verify" => {
+            let pak = PathBuf::from(&args[1]);
+            let spot = parse_flag(&args, "--spot-diff-l8").map(PathBuf::from);
+            run_verify(&pak, workers, spot.as_deref());
         }
         _ => {
             eprintln!("Unknown command: {cmd}");

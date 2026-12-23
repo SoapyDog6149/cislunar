@@ -547,27 +547,52 @@ impl Drop for PakDecodePool {
     }
 }
 
-/// Open comma-separated `.pak` archives from `NOVA_TILES_PAK` env var if configured.
-pub fn open_env_paks() -> Vec<Arc<TilePakReader>> {
-    let Ok(val) = std::env::var("NOVA_TILES_PAK") else {
-        return Vec::new();
-    };
+/// Open `.pak` archives from a comma-separated list of file paths and/or directories.
+/// Directories are scanned non-recursively for `*.pak` files in sorted order.
+pub fn open_paks_from_spec(spec: &str) -> Vec<Arc<TilePakReader>> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for part in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(part);
+        if p.is_dir() {
+            match std::fs::read_dir(&p) {
+                Ok(rd) => {
+                    let mut dir_paks: Vec<PathBuf> = rd
+                        .filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("pak"))
+                        .collect();
+                    dir_paks.sort();
+                    paths.extend(dir_paks);
+                }
+                Err(e) => eprintln!("pak: failed to read dir {}: {e}", p.display()),
+            }
+        } else {
+            paths.push(p);
+        }
+    }
     let mut out = Vec::new();
-    for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        match TilePakReader::open(part) {
+    for path in paths {
+        match TilePakReader::open(&path) {
             Ok(r) => {
                 eprintln!(
                     "pak: opened {} ({} entries, {:.2} MB)",
-                    part,
+                    path.display(),
                     r.entry_count(),
                     r.file_bytes() as f64 / 1e6
                 );
                 out.push(Arc::new(r));
             }
-            Err(e) => eprintln!("pak: failed to open {part}: {e}"),
+            Err(e) => eprintln!("pak: failed to open {}: {e}", path.display()),
         }
     }
     out
+}
+
+/// Open comma-separated `.pak` files or directories from `NOVA_TILES_PAK` env var if configured.
+pub fn open_env_paks() -> Vec<Arc<TilePakReader>> {
+    let Ok(val) = std::env::var("NOVA_TILES_PAK") else {
+        return Vec::new();
+    };
+    open_paks_from_spec(&val)
 }
 
 #[cfg(test)]
