@@ -14,7 +14,7 @@ use wgpu::util::DeviceExt;
 use crate::QualityTier;
 
 /// Horizon map texels per toroidal tile (64x64 covers 256x256 height tile at 4x4 spacing).
-pub const HORIZON_TILE_DIM: u32 = 64;
+pub const HORIZON_TILE_DIM: u32 = 96;
 /// Inclusive toroidal levels covered by the horizon pyramid: L4, L5, L6, L7 (4 levels, 2x2 grid).
 pub const HORIZON_MIN_LEVEL: i32 = 4;
 pub const HORIZON_MAX_LEVEL: i32 = 7;
@@ -129,7 +129,7 @@ struct HorizonUniforms {
     faces_packed: u32,
     face_count: u32,
     ring_i32: i32,
-    _pad: u32,
+    base_level: u32,
 }
 
 pub struct HorizonMapGpu {
@@ -193,6 +193,8 @@ pub fn compute_horizon_map(
     cache: &mut HorizonMapCache,
 ) -> HorizonMapGpu {
     let steps = horizon_steps_for_tier(tier);
+    let cam_alt_m = ((camera_world[0] * camera_world[0] + camera_world[1] * camera_world[1] + camera_world[2] * camera_world[2]).sqrt() - 1_737_400.0).max(0.0);
+    let base_level: u32 = if cam_alt_m < 40_000.0 { 5 } else { 4 };
     let face_count = ((faces_packed >> 9) & 7).max(1);
     let width = face_count * 2 * (ring as u32) * HORIZON_TILE_DIM;
     let height = 2 * (ring as u32) * HORIZON_TILE_DIM;
@@ -230,7 +232,7 @@ pub fn compute_horizon_map(
             faces_packed,
             face_count,
             ring_i32: ring,
-            _pad: 0,
+            base_level,
         };
         let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("horizon-uniforms"),
@@ -329,7 +331,9 @@ pub fn compute_horizon_map(
         device.poll(wgpu::Maintain::Wait);
         cache.mark_computed(camera_world, sun_n, steps, ring, faces_packed);
         eprintln!(
-            "horizon map L4-L7 computed: {}x{} faces={} ring={} steps={} (tier={}) in {:.1} ms (recomputes={})",
+            "horizon map L{}-L{} computed: {}x{} faces={} ring={} steps={} (tier={}) in {:.1} ms (recomputes={})",
+            base_level,
+            base_level + 3,
             width,
             height,
             face_count,
@@ -357,7 +361,7 @@ struct HorizonUniforms {
     faces_packed: u32,
     face_count: u32,
     ring_i32: i32,
-    _pad: u32,
+    base_level: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: HorizonUniforms;
@@ -491,7 +495,7 @@ fn cs_horizon(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let ring = u.ring_i32;
-    let tile_dim = 64;
+    let tile_dim = 96;
     let level_px = ring * tile_dim;
     let face_w = 2 * level_px;
 
@@ -506,7 +510,7 @@ fn cs_horizon(@builtin(global_invocation_id) gid: vec3<u32>) {
     let fx = gx - face_slot * face_w;
     let lx = fx / level_px;
     let ly = gy / level_px;
-    let level = 4 + ly * 2 + lx; // L4..L7
+    let level = i32(u.base_level) + ly * 2 + lx; // L5..L8 (<40km) or L4..L7 (>=40km)
 
     let in_lx = fx - lx * level_px;
     let in_ly = gy - ly * level_px;
@@ -531,7 +535,7 @@ fn cs_horizon(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let local_px = (vec2<f32>(f32(tx), f32(ty)) + vec2<f32>(0.5)) * 4.0;
+    let local_px = (vec2<f32>(f32(tx), f32(ty)) + vec2<f32>(0.5)) * (256.0 / 96.0);
     let n_face = f32(n * 256);
     let uv = (vec2<f32>(f32(tile_x), f32(tile_y)) * 256.0 + local_px) / n_face;
     let p_dir = tor_uv_to_dir(face, uv);
@@ -548,8 +552,8 @@ fn cs_horizon(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let steps = u32(clamp(u.sun_dir_world.w, 8.0, 16.0));
     let texel_m = HALF_PI_R / n_face;
-    let d_min = texel_m * 0.9;
-    let d_max = texel_m * 90.0;
+    let d_min = texel_m * 0.75;
+    let d_max = texel_m * 110.0;
     let ratio = d_max / d_min;
 
     var max_elev = -1.5;

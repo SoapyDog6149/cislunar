@@ -220,6 +220,8 @@ pub enum LookdevView {
     NearField,
     /// Mid-altitude (~12 km) verification view with 15° low-elevation sun for hard-shadow / micro-relief checks.
     NearFieldLowSun,
+    /// Step 8c: 0°-roll upright ~12 km diagnostic view (horizon horizontal, 10° cross-lit sun) so crater shadows read without hollow-face illusion.
+    NearFieldLowSunUpright,
     /// Judgment-only low lunar orbit (~100 km) over Reiner, oblique. Not the accepted globe.
     LowLunarOrbit,
     /// Step 8: 100 km orbital/limb view at 10 deg grazing sun to exercise L4-L7 horizon self-shadowing.
@@ -952,6 +954,27 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
             };
             (eye, target, 150.0_f32, 46.0_f32, sun, 0.0083_f32, 2.55_f32)
         }
+        LookdevView::NearFieldLowSunUpright => {
+            // Step 8c: Upright 0-deg-roll horizon-horizontal view at ~12 km alt, 10 deg cross-lit sun.
+            let lat = lookdev_site_deg().0.to_radians();
+            let lon = lookdev_site_deg().1.to_radians();
+            let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
+            let site_r = MOON_RADIUS_M - 1_765.0;
+            let surface = dir * site_r;
+            let east = DVec3::new(-dir.z, 0.0, dir.x).normalize();
+            let north = dir.cross(east).normalize();
+            let eye = surface + dir * 12_000.0 + east * 24_000.0 + north * 2_500.0;
+            let target = surface + east * (-500.0);
+            let face = Vec3::new(dir.x as f32, dir.y as f32, dir.z as f32).normalize();
+            let east_f = Vec3::new(east.x as f32, east.y as f32, east.z as f32).normalize();
+            let north_f = Vec3::new(north.x as f32, north.y as f32, north.z as f32).normalize();
+            let elev = 10.0_f32.to_radians();
+            // Cross-lit from camera-left (+north/-east) so crater shadows stretch cleanly across the frame.
+            let side = (-east_f * 0.25 + north_f * 0.97).normalize();
+            let sun = (face * elev.sin() + side * elev.cos()).normalize();
+            eprintln!("lookdev near_lowsun_upright: 0deg-roll, 10deg elev cross-lit sun site_dot={:.3}", sun.dot(face));
+            (eye, target, 150.0_f32, 46.0_f32, sun, 0.0083_f32, 2.75_f32)
+        }
         LookdevView::LowSunLimb => {
             let (site_lat, site_lon) = lookdev_site_deg();
             let lat = site_lat.to_radians();
@@ -1147,7 +1170,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     // Pad view: camera up must be the local surface normal. World +Y (lunar pole)
     // is ~82 deg from local up at Reiner Gamma, which rolled the frame so the
     // upright lander read as lying on its side and the horizon ran vertically.
-    let cam_up = if matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx) {
+    let cam_up = if matches!(req.view, LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::NearFieldLowSunUpright) {
         let lat = lookdev_site_deg().0.to_radians();
         let lon = lookdev_site_deg().1.to_radians();
         DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin())
@@ -1685,7 +1708,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
     let mut toroidal_faces_packed: Option<f32> = None;
 
     match req.view {
-        LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::LowLunarOrbit | LookdevView::LowSunLimb | LookdevView::CloseField | LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx => {
+        LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::NearFieldLowSunUpright | LookdevView::LowLunarOrbit | LookdevView::LowSunLimb | LookdevView::CloseField | LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx => {
             // Altitude LOD first so Descent can attenuate NAC relief (self-shadow
             // punch was the overcontrasted rectangle, not albedo alone).
             let site_r_approx = MOON_RADIUS_M - 1_765.0;
@@ -2253,7 +2276,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
                     // Cover the NAC patch so the ortho does not stamp a smaller dark square.
                     LookdevView::CloseField => 2200.0_f32,
                     // Near/LLO: ortho must cover the visible ground; a tight box reads as a gray square.
-                    LookdevView::NearField | LookdevView::NearFieldLowSun => 9000.0_f32,
+                    LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::NearFieldLowSunUpright => 9000.0_f32,
                     LookdevView::LowLunarOrbit | LookdevView::LowSunLimb => 28000.0_f32,
                     LookdevView::Orbital | LookdevView::EarthLimb => 48.0_f32,
                 };
@@ -2997,7 +3020,7 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
         let depth_slack = match req.view {
             LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx => 48.0_f32,
             LookdevView::CloseField => 280.0_f32,
-            LookdevView::NearField | LookdevView::NearFieldLowSun => 420.0_f32,
+            LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::NearFieldLowSunUpright => 420.0_f32,
             LookdevView::LowLunarOrbit | LookdevView::LowSunLimb => 900.0_f32,
             LookdevView::Orbital | LookdevView::EarthLimb => 80.0_f32,
         };

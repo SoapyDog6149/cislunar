@@ -30,6 +30,7 @@ fn main() {
         "llo" | "low_orbit" | "lowlunar" => LookdevView::LowLunarOrbit,
         "lowsun_limb" | "orbital_lowsun" | "limb_lowsun" => LookdevView::LowSunLimb,
         "near_lowsun" | "lowsun" | "near15" => LookdevView::NearFieldLowSun,
+        "near_lowsun_upright" | "lowsun_upright" => LookdevView::NearFieldLowSunUpright,
         _ => LookdevView::NearField,
     };
 

@@ -619,19 +619,19 @@ fn lunar_opposition_surge(phase: f32) -> f32 {
 // Step 8: Sparse DEM horizon map lookup over active toroidal L4-L7 pyramid.
 // Returns [0..1] direct-sun visibility (1.0 when dummy 1x1 texture is bound, keeping 100 km LLO bit-identical).
 // Returns vec2(max_elev_rad, penumbra_rad) bilinearly interpolated from the Rgba32Float horizon map.
-fn horizon_texel_level(level: i32, face: i32, slot: vec2<i32>, local_px: vec2<f32>) -> vec2<f32> {
+fn horizon_texel_level(level: i32, base_lvl: i32, face: i32, slot: vec2<i32>, local_px: vec2<f32>) -> vec2<f32> {
     let face_slot = max(tor_face_slot(face), 0);
     let ring = tor_ring();
-    let tile_dim = 64;
+    let tile_dim = 96;
     let level_px = ring * tile_dim;
-    let li = clamp(level - 4, 0, 3);
+    let li = clamp(level - base_lvl, 0, 3);
     let lx = li % 2;
     let ly = li / 2;
     let org = vec2<i32>(
         face_slot * 2 * level_px + lx * level_px + slot.x * tile_dim,
         ly * level_px + slot.y * tile_dim,
     );
-    let xy = clamp(local_px * 0.25 - vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(62.999));
+    let xy = clamp(local_px * (96.0 / 256.0) - vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(94.999));
     let base = vec2<i32>(i32(floor(xy.x)), i32(floor(xy.y)));
     let f = xy - vec2<f32>(base);
     let e00 = textureLoad(horizon_tex, org + base, 0).rg;
@@ -655,19 +655,21 @@ fn sample_horizon_info(world_p: vec3<f32>, sun: vec3<f32>) -> vec2<f32> {
     if (tor_face_slot(face) < 0) {
         return vec2<f32>(1.0, -1.5);
     }
+    let cam_alt_h = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
+    let base_lvl = select(4, 5, cam_alt_h < 40000.0);
     let uv = tor_face_uv(face, world_p);
     var h_val = vec2<f32>(-1.5, 0.0055);
     var found = false;
-    for (var l = 7; l >= 4; l--) {
+    for (var l = base_lvl + 3; l >= base_lvl; l--) {
         let loc = tor_locate(l, face, uv);
         if (loc.ok) {
-            h_val = horizon_texel_level(l, face, loc.slot, loc.local);
-            if (l > 4) {
+            h_val = horizon_texel_level(l, base_lvl, face, loc.slot, loc.local);
+            if (l > base_lvl) {
                 let morph = tor_ring_margin_blend(l, face, uv);
                 if (morph > 0.001) {
                     let loc_c = tor_locate(l - 1, face, uv);
                     if (loc_c.ok) {
-                        let e_coarse = horizon_texel_level(l - 1, face, loc_c.slot, loc_c.local);
+                        let e_coarse = horizon_texel_level(l - 1, base_lvl, face, loc_c.slot, loc_c.local);
                         h_val = mix(h_val, e_coarse, morph);
                     }
                 }
@@ -699,7 +701,7 @@ fn soft_terminator_ndotl(raw_ndotl: f32, cam_rel: vec3<f32>) -> f32 {
         return max(raw_ndotl, 0.0);
     }
     let px_foot = max(length(cam_rel) * 0.00105, 0.001);
-    let macro_var = clamp(smoothstep(1.5, 28.0, px_foot) * 0.055, 0.0, 0.055);
+    let macro_var = clamp(smoothstep(2.0, 32.0, px_foot) * 0.095, 0.0, 0.095);
     let w = 0.0046 + macro_var;
     if (raw_ndotl <= -w) {
         return 0.0;
@@ -742,12 +744,12 @@ fn lit_lunar(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<
     // leaving open flat cast shadows and 100 km LLO strictly at frame.ambient (0.0083).
     var eff_ambient = frame.ambient;
     let cam_alt_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
-    if (cam_alt_m < 60000.0 && h_info.y > 0.14) {
+    if (cam_alt_m < 60000.0 && h_info.y > 0.09) {
         let up_b = safe_normalize3(world_p, vec3<f32>(0.0, 1.0, 0.0));
         let sun_elev_b = asin(clamp(dot(up_b, sun), -1.0, 1.0));
-        let bowl_bounce = smoothstep(0.14, 0.42, h_info.y) * smoothstep(0.02, 0.25, sun_elev_b);
+        let bowl_bounce = smoothstep(0.09, 0.34, h_info.y) * smoothstep(0.02, 0.22, sun_elev_b);
         let in_shadow = 1.0 - shadow * smoothstep(0.0, 0.15, ndotl);
-        eff_ambient = mix(frame.ambient, 0.018, bowl_bounce * in_shadow);
+        eff_ambient = mix(frame.ambient, 0.022, bowl_bounce * in_shadow);
     }
     // Pad exposure stays 2.70; scale lands sunlit ground near IM-3 mid-gray (~113).
     var gain = SUN_IRRADIANCE * 0.44;
@@ -1619,7 +1621,8 @@ fn eval_micro_shadow_hex(
         max_occ = max(max_occ, clamp(diff, 0.0, 1.0));
         dist *= 2.05;
     }
-    return 1.0 - max_occ * 0.72 * march_w;
+    // Step 8c: softer powdery silt self-shadowing (avoids cracked-mud black crush in boulder_field)
+    return 1.0 - max_occ * 0.42 * march_w;
 }
 
 @fragment
@@ -1771,27 +1774,39 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let len_dx = length(duv_dx_raw);
             let len_dy = length(duv_dy_raw);
             let px_minor = max(min(len_dx, len_dy), max(dist_m * 0.00055, 0.001));
-            let max_aniso_len = px_minor * 2.0;
+            // Step 8c: tighter anisotropy ratio cap (1.35x px_minor) + broad 48 m midground dust swell
+            // eliminates the remaining smooth blur shelf behind the lander on llvmpipe (1x-8x aniso).
+            let max_aniso_len = px_minor * 1.35;
             let duv_dx_m = select(duv_dx_raw, duv_dx_raw * (max_aniso_len / max(len_dx, 1e-6)), len_dx > max_aniso_len);
             let duv_dy_m = select(duv_dy_raw, duv_dy_raw * (max_aniso_len / max(len_dy, 1e-6)), len_dy > max_aniso_len);
             let px_m = max(dist_m * 0.00105, 0.001);
 
             let fine_w = micro_band_weight(0.65, px_minor) * (1.0 - smoothstep(180.0, 1200.0, dist_m));
+            let broad_w = smoothstep(18.0, 85.0, dist_m) * (1.0 - smoothstep(450.0, 2200.0, dist_m));
             let macro_s = sample_hex_regolith_layer(uv_m, 14.0, duv_dx_m, duv_dy_m);
-            var n_ts = vec3<f32>(macro_s.normal_ts.xy * 0.76, macro_s.normal_ts.z);
+            var n_ts = vec3<f32>(macro_s.normal_ts.xy * 0.74, macro_s.normal_ts.z);
             var cav = macro_s.cavity_ao;
             var alb_delta = macro_s.albedo_mod * 0.85;
             var h0_m = macro_s.height * 0.075;
 
+            if (broad_w > 0.005) {
+                let broad_s = sample_hex_regolith_layer(uv_m + vec2<f32>(-19.3, 11.7), 48.0, duv_dx_m, duv_dy_m);
+                n_ts = safe_normalize3(
+                    vec3<f32>(n_ts.xy + broad_s.normal_ts.xy * 0.52 * broad_w, n_ts.z * broad_s.normal_ts.z),
+                    vec3<f32>(0.0, 0.0, 1.0),
+                );
+                alb_delta += broad_s.albedo_mod * 0.50 * broad_w;
+            }
+
             if (fine_w > 0.005) {
                 let fine_s = sample_hex_regolith_layer(uv_m + vec2<f32>(3.7, -5.1), 2.4, duv_dx_m, duv_dy_m);
                 n_ts = safe_normalize3(
-                    vec3<f32>(n_ts.xy + fine_s.normal_ts.xy * 0.56 * fine_w, n_ts.z * fine_s.normal_ts.z),
+                    vec3<f32>(n_ts.xy + fine_s.normal_ts.xy * 0.48 * fine_w, n_ts.z * fine_s.normal_ts.z),
                     vec3<f32>(0.0, 0.0, 1.0),
                 );
-                cav = mix(cav, min(cav, fine_s.cavity_ao), 0.55 * fine_w);
-                alb_delta += fine_s.albedo_mod * 0.45 * fine_w;
-                h0_m += fine_s.height * 0.022 * fine_w;
+                cav = mix(cav, min(cav, fine_s.cavity_ao), 0.42 * fine_w);
+                alb_delta += fine_s.albedo_mod * 0.42 * fine_w;
+                h0_m += fine_s.height * 0.020 * fine_w;
             }
 
             let micro_n_world = safe_normalize3(
@@ -1799,7 +1814,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 lunar_n,
             );
             lunar_n = safe_normalize3(mix(lunar_n, micro_n_world, micro_w), lunar_n);
-            micro_cavity_ao = mix(1.0, clamp(cav, 0.74, 1.0), 0.72 * micro_w);
+            micro_cavity_ao = mix(1.0, clamp(cav, 0.84, 1.0), 0.55 * micro_w);
             let alb_mod = 1.0 + clamp(alb_delta * micro_w, -0.10, 0.10);
             albedo = albedo * alb_mod;
 
@@ -1856,29 +1871,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
         }
 
-        // Step 8b.A: 1-40 km subtle meso-relief normal band (~20-250 m wavelength) + +/-4% zero-mean albedo mod.
-        // Strictly 0.0 at 100 km LLO and smoothly faded out below ~1 km so pad regolith is untouched.
-        let meso_w = meso_relief_altitude_weight();
-        if (meso_w > 0.002) {
-            let world_me = in.cam_rel + frame.camera_pos_world_f32;
-            let up_me = safe_normalize3(world_me, geom_n);
-            let east_me = safe_normalize3(vec3<f32>(-up_me.z, 0.0, up_me.x), vec3<f32>(1.0, 0.0, 0.0));
-            let north_me = safe_normalize3(cross(up_me, east_me), vec3<f32>(0.0, 0.0, 1.0));
-            let cam_en_me = world_to_east_north(frame.camera_pos_world_f32);
-            let en_me = cam_en_me + vec2<f32>(dot(in.cam_rel, east_me), dot(in.cam_rel, north_me));
-            let px_me = max(dist_m * 0.00105, 0.25);
-            let eps_me = max(px_me * 0.55, 4.5);
-            let m0 = eval_meso_ridged_fbm(en_me, px_me);
-            let me = eval_meso_ridged_fbm(en_me + vec2<f32>(eps_me, 0.0), px_me);
-            let mn = eval_meso_ridged_fbm(en_me + vec2<f32>(0.0, eps_me), px_me);
-            let slope_scale = 5.5 * meso_w;
-            let g_e = clamp(((me - m0) / eps_me) * slope_scale, -0.22, 0.22);
-            let g_n = clamp(((mn - m0) / eps_me) * slope_scale, -0.22, 0.22);
-            let mg = east_me * g_e + north_me * g_n;
-            lunar_n = safe_normalize3(lunar_n - (mg - lunar_n * dot(mg, lunar_n)), lunar_n);
-            let meso_alb = 1.0 + clamp(m0 * 0.04 * meso_w, -0.04, 0.04);
-            albedo = albedo * meso_alb;
-        }
+        // Step 8c: Stucco ridged-value-noise meso-relief removed (caused axis-aligned C0 creases on 12 km slopes).
     }
 
     // Grazing-horizon guard (t190): when the shading normal turns away from the
