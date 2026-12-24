@@ -1002,6 +1002,18 @@ impl ToroidalCache {
         }
 
         stats.page_in_ms = t0.elapsed().as_secs_f64() * 1e3;
+        if stats.page_in_ms > 10.0 {
+            let face_names: Vec<&str> = resident.iter().map(|&f| FACES[f]).collect();
+            eprintln!(
+                "toroidal page-in SPIKE: {:.2} ms (>10 ms) faces=[{}] paged_in=(h={},a={}) missing={} rebuilt={}",
+                stats.page_in_ms,
+                face_names.join(","),
+                stats.new_height_tiles,
+                stats.new_albedo_tiles,
+                stats.missing_tiles,
+                stats.rebuilt_atlases
+            );
+        }
         if stats.rebuilt_atlases || stats.new_height_tiles > 0 || stats.new_albedo_tiles > 0 {
             let face_names: Vec<&str> = resident.iter().map(|&f| FACES[f]).collect();
             let (cu, cv) = face_uv(resident[0], camera_world);

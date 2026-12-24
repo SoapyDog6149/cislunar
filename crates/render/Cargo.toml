@@ -18,7 +18,6 @@ wgpu = { version = "24", default-features = true }
 memmap2 = "0.9"
 zstd = "0.13"
 winit = { version = "0.30", default-features = true }
-softbuffer = "0.4"
 
 [[bin]]
 name = "lookdev_frame"

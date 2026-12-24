@@ -487,6 +487,15 @@ impl PriDustRenderer {
         color_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
     ) -> Self {
+        Self::new_msaa(device, color_format, depth_format, 1)
+    }
+
+    pub fn new_msaa(
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        sample_count: u32,
+    ) -> Self {
         let (verts, idx) = unit_quad();
         let mesh = GpuMesh::upload(device, &verts, &idx);
         let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -567,7 +576,11 @@ impl PriDustRenderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
             multiview: None,
             cache: None,
         });

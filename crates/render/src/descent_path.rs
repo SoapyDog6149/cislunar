@@ -345,6 +345,7 @@ pub fn sample_descent_at(
     let pose = LookdevCameraPose {
         eye,
         target,
+        up: None,
         z_near,
         fovy_deg,
         sun_dir: Some(sun),

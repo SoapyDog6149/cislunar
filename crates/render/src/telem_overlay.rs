@@ -255,3 +255,117 @@ pub fn burn_pdi_telemetry(
         );
     }
 }
+
+/// Render a crisp HiDPI telemetry HUD box into a compact standalone RGBA8 buffer
+/// (for fast GPU texture upload + alpha composite over native 1080p/1440p frames).
+fn render_hud_lines_box(frame_height: u32, lines: &[String]) -> (u32, u32, Vec<u8>) {
+    let scale: usize = if frame_height >= 1400 { 3 } else if frame_height >= 640 { 2 } else { 1 };
+    let char_adv = (GLYPH_W * scale + scale) as i32;
+    let line_h = (GLYPH_H * scale + scale * 3) as i32;
+    let pad = (6 * scale) as i32;
+    let max_chars = lines.iter().map(|l| l.len()).max().unwrap_or(1) as i32;
+    let box_w = (pad * 2 + max_chars * char_adv).max(16) as u32;
+    let box_h = (pad * 2 + lines.len() as i32 * line_h).max(16) as u32;
+    let mut rgba = vec![0u8; (box_w * box_h * 4) as usize];
+
+    let bg = [8u8, 12, 16, 205];
+    let border = [92u8, 148, 114, 230];
+    for y in 0..box_h {
+        for x in 0..box_w {
+            let is_border = x == 0 || y == 0 || x + 1 == box_w || y + 1 == box_h;
+            let c = if is_border { border } else { bg };
+            let i = ((y * box_w + x) * 4) as usize;
+            rgba[i..i + 4].copy_from_slice(&c);
+        }
+    }
+
+    let shadow = [0u8, 0, 0, 220];
+    let fg = [232u8, 255, 236, 255];
+    let draw_glyph_scaled = |buf: &mut [u8], x0: i32, y0: i32, c: u8, col: [u8; 4]| {
+        let rows = glyph(c.to_ascii_uppercase());
+        for (row, bits) in rows.iter().enumerate() {
+            for col_i in 0..GLYPH_W {
+                if (bits >> (GLYPH_W - 1 - col_i)) & 1 == 1 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = x0 + (col_i * scale + sx) as i32;
+                            let py = y0 + (row * scale + sy) as i32;
+                            if px >= 0 && py >= 0 && (px as u32) < box_w && (py as u32) < box_h {
+                                let i = ((py as u32 * box_w + px as u32) * 4) as usize;
+                                buf[i..i + 4].copy_from_slice(&col);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    for (idx, line) in lines.iter().enumerate() {
+        let y0 = pad + idx as i32 * line_h;
+        let mut x = pad;
+        for b in line.bytes() {
+            draw_glyph_scaled(&mut rgba, x + 1, y0 + 1, b, shadow);
+            draw_glyph_scaled(&mut rgba, x, y0, b, fg);
+            x += char_adv;
+        }
+    }
+    (box_w, box_h, rgba)
+}
+
+/// Render crisp HiDPI 6-DOF PDI telemetry box into a compact RGBA8 buffer for GPU compositing.
+pub fn render_pdi_hud_box(
+    frame_height: u32,
+    telem: &sim::pdi_sim::PdiTelemetry,
+    warp_rate: f64,
+) -> (u32, u32, Vec<u8>) {
+    let lines = [
+        format!(
+            "T+{:>6.1}S  {:>4.1}X  {}",
+            telem.t_s,
+            warp_rate,
+            telem.phase.as_str()
+        ),
+        format!(
+            "{}  {}",
+            format_dist("ALT", telem.alt_agl_m),
+            format_dist("HAT", telem.hat_m)
+        ),
+        format!(
+            "VV {:>+7.2} M/S   VH {:>7.2} M/S",
+            telem.v_vert_mps, telem.v_horiz_mps
+        ),
+        format!(
+            "{}   THR {:>3.0}%",
+            format_dist("RNG", telem.range_to_site_m),
+            telem.throttle * 100.0
+        ),
+        format!(
+            "PROP {:>5.1} KG   TILT {:>5.2} DEG",
+            telem.main_prop_kg, telem.tilt_deg
+        ),
+    ];
+    render_hud_lines_box(frame_height, &lines)
+}
+
+/// Render crisp HiDPI legacy telemetry box into a compact RGBA8 buffer for GPU compositing.
+pub fn render_legacy_hud_box(frame_height: u32, telem: &DescentTelemetry) -> (u32, u32, Vec<u8>) {
+    let lines = [
+        format!(
+            "T+{:>6.1}S  {}",
+            telem.time_s,
+            telem.view_label.to_ascii_uppercase()
+        ),
+        format!(
+            "{}  {}",
+            format_dist("ALT", telem.altitude_agl_m),
+            format_dist("HAT", telem.lander_hat_m)
+        ),
+        format!(
+            "VR {:>+7.2} M/S   GS {:>7.2} M/S",
+            telem.vertical_rate_m_s, telem.groundspeed_m_s
+        ),
+        format!("THR {:>3.0}%", telem.throttle * 100.0),
+    ];
+    render_hud_lines_box(frame_height, &lines)
+}

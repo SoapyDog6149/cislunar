@@ -217,6 +217,20 @@ pub fn build_star_pass_scaled(
     instances: &[StarInstance],
     flux_gain_scale: f32,
 ) -> StarPass {
+    build_star_pass_scaled_msaa(device, color_format, depth_format, view_proj, viewport, instances, flux_gain_scale, 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_star_pass_scaled_msaa(
+    device: &wgpu::Device,
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+    view_proj: Mat4,
+    viewport: [f32; 2],
+    instances: &[StarInstance],
+    flux_gain_scale: f32,
+    sample_count: u32,
+) -> StarPass {
     let uniforms = StarUniforms {
         view_proj: view_proj.to_cols_array_2d(),
         params: [viewport[0], viewport[1], STAR_FLUX_GAIN * flux_gain_scale.max(0.0), 0.0],
@@ -309,7 +323,11 @@ pub fn build_star_pass_scaled(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
-        multisample: wgpu::MultisampleState::default(),
+        multisample: wgpu::MultisampleState {
+            count: sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
         multiview: None,
         cache: None,
     });
@@ -342,7 +360,17 @@ impl StarRenderer {
         depth_format: wgpu::TextureFormat,
         instances: &[StarInstance],
     ) -> Self {
-        let pass = build_star_pass_scaled(
+        Self::new_msaa(device, color_format, depth_format, instances, 1)
+    }
+
+    pub fn new_msaa(
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        instances: &[StarInstance],
+        sample_count: u32,
+    ) -> Self {
+        let pass = build_star_pass_scaled_msaa(
             device,
             color_format,
             depth_format,
@@ -350,6 +378,7 @@ impl StarRenderer {
             [1280.0, 720.0],
             instances,
             1.0,
+            sample_count,
         );
         Self {
             pipeline: pass.pipeline,

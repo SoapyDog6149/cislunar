@@ -16,22 +16,21 @@
 //!     1x real-time below 40 m through touchdown and 6-leg settling.
 //!   - `--site LAT,LON`: land anywhere on the Moon with zero pad-specific tuning.
 
+use std::collections::HashMap;
 use std::io::Write;
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use render::{
-    burn_pdi_telemetry, burn_telemetry, recommended_bake_frames, sample_descent_at, DescentSite,
-    GraphicsBackend, LiveSimLanderPose, LookdevCameraPose, LookdevRequest, LookdevSession,
-    LookdevView, QualityTier, TierSelection,
+    recommended_bake_frames, render_legacy_hud_box, render_pdi_hud_box, sample_descent_at,
+    CompletedReadback, DescentSite, GraphicsBackend, LiveSimLanderPose, LookdevCameraPose,
+    LookdevRequest, LookdevSession, LookdevView, QualityTier, TierSelection,
 };
 use sim::constants::MOON_RADIUS_M;
 use sim::pdi_sim::{PdiDescentSim, PdiPhase, PdiTelemetry};
 use sim::terrain_eval::TerrainEval;
-use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -73,6 +72,7 @@ struct CliConfig {
     site: (f64, f64),
     width: u32,
     height: u32,
+    explicit_size: bool,
     capture_fps: f64,
     warp: WarpMode,
     headless_sim: bool,
@@ -109,8 +109,9 @@ fn parse_cli() -> CliConfig {
         assets: PathBuf::from("assets"),
         out_dir: PathBuf::from("step10_live"),
         site: parse_site_env().unwrap_or((7.5, -58.9)),
-        width: 1280,
-        height: 720,
+        width: 1920,
+        height: 1080,
+        explicit_size: false,
         capture_fps: 30.0,
         warp: WarpMode::Adaptive,
         headless_sim: false,
@@ -145,11 +146,13 @@ fn parse_cli() -> CliConfig {
                 i += 2;
             }
             "--width" if i + 1 < raw_args.len() => {
-                cfg.width = raw_args[i + 1].parse().unwrap_or(1280);
+                cfg.width = raw_args[i + 1].parse().unwrap_or(1920);
+                cfg.explicit_size = true;
                 i += 2;
             }
             "--height" if i + 1 < raw_args.len() => {
-                cfg.height = raw_args[i + 1].parse().unwrap_or(720);
+                cfg.height = raw_args[i + 1].parse().unwrap_or(1080);
+                cfg.explicit_size = true;
                 i += 2;
             }
             "--fps" if i + 1 < raw_args.len() => {
@@ -222,9 +225,11 @@ fn parse_cli() -> CliConfig {
     }
     if let Some(w) = pos.get(3).and_then(|s| s.parse().ok()) {
         cfg.width = w;
+        cfg.explicit_size = true;
     }
     if let Some(h) = pos.get(4).and_then(|s| s.parse().ok()) {
         cfg.height = h;
+        cfg.explicit_size = true;
     }
     if let Some(f) = pos.get(5).and_then(|s| s.parse().ok()) {
         cfg.capture_fps = f;
@@ -626,6 +631,7 @@ fn build_live_pose_and_camera(
     let cam = LookdevCameraPose {
         eye: glam::DVec3::from_array(eye),
         target: glam::DVec3::from_array(target),
+        up: Some(glam::DVec3::from_array(r_hat)),
         z_near,
         fovy_deg,
         sun_dir: Some(glam::Vec3::from_array(sun_dir)),
@@ -635,47 +641,14 @@ fn build_live_pose_and_camera(
     (view, cam, live_pose)
 }
 
-fn present_rgba(
-    window: &Window,
-    surface: &mut Surface<Arc<Window>, Arc<Window>>,
-    rgba: &[u8],
-    src_w: u32,
-    src_h: u32,
-) {
-    let size = window.inner_size();
-    let w = NonZeroU32::new(size.width.max(1)).unwrap();
-    let h = NonZeroU32::new(size.height.max(1)).unwrap();
-    if surface.resize(w, h).is_err() {
-        return;
-    }
-    let Ok(mut buffer) = surface.buffer_mut() else {
-        return;
-    };
-    let dw = size.width as usize;
-    let dh = size.height as usize;
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    for y in 0..dh {
-        let sy = y * sh / dh;
-        for x in 0..dw {
-            let sx = x * sw / dw;
-            let i = (sy * sw + sx) * 4;
-            let r = rgba[i] as u32;
-            let g = rgba[i + 1] as u32;
-            let b = rgba[i + 2] as u32;
-            buffer[y * dw + x] = (r << 16) | (g << 8) | b;
-        }
-    }
-    let _ = buffer.present();
-}
-
 struct LiveApp {
     window: Option<Arc<Window>>,
-    context: Option<Context<Arc<Window>>>,
-    surface: Option<Surface<Arc<Window>, Arc<Window>>>,
+    wgpu_surface: Option<wgpu::Surface<'static>>,
+    surface_config: Option<wgpu::SurfaceConfiguration>,
     cfg: CliConfig,
     frames_dir: PathBuf,
     saved_keyframes: std::collections::HashSet<&'static str>,
+    pending_keyframes: HashMap<usize, Vec<&'static str>>,
     index: usize,
     session: Option<LookdevSession>,
     pdi_sim: Option<PdiDescentSim<render::terrain_parity::PakHeightProvider>>,
@@ -705,16 +678,22 @@ impl LiveApp {
                 .and_then(|s| QualityTier::parse(&s))
                 .unwrap_or(QualityTier::Medium);
             let t_init = Instant::now();
-            let sess = LookdevSession::new(
+            let requested_msaa: u32 = std::env::var("NOVA_MSAA")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(4);
+            let sess = LookdevSession::new_with_msaa(
                 &self.cfg.assets,
                 GraphicsBackend::Dx12,
                 TierSelection::Manual,
                 manual_tier,
+                requested_msaa,
             )
             .map_err(|e| format!("init LookdevSession: {e}"))?;
             eprintln!(
-                "persistent LookdevSession ready in {:.1} ms",
-                t_init.elapsed().as_secs_f64() * 1000.0
+                "persistent LookdevSession ready in {:.1} ms (msaa={}x)",
+                t_init.elapsed().as_secs_f64() * 1000.0,
+                sess.sample_count()
             );
             self.session = Some(sess);
         }
@@ -766,6 +745,33 @@ impl LiveApp {
         self.rest_hold_frames >= (self.cfg.capture_fps * 1.5).round().max(3.0) as usize
     }
 
+    fn consume_completed(&mut self, completed: Vec<CompletedReadback>) -> Result<f64, String> {
+        let t_ff = Instant::now();
+        for done in completed {
+            let fi = done.frame_index;
+            if self.cfg.save_all_pngs {
+                let png_path = self.frames_dir.join(format!("frame_{fi:04}.png"));
+                image::RgbaImage::from_raw(done.width, done.height, done.rgba.clone())
+                    .ok_or_else(|| "rgba size mismatch".to_string())?
+                    .save(&png_path)
+                    .map_err(|e| format!("save {png_path:?}: {e}"))?;
+            } else if let Some(names) = self.pending_keyframes.remove(&fi) {
+                for name in names {
+                    let png_path = self.frames_dir.join(name);
+                    image::RgbaImage::from_raw(done.width, done.height, done.rgba.clone())
+                        .ok_or_else(|| "rgba size mismatch".to_string())?
+                        .save(&png_path)
+                        .map_err(|e| format!("save {png_path:?}: {e}"))?;
+                    eprintln!("saved keyframe {name} -> {} (frame=#{fi})", png_path.display());
+                }
+            }
+            if let Some(rec) = self.recorder.as_mut() {
+                rec.write_rgba(&done.rgba)?;
+            }
+        }
+        Ok(t_ff.elapsed().as_secs_f64() * 1000.0)
+    }
+
     fn render_next(&mut self) -> Result<(), String> {
         self.ensure_session_and_sim()?;
         self.ensure_recorder()?;
@@ -776,9 +782,7 @@ impl LiveApp {
             .unwrap_or(QualityTier::Medium);
         let t0 = Instant::now();
 
-        let mut keyframe_telem: Option<PdiTelemetry> = None;
-        let (rgba, frame_adapter, frame_backend, frame_tier, log_line) = if self.cfg.legacy_path
-        {
+        let (view, cam, live_pose, hud_box, log_line) = if self.cfg.legacy_path {
             let total = self
                 .cfg
                 .max_frames
@@ -799,27 +803,10 @@ impl LiveApp {
                 ground_h_m: gh,
             };
             let (view, pose, telem) = sample_descent_at(u, self.cfg.legacy_duration_s, site);
-            let req = LookdevRequest {
-                assets_root: &self.cfg.assets,
-                out_png: None,
-                width: self.cfg.width,
-                height: self.cfg.height,
-                backend: GraphicsBackend::Dx12,
-                tier_selection: TierSelection::Manual,
-                manual_tier,
-                terrain_stride: 1,
-                view,
-                camera_override: Some(pose),
-                live_sim_pose: None,
-            };
-            let frame = self
-                .session
-                .as_mut()
-                .unwrap()
-                .render_frame(req)
-                .map_err(|e| format!("render frame {i}: {e}"))?;
-            let mut rgba = frame.rgba;
-            burn_telemetry(&mut rgba, self.cfg.width, &telem);
+            if self.cfg.save_keyframes && i == 0 && self.saved_keyframes.insert("pdi_15.25km.png") {
+                self.pending_keyframes.entry(i).or_default().push("pdi_15.25km.png");
+            }
+            let hud_box = render_legacy_hud_box(self.cfg.height, &telem);
             let line = format!(
                 "frame={i} mode=legacy u={u:.5} alt_m={:.2} hat_m={:.2} vrate={:.2} gs={:.2} thr={:.3} view={}",
                 telem.altitude_agl_m,
@@ -829,13 +816,7 @@ impl LiveApp {
                 telem.throttle,
                 telem.view_label
             );
-            (
-                rgba,
-                frame.adapter_name,
-                frame.backend_name,
-                frame.settings.tier.as_str().to_string(),
-                line,
-            )
+            (view, pose, None, hud_box, line)
         } else {
             // Closed-loop 6-DOF PDI -> Touchdown -> Rest physics step
             let sim = self.pdi_sim.as_mut().unwrap();
@@ -871,6 +852,35 @@ impl LiveApp {
             if telem.phase == PdiPhase::LandedRest {
                 self.rest_hold_frames += 1;
             }
+            if self.cfg.save_keyframes {
+                let mut to_save: Vec<&'static str> = Vec::new();
+                if i == 0 && self.saved_keyframes.insert("pdi_15.25km.png") {
+                    to_save.push("pdi_15.25km.png");
+                }
+                const ALT_GATES: [(&str, f64); 7] = [
+                    ("alt_8.5km.png", 8_500.0),
+                    ("alt_4.0km.png", 4_000.0),
+                    ("alt_2.5km.png", 2_500.0),
+                    ("alt_1.33km.png", 1_330.0),
+                    ("alt_556m.png", 556.0),
+                    ("alt_167m.png", 167.0),
+                    ("pri_2m.png", 2.5),
+                ];
+                for &(name, gate_m) in &ALT_GATES {
+                    if telem.hat_m <= gate_m && self.saved_keyframes.insert(name) {
+                        to_save.push(name);
+                    }
+                }
+                if (telem.phase == PdiPhase::LandedRest
+                    || (telem.phase == PdiPhase::TouchdownSettle && telem.throttle <= 0.01))
+                    && self.saved_keyframes.insert("cutoff_0m.png")
+                {
+                    to_save.push("cutoff_0m.png");
+                }
+                if !to_save.is_empty() {
+                    self.pending_keyframes.insert(i, to_save);
+                }
+            }
             let (view, cam, live_pose) = build_live_pose_and_camera(
                 &telem,
                 self.scour_accum,
@@ -878,28 +888,7 @@ impl LiveApp {
                 since_cutoff,
                 self.session.as_ref().unwrap(),
             );
-            let req = LookdevRequest {
-                assets_root: &self.cfg.assets,
-                out_png: None,
-                width: self.cfg.width,
-                height: self.cfg.height,
-                backend: GraphicsBackend::Dx12,
-                tier_selection: TierSelection::Manual,
-                manual_tier,
-                terrain_stride: 1,
-                view,
-                camera_override: Some(cam),
-                live_sim_pose: Some(live_pose),
-            };
-            let frame = self
-                .session
-                .as_mut()
-                .unwrap()
-                .render_frame(req)
-                .map_err(|e| format!("render frame {i}: {e}"))?;
-            let mut rgba = frame.rgba;
-            burn_pdi_telemetry(&mut rgba, self.cfg.width, &telem, warp);
-            keyframe_telem = Some(telem.clone());
+            let hud_box = render_pdi_hud_box(self.cfg.height, &telem, warp);
             let line = format!(
                 "frame={i} mode=6dof t={:.2}s warp={:.1}x phase={} alt_m={:.2} hat_m={:.2} vv={:.2} vh={:.2} rng={:.1} thr={:.3} prop={:.1} tilt={:.2}",
                 telem.t_s,
@@ -914,32 +903,69 @@ impl LiveApp {
                 telem.main_prop_kg,
                 telem.tilt_deg
             );
-            (
-                rgba,
-                frame.adapter_name,
-                frame.backend_name,
-                frame.settings.tier.as_str().to_string(),
-                line,
-            )
+            (view, cam, Some(live_pose), hud_box, line)
         };
 
+        let req = LookdevRequest {
+            assets_root: &self.cfg.assets,
+            out_png: None,
+            width: self.cfg.width,
+            height: self.cfg.height,
+            backend: GraphicsBackend::Dx12,
+            tier_selection: TierSelection::Manual,
+            manual_tier,
+            terrain_stride: 1,
+            view,
+            camera_override: Some(cam),
+            live_sim_pose: live_pose,
+        };
+        let surface_arg = match (&self.wgpu_surface, &self.surface_config) {
+            (Some(surf), Some(cfg)) => Some((surf, cfg)),
+            _ => None,
+        };
+        let live_res = self
+            .session
+            .as_mut()
+            .unwrap()
+            .render_frame_live(
+                req,
+                Some((hud_box.0, hud_box.1, &hud_box.2)),
+                surface_arg,
+                Some(i),
+            )
+            .map_err(|e| format!("render frame {i}: {e}"))?;
+
         if self.adapter_name.is_empty() {
-            self.adapter_name = frame_adapter;
-            self.backend_name = frame_backend;
+            self.adapter_name = live_res.adapter_name;
+            self.backend_name = live_res.backend_name;
             self.title_base = format!(
-                "Cislunar Step 10 6-DOF Live — {} / {}",
-                self.adapter_name, self.backend_name
+                "Cislunar Step 10 6-DOF Live — {} / {} ({}x{} {}xMSAA)",
+                self.adapter_name,
+                self.backend_name,
+                self.cfg.width,
+                self.cfg.height,
+                self.session.as_ref().map(|s| s.sample_count()).unwrap_or(1)
             );
             eprintln!(
-                "adapter={} backend={} tier={}",
-                self.adapter_name, self.backend_name, frame_tier
+                "adapter={} backend={} tier={} size={}x{} msaa={}x",
+                self.adapter_name,
+                self.backend_name,
+                live_res.tier.as_str(),
+                self.cfg.width,
+                self.cfg.height,
+                self.session.as_ref().map(|s| s.sample_count()).unwrap_or(1)
             );
             if let Some(w) = &self.window {
                 w.set_title(&self.title_base);
             }
         }
+        if let Some(w) = &self.window {
+            w.set_title(&format!("{}  [frame {}]", self.title_base, i + 1));
+        }
 
+        let ffmpeg_ms = self.consume_completed(live_res.completed)?;
         let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let tm = live_res.timings;
         self.frame_times_ms.push(render_ms);
         let spike_note = if self.frame_times_ms.len() >= 5 {
             let mut prev = self.frame_times_ms[..self.frame_times_ms.len() - 1].to_vec();
@@ -956,71 +982,20 @@ impl LiveApp {
         let rss_s = process_rss_mb()
             .map(|mb| format!(" rss={mb:.0}MB"))
             .unwrap_or_default();
-        eprintln!("live #{i} render_ms={render_ms:.1}{rss_s}{spike_note} {log_line}");
-
-        if let (Some(window), Some(surface)) = (self.window.clone(), self.surface.as_mut()) {
-            present_rgba(&window, surface, &rgba, self.cfg.width, self.cfg.height);
-            window.set_title(&format!("{}  [frame {}]", self.title_base, i + 1));
-        }
-
-        if self.cfg.save_all_pngs {
-            let png_path = self.frames_dir.join(format!("frame_{i:04}.png"));
-            image::RgbaImage::from_raw(self.cfg.width, self.cfg.height, rgba.clone())
-                .ok_or_else(|| "rgba size mismatch".to_string())?
-                .save(&png_path)
-                .map_err(|e| format!("save {png_path:?}: {e}"))?;
-        } else if self.cfg.save_keyframes {
-            let mut to_save: Vec<&'static str> = Vec::new();
-            if let Some(ref t) = keyframe_telem {
-                if i == 0 && self.saved_keyframes.insert("pdi_15.25km.png") {
-                    to_save.push("pdi_15.25km.png");
-                }
-                const ALT_GATES: [(&str, f64); 7] = [
-                    ("alt_8.5km.png", 8_500.0),
-                    ("alt_4.0km.png", 4_000.0),
-                    ("alt_2.5km.png", 2_500.0),
-                    ("alt_1.33km.png", 1_330.0),
-                    ("alt_556m.png", 556.0),
-                    ("alt_167m.png", 167.0),
-                    ("pri_2m.png", 2.5),
-                ];
-                for &(name, gate_m) in &ALT_GATES {
-                    if t.hat_m <= gate_m && self.saved_keyframes.insert(name) {
-                        to_save.push(name);
-                    }
-                }
-                if (t.phase == PdiPhase::LandedRest
-                    || (t.phase == PdiPhase::TouchdownSettle && t.throttle <= 0.01))
-                    && self.saved_keyframes.insert("cutoff_0m.png")
-                {
-                    to_save.push("cutoff_0m.png");
-                }
-            } else if i == 0 && self.saved_keyframes.insert("pdi_15.25km.png") {
-                to_save.push("pdi_15.25km.png");
-            }
-            for name in to_save {
-                let png_path = self.frames_dir.join(name);
-                image::RgbaImage::from_raw(self.cfg.width, self.cfg.height, rgba.clone())
-                    .ok_or_else(|| "rgba size mismatch".to_string())?
-                    .save(&png_path)
-                    .map_err(|e| format!("save {png_path:?}: {e}"))?;
-                if let Some(ref t) = keyframe_telem {
-                    eprintln!(
-                        "saved keyframe {name} -> {} (frame=#{i} hat_m={:.2} phase={})",
-                        png_path.display(),
-                        t.hat_m,
-                        t.phase.as_str()
-                    );
-                } else {
-                    eprintln!("saved keyframe {name} -> {} (frame=#{i})", png_path.display());
-                }
-            }
-        }
-
-        self.recorder
-            .as_mut()
-            .ok_or_else(|| "recorder missing".to_string())?
-            .write_rgba(&rgba)?;
+        let stages = format!(
+            "stages[tor={:.1} col={:.1} cr={:.1} rk={:.1} ld={:.1} hud={:.1} sub={:.1} prs={:.1} rb={:.1} ff={:.1}]",
+            tm.toroidal_ms,
+            tm.collar_ms,
+            tm.camrel_ms,
+            tm.rocks_ms,
+            tm.lander_ms,
+            tm.hud_ms,
+            tm.gpu_submit_ms,
+            tm.present_ms,
+            tm.readback_wait_ms,
+            ffmpeg_ms
+        );
+        eprintln!("live #{i} render_ms={render_ms:.1} {stages}{rss_s}{spike_note} {log_line}");
 
         let wall_s = self
             .wall_start
@@ -1030,7 +1005,7 @@ impl LiveApp {
         if let Some(log) = self.timing_log.as_mut() {
             let _ = writeln!(
                 log,
-                "wall_s={wall_s:.3} render_ms={render_ms:.2}{rss_s}{spike_note} {log_line}"
+                "wall_s={wall_s:.3} render_ms={render_ms:.2} {stages}{rss_s}{spike_note} {log_line}"
             );
         }
 
@@ -1040,6 +1015,20 @@ impl LiveApp {
     }
 
     fn finish_capture(&mut self) {
+        if let Some(sess) = self.session.as_mut() {
+            match sess.drain_readback_ring() {
+                Ok(remaining) => {
+                    if let Err(e) = self.consume_completed(remaining) {
+                        eprintln!("drain readback error: {e}");
+                        self.fatal = Some(e);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("drain readback ring failed: {e}");
+                    self.fatal = Some(format!("drain readback ring: {e}"));
+                }
+            }
+        }
         if let Some(rec) = self.recorder.take() {
             match rec.finish() {
                 Ok((path, len, n)) => {
@@ -1132,6 +1121,12 @@ impl ApplicationHandler for LiveApp {
         if self.window.is_some() {
             return;
         }
+        if let Err(e) = self.ensure_session_and_sim() {
+            eprintln!("init session failed: {e}");
+            self.fatal = Some(e);
+            event_loop.exit();
+            return;
+        }
         let attrs = Window::default_attributes()
             .with_title(self.title_base.clone())
             .with_inner_size(winit::dpi::PhysicalSize::new(self.cfg.width, self.cfg.height));
@@ -1143,25 +1138,63 @@ impl ApplicationHandler for LiveApp {
                 return;
             }
         };
-        let context = match Context::new(window.clone()) {
-            Ok(c) => c,
-            Err(e) => {
-                self.fatal = Some(format!("softbuffer context: {e}"));
-                event_loop.exit();
-                return;
-            }
-        };
-        let surface = match Surface::new(&context, window.clone()) {
+        let phys = window.inner_size();
+        // Match native DPI-aware physical window dimensions (even for yuv420p MP4).
+        let native_w = (phys.width.max(2) / 2) * 2;
+        let native_h = (phys.height.max(2) / 2) * 2;
+        if !self.cfg.explicit_size && native_w >= 320 && native_h >= 240 {
+            self.cfg.width = native_w;
+            self.cfg.height = native_h;
+        }
+        let gpu = self.session.as_ref().unwrap().gpu();
+        let surface = match gpu.instance.create_surface(window.clone()) {
             Ok(s) => s,
             Err(e) => {
-                self.fatal = Some(format!("softbuffer surface: {e}"));
+                self.fatal = Some(format!("wgpu create_surface: {e}"));
                 event_loop.exit();
                 return;
             }
         };
+        let caps = surface.get_capabilities(&gpu.adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .unwrap_or_else(|| caps.formats[0]);
+        let present_mode = [
+            wgpu::PresentMode::Mailbox,
+            wgpu::PresentMode::Immediate,
+            wgpu::PresentMode::Fifo,
+        ]
+        .into_iter()
+        .find(|m| caps.present_modes.contains(m))
+        .unwrap_or(wgpu::PresentMode::Fifo);
+        let alpha_mode = caps.alpha_modes[0];
+        let surf_cfg = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: phys.width.max(1),
+            height: phys.height.max(1),
+            present_mode,
+            alpha_mode,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&gpu.device, &surf_cfg);
+        eprintln!(
+            "native wgpu swapchain configured: {}x{} (render={}x{}) format={:?} present_mode={:?} scale={:.2}",
+            surf_cfg.width,
+            surf_cfg.height,
+            self.cfg.width,
+            self.cfg.height,
+            surf_cfg.format,
+            surf_cfg.present_mode,
+            window.scale_factor()
+        );
         self.window = Some(window);
-        self.context = Some(context);
-        self.surface = Some(surface);
+        self.wgpu_surface = Some(surface);
+        self.surface_config = Some(surf_cfg);
         self.last_present = Instant::now();
         if let Err(e) = self.ensure_recorder() {
             eprintln!("mp4 recorder failed: {e}");
@@ -1180,7 +1213,19 @@ impl ApplicationHandler for LiveApp {
                 }
                 event_loop.exit();
             }
-            WindowEvent::Resized(_) => {
+            WindowEvent::Resized(new_size) => {
+                if new_size.width > 0
+                    && new_size.height > 0
+                    && let (Some(sess), Some(surf), Some(cfg)) = (
+                        self.session.as_ref(),
+                        self.wgpu_surface.as_ref(),
+                        self.surface_config.as_mut(),
+                    )
+                {
+                    cfg.width = new_size.width;
+                    cfg.height = new_size.height;
+                    surf.configure(&sess.gpu().device, cfg);
+                }
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
@@ -1288,6 +1333,7 @@ fn build_closeup_pose(site: DescentSite) -> LookdevCameraPose {
     LookdevCameraPose {
         eye: glam::DVec3::from_array(eye),
         target: glam::DVec3::from_array(target),
+        up: Some(glam::DVec3::from_array(dir)),
         z_near: 0.15,
         fovy_deg: 36.0,
         sun_dir: Some(glam::Vec3::from_array(sun_dir)),
@@ -1470,11 +1516,12 @@ fn main() {
 
     let mut app = LiveApp {
         window: None,
-        context: None,
-        surface: None,
+        wgpu_surface: None,
+        surface_config: None,
         cfg,
         frames_dir,
         saved_keyframes: std::collections::HashSet::new(),
+        pending_keyframes: HashMap::new(),
         index: 0,
         session: None,
         pdi_sim: None,

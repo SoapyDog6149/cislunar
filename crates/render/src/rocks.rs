@@ -720,11 +720,9 @@ pub fn generate_rock_instances<H: RockHeightSource>(
     height_src: &H,
     variant_count: usize,
 ) -> Vec<Vec<RockInstance>> {
-    let mut out = vec![Vec::new(); variant_count];
     if variant_count == 0 {
-        return out;
+        return Vec::new();
     }
-
     let world_rocks = generate_world_rocks(
         site_lat_deg,
         site_lon_east_deg,
@@ -732,6 +730,21 @@ pub fn generate_rock_instances<H: RockHeightSource>(
         height_src,
         variant_count,
     );
+    instances_from_world_rocks(&world_rocks, eye_world, view_proj, shadow_half_extent_m, variant_count)
+}
+
+/// Cam-relative frustum/instance packing from a cached `WorldRock` list (no DEM re-scatter).
+pub fn instances_from_world_rocks(
+    world_rocks: &[WorldRock],
+    eye_world: DVec3,
+    view_proj: Mat4,
+    shadow_half_extent_m: f32,
+    variant_count: usize,
+) -> Vec<Vec<RockInstance>> {
+    let mut out = vec![Vec::new(); variant_count];
+    if variant_count == 0 {
+        return out;
+    }
     let shadow_keep_r = (shadow_half_extent_m as f64) * 1.15;
 
     // Screen-space sub-pixel culling/fade: prevents distant 555 m - 2.5 km rocks from aliasing
@@ -1108,6 +1121,18 @@ impl RockRenderer {
         depth_format: wgpu::TextureFormat,
         shadow_format: wgpu::TextureFormat,
     ) -> Self {
+        Self::new_msaa(device, shader, frame_bgl, color_format, depth_format, shadow_format, 1)
+    }
+
+    pub fn new_msaa(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        frame_bgl: &wgpu::BindGroupLayout,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        shadow_format: wgpu::TextureFormat,
+        sample_count: u32,
+    ) -> Self {
         let mut cpu_variants = build_basalt_variants();
         cpu_variants.push(build_faceted_rock(4, 0x51A7_0005, [1.05, 0.58, 0.88]));
         cpu_variants.push(build_faceted_rock(5, 0x51A7_0006, [0.92, 0.65, 1.12]));
@@ -1158,7 +1183,11 @@ impl RockRenderer {
                     clamp: 0.0,
                 },
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
             multiview: None,
             cache: None,
         });
