@@ -1627,8 +1627,11 @@ pub struct LookdevSession {
 }
 
 struct RockWorldCache {
-    /// Quantized site center (lat, lon) in micro-degrees.
+    /// Quantized site center (lat, lon) in micro-degrees (static lookdev path).
     center_q: (i64, i64),
+    /// Exact center used for live distance hysteresis.
+    center_lat_deg: f64,
+    center_lon_east_deg: f64,
     world_rocks: Vec<crate::rocks::WorldRock>,
 }
 
@@ -5108,24 +5111,34 @@ impl LookdevSession {
                 lookdev_site_deg()
             };
             let site = rock_center_deg;
-            // Snap world scatter to a coarse grid. Live 0.3-3 km previously used
-            // 0.001 deg (~30 m) and rebuilt generate_world_rocks (~28 ms) nearly every
-            // frame while the lander crawled; 1600 m scatter radius tolerates ~500 m.
-            // Fixed live snap (~455 m). Altitude-varying quanta caused false
-            // cache misses whenever the lander crossed the 300/80 m thresholds.
-            let snap_deg = if req.live_sim_pose.is_some() {
-                0.015_f64
-            } else {
-                0.001_f64
-            };
+            // Live: rebuild only after the lander crawls >700 m from the cached
+            // scatter origin (1600 m radius). At 30x warp / high VH a 0.015 deg
+            // quanta still missed every few frames; distance hysteresis does not.
+            // Static lookdev keeps a fine 0.001 deg snap.
+            let snap_deg = 0.001_f64;
             let center_q = (
                 (site.0 / snap_deg).round() as i64,
                 (site.1 / snap_deg).round() as i64,
             );
-            let need_scatter = self
-                .rock_world_cache
-                .as_ref()
-                .is_none_or(|c| c.center_q != center_q);
+            const LIVE_SCATTER_HYST_M: f64 = 700.0;
+            let need_scatter = match self.rock_world_cache.as_ref() {
+                None => true,
+                Some(c) if req.live_sim_pose.is_none() => c.center_q != center_q,
+                Some(c) => {
+                    let dlat = (site.0 - c.center_lat_deg).to_radians();
+                    let mut dlon = site.1 - c.center_lon_east_deg;
+                    if dlon > 180.0 {
+                        dlon -= 360.0;
+                    } else if dlon < -180.0 {
+                        dlon += 360.0;
+                    }
+                    let dlon = dlon.to_radians();
+                    let mean_lat = ((site.0 + c.center_lat_deg) * 0.5).to_radians();
+                    let dx = dlon * mean_lat.cos() * crate::moon_globe::MOON_RADIUS_M;
+                    let dy = dlat * crate::moon_globe::MOON_RADIUS_M;
+                    (dx * dx + dy * dy).sqrt() > LIVE_SCATTER_HYST_M
+                }
+            };
             if need_scatter {
                 let t_sc = std::time::Instant::now();
                 let height_src = crate::rocks::DemRockHeightSource {
@@ -5151,6 +5164,8 @@ impl LookdevSession {
                 }
                 self.rock_world_cache = Some(RockWorldCache {
                     center_q,
+                    center_lat_deg: site.0,
+                    center_lon_east_deg: site.1,
                     world_rocks,
                 });
             }
@@ -5167,10 +5182,8 @@ impl LookdevSession {
             };
             let gpu_cache_hit = req.live_sim_pose.is_some()
                 && !need_scatter
-                && self.rock_gpu_cache.as_ref().is_some_and(|(cq, peb, anc, _)| {
-                    *cq == center_q
-                        && *peb == include_pebbles
-                        && (*anc - eye_out).length() <= anchor_tol_m
+                && self.rock_gpu_cache.as_ref().is_some_and(|(_cq, peb, anc, _)| {
+                    *peb == include_pebbles && (*anc - eye_out).length() <= anchor_tol_m
                 });
             let draws = if gpu_cache_hit {
                 let (_, _, anc, cached) = self.rock_gpu_cache.as_ref().unwrap();
