@@ -1130,22 +1130,21 @@ pub fn build_sldem_clipmap_ex_f64(
 /// pushed toward the Moon center by a depth that scales with local edge length
 /// so both the +/-10 m pad ring and the +/-60 km outer ring hide cracks at grazing
 /// angles without introducing visible walls under nadir views.
-fn append_collar_edge_skirts(
-    positions: &mut Vec<[f32; 3]>,
+/// Append downward-extending skirts on every open boundary edge of a collar CpuMesh.
+/// MUST be called AFTER L8 height alignment (`align_collar_to_l8_fast`) so skirt
+/// vertices stay tucked beneath the surface and never get pulled back up.
+pub fn append_collar_edge_skirts_mesh(
+    mesh: &mut CpuMesh,
     positions_f64: &mut Vec<[f64; 3]>,
-    uvs: &mut Vec<[f32; 2]>,
-    indices: &mut Vec<u32>,
 ) {
-    if indices.len() < 3 || positions_f64.is_empty() {
+    if mesh.indices.len() < 3 || positions_f64.is_empty() || mesh.vertices.len() != positions_f64.len() {
         return;
     }
     use std::collections::HashMap;
     let mut edge_use: HashMap<(u32, u32), u32> = HashMap::new();
     let mut edge_tri: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
-    for tri in indices.chunks_exact(3) {
-        let a = tri[0];
-        let b = tri[1];
-        let c = tri[2];
+    for tri in mesh.indices.chunks_exact(3) {
+        let (a, b, c) = (tri[0], tri[1], tri[2]);
         for (i0, i1) in [(a, b), (b, c), (c, a)] {
             let key = if i0 < i1 { (i0, i1) } else { (i1, i0) };
             *edge_use.entry(key).or_insert(0) += 1;
@@ -1160,19 +1159,15 @@ fn append_collar_edge_skirts(
     if boundary.is_empty() {
         return;
     }
-
     let mut skirt_of: HashMap<u32, u32> = HashMap::new();
     let mut next = positions_f64.len() as u32;
-    let mut new_pos: Vec<[f32; 3]> = Vec::new();
+    let mut new_verts: Vec<Vertex> = Vec::new();
     let mut new_pos64: Vec<[f64; 3]> = Vec::new();
-    let mut new_uv: Vec<[f32; 2]> = Vec::new();
     let mut new_indices: Vec<u32> = Vec::with_capacity(boundary.len() * 6);
-
     for (_key, (i0, i1)) in boundary {
         let p0 = positions_f64[i0 as usize];
         let p1 = positions_f64[i1 as usize];
         let edge_len = ((p0[0] - p1[0]).hypot(p0[2] - p1[2])).hypot(p0[1] - p1[1]);
-
         let mut ensure = |vi: u32| -> u32 {
             if let Some(&s) = skirt_of.get(&vi) {
                 return s;
@@ -1187,22 +1182,23 @@ fn append_collar_edge_skirts(
             let p64 = [p[0] * scale, p[1] * scale, p[2] * scale];
             let sid = next;
             next += 1;
+            let v_orig = mesh.vertices[vi as usize];
             new_pos64.push(p64);
-            new_pos.push([p64[0] as f32, p64[1] as f32, p64[2] as f32]);
-            new_uv.push(uvs[vi as usize]);
+            new_verts.push(Vertex {
+                position: [p64[0] as f32, p64[1] as f32, p64[2] as f32],
+                normal: v_orig.normal,
+                uv: v_orig.uv,
+            });
             skirt_of.insert(vi, sid);
             sid
         };
-
         let s0 = ensure(i0);
         let s1 = ensure(i1);
         new_indices.extend_from_slice(&[i0, i1, s1, i0, s1, s0]);
     }
-
-    positions.extend(new_pos);
+    mesh.vertices.extend(new_verts);
     positions_f64.extend(new_pos64);
-    uvs.extend(new_uv);
-    indices.extend(new_indices);
+    mesh.indices.extend(new_indices);
 }
 
 /// Build an altitude-gated spherical clipmap from an explicit ring table.
@@ -1253,10 +1249,11 @@ pub fn build_sldem_clipmap_levels_f64(
                 // Descent (seam_weld): exclusive annulus kills the ruler-edged
                 // z-fight ribbon. Legacy LLO FAR_LEVELS keeps the historical
                 // half-spacing overlap for 0-pixel parity.
+                // Overlap outer ring by half a cell (same as FAR_LEVELS) so there is
+                // NEVER a 1-cell empty gap between rings; inner-overlap verts tuck
+                // cleanly under the finer ring via post-L8-align downward skirts.
                 let keep = if inner <= 0.0 {
                     cheb <= outer + 1e-9
-                } else if seam_weld {
-                    cheb <= outer + 1e-9 && cheb > inner + 1e-12
                 } else {
                     cheb <= outer + 1e-9 && cheb > inner - spacing * 0.5
                 };
@@ -1507,12 +1504,9 @@ pub fn build_sldem_clipmap_levels_f64(
         }
     }
 
-    // Downward edge skirts on every ring boundary (descent seam_weld only).
-    // Hides T-junction cracks / ruler-edged ribbons / raised ledge tears that
-    // survive radius welding alone -- especially at grazing 5 deg off-site slopes.
-    if seam_weld {
-        append_collar_edge_skirts(&mut positions, &mut positions_f64, &mut uvs, &mut indices);
-    }
+    // Note: downward edge skirts are appended AFTER align_collar_to_l8_fast in lookdev.rs
+    // via append_collar_edge_skirts_mesh so L8 height alignment never pulls skirt verts
+    // back up to the surface.
 
     // Analytical DEM normals on all clipmap verts (parallelized across CPU cores).
     let mut vertices = vec![

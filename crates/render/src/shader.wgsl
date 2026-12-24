@@ -540,24 +540,23 @@ fn sample_shadow_cascade_tile(
     // Step 9b: Crisp 2x2 bilinear depth compare on tight Cascade 0 (2.15 cm/texel) for razor-sharp
     // strut/hull shadows matching im3_gold_front.png; 3x3 PCF on wider Cascade 1.
     if (tile_x_off == 0) {
-        // 2x2 bilinear depth compare on Cascade 0 (texel-snapped ortho).
-        // 3x3 PCF only blurred the stair-steps; crisp kernel + ~2 cm/texel near
-        // cascade keeps strut shadows sharp.
-        let base_uv = vec2<f32>(uv.x * f32(tile_w), uv.y * f32(tile_h));
+        // Smooth 4x4 bilinear-weighted tent PCF on tight Cascade 0 (~1.0-1.4 cm/texel).
+        // Eliminates diagonal stair-step aliasing on thin landing-leg struts without blurring.
+        let base_uv = vec2<f32>(uv.x * f32(tile_w) - 0.5, uv.y * f32(tile_h) - 0.5);
         let base_px = vec2<i32>(i32(floor(base_uv.x)), i32(floor(base_uv.y)));
         let f = fract(base_uv);
-        var s00 = 0.0; var s10 = 0.0; var s01 = 0.0; var s11 = 0.0;
-        let p00 = vec2<i32>(clamp(base_px.x, 0, tile_w - 1), clamp(base_px.y, 0, tile_h - 1));
-        let p10 = vec2<i32>(clamp(base_px.x + 1, 0, tile_w - 1), clamp(base_px.y, 0, tile_h - 1));
-        let p01 = vec2<i32>(clamp(base_px.x, 0, tile_w - 1), clamp(base_px.y + 1, 0, tile_h - 1));
-        let p11 = vec2<i32>(clamp(base_px.x + 1, 0, tile_w - 1), clamp(base_px.y + 1, 0, tile_h - 1));
-        s00 = select(0.0, 1.0, textureLoad(shadow_map, p00, 0) >= recv);
-        s10 = select(0.0, 1.0, textureLoad(shadow_map, p10, 0) >= recv);
-        s01 = select(0.0, 1.0, textureLoad(shadow_map, p01, 0) >= recv);
-        s11 = select(0.0, 1.0, textureLoad(shadow_map, p11, 0) >= recv);
-        let sx0 = mix(s00, s10, f.x);
-        let sx1 = mix(s01, s11, f.x);
-        return vec2<f32>(mix(sx0, sx1, f.y), edge);
+        var wx = array<f32, 4>(1.0 - f.x, 1.0, 1.0, f.x);
+        var wy = array<f32, 4>(1.0 - f.y, 1.0, 1.0, f.y);
+        var sum0 = 0.0;
+        for (var yi = 0; yi < 4; yi++) {
+            let py = clamp(base_px.y + yi - 1, 0, tile_h - 1);
+            for (var xi = 0; xi < 4; xi++) {
+                let px = clamp(base_px.x + xi - 1, 0, tile_w - 1);
+                let lit = select(0.0, 1.0, textureLoad(shadow_map, vec2<i32>(px, py), 0) >= recv);
+                sum0 += lit * wx[xi] * wy[yi];
+            }
+        }
+        return vec2<f32>(sum0 / 9.0, edge);
     }
     let base_px = vec2<i32>(i32(uv.x * f32(tile_w)), i32(uv.y * f32(tile_h)));
     var sum = 0.0;
@@ -1146,9 +1145,11 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
     // Step 9b: Subtle warm upward bounce from PRI ground impingement glow onto lower skirt & inner legs.
     var pri_bounce = vec3<f32>(0.0);
     if (frame.pri_glow_params.x > 0.001) {
-        let down_facing = clamp(-dot(n_mapped, up_pbr) * 0.65 + 0.35, 0.0, 1.0);
-        let h_fade = 1.0 - smoothstep(0.0, frame.pri_glow_params.w + 2.6, max(rel_h_m, 0.0));
-        pri_bounce = albedo * vec3<f32>(1.0, 0.82, 0.58) * (frame.pri_glow_params.x * 0.52 * down_facing * h_fade);
+        // Strictly lower skirt & inner legs (<1.25 m) and downward-facing normals so
+        // the upper charcoal bus never flashes warm beige at pri_2m (HAT ~2.5 m).
+        let down_facing = smoothstep(-0.05, 0.45, -dot(n_mapped, up_pbr));
+        let h_fade = 1.0 - smoothstep(0.25, 1.25, max(rel_h_m, 0.0));
+        pri_bounce = albedo * vec3<f32>(1.0, 0.82, 0.58) * (frame.pri_glow_params.x * 0.48 * down_facing * h_fade);
     }
 
     var lit = ambient_diff + env_spec + lit_fill + direct + pri_bounce;

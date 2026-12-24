@@ -3678,6 +3678,9 @@ impl LookdevSession {
                                     );
                                 }
                             }
+                            // Append downward edge skirts AFTER L8 height alignment so skirt verts
+                            // stay buried below the surface across all CollarTier boundaries.
+                            moon_globe::append_collar_edge_skirts_mesh(&mut collar_mesh, &mut pos64);
                             let align_ms = t_align.elapsed().as_secs_f64() * 1000.0;
                             let n_verts = collar_mesh.vertices.len();
                             self.local_collar_cache = Some(LocalCollarCache {
@@ -4741,8 +4744,9 @@ impl LookdevSession {
                     // 24 m on 15-deg cross-lit / cutoff views so the full 16.4 m bus shadow stays
                     // strictly inside crisp Cascade 0 without blending into Cascade 1.
                     LookdevView::LanderPad | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m => 22.0_f32,
-                    LookdevView::LanderPadCrosslit | LookdevView::DescentPriCutoff => 24.0_f32,
-                    LookdevView::FootpadCloseup => 14.0_f32,
+                    LookdevView::LanderPadCrosslit => 24.0_f32,
+                    LookdevView::DescentPriCutoff => 14.0_f32,
+                    LookdevView::FootpadCloseup => 10.0_f32,
                     LookdevView::BoulderField => 48.0_f32,
                     // Tight near cascade around the lander (~18-28 m). Far cascade (c1)
                     // covers terrain; a 2200 m single ortho made strut shadows ~2 m/texel
