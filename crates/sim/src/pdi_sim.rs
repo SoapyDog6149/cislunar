@@ -1,0 +1,853 @@
+//! Closed-loop 6-DOF PDI -> Touchdown -> Post-Landing Rest lunar descent simulation.
+//!
+//! Uses the real 200 Hz RK4 6-DOF plant (`dynamics::step`), VR900 main engine with Isp
+//! propellant depletion, 16-thruster 4-quad RCS + TVC attitude control, real `TerrainEval`
+//! heights/slopes at any arbitrary selenographic site (zero pad-specific tuning), and
+//! 400 Hz 6-leg `contact::step_200hz_with_400hz_contact` physical settling to rest.
+
+use crate::actuators::GimbalAngles;
+use crate::attitude_ctrl::{
+    allocate_rcs_torque, attitude_torque_cmd, AttitudeCommand, AttitudeGains,
+};
+use crate::constants::{
+    DOI_TARGET_PE_ALT_M, FOOTPADS_BODY_M, MAIN_PROP_INITIAL_KG, MOON_MU_M3_S2, MOON_RADIUS_M,
+    PHYSICS_DT_S, RCS_HE_INITIAL_KG, VR900_MAX_THRUST_N, VR900_THROTTLE_MAX, VR900_THROTTLE_MIN,
+};
+use crate::contact::{
+    default_nova_c_probes, step_200hz_with_400hz_contact, BoulderCollider, ContactProbe,
+    LanderContactState, LocalSurfaceQuery, RegolithContactParams, TerrainEvalEnuSurface,
+};
+use crate::dynamics::{step, ActuatorCommand, Vehicle, VehicleState};
+use crate::frames::{
+    attitude_from_body_z_x, AngularRate, MoonCentered, Position, Vec3, Velocity,
+};
+use crate::gravity::GravityModel;
+use crate::terrain_eval::{TerrainEval, TileHeightProvider};
+
+/// Flight phase of the closed-loop 6-DOF PDI -> Touchdown simulation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PdiPhase {
+    PdiBraking,
+    Approach,
+    TerminalDescent,
+    TouchdownSettle,
+    LandedRest,
+}
+
+impl PdiPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PdiPhase::PdiBraking => "PDI_BRAKING",
+            PdiPhase::Approach => "APPROACH",
+            PdiPhase::TerminalDescent => "TERMINAL_DESCENT",
+            PdiPhase::TouchdownSettle => "TOUCHDOWN_SETTLE",
+            PdiPhase::LandedRest => "LANDED_REST",
+        }
+    }
+}
+
+impl PdiPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            PdiPhase::PdiBraking => "pdi_braking",
+            PdiPhase::Approach => "approach",
+            PdiPhase::TerminalDescent => "terminal",
+            PdiPhase::TouchdownSettle => "touchdown",
+            PdiPhase::LandedRest => "landed_rest",
+        }
+    }
+}
+
+/// Live telemetry snapshot produced at every 200 Hz sim tick.
+#[derive(Clone, Copy, Debug)]
+pub struct PdiTelemetry {
+    pub t_s: f64,
+    pub phase: PdiPhase,
+    /// Altitude above target site reference ground (m).
+    pub alt_agl_m: f64,
+    /// True height of lowest footpad sole above local `TerrainEval` surface directly beneath lander (m).
+    pub hat_m: f64,
+    /// Local vertical velocity (m/s, negative = descending).
+    pub v_vert_mps: f64,
+    /// Local horizontal groundspeed (m/s).
+    pub v_horiz_mps: f64,
+    /// Horizontal downrange distance to target site (m).
+    pub range_to_site_m: f64,
+    /// Commanded main-engine throttle [0, 1].
+    pub throttle: f64,
+    /// Remaining main propellant (kg).
+    pub main_prop_kg: f64,
+    /// Current tilt from local vertical (deg).
+    pub tilt_deg: f64,
+    /// Moon-centered inertial position (m).
+    pub pos_mci: [f64; 3],
+    /// Moon-centered inertial velocity (m/s).
+    pub vel_mci: [f64; 3],
+    /// Unit quaternion (w, x, y, z) rotating body frame -> MCI frame.
+    pub quat_body_to_mci: [f64; 4],
+    /// Active RCS thrusters firing count (0..=16).
+    pub rcs_firing: usize,
+    /// Peak instantaneous footpad normal force on this tick (N).
+    pub max_leg_load_n: f64,
+    /// Active footpad contact count (0..=6).
+    pub footpad_contacts: usize,
+}
+
+/// End-of-flight summary report for headless or live Step 10 verification.
+#[derive(Clone, Debug)]
+pub struct PdiSummary {
+    pub site_lat_deg: f64,
+    pub site_lon_east_deg: f64,
+    pub pdi_alt_m: f64,
+    pub pdi_speed_mps: f64,
+    pub flight_duration_s: f64,
+    pub touchdown_t_s: f64,
+    pub prop_used_kg: f64,
+    pub prop_remaining_kg: f64,
+    pub landing_offset_m: f64,
+    pub touchdown_v_vert_mps: f64,
+    pub touchdown_v_horiz_mps: f64,
+    pub peak_leg_load_n: f64,
+    pub peak_leg_loads_n: [f64; 6],
+    pub max_tilt_deg: f64,
+    pub settled_tilt_deg: f64,
+    pub settled_speed_mps: f64,
+    pub settled_footpad_clearance_mm: [f64; 6],
+    pub any_non_finite: bool,
+    pub landed_rest: bool,
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn norm3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+fn normalize3(a: [f64; 3]) -> [f64; 3] {
+    let n = norm3(a).max(1e-30);
+    [a[0] / n, a[1] / n, a[2] / n]
+}
+fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+    ]
+}
+fn quat_rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let t = [
+        2.0 * (q[2] * v[2] - q[3] * v[1]),
+        2.0 * (q[3] * v[0] - q[1] * v[2]),
+        2.0 * (q[1] * v[1] - q[2] * v[0]),
+    ];
+    [
+        v[0] + q[0] * t[0] + (q[2] * t[2] - q[3] * t[1]),
+        v[1] + q[0] * t[1] + (q[3] * t[0] - q[1] * t[2]),
+        v[2] + q[0] * t[2] + (q[1] * t[1] - q[2] * t[0]),
+    ]
+}
+fn mat3_to_quat(c0: [f64; 3], c1: [f64; 3], c2: [f64; 3]) -> [f64; 4] {
+    let m00 = c0[0]; let m01 = c1[0]; let m02 = c2[0];
+    let m10 = c0[1]; let m11 = c1[1]; let m12 = c2[1];
+    let m20 = c0[2]; let m21 = c1[2]; let m22 = c2[2];
+    let tr = m00 + m11 + m22;
+    let q = if tr > 0.0 {
+        let s = (tr + 1.0).sqrt() * 2.0;
+        [0.25 * s, (m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s]
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+        [(m21 - m12) / s, 0.25 * s, (m01 + m10) / s, (m02 + m20) / s]
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+        [(m02 - m20) / s, (m01 + m10) / s, 0.25 * s, (m12 + m21) / s]
+    } else {
+        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+        [(m10 - m01) / s, (m02 + m20) / s, (m12 + m21) / s, 0.25 * s]
+    };
+    let l = (q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]).sqrt().max(1e-30);
+    [q[0]/l, q[1]/l, q[2]/l, q[3]/l]
+}
+
+/// Closed-loop 6-DOF PDI -> Touchdown -> Post-Landing Rest simulator.
+pub struct PdiDescentSim<P: TileHeightProvider> {
+    pub site_lat_deg: f64,
+    pub site_lon_east_deg: f64,
+    pub site_dir: [f64; 3],
+    pub site_east: [f64; 3],
+    pub site_north: [f64; 3],
+    pub site_ground_h_m: f64,
+    pub site_surface_mci: [f64; 3],
+    pub q_enu_to_mci: [f64; 4],
+
+    pub vehicle: Vehicle,
+    pub gravity: GravityModel,
+    pub gains: AttitudeGains,
+    pub state: VehicleState,
+    pub phase: PdiPhase,
+
+    // Touchdown contact solver state (active in TouchdownSettle & LandedRest)
+    pub contact_state: Option<LanderContactState>,
+    pub contact_probes: Vec<ContactProbe>,
+    pub contact_params: RegolithContactParams,
+    pub boulders: Vec<BoulderCollider>,
+    pub terrain_eval: TerrainEval<P>,
+
+    // Summary accumulators
+    pub pdi_alt_m: f64,
+    pub pdi_speed_mps: f64,
+    pub touchdown_t_s: Option<f64>,
+    pub touchdown_v_vert_mps: f64,
+    pub touchdown_v_horiz_mps: f64,
+    pub peak_leg_load_n: f64,
+    pub peak_leg_loads_n: [f64; 6],
+    pub max_tilt_deg: f64,
+    pub calm_ticks: usize,
+    pub settle_ticks: usize,
+    pub tick_counter: usize,
+    pub cached_ground_h_m: f64,
+    pub any_non_finite: bool,
+    pub last_telem: PdiTelemetry,
+}
+
+impl<P: TileHeightProvider> PdiDescentSim<P> {
+    /// Initialize Nova-C at real Powered Descent Initiation (PDI: 15.25 km periapsis altitude,
+    /// ~1,692 m/s orbital braking velocity uprange of any arbitrary lunar coordinate).
+    pub fn new(
+        site_lat_deg: f64,
+        site_lon_east_deg: f64,
+        terrain_eval: TerrainEval<P>,
+        boulders: Vec<BoulderCollider>,
+    ) -> Self {
+        let lat = site_lat_deg.to_radians();
+        let lon = site_lon_east_deg.to_radians();
+        let site_dir = [lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()];
+        let e_raw = [-site_dir[2], 0.0, site_dir[0]];
+        let site_east = if norm3(e_raw) < 1e-8 {
+            [1.0, 0.0, 0.0]
+        } else {
+            normalize3(e_raw)
+        };
+        let site_north = normalize3(cross3(site_dir, site_east));
+        let site_ground_h_m = terrain_eval.eval_height_only_m(site_dir).0 as f64;
+        let r_site = MOON_RADIUS_M + site_ground_h_m;
+        let site_surface_mci = [site_dir[0] * r_site, site_dir[1] * r_site, site_dir[2] * r_site];
+        // ENU (+X=east, +Y=north, +Z=up) -> MCI quaternion
+        let q_enu_to_mci = mat3_to_quat(site_east, site_north, site_dir);
+
+        // True PDI orbital state at 15.25 km periapsis of 100 km x 15.25 km transfer ellipse:
+        // v_pe = sqrt(mu * (2/r_pe - 2/(r_ap + r_pe))) ≈ 1692.4 m/s.
+        let r_pe = MOON_RADIUS_M + site_ground_h_m + DOI_TARGET_PE_ALT_M;
+        let r_ap = MOON_RADIUS_M + 100_000.0;
+        let v_pe = (MOON_MU_M3_S2 * (2.0 / r_pe - 2.0 / (r_ap + r_pe))).sqrt();
+
+        // Place PDI uprange along -site_east at the physical braking arc (~505 km downrange)
+        // so closed-loop braking guidance arrives cleanly at the High Gate above (site_lat, site_lon).
+        let uprange_m = 635_000.0_f64;
+        let theta = uprange_m / r_pe;
+        let pos_dir = normalize3([
+            site_dir[0] * theta.cos() - site_east[0] * theta.sin(),
+            site_dir[1] * theta.cos() - site_east[1] * theta.sin(),
+            site_dir[2] * theta.cos() - site_east[2] * theta.sin(),
+        ]);
+        // Forward velocity tangent toward site (+east rotated by -theta)
+        let vel_dir = normalize3([
+            site_east[0] * theta.cos() + site_dir[0] * theta.sin(),
+            site_east[1] * theta.cos() + site_dir[1] * theta.sin(),
+            site_east[2] * theta.cos() + site_dir[2] * theta.sin(),
+        ]);
+        let pos_mci = Vec3::new(pos_dir[0] * r_pe, pos_dir[1] * r_pe, pos_dir[2] * r_pe);
+        let vel_mci = Vec3::new(vel_dir[0] * v_pe, vel_dir[1] * v_pe, vel_dir[2] * v_pe);
+        // Retrograde initial attitude (+z_body = -vel_dir)
+        let att0 = attitude_from_body_z_x(
+            Vec3::new(-vel_dir[0], -vel_dir[1], -vel_dir[2]),
+            Vec3::new(site_north[0], site_north[1], site_north[2]),
+        );
+
+        let state = VehicleState {
+            t_s: 0.0,
+            position_mci: Position(pos_mci),
+            velocity_mci: Velocity(vel_mci),
+            attitude: att0,
+            omega_body: AngularRate(Vec3::ZERO),
+            main_prop_kg: MAIN_PROP_INITIAL_KG,
+            he_kg: RCS_HE_INITIAL_KG,
+        };
+
+        let vehicle = Vehicle::default();
+        let gains = AttitudeGains {
+            k_att: 0.60,
+            k_rate: 1200.0,
+            w_max: 0.14,
+        };
+
+        let init_telem = PdiTelemetry {
+            t_s: 0.0,
+            phase: PdiPhase::PdiBraking,
+            alt_agl_m: DOI_TARGET_PE_ALT_M,
+            hat_m: DOI_TARGET_PE_ALT_M,
+            v_vert_mps: 0.0,
+            v_horiz_mps: v_pe,
+            range_to_site_m: uprange_m,
+            throttle: 1.0,
+            main_prop_kg: MAIN_PROP_INITIAL_KG,
+            tilt_deg: 90.0,
+            pos_mci: [pos_mci.x, pos_mci.y, pos_mci.z],
+            vel_mci: [vel_mci.x, vel_mci.y, vel_mci.z],
+            quat_body_to_mci: [att0.w, att0.x, att0.y, att0.z],
+            rcs_firing: 0,
+            max_leg_load_n: 0.0,
+            footpad_contacts: 0,
+        };
+
+        Self {
+            site_lat_deg,
+            site_lon_east_deg,
+            site_dir,
+            site_east,
+            site_north,
+            site_ground_h_m,
+            site_surface_mci,
+            q_enu_to_mci,
+            vehicle,
+            gravity: GravityModel::point_mass(),
+            gains,
+            state,
+            phase: PdiPhase::PdiBraking,
+            contact_state: None,
+            contact_probes: default_nova_c_probes(),
+            contact_params: RegolithContactParams::default(),
+            boulders,
+            terrain_eval,
+            pdi_alt_m: DOI_TARGET_PE_ALT_M,
+            pdi_speed_mps: v_pe,
+            touchdown_t_s: None,
+            touchdown_v_vert_mps: 0.0,
+            touchdown_v_horiz_mps: 0.0,
+            peak_leg_load_n: 0.0,
+            peak_leg_loads_n: [0.0; 6],
+            max_tilt_deg: 0.0,
+            calm_ticks: 0,
+            settle_ticks: 0,
+            tick_counter: 0,
+            cached_ground_h_m: site_ground_h_m,
+            any_non_finite: false,
+            last_telem: init_telem,
+        }
+    }
+
+    /// Advance the closed-loop 6-DOF physics by one 200 Hz tick (`dt = 5 ms`).
+    pub fn step_200hz(&mut self) -> PdiTelemetry {
+        match self.phase {
+            PdiPhase::PdiBraking | PdiPhase::Approach | PdiPhase::TerminalDescent => {
+                self.step_flight_200hz()
+            }
+            PdiPhase::TouchdownSettle | PdiPhase::LandedRest => self.step_contact_200hz(),
+        }
+    }
+
+    /// Advance by `dt_s` seconds of simulation time (in exact 200 Hz fixed steps).
+    pub fn advance_sim_s(&mut self, dt_s: f64) -> PdiTelemetry {
+        let n = (dt_s / PHYSICS_DT_S).round().max(1.0) as usize;
+        let mut t = self.last_telem;
+        for _ in 0..n {
+            t = self.step_200hz();
+            if self.phase == PdiPhase::LandedRest {
+                break;
+            }
+        }
+        t
+    }
+
+    fn step_flight_200hz(&mut self) -> PdiTelemetry {
+        let r = self.state.position_mci.0;
+        let v = self.state.velocity_mci.0;
+        let r_norm = r.norm().max(1.0);
+        let r_hat = [r.x / r_norm, r.y / r_norm, r.z / r_norm];
+        let alt_agl_m = (r_norm - (MOON_RADIUS_M + self.site_ground_h_m) - 2.08).max(0.0);
+        if alt_agl_m < 600.0 || self.tick_counter % 20 == 0 {
+            self.cached_ground_h_m = self.terrain_eval.eval_height_only_m(r_hat).0 as f64;
+        }
+        self.tick_counter += 1;
+        let local_ground_h = self.cached_ground_h_m;
+        // Lowest footpad sole is at body z = -1.92 m - 0.16 m radius = -2.08 m from CoM
+        let com_alt_local = r_norm - (MOON_RADIUS_M + local_ground_h);
+        let hat_m = (com_alt_local - 2.08).max(0.0);
+
+        // Local vertical & horizontal velocity
+        let v_vert = r_hat[0] * v.x + r_hat[1] * v.y + r_hat[2] * v.z;
+        let v_horiz_vec = [
+            v.x - r_hat[0] * v_vert,
+            v.y - r_hat[1] * v_vert,
+            v.z - r_hat[2] * v_vert,
+        ];
+        let v_horiz = norm3(v_horiz_vec);
+
+        // Great-circle range & unit tangent direction toward target site
+        let cos_ang = dot3(r_hat, self.site_dir).clamp(-1.0, 1.0);
+        let range_m = cos_ang.acos() * MOON_RADIUS_M;
+        let to_site_raw = [
+            self.site_dir[0] - r_hat[0] * cos_ang,
+            self.site_dir[1] - r_hat[1] * cos_ang,
+            self.site_dir[2] - r_hat[2] * cos_ang,
+        ];
+        let to_site_hat = if norm3(to_site_raw) > 1e-9 {
+            normalize3(to_site_raw)
+        } else {
+            self.site_east
+        };
+
+        // Phase transitions
+        if self.phase == PdiPhase::PdiBraking && ((range_m < 3_500.0 && v_horiz < 55.0) || v_horiz < 28.0) {
+            self.phase = PdiPhase::Approach;
+        }
+        if self.phase == PdiPhase::Approach && (hat_m < 110.0 || (hat_m < 150.0 && range_m < 100.0 && v_horiz < 10.0)) {
+            self.phase = PdiPhase::TerminalDescent;
+        }
+
+        // Gravity vector at current r
+        let g_mag = MOON_MU_M3_S2 / (r_norm * r_norm);
+
+        let mp = self.state.mass_properties();
+        let a_max = VR900_MAX_THRUST_N / mp.mass_kg;
+
+        // Closed-loop guidance acceleration command (MCI)
+        let a_thrust_cmd: Vec3<MoonCentered> = match self.phase {
+            PdiPhase::PdiBraking => {
+                // Spherical-Moon centrifugal-compensated braking guidance:
+                // Kills orbital horizontal speed along great-circle arc toward target site while
+                // smoothly descending from 15.25 km PDI to ~2.0 km High Gate (minimal gravity loss!).
+                let v_along = dot3(v_horiz_vec, to_site_hat);
+                let v_cross_vec = [
+                    v_horiz_vec[0] - to_site_hat[0] * v_along,
+                    v_horiz_vec[1] - to_site_hat[1] * v_along,
+                    v_horiz_vec[2] - to_site_hat[2] * v_along,
+                ];
+                let d_rem = (range_m - 1_200.0).max(500.0);
+                // Smooth altitude schedule from 15.25 km down to 2.0 km High Gate proportional to (v_horiz/v_pdi)
+                let frac = (v_horiz / self.pdi_speed_mps.max(1.0)).clamp(0.0, 1.0);
+                let alt_ref = 1_400.0 + (DOI_TARGET_PE_ALT_M - 1_400.0) * frac.powf(0.85);
+                let v_r_cmd = ((alt_ref - alt_agl_m) * 0.030).clamp(-35.0, 10.0);
+                // Centrifugal relief v_horiz^2 / r_norm cancels gravity at orbital speed!
+                let g_eff = (g_mag - (v_horiz * v_horiz) / r_norm).max(0.0);
+                let a_rad = (g_eff + 0.08 * (v_r_cmd - v_vert)).clamp(0.0, a_max * 0.60);
+                let a_horiz_avail = (a_max * a_max - a_rad * a_rad).max(0.1).sqrt();
+                // Constant-deceleration law a = -v^2 / (2*d) along track + cross-track nulling
+                let a_along = if v_along > 0.0 {
+                    -((v_along * v_along) / (2.0 * d_rem)).min(a_horiz_avail)
+                } else {
+                    (0.5 * (-v_along)).min(a_horiz_avail * 0.4)
+                };
+                let t_go_est = (2.0 * d_rem / v_along.abs().max(25.0)).clamp(15.0, 700.0);
+                let a_cross = [
+                    -v_cross_vec[0] * (2.0 / t_go_est).min(0.25),
+                    -v_cross_vec[1] * (2.0 / t_go_est).min(0.25),
+                    -v_cross_vec[2] * (2.0 / t_go_est).min(0.25),
+                ];
+                Vec3::new(
+                    to_site_hat[0] * a_along + a_cross[0] + r_hat[0] * a_rad,
+                    to_site_hat[1] * a_along + a_cross[1] + r_hat[1] * a_rad,
+                    to_site_hat[2] * a_along + a_cross[2] + r_hat[2] * a_rad,
+                )
+            }
+            PdiPhase::Approach => {
+                // Globally stable velocity-scheduled approach guidance (zero 1/t_go^2 singularity):
+                // Converges directly over (site_lat, site_lon) with smooth sqrt(hat) vertical braking.
+                let dr = [
+                    r.x - self.site_surface_mci[0],
+                    r.y - self.site_surface_mci[1],
+                    r.z - self.site_surface_mci[2],
+                ];
+                let dr_e = dot3(dr, self.site_east);
+                let dr_n = dot3(dr, self.site_north);
+                let ve = dot3([v.x, v.y, v.z], self.site_east);
+                let vn = dot3([v.x, v.y, v.z], self.site_north);
+                let ve_cmd = (-dr_e * 0.06).clamp(-28.0, 28.0);
+                let vn_cmd = (-dr_n * 0.06).clamp(-28.0, 28.0);
+                let ae = (0.45 * (ve_cmd - ve)).clamp(-1.2, 1.2);
+                let an = (0.45 * (vn_cmd - vn)).clamp(-1.2, 1.2);
+                let vz_cmd = -(2.0 * 0.18 * hat_m.max(0.0)).sqrt().clamp(2.0, 22.0);
+                let az = (g_mag + 0.85 * (vz_cmd - v_vert)).clamp(1.15, a_max);
+                Vec3::new(
+                    self.site_east[0] * ae + self.site_north[0] * an + r_hat[0] * az,
+                    self.site_east[1] * ae + self.site_north[1] * an + r_hat[1] * az,
+                    self.site_east[2] * ae + self.site_north[2] * an + r_hat[2] * az,
+                )
+            }
+            PdiPhase::TerminalDescent => {
+                // Vertical constant-rate terminal descent: kill horizontal velocity, hold soft sink
+                let v_vert_cmd = if hat_m > 25.0 {
+                    -4.0
+                } else if hat_m > 8.0 {
+                    -2.0
+                } else if hat_m > 2.5 {
+                    -1.15
+                } else {
+                    -0.75
+                };
+                // Position hold gently toward site center while prioritizing vertical soft touchdown
+                let dr = [
+                    r.x - self.site_surface_mci[0],
+                    r.y - self.site_surface_mci[1],
+                    r.z - self.site_surface_mci[2],
+                ];
+                let dr_e = dot3(dr, self.site_east);
+                let dr_n = dot3(dr, self.site_north);
+                let ve = dot3([v.x, v.y, v.z], self.site_east);
+                let vn = dot3([v.x, v.y, v.z], self.site_north);
+                // Gentle critically-damped horizontal nulling (small tilt angle -> zero attitude-lag oscillation)
+                let kp_pos = if hat_m > 20.0 { 0.015 } else { 0.0 };
+                let a_h_lim = if hat_m > 12.0 { 0.55 } else { 0.22 };
+                let ae_cmd = (-kp_pos * dr_e - 0.55 * ve).clamp(-a_h_lim, a_h_lim);
+                let an_cmd = (-kp_pos * dr_n - 0.55 * vn).clamp(-a_h_lim, a_h_lim);
+                let az_cmd = (g_mag + 1.2 * (v_vert_cmd - v_vert)).clamp(0.35, a_max);
+                Vec3::new(
+                    self.site_east[0] * ae_cmd + self.site_north[0] * an_cmd + r_hat[0] * az_cmd,
+                    self.site_east[1] * ae_cmd + self.site_north[1] * an_cmd + r_hat[1] * az_cmd,
+                    self.site_east[2] * ae_cmd + self.site_north[2] * an_cmd + r_hat[2] * az_cmd,
+                )
+            }
+            _ => Vec3::ZERO,
+        };
+
+        let a_cmd_norm = a_thrust_cmd.norm();
+        // MECO when footpad sole HAT <= 0.30 m in TerminalDescent (or out of propellant)
+        let meco = (self.phase == PdiPhase::TerminalDescent && hat_m <= 0.30)
+            || self.state.main_prop_kg <= 0.01;
+
+        let throttle = if meco {
+            0.0
+        } else {
+            let raw = a_cmd_norm / a_max;
+            if self.phase == PdiPhase::TerminalDescent && raw < VR900_THROTTLE_MIN {
+                // In terminal descent below 40% deep-throttle floor, pulse-modulate VR900
+                if v_vert < -0.80 {
+                    VR900_THROTTLE_MIN
+                } else {
+                    0.0
+                }
+            } else {
+                raw.clamp(VR900_THROTTLE_MIN, VR900_THROTTLE_MAX)
+            }
+        };
+
+        let desired_z = if a_cmd_norm > 1e-6 {
+            a_thrust_cmd.scale(1.0 / a_cmd_norm)
+        } else {
+            Vec3::new(r_hat[0], r_hat[1], r_hat[2])
+        };
+        let att_cmd = AttitudeCommand {
+            body_z_mci: desired_z,
+            body_x_hint_mci: Vec3::new(self.site_north[0], self.site_north[1], self.site_north[2]),
+        };
+        let tau_body = attitude_torque_cmd(&self.state, att_cmd.as_quaternion(), self.gains, mp.inertia);
+        let rcs_throttle = allocate_rcs_torque(&self.vehicle.rcs, tau_body, mp.cg_body);
+        let rcs_firing = rcs_throttle.iter().filter(|&&x| x > 0.01).count();
+
+        let cmd = ActuatorCommand {
+            main_throttle: throttle,
+            gimbal: GimbalAngles::default(),
+            rcs_throttle,
+        };
+        step(&self.vehicle, &mut self.state, &cmd, &self.gravity);
+
+        // Compute tilt from local vertical
+        let bz_mci = self.state.attitude.rotate(Vec3::new(0.0, 0.0, 1.0));
+        let cos_tilt = (bz_mci.x * r_hat[0] + bz_mci.y * r_hat[1] + bz_mci.z * r_hat[2]).clamp(-1.0, 1.0);
+        let tilt_deg = cos_tilt.acos().to_degrees();
+
+        // Hand off seamlessly to 400 Hz 6-leg contact solver at MECO / low HAT!
+        if (meco && hat_m <= 15.0) || (self.phase == PdiPhase::TerminalDescent && hat_m <= 0.35) {
+            self.enter_contact_phase();
+        }
+
+        let pos = self.state.position_mci.0;
+        let vel = self.state.velocity_mci.0;
+        let q = self.state.attitude;
+        if !(pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite() && vel.x.is_finite()) {
+            self.any_non_finite = true;
+        }
+        let telem = PdiTelemetry {
+            t_s: self.state.t_s,
+            phase: self.phase,
+            alt_agl_m,
+            hat_m,
+            v_vert_mps: v_vert,
+            v_horiz_mps: v_horiz,
+            range_to_site_m: range_m,
+            throttle,
+            main_prop_kg: self.state.main_prop_kg,
+            tilt_deg,
+            pos_mci: [pos.x, pos.y, pos.z],
+            vel_mci: [vel.x, vel.y, vel.z],
+            quat_body_to_mci: [q.w, q.x, q.y, q.z],
+            rcs_firing,
+            max_leg_load_n: 0.0,
+            footpad_contacts: 0,
+        };
+        self.last_telem = telem;
+        telem
+    }
+
+    fn enter_contact_phase(&mut self) {
+        self.phase = PdiPhase::TouchdownSettle;
+        let r = self.state.position_mci.0;
+        let v = self.state.velocity_mci.0;
+        let dr = [
+            r.x - self.site_surface_mci[0],
+            r.y - self.site_surface_mci[1],
+            r.z - self.site_surface_mci[2],
+        ];
+        let pos_enu = [
+            dot3(dr, self.site_east),
+            dot3(dr, self.site_north),
+            dot3(dr, self.site_dir),
+        ];
+        let vel_enu = [
+            dot3([v.x, v.y, v.z], self.site_east),
+            dot3([v.x, v.y, v.z], self.site_north),
+            dot3([v.x, v.y, v.z], self.site_dir),
+        ];
+        // q_body_to_enu = conj(q_enu_to_mci) * q_body_to_mci
+        let q_mci_to_enu = [
+            self.q_enu_to_mci[0],
+            -self.q_enu_to_mci[1],
+            -self.q_enu_to_mci[2],
+            -self.q_enu_to_mci[3],
+        ];
+        let q_b2m = [
+            self.state.attitude.w,
+            self.state.attitude.x,
+            self.state.attitude.y,
+            self.state.attitude.z,
+        ];
+        let q_b2e = quat_mul(q_mci_to_enu, q_b2m);
+        let mp = self.state.mass_properties();
+        self.contact_state = Some(LanderContactState {
+            pos_m: pos_enu,
+            vel_mps: vel_enu,
+            quat: q_b2e,
+            omega_body: [
+                self.state.omega_body.0.x,
+                self.state.omega_body.0.y,
+                self.state.omega_body.0.z,
+            ],
+            mass_kg: mp.mass_kg,
+            inertia_body: [mp.inertia.ixx, mp.inertia.iyy, mp.inertia.izz],
+        });
+    }
+
+    fn step_contact_200hz(&mut self) -> PdiTelemetry {
+        let surface = TerrainEvalEnuSurface::new(
+            &&self.terrain_eval,
+            self.site_lat_deg,
+            self.site_lon_east_deg,
+        );
+        let cs = self.contact_state.as_mut().expect("contact state initialized");
+        let st = step_200hz_with_400hz_contact(
+            cs,
+            &self.contact_probes,
+            &surface,
+            &self.boulders,
+            &self.contact_params,
+        );
+        self.state.t_s += PHYSICS_DT_S;
+        self.settle_ticks += 1;
+
+        if st.active_contacts > 0 && self.touchdown_t_s.is_none() {
+            self.touchdown_t_s = Some(self.state.t_s);
+            self.touchdown_v_vert_mps = cs.vel_mps[2];
+            self.touchdown_v_horiz_mps = cs.vel_mps[0].hypot(cs.vel_mps[1]);
+        }
+        self.peak_leg_load_n = self.peak_leg_load_n.max(st.max_normal_force_n);
+        for i in 0..6 {
+            // Track per-footpad load estimate when in contact
+            let fp_w = quat_rotate(cs.quat, FOOTPADS_BODY_M[i]);
+            let px = cs.pos_m[0] + fp_w[0];
+            let py = cs.pos_m[1] + fp_w[1];
+            let pz = cs.pos_m[2] + fp_w[2];
+            let (gz, _) = surface.query_enu(px, py);
+            let pen = (gz - (pz - 0.16)).max(0.0);
+            if pen > 0.0 {
+                let fn_i = self.contact_params.k_normal_n_per_m * pen;
+                self.peak_leg_loads_n[i] = self.peak_leg_loads_n[i].max(fn_i);
+            }
+        }
+        let tilt = cs.tilt_deg();
+        self.max_tilt_deg = self.max_tilt_deg.max(tilt);
+
+        let spd = norm3(cs.vel_mps);
+        let omg = norm3(cs.omega_body);
+        if self.touchdown_t_s.is_some() && spd < 0.015 && omg < 0.015 {
+            self.calm_ticks += 1;
+            if self.calm_ticks >= 300 {
+                // 1.5 s at rest
+                self.phase = PdiPhase::LandedRest;
+            }
+        } else {
+            self.calm_ticks = 0;
+        }
+
+        // Compute MCI state from ENU contact state
+        let pos_mci = [
+            self.site_surface_mci[0]
+                + self.site_east[0] * cs.pos_m[0]
+                + self.site_north[0] * cs.pos_m[1]
+                + self.site_dir[0] * cs.pos_m[2],
+            self.site_surface_mci[1]
+                + self.site_east[1] * cs.pos_m[0]
+                + self.site_north[1] * cs.pos_m[1]
+                + self.site_dir[1] * cs.pos_m[2],
+            self.site_surface_mci[2]
+                + self.site_east[2] * cs.pos_m[0]
+                + self.site_north[2] * cs.pos_m[1]
+                + self.site_dir[2] * cs.pos_m[2],
+        ];
+        let vel_mci = [
+            self.site_east[0] * cs.vel_mps[0]
+                + self.site_north[0] * cs.vel_mps[1]
+                + self.site_dir[0] * cs.vel_mps[2],
+            self.site_east[1] * cs.vel_mps[0]
+                + self.site_north[1] * cs.vel_mps[1]
+                + self.site_dir[1] * cs.vel_mps[2],
+            self.site_east[2] * cs.vel_mps[0]
+                + self.site_north[2] * cs.vel_mps[1]
+                + self.site_dir[2] * cs.vel_mps[2],
+        ];
+        let q_b2m = quat_mul(self.q_enu_to_mci, cs.quat);
+
+        let (gz_c, _) = surface.query_enu(cs.pos_m[0], cs.pos_m[1]);
+        let hat_m = (cs.pos_m[2] - 2.08 - gz_c).max(0.0);
+        let range_m = cs.pos_m[0].hypot(cs.pos_m[1]);
+
+        if !(pos_mci[0].is_finite() && cs.vel_mps[0].is_finite() && cs.quat[0].is_finite()) {
+            self.any_non_finite = true;
+        }
+        let telem = PdiTelemetry {
+            t_s: self.state.t_s,
+            phase: self.phase,
+            alt_agl_m: hat_m,
+            hat_m,
+            v_vert_mps: cs.vel_mps[2],
+            v_horiz_mps: cs.vel_mps[0].hypot(cs.vel_mps[1]),
+            range_to_site_m: range_m,
+            throttle: 0.0,
+            main_prop_kg: self.state.main_prop_kg,
+            tilt_deg: tilt,
+            pos_mci,
+            vel_mci,
+            quat_body_to_mci: q_b2m,
+            rcs_firing: 0,
+            max_leg_load_n: st.max_normal_force_n,
+            footpad_contacts: st.active_contacts,
+        };
+        self.last_telem = telem;
+        telem
+    }
+
+    /// Run headless from PDI until `LandedRest` (or `max_sim_s`) and return the full summary.
+    pub fn run_to_rest(&mut self, max_sim_s: f64) -> PdiSummary {
+        let max_ticks = (max_sim_s / PHYSICS_DT_S).ceil() as usize;
+        for tick in 0..max_ticks {
+            let t = self.step_200hz();
+            if tick % 20_000 == 0 && std::env::var("NOVA_PDI_TRACE").as_deref() == Ok("1") {
+                eprintln!(
+                    "  t={:6.1}s phase={:?} alt={:8.1}m hat={:7.1}m rng={:8.1}m vh={:6.1} vv={:+6.1} thr={:.2} prop={:5.1}kg tilt={:5.1}",
+                    t.t_s, t.phase, t.alt_agl_m, t.hat_m, t.range_to_site_m, t.v_horiz_mps, t.v_vert_mps, t.throttle, t.main_prop_kg, t.tilt_deg
+                );
+            }
+            if self.phase == PdiPhase::LandedRest {
+                break;
+            }
+        }
+        self.summary()
+    }
+
+    pub fn summary(&self) -> PdiSummary {
+        let surface = TerrainEvalEnuSurface::new(
+            &self.terrain_eval,
+            self.site_lat_deg,
+            self.site_lon_east_deg,
+        );
+        let mut clear_mm = [0.0_f64; 6];
+        let (landing_offset_m, settled_tilt_deg, settled_speed_mps) =
+            if let Some(ref cs) = self.contact_state {
+                for i in 0..6 {
+                    let fp_w = quat_rotate(cs.quat, FOOTPADS_BODY_M[i]);
+                    let px = cs.pos_m[0] + fp_w[0];
+                    let py = cs.pos_m[1] + fp_w[1];
+                    let sole_z = cs.pos_m[2] + fp_w[2] - 0.16;
+                    let (gz, _) = surface.query_enu(px, py);
+                    clear_mm[i] = (sole_z - gz) * 1000.0;
+                }
+                (
+                    cs.pos_m[0].hypot(cs.pos_m[1]),
+                    cs.tilt_deg(),
+                    norm3(cs.vel_mps),
+                )
+            } else {
+                (self.last_telem.range_to_site_m, self.last_telem.tilt_deg, self.last_telem.v_horiz_mps)
+            };
+
+        PdiSummary {
+            site_lat_deg: self.site_lat_deg,
+            site_lon_east_deg: self.site_lon_east_deg,
+            pdi_alt_m: self.pdi_alt_m,
+            pdi_speed_mps: self.pdi_speed_mps,
+            flight_duration_s: self.state.t_s,
+            touchdown_t_s: self.touchdown_t_s.unwrap_or(self.state.t_s),
+            prop_used_kg: MAIN_PROP_INITIAL_KG - self.state.main_prop_kg,
+            prop_remaining_kg: self.state.main_prop_kg,
+            landing_offset_m,
+            touchdown_v_vert_mps: self.touchdown_v_vert_mps,
+            touchdown_v_horiz_mps: self.touchdown_v_horiz_mps,
+            peak_leg_load_n: self.peak_leg_load_n,
+            peak_leg_loads_n: self.peak_leg_loads_n,
+            max_tilt_deg: self.max_tilt_deg,
+            settled_tilt_deg,
+            settled_speed_mps,
+            settled_footpad_clearance_mm: clear_mm,
+            any_non_finite: self.any_non_finite,
+            landed_rest: self.phase == PdiPhase::LandedRest,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terrain_eval::AnalyticHeightProvider;
+
+    #[test]
+    fn closed_loop_pdi_to_touchdown_lands_at_nominal_and_offsite_sites() {
+        for &(lat, lon) in &[(7.5, -58.9), (8.2, -58.9)] {
+            let te = TerrainEval::new(
+                AnalyticHeightProvider { base_height_m: -1760.0 },
+                lat,
+                lon,
+                8,
+            );
+            let mut sim = PdiDescentSim::new(lat, lon, te, Vec::new());
+            let s = sim.run_to_rest(1200.0);
+            println!(
+                "PDI_SIM site=({:.2},{:.2}) landed={} T={:.1}s td={:.1}s prop_used={:.1}kg rem={:.1}kg off={:.1}m td_vv={:.2}m/s td_vh={:.2}m/s peak_F={:.0}N tilt={:.2}deg pads_mm={:?}",
+                s.site_lat_deg, s.site_lon_east_deg, s.landed_rest, s.flight_duration_s,
+                s.touchdown_t_s, s.prop_used_kg, s.prop_remaining_kg, s.landing_offset_m,
+                s.touchdown_v_vert_mps, s.touchdown_v_horiz_mps, s.peak_leg_load_n,
+                s.settled_tilt_deg, s.settled_footpad_clearance_mm
+            );
+            assert!(!s.any_non_finite, "NaN/Inf in PDI sim");
+            assert!(s.landed_rest, "did not reach LandedRest at ({lat},{lon})");
+            assert!(s.prop_remaining_kg > 10.0, "ran out of propellant: {}", s.prop_remaining_kg);
+            assert!(s.touchdown_v_vert_mps.abs() < 3.5, "hard vertical touchdown: {}", s.touchdown_v_vert_mps);
+            assert!(s.settled_tilt_deg < 20.0, "tipped over: {}", s.settled_tilt_deg);
+        }
+    }
+}

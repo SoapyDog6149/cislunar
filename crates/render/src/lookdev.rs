@@ -294,6 +294,33 @@ pub struct LookdevCameraPose {
     pub exposure: Option<f32>,
 }
 
+/// Live 6-DOF lander state from `sim::pdi_sim::PdiDescentSim`.
+#[derive(Clone, Debug)]
+pub struct LiveSimLanderPose {
+    /// Moon-centered footpad-sole origin in meters.
+    pub lander_origin_mci: [f64; 3],
+    /// Lander mesh +X (local body east / right) unit vector in MCI.
+    pub body_east_mci: [f64; 3],
+    /// Lander mesh +Z (local body north / forward) unit vector in MCI.
+    pub body_north_mci: [f64; 3],
+    /// Lander mesh +Y (local body thrust/up axis) unit vector in MCI.
+    pub body_up_mci: [f64; 3],
+    /// Live height above terrain (m) from sim::terrain_eval.
+    pub hat_m: f64,
+    /// Live main engine throttle [0, 1].
+    pub throttle: f32,
+    /// Accumulated dynamic plume scour [0, 1].
+    pub scour_accum: f32,
+    /// Footpad regolith imprint [0, 1].
+    pub footpad_imprint: f32,
+    /// Local ground radius under lander (MOON_RADIUS_M + ground_h_m).
+    pub ground_r_m: f64,
+    /// Time since MECO (s), 0 while thrusting.
+    pub time_since_cutoff_s: f32,
+    /// Total footpad contact load (N).
+    pub pad_contact_load_n: f32,
+}
+
 pub struct LookdevRequest<'a> {
     pub assets_root: &'a Path,
     /// When Some, write the PNG. When None, only return RGBA via render_lookdev_frame.
@@ -308,6 +335,8 @@ pub struct LookdevRequest<'a> {
     pub view: LookdevView,
     /// Continuous descent / animation camera. None keeps the view baked camera.
     pub camera_override: Option<LookdevCameraPose>,
+    /// Optional live 6-DOF simulation lander pose, throttle, and VFX state.
+    pub live_sim_pose: Option<LiveSimLanderPose>,
 }
 
 /// Offscreen look-dev frame result (RGBA8 + adapter metadata).
@@ -1883,6 +1912,112 @@ impl LookdevSession {
             .unwrap_or(-1_765.0)
     }
 
+    /// Access the live L8 .pak `TerrainEval` used by the GPU renderer so headless/live 6-DOF
+    /// physics runs against the exact same global lunar DEM + sparse crater bowls.
+    pub fn create_pak_terrain_eval(
+        &self,
+        site_lat_deg: f64,
+        site_lon_east_deg: f64,
+    ) -> Option<sim::terrain_eval::TerrainEval<crate::terrain_parity::PakHeightProvider>> {
+        self.toroidal_cache.height_pak_reader().map(|r| {
+            sim::terrain_eval::TerrainEval::new(
+                crate::terrain_parity::PakHeightProvider::new(r),
+                site_lat_deg,
+                site_lon_east_deg,
+                sim::terrain_eval::DEFAULT_LRU_CAPACITY,
+            )
+        })
+    }
+
+    /// Measure exact signed clearance (mm) of all 6 hexagonal footpads above the GPU-displaced
+    /// rendered collar triangles AND max CPU-vs-GPU terrain delta (mm) at a settled 6-DOF pose.
+    pub fn measure_settled_gpu_clearance(
+        &mut self,
+        pos_mci: [f64; 3],
+        quat_body_to_mci: [f64; 4],
+    ) -> Option<([f64; 6], f64)> {
+        let te = self.pak_terrain_eval.as_ref()?;
+        let r_len = (pos_mci[0] * pos_mci[0] + pos_mci[1] * pos_mci[1] + pos_mci[2] * pos_mci[2]).sqrt().max(1.0);
+        let dir = DVec3::new(pos_mci[0] / r_len, pos_mci[1] / r_len, pos_mci[2] / r_len);
+        let lat_deg = dir.y.clamp(-1.0, 1.0).asin().to_degrees();
+        let lon_east_deg = dir.z.atan2(dir.x).to_degrees();
+        let lon_0_360 = lon_east_deg.rem_euclid(360.0);
+        // Build the exact same near-field L8-aligned f64 collar mesh used in Close/Cutoff renders
+        let (mut mesh, mut pos64) = if let Some(ref ldem) = self.global_ldem {
+            moon_globe::build_sldem_clipmap_ex_f64(
+                ldem,
+                self.global_sldem.as_ref(),
+                None,
+                lat_deg,
+                lon_0_360,
+                true,
+            ).ok()?
+        } else {
+            return None;
+        };
+        for (v, p64) in mesh.vertices.iter_mut().zip(pos64.iter_mut()) {
+            let d = DVec3::from_array(*p64);
+            let rl = d.length().max(1.0);
+            let du = d / rl;
+            let ang = du.dot(dir).clamp(-1.0, 1.0).acos();
+            let dist_m = ang * MOON_RADIUS_M;
+            if dist_m <= COLLAR_ALIGN_FADE_END_M {
+                let w = if dist_m <= COLLAR_ALIGN_FULL_M {
+                    1.0
+                } else {
+                    let t = ((dist_m - COLLAR_ALIGN_FULL_M)
+                        / (COLLAR_ALIGN_FADE_END_M - COLLAR_ALIGN_FULL_M))
+                        .clamp(0.0, 1.0);
+                    1.0 - t * t * (3.0 - 2.0 * t)
+                };
+                let h_pak = te.eval_dem_height_m([du.x, du.y, du.z]).0 as f64;
+                let r_target = MOON_RADIUS_M + h_pak;
+                let r_new = rl + (r_target - rl) * w;
+                let np = du * r_new;
+                *p64 = [np.x, np.y, np.z];
+                v.position = [np.x as f32, np.y as f32, np.z as f32];
+            }
+        }
+        let eye_out = dir * (r_len + 10.0);
+        let q = quat_body_to_mci;
+        let rot = |v: [f64; 3]| -> [f64; 3] {
+            let tx = 2.0 * (q[2] * v[2] - q[3] * v[1]);
+            let ty = 2.0 * (q[3] * v[0] - q[1] * v[2]);
+            let tz = 2.0 * (q[1] * v[1] - q[2] * v[0]);
+            [
+                v[0] + q[0] * tx + (q[2] * tz - q[3] * ty),
+                v[1] + q[0] * ty + (q[3] * tx - q[1] * tz),
+                v[2] + q[0] * tz + (q[1] * ty - q[2] * tx),
+            ]
+        };
+        let mut clear_mm = [0.0_f64; 6];
+        let mut max_cpu_gpu_diff_mm = 0.0_f64;
+        for (i, fp_body) in sim::constants::FOOTPADS_BODY_M.iter().enumerate() {
+            // Footpad sole bottom is at z_body - 0.16 m
+            let sole_body = [fp_body[0], fp_body[1], fp_body[2] - 0.16];
+            let sole_w = rot(sole_body);
+            let p_sole = DVec3::new(
+                pos_mci[0] + sole_w[0],
+                pos_mci[1] + sole_w[1],
+                pos_mci[2] + sole_w[2],
+            );
+            let sole_r = p_sole.length();
+            let pad_dir = p_sole / sole_r.max(1.0);
+            if let Some(r_gpu) = rendered_collar_surface_radius_at_dir(
+                &pos64,
+                &mesh.indices,
+                pad_dir,
+                eye_out,
+                10.0,
+            ) {
+                clear_mm[i] = (sole_r - r_gpu) * 1000.0;
+                let r_cpu = MOON_RADIUS_M + te.eval_height_only_m([pad_dir.x, pad_dir.y, pad_dir.z]).0 as f64;
+                max_cpu_gpu_diff_mm = max_cpu_gpu_diff_mm.max((r_gpu - r_cpu).abs() * 1000.0);
+            }
+        }
+        Some((clear_mm, max_cpu_gpu_diff_mm))
+    }
+
     pub fn render_frame(&mut self, req: LookdevRequest<'_>) -> Result<LookdevFrame, LookdevError> {
         let device = &self.gpu.device;
         let queue = &self.gpu.queue;
@@ -3237,8 +3372,25 @@ impl LookdevSession {
                     clear_mm[0], clear_mm[1], clear_mm[2], clear_mm[3], clear_mm[4], clear_mm[5], min_c, pad_geom.sole_y_m, max_cpu_gpu_diff_mm, site.0, site.1
                 );
             }
-            let lander_origin = up * (lander_r + hover_m);
-            let ground_origin_cam = crate::vfx::cam_rel_f32(up * lander_r, eye_out);
+            let (east, north, up, lander_origin, hover_m, ground_origin_cam) =
+                if let Some(ref sp) = req.live_sim_pose {
+                    let e = DVec3::from_array(sp.body_east_mci).normalize();
+                    let n = DVec3::from_array(sp.body_north_mci).normalize();
+                    let u = DVec3::from_array(sp.body_up_mci).normalize();
+                    let lo = DVec3::from_array(sp.lander_origin_mci);
+                    let ldir = lo.normalize();
+                    let go_cam = crate::vfx::cam_rel_f32(ldir * sp.ground_r_m, eye_out);
+                    (e, n, u, lo, sp.hat_m, go_cam)
+                } else {
+                    (
+                        east,
+                        north,
+                        up,
+                        up * (lander_r + hover_m),
+                        hover_m,
+                        crate::vfx::cam_rel_f32(up * lander_r, eye_out),
+                    )
+                };
             if matches!(
                 req.view,
                 LookdevView::LanderPad
@@ -3250,12 +3402,21 @@ impl LookdevSession {
                     | LookdevView::DescentPriCutoff
                 | LookdevView::FootpadCloseup
             ) {
-                let (scour_s, foot_s, scour_r, pri_glow) = match req.view {
-                    LookdevView::DescentPri10m | LookdevView::DescentVfx => (0.65_f32, 0.0_f32, 9.0_f32, 0.34_f32),
-                    LookdevView::DescentPri2m => (0.95_f32, 0.0_f32, 7.5_f32, 1.05_f32),
-                    LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup => (0.75_f32, 0.85_f32, 7.5_f32, 0.0_f32),
-                    LookdevView::LanderPad | LookdevView::LanderPadCrosslit => (0.35_f32, 0.65_f32, 6.0_f32, 0.0_f32),
-                    _ => (0.0_f32, 0.0_f32, 6.0_f32, 0.0_f32),
+                let (scour_s, foot_s, scour_r, pri_glow) = if let Some(ref sp) = req.live_sim_pose {
+                    let glow = if sp.throttle > 0.02 && sp.hat_m < 35.0 {
+                        sp.throttle * (1.0 - (sp.hat_m as f32 / 35.0)).clamp(0.0, 1.0).powf(1.5) * 1.1
+                    } else {
+                        0.0
+                    };
+                    (sp.scour_accum, sp.footpad_imprint, 8.0_f32, glow)
+                } else {
+                    match req.view {
+                        LookdevView::DescentPri10m | LookdevView::DescentVfx => (0.65_f32, 0.0_f32, 9.0_f32, 0.34_f32),
+                        LookdevView::DescentPri2m => (0.95_f32, 0.0_f32, 7.5_f32, 1.05_f32),
+                        LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup => (0.75_f32, 0.85_f32, 7.5_f32, 0.0_f32),
+                        LookdevView::LanderPad | LookdevView::LanderPadCrosslit => (0.35_f32, 0.65_f32, 6.0_f32, 0.0_f32),
+                        _ => (0.0_f32, 0.0_f32, 6.0_f32, 0.0_f32),
+                    }
                 };
                 uniforms.csm_vfx_flags[1] = scour_s;
                 uniforms.csm_vfx_flags[2] = foot_s;
@@ -3386,11 +3547,15 @@ impl LookdevSession {
                 }
                 let mesh = GpuMesh::upload(device, &verts, &cpu.indices);
 
-                let throttle = std::env::var("NOVA_PLUME_THROTTLE")
-                    .ok()
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(1.0)
-                    .clamp(0.0, 1.0);
+                let throttle = if let Some(ref sp) = req.live_sim_pose {
+                    sp.throttle.clamp(0.0, 1.0)
+                } else {
+                    std::env::var("NOVA_PLUME_THROTTLE")
+                        .ok()
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(1.0)
+                        .clamp(0.0, 1.0)
+                };
                 let nozzle_model = [0.0_f32, 0.05, 0.0];
                 let origin_cam = model_to_camera_relative_pad(
                     nozzle_model, east, north, up, lander_origin, eye_out,
@@ -3602,7 +3767,45 @@ impl LookdevSession {
         };
 
         // Step 9b: Visual-only PRI dust using persistent PriDustRenderer.
-        let pri_dust_draw = if matches!(req.view, LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m) {
+        let pri_dust_draw = if let Some(ref sp) = req.live_sim_pose {
+            if sp.throttle > 0.02 && sp.hat_m < 45.0 {
+                let lo = DVec3::from_array(sp.lander_origin_mci);
+                let ldir = lo.normalize();
+                let up_v = Vec3::new(ldir.x as f32, ldir.y as f32, ldir.z as f32).normalize();
+                let body_up = Vec3::new(
+                    sp.body_up_mci[0] as f32,
+                    sp.body_up_mci[1] as f32,
+                    sp.body_up_mci[2] as f32,
+                )
+                .normalize();
+                let hit_cam = Vec3::new(
+                    uniforms.vfx_origin_cam[0],
+                    uniforms.vfx_origin_cam[1],
+                    uniforms.vfx_origin_cam[2],
+                );
+                let lo_cam = crate::vfx::cam_rel_f32(lo, eye_out);
+                let nozzle_cam = lo_cam + body_up * 0.65;
+                let state = crate::pri_dust::PriDustState {
+                    hat_m: sp.hat_m as f32,
+                    throttle: sp.throttle,
+                    thrust_n: 4000.0 * sp.throttle,
+                    nozzle_origin_cam: nozzle_cam,
+                    thrust_dir_world: -body_up,
+                    hit_point_cam: hit_cam,
+                    hit_normal: up_v,
+                    sun_dir,
+                    exposure,
+                    ambient,
+                    time_since_cutoff_s: sp.time_since_cutoff_s,
+                    pad_contact_load_n: sp.pad_contact_load_n,
+                };
+                uniforms.pri_glow_params[0] = state.ground_glow_intensity();
+                uniforms.pri_glow_params[1] = state.scour_pressure();
+                self.pri_dust_renderer.prepare_frame(device, queue, view_proj, &state)
+            } else {
+                None
+            }
+        } else if matches!(req.view, LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m) {
             let up_v = Vec3::new(eye_out.x as f32, eye_out.y as f32, eye_out.z as f32).normalize();
             let (hat_m, throttle) = match req.view {
                 LookdevView::DescentPri2m => (2.0_f32, 0.60_f32),

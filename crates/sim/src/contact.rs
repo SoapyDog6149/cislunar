@@ -647,7 +647,7 @@ mod tests {
         let pads: Vec<_> = probes.iter().filter(|p| p.is_footpad).collect();
         assert_eq!(pads.len(), 6, "Nova-C has 6 landing legs / footpads");
         for p in &pads {
-            let r = (p.pos_body_m[0].hypot(p.pos_body_m[1]));
+            let r = p.pos_body_m[0].hypot(p.pos_body_m[1]);
             assert!((r - 2.01).abs() < 0.08, "expected hex footpad radius ~2.01 m, got {r:.3}");
             assert!((p.pos_body_m[2] - (-1.92)).abs() < 1e-6);
         }

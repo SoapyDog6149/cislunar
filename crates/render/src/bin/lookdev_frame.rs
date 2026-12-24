@@ -53,6 +53,7 @@ fn main() {
         terrain_stride: stride,
         view,
         camera_override: None,
+        live_sim_pose: None,
     };
 
     match render_lookdev_png(req) {

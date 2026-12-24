@@ -189,3 +189,69 @@ mod tests {
         }
     }
 }
+
+/// Burn live 6-DOF PDI -> Touchdown simulation telemetry directly from `sim::pdi_sim::PdiTelemetry`.
+pub fn burn_pdi_telemetry(
+    rgba: &mut [u8],
+    width: u32,
+    telem: &sim::pdi_sim::PdiTelemetry,
+    warp_rate: f64,
+) {
+    let bg = [0, 0, 0, 185];
+    let fg = [230, 255, 230, 255];
+    let lines = [
+        format!(
+            "T+{:>6.1}S  {:>4.1}X  {}",
+            telem.t_s,
+            warp_rate,
+            telem.phase.as_str()
+        ),
+        format!(
+            "{}  {}",
+            format_dist("ALT", telem.alt_agl_m),
+            format_dist("HAT", telem.hat_m)
+        ),
+        format!(
+            "VV {:>+7.2} M/S   VH {:>7.2} M/S",
+            telem.v_vert_mps, telem.v_horiz_mps
+        ),
+        format!(
+            "{}   THR {:>3.0}%",
+            format_dist("RNG", telem.range_to_site_m),
+            telem.throttle * 100.0
+        ),
+        format!(
+            "PROP {:>5.1} KG   TILT {:>5.2} DEG",
+            telem.main_prop_kg, telem.tilt_deg
+        ),
+    ];
+    let line_h = (GLYPH_H * SCALE + SCALE * 2) as i32;
+    let pad = 8i32;
+    let box_w = 42 * (GLYPH_W * SCALE + SCALE) as i32;
+    let box_h = pad * 2 + lines.len() as i32 * line_h;
+    let height = (rgba.len() as u32) / (width * 4);
+    for y in 0..box_h {
+        for x in 0..box_w {
+            let px = (pad + x) as u32;
+            let py = (pad + y) as u32;
+            if px < width && py < height {
+                let i = ((py * width + px) * 4) as usize;
+                let a = bg[3] as u16;
+                rgba[i] = ((rgba[i] as u16 * (255 - a) + bg[0] as u16 * a) / 255) as u8;
+                rgba[i + 1] = ((rgba[i + 1] as u16 * (255 - a) + bg[1] as u16 * a) / 255) as u8;
+                rgba[i + 2] = ((rgba[i + 2] as u16 * (255 - a) + bg[2] as u16 * a) / 255) as u8;
+                rgba[i + 3] = 255;
+            }
+        }
+    }
+    for (idx, line) in lines.iter().enumerate() {
+        draw_text(
+            rgba,
+            width,
+            pad * 2,
+            pad * 2 + idx as i32 * line_h,
+            line,
+            fg,
+        );
+    }
+}

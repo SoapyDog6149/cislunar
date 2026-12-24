@@ -23,6 +23,7 @@ pub mod orbit;
 pub mod pilot;
 pub mod rcs_layout;
 pub mod contact;
+pub mod pdi_sim;
 pub mod servo;
 pub mod terrain_eval;
 

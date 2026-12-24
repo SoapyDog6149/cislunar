@@ -8,6 +8,7 @@ use sim::terrain_eval::TileHeightProvider;
 use crate::pak::{TileKey, TileKind, TilePakReader};
 
 /// Zero-GPU-readback height tile provider backed by a lossless `height_l0_l8.pak` archive.
+#[derive(Clone)]
 pub struct PakHeightProvider {
     pub reader: Arc<TilePakReader>,
 }

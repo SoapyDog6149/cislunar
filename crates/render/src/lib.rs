@@ -23,7 +23,7 @@ mod moon_globe;
 pub mod pak;
 pub mod terrain_parity;
 mod plume;
-mod rocks;
+pub mod rocks;
 mod settings;
 mod stars;
 mod terrain;
@@ -32,9 +32,10 @@ mod toroidal;
 pub use camera::{look_at_camera_relative, perspective_reversed_z};
 pub use gpu::{GpuContext, GpuInitError};
 pub use lander::{load_lander, DISCARDED_GROUND_NODE};
-pub use lookdev::{lookdev_includes_nac_for_band, render_lookdev_frame, render_lookdev_png, LookdevCameraPose, LookdevError, LookdevFrame, LookdevRequest, LookdevSession, LookdevView};
+pub use lookdev::{
+    LiveSimLanderPose,lookdev_includes_nac_for_band, render_lookdev_frame, render_lookdev_png, LookdevCameraPose, LookdevError, LookdevFrame, LookdevRequest, LookdevSession, LookdevView};
 pub use descent_path::{recommended_bake_frames, sample_descent, sample_descent_at, DescentSite, DescentTelemetry};
-pub use telem_overlay::burn_telemetry;
+pub use telem_overlay::{burn_pdi_telemetry, burn_telemetry};
 pub use moon_globe::{
     assemble_ldem64, load_moon_globe, load_moon_globe_with_lod, select_globe_lod, GlobalDemKind,
     GlobalLdem, GlobalLdem16, GlobeLod, GlobeLodBand, LocalDenseOpts, SphereMeshOptions,
@@ -154,6 +155,7 @@ mod tests {
             terrain_stride: 4,
             view: LookdevView::Orbital,
         camera_override: None,
+            live_sim_pose: None,
         };
         match render_lookdev_png(req) {
             Ok(_) => {
@@ -182,6 +184,7 @@ mod tests {
             terrain_stride: 4,
             view: LookdevView::NearField,
         camera_override: None,
+            live_sim_pose: None,
         };
         match render_lookdev_png(req) {
             Ok(settings) => {
