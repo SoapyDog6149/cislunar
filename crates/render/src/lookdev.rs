@@ -49,6 +49,8 @@ struct FrameUniforms {
     lander_origin_cam: [f32; 4],
     lander_body_up: [f32; 4],
     rock_anchor_cam: [f32; 4],
+    /// Per-(level, face_slot) 25-bit toroidal slot residency masks (9 levels x [h0, h1, a0, a1]).
+    tor_residency: [[u32; 4]; 9],
 }
 
 #[repr(C)]
@@ -3305,6 +3307,7 @@ impl LookdevSession {
         lander_origin_cam: [0.0; 4],
         lander_body_up: [0.0, 1.0, 0.0, 0.0],
         rock_anchor_cam: [0.0; 4],
+        tor_residency: [[0x01FF_FFFF; 4]; 9],
     };
 
 
@@ -3320,6 +3323,7 @@ impl LookdevSession {
                 | LookdevView::DescentPri2m
                 | LookdevView::DescentPriCutoff
                 | LookdevView::FootpadCloseup
+                | LookdevView::CloseField
         );
         let shadow_res = self.shadow_res;
         let shadow_tex_w = if use_2cascade_csm { shadow_res * 2 } else { shadow_res };
@@ -3898,6 +3902,7 @@ impl LookdevSession {
                     let ring = self.toroidal_cache.ring();
                     let packed = crate::toroidal::pack_faces_uniform_with_ring(&faces, ring);
                     toroidal_faces_packed = Some(packed);
+                    uniforms.tor_residency = self.toroidal_cache.residency_masks([eye_out.x, eye_out.y, eye_out.z]);
                     let horizon_off = std::env::var("NOVA_HORIZON_OFF").as_deref() == Ok("1");
                     if !horizon_off && !matches!(req.view, LookdevView::LowLunarOrbit) {
                         let t_hz = std::time::Instant::now();
@@ -4739,8 +4744,17 @@ impl LookdevSession {
                     LookdevView::LanderPadCrosslit | LookdevView::DescentPriCutoff => 24.0_f32,
                     LookdevView::FootpadCloseup => 14.0_f32,
                     LookdevView::BoulderField => 48.0_f32,
-                    // Cover the NAC patch so the ortho does not stamp a smaller dark square.
-                    LookdevView::CloseField => 2200.0_f32,
+                    // Tight near cascade around the lander (~18-28 m). Far cascade (c1)
+                    // covers terrain; a 2200 m single ortho made strut shadows ~2 m/texel
+                    // and painted a bright circular cascade-edge halo at 120-167 m.
+                    LookdevView::CloseField => {
+                        let hat = req
+                            .live_sim_pose
+                            .as_ref()
+                            .map(|sp| sp.hat_m as f32)
+                            .unwrap_or(200.0);
+                        (18.0_f32).max(hat * 0.12).min(28.0)
+                    },
                     // Near/LLO: ortho must cover the visible ground; a tight box reads as a gray square.
                     LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::NearFieldLowSunUpright => 9000.0_f32,
                     LookdevView::LowLunarOrbit | LookdevView::LowSunLimb => 28000.0_f32,
@@ -5393,8 +5407,7 @@ impl LookdevSession {
         // Depth slack: pad needs lander+nearby craters; close/near need NAC relief
         // (~133 m) plus margin for sun-oblique paths through the volume.
         let depth_slack = match req.view {
-            LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup => 48.0_f32,
-            LookdevView::CloseField => 280.0_f32,
+            LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup | LookdevView::CloseField => 48.0_f32,
             LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::NearFieldLowSunUpright => 420.0_f32,
             LookdevView::LowLunarOrbit | LookdevView::LowSunLimb => 900.0_f32,
             LookdevView::Orbital | LookdevView::EarthLimb => 80.0_f32,
@@ -5424,7 +5437,7 @@ impl LookdevSession {
         uniforms.shadow_enabled = 1.0;
         // Constant bias kept modest; slope-scale lives in sample_shadow (WGSL).
         uniforms.shadow_bias = match (req.view, settings.tier) {
-            (LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup, _) => 0.00055,
+            (LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup | LookdevView::CloseField, _) => 0.00055,
             (_, crate::QualityTier::Low) => 0.0025,
             _ => 0.0015,
         };

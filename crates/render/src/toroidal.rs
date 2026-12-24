@@ -747,11 +747,20 @@ fn spawn_toroidal_worker(
             let pool = if pak_readers.is_empty() {
                 None
             } else {
-                Some(crate::pak::PakDecodePool::new(pak_readers, 2))
+                Some(crate::pak::PakDecodePool::new(pak_readers, 4))
             };
             let stored_n = A_STORED as usize;
             let tile_n = TILE as usize;
-            while let Ok(req) = req_rx.recv() {
+            let mut pending: Vec<AsyncTileReq> = Vec::new();
+            while let Ok(first) = req_rx.recv() {
+                pending.push(first);
+                while let Ok(more) = req_rx.try_recv() {
+                    pending.push(more);
+                }
+                // Coarsest levels first so fallback levels stay resident during 30x PDI.
+                pending.sort_by_key(|r| (r.level, r.is_albedo));
+                let batch = std::mem::take(&mut pending);
+                for req in batch {
                 let bytes = if !req.is_albedo {
                     let h_key = crate::pak::TileKey::new(
                         crate::pak::TileKind::HeightR16,
@@ -857,7 +866,8 @@ fn spawn_toroidal_worker(
                     })
                     .is_err()
                 {
-                    break;
+                    return;
+                }
                 }
             }
         });
@@ -1626,6 +1636,54 @@ impl ToroidalCache {
 
         stats.page_in_ms = t0.elapsed().as_secs_f64() * 1e3;
         stats
+    }
+    /// Per-(face_slot, level) 25-bit residency bitmask for the 5x5 toroidal ring.
+    /// Layout: 9 vec4<u32> entries (levels 0..8): [h_slot0, h_slot1, a_slot0, a_slot1].
+    /// Bit (sy * 5 + sx) is 1 iff slot (sx, sy) holds the exact tile (ti, tj) for camera_world.
+    /// In non-live (static / LLO) mode all bits are 1 so 100 km LLO stays bit-identical.
+    pub fn residency_masks(&self, camera_world: [f64; 3]) -> [[u32; 4]; 9] {
+        const ALL_RESIDENT: u32 = 0x01FF_FFFF;
+        let mut out = [[ALL_RESIDENT; 4]; 9];
+        let ring = self.ring;
+        if ring != 5 || !self.live_slots.iter().any(|s| s.is_some()) {
+            return out;
+        }
+        for level in 0..HEIGHT_LEVELS {
+            let n = tiles_per_face(level);
+            let span = ring.min(n);
+            for slot in 0..2 {
+                let Some(face) = self.live_slots[slot] else {
+                    out[level as usize][slot] = 0;
+                    out[level as usize][2 + slot] = 0;
+                    continue;
+                };
+                let (fcu, fcv) = face_uv(face, camera_world);
+                let ct_i = ((fcu * n as f64) as i32).clamp(0, n - 1);
+                let ct_j = ((fcv * n as f64) as i32).clamp(0, n - 1);
+                let oi = window_origin_ring(ct_i, n, ring);
+                let oj = window_origin_ring(ct_j, n, ring);
+                let mut hm = 0_u32;
+                let mut am = 0_u32;
+                for tj in oj..oj + span {
+                    let sy = tj.rem_euclid(ring);
+                    for ti in oi..oi + span {
+                        let sx = ti.rem_euclid(ring);
+                        let bit = 1_u32 << ((sy * 5 + sx) as u32);
+                        if self.h_slots.get(&(slot, level, sx, sy)) == Some(&(ti, tj)) {
+                            hm |= bit;
+                        }
+                        if level < ALBEDO_LEVELS
+                            && self.a_slots.get(&(slot, level, sx, sy)) == Some(&(ti, tj))
+                        {
+                            am |= bit;
+                        }
+                    }
+                }
+                out[level as usize][slot] = hm;
+                out[level as usize][2 + slot] = am;
+            }
+        }
+        out
     }
 }
 

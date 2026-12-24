@@ -999,7 +999,7 @@ impl CollarTier {
     pub const fn for_altitude_m(alt_m: f64) -> Self {
         if alt_m >= 40_000.0 {
             Self::None
-        } else if alt_m >= 3_000.0 {
+        } else if alt_m >= 6_000.0 {
             Self::High
         } else if alt_m >= 400.0 {
             Self::Mid
@@ -1123,6 +1123,86 @@ pub fn build_sldem_clipmap_ex_f64(
         levels,
         false, // legacy FAR_LEVELS / LLO: bit-identical keep+no weld
     )
+}
+
+/// Append downward-extending skirts on every mesh boundary edge.
+/// Boundary edges are those referenced by exactly one triangle. Skirt verts are
+/// pushed toward the Moon center by a depth that scales with local edge length
+/// so both the +/-10 m pad ring and the +/-60 km outer ring hide cracks at grazing
+/// angles without introducing visible walls under nadir views.
+fn append_collar_edge_skirts(
+    positions: &mut Vec<[f32; 3]>,
+    positions_f64: &mut Vec<[f64; 3]>,
+    uvs: &mut Vec<[f32; 2]>,
+    indices: &mut Vec<u32>,
+) {
+    if indices.len() < 3 || positions_f64.is_empty() {
+        return;
+    }
+    use std::collections::HashMap;
+    let mut edge_use: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut edge_tri: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
+    for tri in indices.chunks_exact(3) {
+        let a = tri[0];
+        let b = tri[1];
+        let c = tri[2];
+        for (i0, i1) in [(a, b), (b, c), (c, a)] {
+            let key = if i0 < i1 { (i0, i1) } else { (i1, i0) };
+            *edge_use.entry(key).or_insert(0) += 1;
+            edge_tri.insert(key, (i0, i1));
+        }
+    }
+    let boundary: Vec<((u32, u32), (u32, u32))> = edge_use
+        .into_iter()
+        .filter(|(_, n)| *n == 1)
+        .filter_map(|(k, _)| edge_tri.get(&k).copied().map(|w| (k, w)))
+        .collect();
+    if boundary.is_empty() {
+        return;
+    }
+
+    let mut skirt_of: HashMap<u32, u32> = HashMap::new();
+    let mut next = positions_f64.len() as u32;
+    let mut new_pos: Vec<[f32; 3]> = Vec::new();
+    let mut new_pos64: Vec<[f64; 3]> = Vec::new();
+    let mut new_uv: Vec<[f32; 2]> = Vec::new();
+    let mut new_indices: Vec<u32> = Vec::with_capacity(boundary.len() * 6);
+
+    for (_key, (i0, i1)) in boundary {
+        let p0 = positions_f64[i0 as usize];
+        let p1 = positions_f64[i1 as usize];
+        let edge_len = ((p0[0] - p1[0]).hypot(p0[2] - p1[2])).hypot(p0[1] - p1[1]);
+
+        let mut ensure = |vi: u32| -> u32 {
+            if let Some(&s) = skirt_of.get(&vi) {
+                return s;
+            }
+            let p = positions_f64[vi as usize];
+            let r = (p[0].hypot(p[2])).hypot(p[1]).max(1.0);
+            let depth = (6.0_f64)
+                .max(edge_len * 0.45)
+                .min(800.0)
+                .min(r * 0.0025);
+            let scale = ((r - depth) / r).max(0.985);
+            let p64 = [p[0] * scale, p[1] * scale, p[2] * scale];
+            let sid = next;
+            next += 1;
+            new_pos64.push(p64);
+            new_pos.push([p64[0] as f32, p64[1] as f32, p64[2] as f32]);
+            new_uv.push(uvs[vi as usize]);
+            skirt_of.insert(vi, sid);
+            sid
+        };
+
+        let s0 = ensure(i0);
+        let s1 = ensure(i1);
+        new_indices.extend_from_slice(&[i0, i1, s1, i0, s1, s0]);
+    }
+
+    positions.extend(new_pos);
+    positions_f64.extend(new_pos64);
+    uvs.extend(new_uv);
+    indices.extend(new_indices);
 }
 
 /// Build an altitude-gated spherical clipmap from an explicit ring table.
@@ -1394,7 +1474,12 @@ pub fn build_sldem_clipmap_levels_f64(
                 let cheb = dlat.abs().max(dlon.abs());
                 if cheb > boundary - 1e-12 && cheb <= boundary + band {
                     let p = positions_f64[vi];
-                    let mut best_r = (p[0].hypot(p[2])).hypot(p[1]);
+                    // Identical CPU height evaluation at this lon/lat (same fn as ring fill).
+                    let h = height_m_sldem_global_or_regional(
+                        lon, lat, sldem_global, sldem, dem,
+                    ) as f64;
+                    let target_r = MOON_RADIUS_M + h;
+                    let mut best_r = target_r;
                     let mut best_d2 = f64::MAX;
                     for (fp, fr) in &fine_edge {
                         let dx = p[0] - fp[0];
@@ -1406,14 +1491,27 @@ pub fn build_sldem_clipmap_levels_f64(
                             best_r = *fr;
                         }
                     }
+                    let spacing_m = c_sp * MOON_RADIUS_M * std::f64::consts::PI / 180.0;
+                    let use_r = if best_d2 < (spacing_m * 0.35).powi(2) {
+                        best_r
+                    } else {
+                        target_r
+                    };
                     let len = (p[0].hypot(p[2])).hypot(p[1]).max(1.0);
-                    let scale = best_r / len;
+                    let scale = use_r / len;
                     let p64 = [p[0] * scale, p[1] * scale, p[2] * scale];
                     positions_f64[vi] = p64;
                     positions[vi] = [p64[0] as f32, p64[1] as f32, p64[2] as f32];
                 }
             }
         }
+    }
+
+    // Downward edge skirts on every ring boundary (descent seam_weld only).
+    // Hides T-junction cracks / ruler-edged ribbons / raised ledge tears that
+    // survive radius welding alone -- especially at grazing 5 deg off-site slopes.
+    if seam_weld {
+        append_collar_edge_skirts(&mut positions, &mut positions_f64, &mut uvs, &mut indices);
     }
 
     // Analytical DEM normals on all clipmap verts (parallelized across CPU cores).

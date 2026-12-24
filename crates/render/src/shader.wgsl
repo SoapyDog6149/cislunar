@@ -48,6 +48,8 @@ struct FrameUniforms {
     lander_body_up: vec4<f32>,
     // xyz = camera-relative anchor offset for cached GPU rock/pebble instances.
     rock_anchor_cam: vec4<f32>,
+    // Per-(level, face_slot) 25-bit toroidal residency masks: [h_slot0, h_slot1, a_slot0, a_slot1].
+    tor_residency: array<vec4<u32>, 9>,
 };
 
 struct MaterialUniforms {
@@ -538,20 +540,24 @@ fn sample_shadow_cascade_tile(
     // Step 9b: Crisp 2x2 bilinear depth compare on tight Cascade 0 (2.15 cm/texel) for razor-sharp
     // strut/hull shadows matching im3_gold_front.png; 3x3 PCF on wider Cascade 1.
     if (tile_x_off == 0) {
-        // 3x3 PCF on Cascade 0 (was 2x2 bilinear) — softens stair-stepped strut shadows.
-        let base_px = vec2<i32>(i32(uv.x * f32(tile_w)), i32(uv.y * f32(tile_h)));
-        var sum0 = 0.0;
-        for (var yi = -1; yi <= 1; yi++) {
-            for (var xi = -1; xi <= 1; xi++) {
-                let px = vec2<i32>(
-                    clamp(base_px.x + xi, 0, tile_w - 1),
-                    clamp(base_px.y + yi, 0, tile_h - 1),
-                );
-                let closest = textureLoad(shadow_map, px, 0);
-                sum0 += select(0.0, 1.0, closest >= recv);
-            }
-        }
-        return vec2<f32>(sum0 / 9.0, edge);
+        // 2x2 bilinear depth compare on Cascade 0 (texel-snapped ortho).
+        // 3x3 PCF only blurred the stair-steps; crisp kernel + ~2 cm/texel near
+        // cascade keeps strut shadows sharp.
+        let base_uv = vec2<f32>(uv.x * f32(tile_w), uv.y * f32(tile_h));
+        let base_px = vec2<i32>(i32(floor(base_uv.x)), i32(floor(base_uv.y)));
+        let f = fract(base_uv);
+        var s00 = 0.0; var s10 = 0.0; var s01 = 0.0; var s11 = 0.0;
+        let p00 = vec2<i32>(clamp(base_px.x, 0, tile_w - 1), clamp(base_px.y, 0, tile_h - 1));
+        let p10 = vec2<i32>(clamp(base_px.x + 1, 0, tile_w - 1), clamp(base_px.y, 0, tile_h - 1));
+        let p01 = vec2<i32>(clamp(base_px.x, 0, tile_w - 1), clamp(base_px.y + 1, 0, tile_h - 1));
+        let p11 = vec2<i32>(clamp(base_px.x + 1, 0, tile_w - 1), clamp(base_px.y + 1, 0, tile_h - 1));
+        s00 = select(0.0, 1.0, textureLoad(shadow_map, p00, 0) >= recv);
+        s10 = select(0.0, 1.0, textureLoad(shadow_map, p10, 0) >= recv);
+        s01 = select(0.0, 1.0, textureLoad(shadow_map, p01, 0) >= recv);
+        s11 = select(0.0, 1.0, textureLoad(shadow_map, p11, 0) >= recv);
+        let sx0 = mix(s00, s10, f.x);
+        let sx1 = mix(s01, s11, f.x);
+        return vec2<f32>(mix(sx0, sx1, f.y), edge);
     }
     let base_px = vec2<i32>(i32(uv.x * f32(tile_w)), i32(uv.y * f32(tile_h)));
     var sum = 0.0;
@@ -901,7 +907,7 @@ fn lit_lunar(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<
         let sun_elev_b = asin(clamp(dot(up_b, sun), -1.0, 1.0));
         let bowl_bounce = smoothstep(0.06, 0.32, h_info.y) * smoothstep(0.02, 0.22, sun_elev_b);
         let in_shadow = 1.0 - shadow * smoothstep(0.0, 0.15, ndotl);
-        eff_ambient = mix(frame.ambient, 0.048, bowl_bounce * in_shadow);
+        eff_ambient = mix(frame.ambient, 0.072, bowl_bounce * in_shadow);
     }
     // Pad exposure stays 2.70; scale lands sunlit ground near IM-3 mid-gray (~113).
     var gain = SUN_IRRADIANCE * 0.44;
@@ -937,7 +943,7 @@ fn oren_nayar_factor(n: vec3<f32>, l: vec3<f32>, v: vec3<f32>, sigma: f32) -> f3
 fn close_regolith_lift_gain(micro_w: f32) -> f32 {
     let cam_alt_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
     let close_w = (1.0 - smoothstep(1200.0, 4000.0, cam_alt_m)) * micro_w;
-    return mix(1.0, 1.85, close_w);
+    return mix(1.0, 1.40, close_w);
 }
 
 // Step 4c: powdery dry lunar regolith BRDF with energy-preserving Oren-Nayar roughness,
@@ -991,7 +997,7 @@ fn lit_lunar_micro(
         let up_b = safe_normalize3(world_p, vec3<f32>(0.0, 1.0, 0.0));
         let sun_elev_b = asin(clamp(dot(up_b, sun), -1.0, 1.0));
         let bowl_bounce = smoothstep(0.04, 0.30, h_info.y) * smoothstep(0.02, 0.22, sun_elev_b);
-        eff_ambient = max(eff_ambient, mix(frame.ambient, 0.052, bowl_bounce * in_shadow_bowl));
+        eff_ambient = max(eff_ambient, mix(frame.ambient, 0.078, bowl_bounce * in_shadow_bowl));
     }
     var gain = SUN_IRRADIANCE * 0.44 * close_regolith_lift_gain(micro_w);
     if (globe) {
@@ -1113,7 +1119,14 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
     let f = fresnel_schlick(max(dot(h, v), 0.0), f0);
     let spec_raw = (d * g * f) / max(4.0 * ndotv * ndotl + 1e-4, 1e-4);
     // Soft highlight shoulder prevents metallic gold Kapton & bus facets from clipping to white at grazing tilt.
-    let specular = spec_raw / (vec3<f32>(1.0) + spec_raw * 0.18);
+    // Stronger highlight shoulder + roughness floor under grazing sun kills beige/silver bus flash.
+    let graze_sun = 1.0 - smoothstep(0.02, 0.22, ndotl);
+    let rough_g = max(roughness, 0.22 + 0.35 * graze_sun * is_bus_panel_zone);
+    let d_g = distribution_ggx(n_mapped, h, rough_g);
+    let g_g = geometry_smith(n_mapped, v, l, rough_g);
+    let spec_g = (d_g * g_g * f) / max(4.0 * ndotv * ndotl + 1e-4, 1e-4);
+    let spec_use = mix(spec_raw, spec_g, graze_sun * is_bus_panel_zone);
+    let specular = spec_use / (vec3<f32>(1.0) + spec_use * mix(0.18, 0.55, graze_sun));
     let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
     let diffuse = kd * albedo / PI;
     let direct = (diffuse * sun_diff + specular * sun_spec) * ndotl * shadow;
@@ -1326,9 +1339,57 @@ fn tor_locate(level: i32, face: i32, uv: vec2<f32>) -> TorLoc {
     if (tile.x < org.x || tile.y < org.y || tile.x >= org.x + span || tile.y >= org.y + span) {
         return out;
     }
+    let slot = vec2<i32>(tile.x % ring, tile.y % ring);
+    if (ring == 5 && level >= 0 && level < 9 && face_slot >= 0 && face_slot < 2) {
+        let entry = frame.tor_residency[u32(level)];
+        let mask = select(entry.y, entry.x, face_slot == 0);
+        let bit = 1u << u32(slot.y * 5 + slot.x);
+        if ((mask & bit) == 0u) {
+            return out;
+        }
+    }
     out.ok = true;
     out.local = px - vec2<f32>(tile) * 256.0;
-    out.slot = vec2<i32>(tile.x % ring, tile.y % ring);
+    out.slot = slot;
+    return out;
+}
+
+fn tor_locate_albedo(level: i32, face: i32, uv: vec2<f32>) -> TorLoc {
+    var out: TorLoc;
+    out.ok = false;
+    out.local = vec2<f32>(0.0);
+    out.slot = vec2<i32>(0);
+    let face_slot = tor_face_slot(face);
+    if (face_slot < 0) {
+        return out;
+    }
+    let n = i32(1u << u32(level));
+    let px = clamp(uv, vec2<f32>(0.0), vec2<f32>(0.999999)) * f32(n * 256);
+    let tile = vec2<i32>(i32(floor(px.x / 256.0)), i32(floor(px.y / 256.0)));
+    let cam = frame.camera_pos_world_f32;
+    let cuv = tor_face_uv(face, cam);
+    let ct = vec2<i32>(
+        clamp(i32(cuv.x * f32(n)), 0, n - 1),
+        clamp(i32(cuv.y * f32(n)), 0, n - 1),
+    );
+    let org = vec2<i32>(tor_origin(ct.x, n), tor_origin(ct.y, n));
+    let ring = tor_ring();
+    let span = min(ring, n);
+    if (tile.x < org.x || tile.y < org.y || tile.x >= org.x + span || tile.y >= org.y + span) {
+        return out;
+    }
+    let slot = vec2<i32>(tile.x % ring, tile.y % ring);
+    if (ring == 5 && level >= 0 && level < 9 && face_slot >= 0 && face_slot < 2) {
+        let entry = frame.tor_residency[u32(level)];
+        let mask = select(entry.w, entry.z, face_slot == 0);
+        let bit = 1u << u32(slot.y * 5 + slot.x);
+        if ((mask & bit) == 0u) {
+            return out;
+        }
+    }
+    out.ok = true;
+    out.local = px - vec2<f32>(tile) * 256.0;
+    out.slot = slot;
     return out;
 }
 
@@ -1421,7 +1482,7 @@ fn tor_ring_margin_blend(level: i32, face: i32, uv: vec2<f32>) -> f32 {
     let d_lo_y = select(999.0, tf.y - f32(org.y), org.y > 0);
     let d_hi_y = select(999.0, f32(org.y + span) - tf.y, org.y + span < n);
     let edge_tiles = min(min(d_lo_x, d_hi_x), min(d_lo_y, d_hi_y));
-    let margin_tiles = max(f32(span) * 0.14, 0.35);
+    let margin_tiles = max(f32(span) * 0.22, 0.55);
     return 1.0 - smoothstep(0.0, margin_tiles, edge_tiles);
 }
 
@@ -1580,7 +1641,7 @@ fn tor_albedo(p: vec3<f32>, ddx_cam_rel: vec3<f32>, ddy_cam_rel: vec3<f32>) -> v
     let cam_alt_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
     let use_aniso = cam_alt_m < 60000.0;
     for (var l = 7; l >= 0; l--) {
-        let loc = tor_locate(l, face, uv);
+        let loc = tor_locate_albedo(l, face, uv);
         if (loc.ok) {
             if (!use_aniso) {
                 return vec4<f32>(tor_albedo_bilinear(l, face, loc), 1.0);
@@ -1589,7 +1650,7 @@ fn tor_albedo(p: vec3<f32>, ddx_cam_rel: vec3<f32>, ddy_cam_rel: vec3<f32>) -> v
             if (l > 0) {
                 let morph = tor_ring_margin_blend(l, face, uv);
                 if (morph > 0.001) {
-                    let loc_c = tor_locate(l - 1, face, uv);
+                    let loc_c = tor_locate_albedo(l - 1, face, uv);
                     if (loc_c.ok) {
                         let c_coarse = tor_albedo_aniso(l - 1, face, loc_c, uv, ddx_cam_rel, ddy_cam_rel);
                         return vec4<f32>(mix(c_fine, c_coarse, morph), 1.0);
@@ -1607,13 +1668,15 @@ fn tor_albedo(p: vec3<f32>, ddx_cam_rel: vec3<f32>, ddy_cam_rel: vec3<f32>) -> v
 // Analytical pixel world-footprint (no unguarded dpdx/dpdy) prevents derivative-NaN traps.
 fn micro_relief_altitude_weight() -> f32 {
     let cam_alt_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
-    return 1.0 - smoothstep(2000.0, 18000.0, cam_alt_m);
+    // Keep micro grit alive through the 8-15 km band (was fading by 2-18 km).
+    return 1.0 - smoothstep(8000.0, 22000.0, cam_alt_m);
 }
 
 // Footprint-driven macro detail envelope (30-50 km -> 4 km; strictly 0 at >= 62 km so 100 km LLO is untouched).
 fn macro_relief_altitude_weight() -> f32 {
     let cam_alt_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
-    return 1.0 - smoothstep(38000.0, 62000.0, cam_alt_m);
+    // Full macro/mid-frequency relief across 15-35 km; 0 at >= 62 km (LLO untouched).
+    return 1.0 - smoothstep(35000.0, 62000.0, cam_alt_m);
 }
 
 fn hash31_micro(p: vec3<f32>) -> f32 {
@@ -2259,7 +2322,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let sy = gnoise3(ps + vec3<f32>(0.0, se, 0.0)) * 0.55 + gnoise3((ps + vec3<f32>(0.0, se, 0.0)) * 2.9 + vec3<f32>(13.1, -9.4, 4.2)) * 0.30
                     + gnoise3((ps + vec3<f32>(0.0, se, 0.0)) * 6.1 + vec3<f32>(-4.2, 8.7, 1.9)) * 0.15;
                 let sg2 = vec2<f32>(sx - s0, sy - s0) / se;
-                n_ts = safe_normalize3(vec3<f32>(n_ts.xy - sg2 * (0.070 * silt_w), n_ts.z), vec3<f32>(0.0, 0.0, 1.0));
+                n_ts = safe_normalize3(vec3<f32>(n_ts.xy - sg2 * (0.095 * silt_w), n_ts.z), vec3<f32>(0.0, 0.0, 1.0));
                 // Sparse tiny clast/pebble albedo flecks (isotropic, no directional streak).
                 let clast = hash31_micro(vec3<f32>(floor(uv_m.x * 9.0), floor(uv_m.y * 9.0), 5.3));
                 alb_delta += select(0.0, (clast - 0.72) * 0.35, clast > 0.82) * silt_w;
@@ -2344,12 +2407,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             // Soft blotchy apron instead of a concentric rim ring.
                             let apron = smoothstep(0.12, 0.34, rp_i) * (1.0 - smoothstep(0.34, 0.52, rp_i));
                             let blotch = 0.55 + 0.45 * hash31_micro(vec3<f32>(dp.x * 9.0, dp.y * 9.0, 2.3 + f32(pi)));
+                            // Albedo/AO imprint only — no radial normal slope (that drew concentric rings).
                             albedo = albedo * (1.0 - 0.22 * bowl * foot_s - 0.06 * apron * blotch * foot_s);
                             micro_cavity_ao = micro_cavity_ao * (1.0 - 0.18 * bowl * foot_s);
-                            let dir_p = dp / max(rp, 1e-4);
-                            let slope_p = (apron * blotch * 0.14 - bowl * 0.18) * foot_s;
-                            let pg = (tang_e * dir_p.x + tang_n * dir_p.y) * slope_p;
-                            lunar_n = safe_normalize3(lunar_n - (pg - lunar_n * dot(pg, lunar_n)), lunar_n);
                         }
                     }
                 }
@@ -2363,12 +2423,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // view (dot(N, V) < 0.02), blend it toward smooth up so the horizon does not
     // go black. Only on the height-tile path (local_n_half_deg > 0).
     if (frame.local_n_half_deg > 0.5 && mode < 1.5) {
+        let cam_alt_g = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
         let ndv = dot(lunar_n, view_dir);
-        if (ndv < 0.02) {
-            let wp_g = in.cam_rel + frame.camera_pos_world_f32;
-            let up_g = normalize(wp_g);
-            let w_g = clamp((0.02 - ndv) / 0.02, 0.0, 1.0);
-            lunar_n = normalize(mix(lunar_n, up_g, w_g));
+        if (cam_alt_g >= 60000.0) {
+            // Keep 100 km LLO bit-identical.
+            if (ndv < 0.02) {
+                let wp_g = in.cam_rel + frame.camera_pos_world_f32;
+                let up_g = normalize(wp_g);
+                let w_g = clamp((0.02 - ndv) / 0.02, 0.0, 1.0);
+                lunar_n = normalize(mix(lunar_n, up_g, w_g));
+            }
+        } else if (ndv < 0.10) {
+            // Smooth tilt toward view_dir preserves sunlit slope azimuth (eliminates
+            // sharp flat-grey rim specks on alt_8.5km / alt_4.0km & slope puddles).
+            let push = max(0.04 - ndv, 0.0) * smoothstep(0.10, -0.02, ndv);
+            lunar_n = safe_normalize3(lunar_n + view_dir * push, lunar_n);
         }
     }
 
@@ -2522,6 +2591,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         } else {
             lit = lit_lunar(albedo, lunar_n, sun, view_dir, in.cam_rel);
         }
+        // Soft contact AO under the lander body / footpads (planted look, not hovering).
+        if (frame.lander_origin_cam.w > 0.5) {
+            let rel_l = in.cam_rel - frame.lander_origin_cam.xyz;
+            let up_l = safe_normalize3(frame.lander_body_up.xyz, vec3<f32>(0.0, 1.0, 0.0));
+            let along_up = dot(rel_l, up_l);
+            let horiz = rel_l - up_l * along_up;
+            let rh = length(horiz);
+            let under_body = (1.0 - smoothstep(0.6, 3.8, rh)) * (1.0 - smoothstep(0.35, 2.8, abs(along_up)));
+            // Extra pad contact cups when footpad imprint is active.
+            let pad_s = frame.csm_vfx_flags.z;
+            let under_pad = pad_s * (1.0 - smoothstep(0.15, 0.55, rh)) * (1.0 - smoothstep(0.2, 1.2, abs(along_up)));
+            lit *= 1.0 - 0.32 * under_body - 0.22 * under_pad;
+        }
         // Step 9b: Dynamic ground impingement glow pool beneath active thruster (< 40 m AGL).
         // Ground impingement glow: strictly < 40 m AGL, pool radius capped
         // (pri_glow_params.w is HAT; using it raw made a ~140 m white disk at 167 m).
@@ -2650,7 +2732,7 @@ fn fs_rock(in: VsRockOut) -> @location(0) vec4<f32> {
     let shadow = mix(1.0, shadow_raw, smoothstep(0.02, 0.14, ndotl));
     let gain = SUN_IRRADIANCE * 0.44 * GLOBE_LIGHT_GAIN * close_regolith_lift_gain(1.0);
     // Subtle sunlit-regolith ground bounce softens pure-black shadow faces on 3D boulders.
-    let rock_amb = max(frame.ambient, 0.052 * mix(0.70, 1.0, clamp(-dot(n, up_dir) * 0.5 + 0.5, 0.0, 1.0)));
+    let rock_amb = max(frame.ambient, 0.088 * mix(0.75, 1.0, clamp(-dot(n, up_dir) * 0.5 + 0.5, 0.0, 1.0)));
     var lit = albedo * (rock_amb + (1.0 - rock_amb) * photo * shadow) * gain / PI;
     // Step 9b: Ground impingement glow pool illuminates pebbles & rocks beneath active thruster.
     if (frame.pri_glow_params.x > 0.001 && frame.pri_glow_params.w < 40.0) {
