@@ -5111,14 +5111,10 @@ impl LookdevSession {
             // Snap world scatter to a coarse grid. Live 0.3-3 km previously used
             // 0.001 deg (~30 m) and rebuilt generate_world_rocks (~28 ms) nearly every
             // frame while the lander crawled; 1600 m scatter radius tolerates ~500 m.
+            // Fixed live snap (~455 m). Altitude-varying quanta caused false
+            // cache misses whenever the lander crossed the 300/80 m thresholds.
             let snap_deg = if req.live_sim_pose.is_some() {
-                if cam_alt_m > 300.0 {
-                    0.02_f64 // ~606 m
-                } else if cam_alt_m > 80.0 {
-                    0.008_f64 // ~242 m
-                } else {
-                    0.003_f64 // ~91 m near pad
-                }
+                0.015_f64
             } else {
                 0.001_f64
             };
