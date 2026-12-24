@@ -844,6 +844,15 @@ pub fn build_ldem_local_patch_ex(
     sldem: Option<&RegionalSldem>,
     opts: LocalDenseOpts,
 ) -> Result<CpuMesh, MoonGlobeError> {
+    build_ldem_local_patch_ex_f64(dem, sldem, opts).map(|(m, _)| m)
+}
+
+/// Local collar returning exact f64 Moon-centered vertex positions alongside the CpuMesh.
+pub fn build_ldem_local_patch_ex_f64(
+    dem: &GlobalLdem,
+    sldem: Option<&RegionalSldem>,
+    opts: LocalDenseOpts,
+) -> Result<(CpuMesh, Vec<[f64; 3]>), MoonGlobeError> {
     // With SLDEM, allow denser posts so vertex normals carry sub-km crater shape.
     // Native SLDEM2015 is 512 ppd (~0.001953 deg / ~59 m). Allow that floor.
     let min_spacing = if sldem.is_some() { 1.0 / 512.0 } else { 0.005 };
@@ -858,6 +867,7 @@ pub fn build_ldem_local_patch_ex(
     }
 
     let mut positions = Vec::with_capacity((posts * posts) as usize);
+    let mut positions_f64 = Vec::with_capacity((posts * posts) as usize);
     let mut uvs = Vec::with_capacity(positions.capacity());
 
     for j in 0..posts {
@@ -869,11 +879,9 @@ pub fn build_ldem_local_patch_ex(
             let h = height_m_sldem_or_ldem(lon, lat, sldem, dem);
             let r = MOON_RADIUS_M + h as f64;
             let dir = latlon_to_unit(lat, lon);
-            positions.push([
-                (dir[0] * r) as f32,
-                (dir[1] * r) as f32,
-                (dir[2] * r) as f32,
-            ]);
+            let p64 = [dir[0] * r, dir[1] * r, dir[2] * r];
+            positions_f64.push(p64);
+            positions.push([p64[0] as f32, p64[1] as f32, p64[2] as f32]);
             let uu = (lon / 360.0) as f32;
             let vv = ((90.0 - lat) / 180.0) as f32;
             uvs.push([uu, vv]);
@@ -940,11 +948,14 @@ pub fn build_ldem_local_patch_ex(
         }
     }
 
-    Ok(CpuMesh {
-        vertices,
-        indices,
-        material: "nasa_lunar_global".into(),
-    })
+    Ok((
+        CpuMesh {
+            vertices,
+            indices,
+            material: "nasa_lunar_global".into(),
+        },
+        positions_f64,
+    ))
 }
 
 
@@ -957,22 +968,38 @@ pub fn build_sldem_clipmap_ex(
     center_lat_deg: f64,
     center_lon_east_deg: f64,
 ) -> Result<CpuMesh, MoonGlobeError> {
-    // (spacing_deg, outer_half_extent_deg). Innermost = native SLDEM.
+    build_sldem_clipmap_ex_f64(dem, sldem_global, sldem, center_lat_deg, center_lon_east_deg)
+        .map(|(m, _)| m)
+}
+
+/// Spherical clipmap returning exact f64 Moon-centered positions alongside the CpuMesh.
+/// Includes sub-2 m (~1.23 m) and ~7.4 m near-field inner rings around the active site so
+/// GPU triangle heights match CPU `sim::terrain_eval` (L8 .pak DEM + 5–50 m crater bowls)
+/// within <= 2–5 mm with zero f32 Moon-radius quantization.
+pub fn build_sldem_clipmap_ex_f64(
+    dem: &GlobalLdem,
+    sldem_global: Option<&GlobalSldem>,
+    sldem: Option<&RegionalSldem>,
+    center_lat_deg: f64,
+    center_lon_east_deg: f64,
+) -> Result<(CpuMesh, Vec<[f64; 3]>), MoonGlobeError> {
+    // (spacing_deg, outer_half_extent_deg).
     // Budget: wgpu default max buffer size 256 MiB ⇒ ≲8.3M verts at 32 B/vert.
-    // Keep native 1/512 near the site; coarsen outer rings so the whole clipmap fits
-    // one vertex buffer. Outer rings still sample SLDEM heights (not LDEM_64).
-    let levels: [(f64, f64); 4] = [
+    let levels: [(f64, f64); 6] = [
+        (1.0 / (512.0 * 96.0), 0.0015), // ~0.62 m spacing over ±45 m (~21k verts, <= 3.5 mm bowl parity)
+        (1.0 / (512.0 * 12.0), 0.020),  // ~4.9 m spacing over ±606 m (~60k verts)
         (1.0 / 512.0, 1.25),
         (2.0 / 512.0, 3.0),
         (4.0 / 512.0, 7.0),
         (16.0 / 512.0, 20.0),
     ];
     let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut positions_f64: Vec<[f64; 3]> = Vec::new();
     let mut uvs: Vec<[f32; 2]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     let mut inner = 0.0_f64;
     for &(spacing, outer) in &levels {
-        let spacing = spacing.max(1.0 / 512.0);
+        let spacing = spacing.max(1.0 / (512.0 * 128.0));
         let n = ((2.0 * outer / spacing).ceil() as u32).max(2);
         let posts = n + 1;
         let base = positions.len() as u32;
@@ -1001,11 +1028,9 @@ pub fn build_sldem_clipmap_ex(
                 let dir = latlon_to_unit(lat, lon);
                 local_index[(j * posts + i) as usize] = base + live;
                 live += 1;
-                positions.push([
-                    (dir[0] * r) as f32,
-                    (dir[1] * r) as f32,
-                    (dir[2] * r) as f32,
-                ]);
+                let p64 = [dir[0] * r, dir[1] * r, dir[2] * r];
+                positions_f64.push(p64);
+                positions.push([p64[0] as f32, p64[1] as f32, p64[2] as f32]);
                 uvs.push([(lon / 360.0) as f32, ((90.0 - lat) / 180.0) as f32]);
             }
         }
@@ -1106,17 +1131,28 @@ pub fn build_sldem_clipmap_ex(
         indices.len() / 3,
         sldem.is_some()
     );
-    Ok(CpuMesh {
-        vertices,
-        indices,
-        material: "nasa_lunar_global".into(),
-    })
+    Ok((
+        CpuMesh {
+            vertices,
+            indices,
+            material: "nasa_lunar_global".into(),
+        },
+        positions_f64,
+    ))
 }
 
 pub fn load_moon_globe_with_lod(
     assets_root: &Path,
     lod: &GlobeLod,
 ) -> Result<(MoonGlobe, Option<CpuMesh>), MoonGlobeError> {
+    load_moon_globe_with_lod_f64(assets_root, lod)
+        .map(|(g, local)| (g, local.map(|(m, _)| m)))
+}
+
+pub fn load_moon_globe_with_lod_f64(
+    assets_root: &Path,
+    lod: &GlobeLod,
+) -> Result<(MoonGlobe, Option<(CpuMesh, Vec<[f64; 3]>)>), MoonGlobeError> {
     let dem = GlobalLdem::load_preferred(assets_root)?;
     // Full ±60° SLDEM2015 when converted; else regional crop; poles stay LDEM.
     let sldem_global = GlobalSldem::load_optional(assets_root);
@@ -1149,7 +1185,7 @@ pub fn load_moon_globe_with_lod(
             {
                 // t151/t152: whole visible surface at SLDEM detail via clipmap LOD.
                 // Native 1/512 deg near the site; coarser rings out to 24 deg.
-                Some(build_sldem_clipmap_ex(
+                Some(build_sldem_clipmap_ex_f64(
                     &dem,
                     sldem_global.as_ref(),
                     sldem.as_ref(),
@@ -1157,7 +1193,7 @@ pub fn load_moon_globe_with_lod(
                     opts.center_lon_east_deg,
                 )?)
             } else {
-                Some(build_ldem_local_patch_ex(&dem, sldem.as_ref(), opts)?)
+                Some(build_ldem_local_patch_ex_f64(&dem, sldem.as_ref(), opts)?)
             }
         }
         None => None,

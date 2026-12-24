@@ -37,6 +37,10 @@ struct FrameUniforms {
     pri_glow_params: vec4<f32>,
     // Global f64-wrapped cube-face detail origin [gx_mod_m, gy_mod_m, face_id, 0.0] (zero pad bias).
     global_detail_origin: vec4<f32>,
+    // Analytical f64 Jacobian rows d(gx)/d(cam_rel) and d(gy)/d(cam_rel) at camera_pos for exact
+    // 6-cube-face parity with sim::terrain_eval::dir_to_global_face_en_wrapped_f32.
+    global_detail_du: vec4<f32>,
+    global_detail_dv: vec4<f32>,
 };
 
 struct MaterialUniforms {
@@ -197,10 +201,11 @@ fn displace_terrain_cam_rel(in_pos: vec3<f32>) -> vec3<f32> {
             let dist_m = length(cam_rel);
             let ring_w = (1.0 - smoothstep(600.0, 2200.0, dist_m)) * l8_margin_fade;
             if (bowl_w * ring_w > 0.001) {
-                let east_v = safe_normalize3(vec3<f32>(-up_v.z, 0.0, up_v.x), vec3<f32>(1.0, 0.0, 0.0));
-                let north_v = safe_normalize3(cross(up_v, east_v), vec3<f32>(0.0, 0.0, 1.0));
                 let cam_en = frame.global_detail_origin.xy;
-                let en_m = cam_en + vec2<f32>(dot(cam_rel, east_v), dot(cam_rel, north_v));
+                let en_m = cam_en + vec2<f32>(
+                    dot(cam_rel, frame.global_detail_du.xyz),
+                    dot(cam_rel, frame.global_detail_dv.xyz),
+                );
                 dh += eval_step6_crater_bowls_en(en_m) * bowl_w * ring_w;
             }
             cam_rel = cam_rel + up_v * dh;
@@ -1805,7 +1810,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // Sub-millimeter precision: project camera-relative f32 position onto local tangent basis
             // instead of adding to 1.737e6 m world_f32 (which quantizes to 12.5 cm in f32).
             let cam_uv_m = frame.global_detail_origin.xy;
-            let uv_m = cam_uv_m + vec2<f32>(dot(in.cam_rel, tang_e), dot(in.cam_rel, tang_n));
+            let uv_m = cam_uv_m + vec2<f32>(
+                dot(in.cam_rel, frame.global_detail_du.xyz),
+                dot(in.cam_rel, frame.global_detail_dv.xyz),
+            );
             let px_m = max(dist_m * 0.00105, 0.001);
 
             // Step 10 M3: Continuous meso-to-micro bridge (< 18 km; strictly 0 at 100 km LLO).

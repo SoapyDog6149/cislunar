@@ -109,9 +109,9 @@ impl Default for RegolithContactParams {
     }
 }
 
-/// Default Nova-C probe set: 4 footpads + engine nozzle + lower tank ring + upper bus safety probes.
+/// Default Nova-C probe set: 6 hexagonal footpads + engine nozzle + lower tank ring + upper bus safety probes.
 pub fn default_nova_c_probes() -> Vec<ContactProbe> {
-    let mut probes = Vec::with_capacity(9);
+    let mut probes = Vec::with_capacity(15);
     for &fp in &FOOTPADS_BODY_M {
         probes.push(ContactProbe {
             pos_body_m: fp,
@@ -522,9 +522,9 @@ mod tests {
         let surface = SlopedPlaneSurface { slope_x: 0.0 };
         let probes = default_nova_c_probes();
         let params = RegolithContactParams::default();
-        // 0.60 m boulder embedded 28% -> exposed crown height = 0.432 m under the (+1.32, +1.32) footpad
+        // 0.60 m boulder embedded 28% -> exposed crown height = 0.432 m under footpad 0
         let boulder = BoulderCollider {
-            base_enu_m: [1.32, 1.32, 0.0],
+            base_enu_m: [FOOTPADS_BODY_M[0][0], FOOTPADS_BODY_M[0][1], 0.0],
             radius_m: 0.38,
             full_height_m: 0.60,
             embed_frac: 0.28,
@@ -586,8 +586,8 @@ mod tests {
         let probes = default_nova_c_probes();
         let params = RegolithContactParams::default();
         // Start above sloped ground with downhill lateral drift & tip-over angular rate
-        let mut state = LanderContactState::nova_c_dry([0.0, 0.0, 2.85], [-2.1, 0.0, -0.8]);
-        state.omega_body = [0.0, -0.48, 0.0];
+        let mut state = LanderContactState::nova_c_dry([0.0, 0.0, 3.15], [-2.6, 0.0, -0.8]);
+        state.omega_body = [0.0, -0.95, 0.0];
         let mut hull_contact_ticks = 0usize;
         let mut max_tilt = 0.0_f64;
         let mut max_pen = 0.0_f64;
@@ -639,6 +639,18 @@ mod tests {
         assert!(com_clearance > 0.30, "CoM tunneled into terrain: clearance={com_clearance:.3} m");
         assert!(max_pen < 0.10, "excessive penetration during tip-over: {max_pen}");
         assert!(max_fn < 2.0e5, "unbounded contact impulse during tip-over: {max_fn}");
+    }
+
+    #[test]
+    fn default_nova_c_probes_has_six_hexagonal_footpads() {
+        let probes = default_nova_c_probes();
+        let pads: Vec<_> = probes.iter().filter(|p| p.is_footpad).collect();
+        assert_eq!(pads.len(), 6, "Nova-C has 6 landing legs / footpads");
+        for p in &pads {
+            let r = (p.pos_body_m[0].hypot(p.pos_body_m[1]));
+            assert!((r - 2.01).abs() < 0.08, "expected hex footpad radius ~2.01 m, got {r:.3}");
+            assert!((p.pos_body_m[2] - (-1.92)).abs() < 1e-6);
+        }
     }
 
     #[test]

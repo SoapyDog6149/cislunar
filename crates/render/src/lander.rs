@@ -198,20 +198,25 @@ pub fn load_lander(asset_dir: &Path) -> Result<LanderCpu, LanderLoadError> {
 }
 
 
+/// Number of landing legs / footpads on Nova-C (IM-1 / IM-3 hexagonal 6-leg gear).
+pub const NOVA_C_FOOTPAD_COUNT: usize = 6;
+
 /// Footpad sole geometry extracted from the loaded Nova-C lander mesh in model coordinates
 /// (`+Y` = up, `X` = east, `-Z` = north).
 #[derive(Clone, Copy, Debug)]
 pub struct LanderFootpadGeometry {
-    /// Lowest Y coordinate across all lander vertices (sole bottom in model space, metres).
+    /// Lowest Y coordinate across all lander vertices (bottommost sole vertex in model space, metres).
     pub sole_y_m: f32,
     /// Highest Y coordinate across all lander vertices (metres).
     pub top_y_m: f32,
-    /// Exact 4 footpad horizontal `(east_m, north_m)` footprint centers and sole Y (metres).
-    pub pads_enu: [[f64; 2]; 4],
+    /// Exact 6 footpad horizontal `(east_m, north_m)` footprint centers (metres), sorted by azimuth.
+    pub pads_enu: [[f64; 2]; NOVA_C_FOOTPAD_COUNT],
+    /// Per-pad bottommost Y coordinate in model space (metres).
+    pub pad_min_y_m: [f32; NOVA_C_FOOTPAD_COUNT],
 }
 
 impl LanderCpu {
-    /// Compute exact mesh vertical bounds and 4 footpad horizontal footprints in body/ENU metres.
+    /// Compute exact mesh vertical bounds and all 6 hexagonal footpad footprints in body/ENU metres.
     pub fn footpad_geometry(&self) -> LanderFootpadGeometry {
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
@@ -221,33 +226,59 @@ impl LanderCpu {
                 max_y = max_y.max(v.position[1]);
             }
         }
-        // Collect vertices within 0.08 m of sole_y_m grouped into the 4 quadrants (east=x, north=-z)
-        let mut sum_e = [0.0_f64; 4];
-        let mut sum_n = [0.0_f64; 4];
-        let mut cnt = [0usize; 4];
+        // Cluster sole vertices (within 0.08 m of min_y, radius > 0.5 m) into distinct footpads.
+        let mut clusters: Vec<(f64, f64, f32, usize)> = Vec::new();
         for m in &self.meshes {
             for v in &m.vertices {
                 if v.position[1] <= min_y + 0.08 {
                     let e = v.position[0] as f64;
                     let n = -(v.position[2] as f64);
-                    let q = (if e >= 0.0 { 0 } else { 1 }) + (if n >= 0.0 { 0 } else { 2 });
-                    sum_e[q] += e;
-                    sum_n[q] += n;
-                    cnt[q] += 1;
+                    if e * e + n * n < 0.25 {
+                        continue;
+                    }
+                    let mut matched = None;
+                    for (ci, c) in clusters.iter().enumerate() {
+                        let ce = c.0 / c.3 as f64;
+                        let cn = c.1 / c.3 as f64;
+                        if (e - ce).hypot(n - cn) < 0.55 {
+                            matched = Some(ci);
+                            break;
+                        }
+                    }
+                    if let Some(ci) = matched {
+                        clusters[ci].0 += e;
+                        clusters[ci].1 += n;
+                        clusters[ci].2 = clusters[ci].2.min(v.position[1]);
+                        clusters[ci].3 += 1;
+                    } else {
+                        clusters.push((e, n, v.position[1], 1));
+                    }
                 }
             }
         }
-        let defaults = [[1.32, 1.32], [-1.32, 1.32], [1.32, -1.32], [-1.32, -1.32]];
-        let mut pads_enu = defaults;
-        for q in 0..4 {
-            if cnt[q] > 0 {
-                pads_enu[q] = [sum_e[q] / cnt[q] as f64, sum_n[q] / cnt[q] as f64];
+        // Sort clusters by azimuth angle in [0, 2pi) for deterministic pad0..pad5 ordering.
+        clusters.sort_by(|a, b| {
+            let aa = (a.1 / a.3 as f64).atan2(a.0 / a.3 as f64).rem_euclid(std::f64::consts::TAU);
+            let bb = (b.1 / b.3 as f64).atan2(b.0 / b.3 as f64).rem_euclid(std::f64::consts::TAU);
+            aa.total_cmp(&bb)
+        });
+        // Hexagonal fallback if a synthetic test mesh has fewer than 6 pad clusters.
+        let mut pads_enu = [[0.0_f64; 2]; NOVA_C_FOOTPAD_COUNT];
+        let mut pad_min_y_m = [min_y; NOVA_C_FOOTPAD_COUNT];
+        for i in 0..NOVA_C_FOOTPAD_COUNT {
+            if let Some(&(se, sn, pmin, cnt)) = clusters.get(i) {
+                pads_enu[i] = [se / cnt as f64, sn / cnt as f64];
+                pad_min_y_m[i] = pmin;
+            } else {
+                let ang = (i as f64) * std::f64::consts::FRAC_PI_3;
+                pads_enu[i] = [1.80 * ang.cos(), 1.80 * ang.sin()];
             }
         }
         LanderFootpadGeometry {
             sole_y_m: min_y,
             top_y_m: max_y,
             pads_enu,
+            pad_min_y_m,
         }
     }
 }
@@ -262,11 +293,17 @@ mod tests {
     }
 
     #[test]
-    fn footpad_geometry_reports_exact_sole_y_and_four_pads() {
+    fn footpad_geometry_reports_exact_sole_y_and_six_pads() {
         let lander = load_lander(&asset_dir()).expect("lander assets present");
         let g = lander.footpad_geometry();
-        eprintln!("LANDER_GEOM sole_y_m={:.4} top_y_m={:.4} pads_enu={:?}", g.sole_y_m, g.top_y_m, g.pads_enu);
+        eprintln!("LANDER_GEOM sole_y_m={:.4} top_y_m={:.4} pads_enu={:?} pad_min_y_m={:?}", g.sole_y_m, g.top_y_m, g.pads_enu, g.pad_min_y_m);
         assert!(g.top_y_m > g.sole_y_m + 2.0);
+        assert_eq!(g.pads_enu.len(), NOVA_C_FOOTPAD_COUNT);
+        for i in 0..NOVA_C_FOOTPAD_COUNT {
+            let r = g.pads_enu[i][0].hypot(g.pads_enu[i][1]);
+            assert!((r - 2.01).abs() < 0.08, "pad {i} radius {r:.3} m");
+            assert!((g.pad_min_y_m[i] - g.sole_y_m).abs() < 0.002, "pad {i} min_y mismatch");
+        }
     }
 
     #[test]
