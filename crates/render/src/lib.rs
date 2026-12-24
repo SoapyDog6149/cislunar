@@ -49,7 +49,13 @@ pub use rocks::{
     DemRockHeightSource, RockHeightSource, WorldRock, COLLIDER_BUBBLE_RADIUS_M,
     COLLIDER_MIN_HEIGHT_M, ROCK_SCATTER_MAX_RADIUS_M,
 };
-pub use plume::{engine_glow_quads, nested_mesh_plume, volumetric_bounds_cone, NozzleAssumptions};
+pub use plume::{
+    engine_glow_quads, engine_glow_quads_gimbaled, nested_mesh_plume, nested_mesh_plume_gimbaled,
+    nova_c_rcs_mounts, tvc_actuator_struts_mesh, volumetric_bounds_cone,
+    volumetric_bounds_cone_gimbaled, BellThermalState, NozzleAssumptions, RcsPulseState,
+    RcsThrusterMount, TvcState, BELL_EXIT_MODEL, BELL_PIVOT_MODEL, TVC_MAX_DEFLECTION_DEG,
+    TVC_MAX_DEFLECTION_RAD, TVC_MAX_SLEW_RAD_S,
+};
 pub use settings::{PlumeMode, RenderSettings, StreamingPreset};
 pub use terrain::{
     load_nasa_reiner_heightfield, build_nac_albedo_matched_feathered, load_nasa_reiner_heightfield_moon_centered,

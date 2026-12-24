@@ -2692,48 +2692,69 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         albedo = mix(albedo, vec3<f32>(0.02, 0.9, 0.2), facet * 0.65);
     }
 
-    // Mode 4 (engine glow) MUST be tested before mode 3 (plume). The old
-    // branch order treated every mode > 2.5 as plume, so glow never ran.
+    // Mode 4 (inner-bell & exit-lip radiative emissive glow) MUST be tested before mode 3 (plume).
+    // Driven by material.plume_throttle carrying BellThermalState.heat (heats with thrust, cools post-CUTOFF).
     if (mode > 3.5) {
-        let throttle = clamp(material.plume_throttle, 0.0, 1.0);
-        let d = length(in.uv * 2.0 - 1.0);
-        var g: f32;
-        var rgb: vec3<f32>;
-        if (in.normal.x < 1.5) {
-            // Hot bell core: bright near-white emission inside the nozzle.
-            g = pow(saturate(1.0 - d), 1.2) * 4.8 + exp(-d * d * 4.0) * 2.4;
-            rgb = vec3<f32>(1.0, 0.98, 0.94);
-        } else {
-            // Soft halo kept small so it reads as heat, not exhaust.
-            g = pow(saturate(1.0 - d), 3.5) * 0.45;
-            rgb = vec3<f32>(0.92, 0.95, 1.0);
+        let heat = clamp(material.plume_throttle, 0.0, 1.0);
+        if (heat < 0.004) {
+            discard;
         }
-        g *= throttle;
-        // Additive premultiplied; skip tonemap so the bell can bloom bright.
-        return vec4<f32>(rgb * g, g);
+        // Blackbody-like color ramp: cherry-orange cooling glow -> warm amber -> pale white-gold at full thrust.
+        let cool_rgb = vec3<f32>(0.95, 0.28, 0.08);
+        let warm_rgb = vec3<f32>(1.00, 0.62, 0.26);
+        let hot_rgb  = vec3<f32>(1.00, 0.93, 0.80);
+        let base_rgb = mix(mix(cool_rgb, warm_rgb, smoothstep(0.05, 0.55, heat)), hot_rgb, smoothstep(0.55, 1.0, heat));
+        var g: f32;
+        if (in.normal.x < 1.5) {
+            // Concave inner-bell core disk (recessed inside exit lip).
+            let d = length(in.uv * 2.0 - 1.0);
+            let core_profile = pow(saturate(1.0 - d), 1.35) * 1.45 + exp(-d * d * 4.5) * 0.95;
+            g = core_profile * heat * heat;
+        } else {
+            // Subtle inner exit-lip emissive rim band (fades smoothly into bell interior).
+            let rim_fade = (1.0 - saturate(in.uv.y)) * smoothstep(0.0, 0.15, 1.0 - saturate(in.uv.y));
+            g = rim_fade * 0.72 * heat * heat;
+        }
+        // Pure additive emissive (alpha = 0 so it never darkens or clips background).
+        return vec4<f32>(base_rgb * g, 0.0);
     } else if (mode > 2.5) {
-        // Methalox vacuum plume: technically not very visible.
-        // Prandtl-Meyer sets the bound; opacity is a short faint core only.
+        // Phase 4A: Authentic vacuum methalox plume anchored strictly to the gimbaled nozzle exit plane.
+        // Faint translucent pale blue-violet/white core rapidly over-expanding into a tenuous Prandtl-Meyer fan.
         let throttle = clamp(material.plume_throttle, 0.0, 1.0);
+        if (throttle < 0.005) {
+            discard;
+        }
         let along = saturate(in.uv.y);
-        let plume_rgb = vec3<f32>(0.70, 0.78, 0.95);
+        // High-frequency subtle chamber flicker carried via material._plume_pad (sim_time_s).
+        let t_flicker = material._plume_pad;
+        let flicker = 1.0 + 0.06 * sin(t_flicker * 290.0 + along * 9.0) * cos(t_flicker * 470.0 - in.uv.x * 6.28318);
+        let core_col = vec3<f32>(0.88, 0.92, 1.00);
+        let outer_col = vec3<f32>(0.62, 0.72, 0.98);
         var a: f32;
+        var plume_rgb: vec3<f32>;
         if (material.plume_volumetric > 0.5) {
-            a = raymarch_plume(in.cam_rel) * throttle;
+            a = raymarch_plume(in.cam_rel) * throttle * flicker * 0.16;
+            plume_rgb = mix(core_col, outer_col, saturate(along * 1.4));
         } else {
             let frac = clamp(in.normal.x, 0.0, 1.0);
-            // Only the innermost shells near the nozzle contribute.
-            let axial = exp(-along * 10.0) * pow(1.0 - along, 2.5);
-            let shell = mix(0.010, 0.0015, frac);
+            // Smooth lip-entry fade so the exit seam against the bell interior is soft from every angle.
+            let lip_in = smoothstep(0.0, 0.045, along);
+            let axial = exp(-along * (3.2 + 2.4 * (1.0 - throttle))) * pow(1.0 - along, 1.8) * lip_in;
+            let shell = mix(0.28, 0.035, pow(frac, 0.85));
             let gn = normalize(cross(ddx_cam_rel, ddy_cam_rel));
             let facing = abs(dot(gn, normalize(-in.cam_rel)));
-            let soft = smoothstep(0.0, 0.40, facing);
-            let core = (1.0 - frac) * (1.0 - frac) * exp(-along * 14.0) * 0.045;
-            a = (shell * axial * soft + core) * throttle;
+            // Soft grazing-angle feather eliminates any hard polygon silhouette edges.
+            let soft = smoothstep(0.08, 0.65, facing);
+            let core = (1.0 - frac) * (1.0 - frac) * exp(-along * 7.5) * lip_in * 0.36;
+            a = (shell * axial * soft + core * soft) * throttle * flicker * 0.32;
+            plume_rgb = mix(core_col, outer_col, saturate(frac * 0.7 + along * 0.6));
         }
-        // Final visibility clamp: methalox barely shows.
-        a *= 0.035;
-        return vec4<f32>(plume_rgb * a, a);
+        a = clamp(a, 0.0, 0.38);
+        if (a < 0.001) {
+            discard;
+        }
+        // Premultiplied additive emission (alpha = 0 -> zero hard edge or horizon artifact).
+        return vec4<f32>(plume_rgb * a, 0.0);
     } else if (mode > 0.5 && mode < 1.5) {
         // NAC / surround: relight from DEM normals with lunar photometric law.
         var lit: vec3<f32>;

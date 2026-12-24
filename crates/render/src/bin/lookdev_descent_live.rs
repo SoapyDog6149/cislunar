@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 
 use render::{
     recommended_bake_frames, render_legacy_hud_box, render_pdi_hud_box, sample_descent_at,
-    CompletedReadback, DescentSite, GraphicsBackend, LiveSimLanderPose, LookdevCameraPose,
+    BellThermalState, CompletedReadback, DescentSite, GraphicsBackend, LiveSimLanderPose,
+    LookdevCameraPose, RcsPulseState, TvcState,
     LookdevRequest, LookdevSession, LookdevView, QualityTier, TierSelection,
 };
 use sim::constants::MOON_RADIUS_M;
@@ -518,6 +519,9 @@ fn build_live_pose_and_camera(
     scour_accum: f32,
     footpad_imprint: f32,
     time_since_cutoff_s: f32,
+    tvc: &TvcState,
+    bell_heat: f32,
+    rcs_mask: u16,
     sess: &LookdevSession,
 ) -> (LookdevView, LookdevCameraPose, LiveSimLanderPose) {
     let q = telem.quat_body_to_mci;
@@ -555,6 +559,11 @@ fn build_live_pose_and_camera(
         ground_r_m: ground_r,
         time_since_cutoff_s,
         pad_contact_load_n: if telem.footpad_contacts > 0 { 1500.0 } else { 0.0 },
+        tvc_pitch_rad: tvc.pitch_rad,
+        tvc_yaw_rad: tvc.yaw_rad,
+        bell_heat,
+        rcs_mask,
+        sim_time_s: telem.t_s as f32,
     };
 
     // Local ENU frame at live lander position
@@ -675,6 +684,11 @@ struct LiveApp {
     pdi_sim: Option<PdiDescentSim<render::terrain_parity::PakHeightProvider>>,
     scour_accum: f32,
     footpad_imprint: f32,
+    tvc_state: TvcState,
+    bell_thermal: BellThermalState,
+    rcs_pulse: RcsPulseState,
+    prev_omega_body: [f64; 3],
+    prev_sim_t_s: f64,
     cutoff_t_s: Option<f64>,
     rest_hold_frames: usize,
     logged_settled_clearance: bool,
@@ -739,7 +753,7 @@ impl LiveApp {
             // Pre-warm fixed 2-slot live toroidal atlas at initial PDI eye so frame 0 has no 2s spike.
             if let Some(sess) = self.session.as_mut() {
                 let init_telem = sim.last_telem;
-                let (_, init_cam, _) = build_live_pose_and_camera(&init_telem, 0.0, 0.0, 0.0, sess);
+                let (_, init_cam, _) = build_live_pose_and_camera(&init_telem, 0.0, 0.0, 0.0, &TvcState::default(), 0.0, 0, sess);
                 sess.prewarm_toroidal(init_cam.eye);
             }
             self.pdi_sim = Some(sim);
@@ -941,11 +955,41 @@ impl LiveApp {
                     self.pending_keyframes.insert(i, to_save);
                 }
             }
+            let dt_s = (telem.t_s - self.prev_sim_t_s).clamp(0.0, 0.25) as f32;
+            let omega = self.pdi_sim.as_ref().map(|p| [
+                p.state.omega_body.0.x,
+                p.state.omega_body.0.y,
+                p.state.omega_body.0.z,
+            ]).unwrap_or([0.0; 3]);
+            let alpha = if dt_s > 1e-4 {
+                [
+                    (omega[0] - self.prev_omega_body[0]) / dt_s as f64,
+                    (omega[1] - self.prev_omega_body[1]) / dt_s as f64,
+                    (omega[2] - self.prev_omega_body[2]) / dt_s as f64,
+                ]
+            } else {
+                [0.0; 3]
+            };
+            self.prev_omega_body = omega;
+            self.prev_sim_t_s = telem.t_s;
+            let (cmd_p, cmd_y) = TvcState::command_from_omega(omega, alpha, telem.throttle as f32);
+            self.tvc_state.step(cmd_p, cmd_y, telem.throttle as f32, dt_s.max(1.0 / 60.0));
+            self.bell_thermal.step(telem.throttle as f32, dt_s.max(1.0 / 60.0));
+            let rcs_mask = self.rcs_pulse.step(
+                omega,
+                telem.throttle as f32,
+                telem.hat_m as f32,
+                telem.rcs_firing,
+                dt_s.max(1.0 / 60.0),
+            );
             let (view, cam, live_pose) = build_live_pose_and_camera(
                 &telem,
                 self.scour_accum,
                 self.footpad_imprint,
                 since_cutoff,
+                &self.tvc_state,
+                self.bell_thermal.heat,
+                rcs_mask,
                 self.session.as_ref().unwrap(),
             );
             let hud_box = render_pdi_hud_box(self.cfg.height, &telem, warp);
@@ -1705,6 +1749,11 @@ fn main() {
         pdi_sim: None,
         scour_accum: 0.0,
         footpad_imprint: 0.0,
+        tvc_state: TvcState::default(),
+        bell_thermal: BellThermalState::default(),
+        rcs_pulse: RcsPulseState::default(),
+        prev_omega_body: [0.0; 3],
+        prev_sim_t_s: 0.0,
         cutoff_t_s: None,
         rest_hold_frames: 0,
         logged_settled_clearance: false,
