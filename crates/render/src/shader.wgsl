@@ -538,15 +538,20 @@ fn sample_shadow_cascade_tile(
     // Step 9b: Crisp 2x2 bilinear depth compare on tight Cascade 0 (2.15 cm/texel) for razor-sharp
     // strut/hull shadows matching im3_gold_front.png; 3x3 PCF on wider Cascade 1.
     if (tile_x_off == 0) {
-        let fpx = uv * vec2<f32>(f32(tile_w), f32(tile_h)) - vec2<f32>(0.5);
-        let bpx = vec2<i32>(i32(floor(fpx.x)), i32(floor(fpx.y)));
-        let frac = fpx - vec2<f32>(bpx);
-        let s00 = select(0.0, 1.0, textureLoad(shadow_map, vec2<i32>(clamp(bpx.x, 0, tile_w - 1), clamp(bpx.y, 0, tile_h - 1)), 0) >= recv);
-        let s10 = select(0.0, 1.0, textureLoad(shadow_map, vec2<i32>(clamp(bpx.x + 1, 0, tile_w - 1), clamp(bpx.y, 0, tile_h - 1)), 0) >= recv);
-        let s01 = select(0.0, 1.0, textureLoad(shadow_map, vec2<i32>(clamp(bpx.x, 0, tile_w - 1), clamp(bpx.y + 1, 0, tile_h - 1)), 0) >= recv);
-        let s11 = select(0.0, 1.0, textureLoad(shadow_map, vec2<i32>(clamp(bpx.x + 1, 0, tile_w - 1), clamp(bpx.y + 1, 0, tile_h - 1)), 0) >= recv);
-        let vis = mix(mix(s00, s10, frac.x), mix(s01, s11, frac.x), frac.y);
-        return vec2<f32>(vis, edge);
+        // 3x3 PCF on Cascade 0 (was 2x2 bilinear) — softens stair-stepped strut shadows.
+        let base_px = vec2<i32>(i32(uv.x * f32(tile_w)), i32(uv.y * f32(tile_h)));
+        var sum0 = 0.0;
+        for (var yi = -1; yi <= 1; yi++) {
+            for (var xi = -1; xi <= 1; xi++) {
+                let px = vec2<i32>(
+                    clamp(base_px.x + xi, 0, tile_w - 1),
+                    clamp(base_px.y + yi, 0, tile_h - 1),
+                );
+                let closest = textureLoad(shadow_map, px, 0);
+                sum0 += select(0.0, 1.0, closest >= recv);
+            }
+        }
+        return vec2<f32>(sum0 / 9.0, edge);
     }
     let base_px = vec2<i32>(i32(uv.x * f32(tile_w)), i32(uv.y * f32(tile_h)));
     var sum = 0.0;
@@ -896,7 +901,7 @@ fn lit_lunar(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<
         let sun_elev_b = asin(clamp(dot(up_b, sun), -1.0, 1.0));
         let bowl_bounce = smoothstep(0.06, 0.32, h_info.y) * smoothstep(0.02, 0.22, sun_elev_b);
         let in_shadow = 1.0 - shadow * smoothstep(0.0, 0.15, ndotl);
-        eff_ambient = mix(frame.ambient, 0.034, bowl_bounce * in_shadow);
+        eff_ambient = mix(frame.ambient, 0.048, bowl_bounce * in_shadow);
     }
     // Pad exposure stays 2.70; scale lands sunlit ground near IM-3 mid-gray (~113).
     var gain = SUN_IRRADIANCE * 0.44;
@@ -2098,7 +2103,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let px_min_pre = max(min(len_dx_pre, len_dy_pre), max(dist_m * 0.00055, 0.001));
             let px_maj_pre = max(max(len_dx_pre, len_dy_pre), px_min_pre);
             let aniso_pre = clamp(px_maj_pre / max(px_min_pre, 1e-4), 1.0, 12.0);
-            let footprint_damp = 1.0 / (1.0 + 0.45 * (aniso_pre - 1.0) + 0.065 * sqrt(px_maj_pre));
+            let footprint_damp = 1.0 / (1.0 + 0.32 * (aniso_pre - 1.0) + 0.045 * sqrt(px_maj_pre));
 
             let mid_boost = smoothstep(1500.0, 2700.0, dist_m) * (1.0 - smoothstep(28000.0, 52000.0, dist_m));
             // Macro/meso relief driven by macro_w (30-50 km -> 4 km) & band-limited by pixel footprint px_m.
@@ -2242,16 +2247,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 h0_m += fine_s.height * 0.010 * fine_w;
             }
 
-            // Isotropic powdery regolith micro-grain at close range (< 45 m, band-limited by px_maj_pre).
-            let silt_w = micro_w * (1.0 - smoothstep(14.0, 48.0, dist_m)) * micro_band_weight(0.35, px_maj_pre);
+            // Isotropic powdery grit + gentle micro-pitting at close range (band-limited).
+            let silt_w = micro_w * (1.0 - smoothstep(18.0, 70.0, dist_m)) * micro_band_weight(0.35, px_maj_pre);
             if (silt_w > 0.005) {
-                let ps = vec3<f32>(uv_m.x * 2.8, uv_m.y * 2.8, 0.37);
-                let se = 0.08;
-                let s0 = gnoise3(ps) * 0.65 + gnoise3(ps * 2.7 + vec3<f32>(13.1, -9.4, 4.2)) * 0.35;
-                let sx = gnoise3(ps + vec3<f32>(se, 0.0, 0.0)) * 0.65 + gnoise3((ps + vec3<f32>(se, 0.0, 0.0)) * 2.7 + vec3<f32>(13.1, -9.4, 4.2)) * 0.35;
-                let sy = gnoise3(ps + vec3<f32>(0.0, se, 0.0)) * 0.65 + gnoise3((ps + vec3<f32>(0.0, se, 0.0)) * 2.7 + vec3<f32>(13.1, -9.4, 4.2)) * 0.35;
+                let ps = vec3<f32>(uv_m.x * 3.4, uv_m.y * 3.4, 0.37);
+                let se = 0.07;
+                let s0 = gnoise3(ps) * 0.55 + gnoise3(ps * 2.9 + vec3<f32>(13.1, -9.4, 4.2)) * 0.30
+                    + gnoise3(ps * 6.1 + vec3<f32>(-4.2, 8.7, 1.9)) * 0.15;
+                let sx = gnoise3(ps + vec3<f32>(se, 0.0, 0.0)) * 0.55 + gnoise3((ps + vec3<f32>(se, 0.0, 0.0)) * 2.9 + vec3<f32>(13.1, -9.4, 4.2)) * 0.30
+                    + gnoise3((ps + vec3<f32>(se, 0.0, 0.0)) * 6.1 + vec3<f32>(-4.2, 8.7, 1.9)) * 0.15;
+                let sy = gnoise3(ps + vec3<f32>(0.0, se, 0.0)) * 0.55 + gnoise3((ps + vec3<f32>(0.0, se, 0.0)) * 2.9 + vec3<f32>(13.1, -9.4, 4.2)) * 0.30
+                    + gnoise3((ps + vec3<f32>(0.0, se, 0.0)) * 6.1 + vec3<f32>(-4.2, 8.7, 1.9)) * 0.15;
                 let sg2 = vec2<f32>(sx - s0, sy - s0) / se;
-                n_ts = safe_normalize3(vec3<f32>(n_ts.xy - sg2 * (0.045 * silt_w), n_ts.z), vec3<f32>(0.0, 0.0, 1.0));
+                n_ts = safe_normalize3(vec3<f32>(n_ts.xy - sg2 * (0.070 * silt_w), n_ts.z), vec3<f32>(0.0, 0.0, 1.0));
+                // Sparse tiny clast/pebble albedo flecks (isotropic, no directional streak).
+                let clast = hash31_micro(vec3<f32>(floor(uv_m.x * 9.0), floor(uv_m.y * 9.0), 5.3));
+                alb_delta += select(0.0, (clast - 0.72) * 0.35, clast > 0.82) * silt_w;
             }
 
             // Strong Toksvig-style grazing normal variance damping (powdery regolith, zero corduroy).
@@ -2322,13 +2333,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     for (var pi = 0; pi < 6; pi++) {
                         let dp = vec2<f32>(imp_e, imp_n) - pads[pi];
                         let rp = length(dp);
-                        if (rp < 0.45) {
-                            let bowl = 1.0 - smoothstep(0.08, 0.28, rp);
-                            let rim = smoothstep(0.16, 0.28, rp) * (1.0 - smoothstep(0.28, 0.44, rp));
-                            albedo = albedo * (1.0 - 0.28 * bowl * foot_s);
-                            micro_cavity_ao = micro_cavity_ao * (1.0 - 0.25 * bowl * foot_s);
+                        if (rp < 0.50) {
+                            // Irregular radial dust disturbance (kills clean water-ripple rings).
+                            let ang = atan2(dp.y, dp.x);
+                            let irreg = 0.04 * sin(ang * 3.0 + f32(pi) * 1.7)
+                                + 0.025 * sin(ang * 7.0 - f32(pi) * 0.9)
+                                + 0.02 * (hash31_micro(vec3<f32>(dp.x * 18.0, dp.y * 18.0, f32(pi) * 3.1)) - 0.5);
+                            let rp_i = max(rp + irreg, 0.0);
+                            let bowl = 1.0 - smoothstep(0.06, 0.30, rp_i);
+                            // Soft blotchy apron instead of a concentric rim ring.
+                            let apron = smoothstep(0.12, 0.34, rp_i) * (1.0 - smoothstep(0.34, 0.52, rp_i));
+                            let blotch = 0.55 + 0.45 * hash31_micro(vec3<f32>(dp.x * 9.0, dp.y * 9.0, 2.3 + f32(pi)));
+                            albedo = albedo * (1.0 - 0.22 * bowl * foot_s - 0.06 * apron * blotch * foot_s);
+                            micro_cavity_ao = micro_cavity_ao * (1.0 - 0.18 * bowl * foot_s);
                             let dir_p = dp / max(rp, 1e-4);
-                            let slope_p = (rim * 0.26 - bowl * 0.22) * foot_s;
+                            let slope_p = (apron * blotch * 0.14 - bowl * 0.18) * foot_s;
                             let pg = (tang_e * dir_p.x + tang_n * dir_p.y) * slope_p;
                             lunar_n = safe_normalize3(lunar_n - (pg - lunar_n * dot(pg, lunar_n)), lunar_n);
                         }
@@ -2504,12 +2523,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             lit = lit_lunar(albedo, lunar_n, sun, view_dir, in.cam_rel);
         }
         // Step 9b: Dynamic ground impingement glow pool beneath active thruster (< 40 m AGL).
-        if (frame.pri_glow_params.x > 0.001) {
+        // Ground impingement glow: strictly < 40 m AGL, pool radius capped
+        // (pri_glow_params.w is HAT; using it raw made a ~140 m white disk at 167 m).
+        if (frame.pri_glow_params.x > 0.001 && frame.pri_glow_params.w < 40.0) {
             let d_g = in.cam_rel - frame.vfx_origin_cam.xyz;
             let r_g = length(d_g);
-            let pool_r = max(frame.pri_glow_params.w * 0.85, 3.2);
+            let pool_r = clamp(3.2 + frame.pri_glow_params.w * 0.22, 3.2, 12.0);
             let atten = 1.0 / (1.0 + (r_g / pool_r) * (r_g / pool_r) * 2.2);
-            let glow_col = vec3<f32>(1.0, 0.86, 0.66) * (frame.pri_glow_params.x * atten * 0.85);
+            let edge = 1.0 - smoothstep(pool_r * 0.85, pool_r * 1.35, r_g);
+            let glow_col = vec3<f32>(1.0, 0.86, 0.66) * (frame.pri_glow_params.x * atten * edge * 0.85);
             lit += albedo * glow_col;
         }
         let color = tonemap_filmic(lit * frame.exposure);
@@ -2628,15 +2650,16 @@ fn fs_rock(in: VsRockOut) -> @location(0) vec4<f32> {
     let shadow = mix(1.0, shadow_raw, smoothstep(0.02, 0.14, ndotl));
     let gain = SUN_IRRADIANCE * 0.44 * GLOBE_LIGHT_GAIN * close_regolith_lift_gain(1.0);
     // Subtle sunlit-regolith ground bounce softens pure-black shadow faces on 3D boulders.
-    let rock_amb = max(frame.ambient, 0.036 * mix(0.65, 1.0, clamp(-dot(n, up_dir) * 0.5 + 0.5, 0.0, 1.0)));
+    let rock_amb = max(frame.ambient, 0.052 * mix(0.70, 1.0, clamp(-dot(n, up_dir) * 0.5 + 0.5, 0.0, 1.0)));
     var lit = albedo * (rock_amb + (1.0 - rock_amb) * photo * shadow) * gain / PI;
     // Step 9b: Ground impingement glow pool illuminates pebbles & rocks beneath active thruster.
-    if (frame.pri_glow_params.x > 0.001) {
+    if (frame.pri_glow_params.x > 0.001 && frame.pri_glow_params.w < 40.0) {
         let d_gr = in.cam_rel - frame.vfx_origin_cam.xyz;
         let r_gr = length(d_gr);
-        let pool_r = max(frame.pri_glow_params.w * 0.85, 3.2);
+        let pool_r = clamp(3.2 + frame.pri_glow_params.w * 0.22, 3.2, 12.0);
         let atten = 1.0 / (1.0 + (r_gr / pool_r) * (r_gr / pool_r) * 2.2);
-        lit += albedo * vec3<f32>(1.0, 0.86, 0.66) * (frame.pri_glow_params.x * atten * 0.85);
+        let edge = 1.0 - smoothstep(pool_r * 0.85, pool_r * 1.35, r_gr);
+        lit += albedo * vec3<f32>(1.0, 0.86, 0.66) * (frame.pri_glow_params.x * atten * edge * 0.85);
     }
     let color = tonemap_filmic(lit * frame.exposure);
     return vec4<f32>(color, 1.0);

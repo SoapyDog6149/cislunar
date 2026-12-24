@@ -1140,6 +1140,8 @@ pub fn build_sldem_clipmap_levels_f64(
     let mut uvs: Vec<[f32; 2]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     let mut inner = 0.0_f64;
+    // (vert_start, vert_end, outer_half_extent_deg, spacing_deg) per ring for seam welding.
+    let mut ring_ranges: Vec<(usize, usize, f64, f64)> = Vec::with_capacity(levels.len());
 
     let n_threads = std::thread::available_parallelism()
         .map(|p| p.get().min(8))
@@ -1166,10 +1168,13 @@ pub fn build_sldem_clipmap_levels_f64(
                 let u = (i as f64) * inv_n;
                 let dlon = -outer + u * 2.0 * outer;
                 let cheb = adlat.max(dlon.abs());
+                // Exclusive Chebyshev annulus (no half-spacing overlap).
+                // Overlap previously z-fought into a ruler-edged light-grey ribbon
+                // with sharp 90 deg corners along the square ring boundary.
                 let keep = if inner <= 0.0 {
                     cheb <= outer + 1e-9
                 } else {
-                    cheb <= outer + 1e-9 && cheb > inner - spacing * 0.5
+                    cheb <= outer + 1e-9 && cheb > inner + 1e-12
                 };
                 if keep {
                     local_index[row_off + i as usize] = base + live;
@@ -1334,10 +1339,76 @@ pub fn build_sldem_clipmap_levels_f64(
                 indices.push(i11);
             }
         }
+        ring_ranges.push((base as usize, positions.len(), outer, spacing));
         inner = outer;
     }
     if positions.is_empty() {
         return Err(MoonGlobeError::Decode("clipmap produced no verts".into()));
+    }
+
+    // Weld coarse-ring verts just outside each Chebyshev boundary onto the finer
+    // ring's outer-edge radius so T-junctions cannot bridge crater bowls as a
+    // straight light-grey ribbon (CPU + GPU share the same welded positions).
+    if ring_ranges.len() >= 2 {
+        for ri in 0..ring_ranges.len() - 1 {
+            let (f0, f1, boundary, f_sp) = ring_ranges[ri];
+            let (c0, c1, _c_out, c_sp) = ring_ranges[ri + 1];
+            let band = (c_sp * 1.05).max(1e-9);
+            let mut fine_edge: Vec<([f64; 3], f64)> = Vec::new();
+            for vi in f0..f1 {
+                let uv = uvs[vi];
+                let lon = (uv[0] as f64) * 360.0;
+                let lat = 90.0 - (uv[1] as f64) * 180.0;
+                let dlat = lat - center_lat_deg;
+                let mut dlon = lon - center_lon_east_deg;
+                if dlon > 180.0 {
+                    dlon -= 360.0;
+                } else if dlon < -180.0 {
+                    dlon += 360.0;
+                }
+                let cheb = dlat.abs().max(dlon.abs());
+                if (cheb - boundary).abs() <= f_sp * 0.75 + 1e-12 {
+                    let r = (positions_f64[vi][0].hypot(positions_f64[vi][2])).hypot(positions_f64[vi][1]);
+                    fine_edge.push((positions_f64[vi], r));
+                }
+            }
+            if fine_edge.is_empty() {
+                continue;
+            }
+            for vi in c0..c1 {
+                let uv = uvs[vi];
+                let lon = (uv[0] as f64) * 360.0;
+                let lat = 90.0 - (uv[1] as f64) * 180.0;
+                let dlat = lat - center_lat_deg;
+                let mut dlon = lon - center_lon_east_deg;
+                if dlon > 180.0 {
+                    dlon -= 360.0;
+                } else if dlon < -180.0 {
+                    dlon += 360.0;
+                }
+                let cheb = dlat.abs().max(dlon.abs());
+                if cheb > boundary - 1e-12 && cheb <= boundary + band {
+                    let p = positions_f64[vi];
+                    let mut best_r = (p[0].hypot(p[2])).hypot(p[1]);
+                    let mut best_d2 = f64::MAX;
+                    for (fp, fr) in &fine_edge {
+                        let dx = p[0] - fp[0];
+                        let dy = p[1] - fp[1];
+                        let dz = p[2] - fp[2];
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_r = *fr;
+                        }
+                    }
+                    let len = (p[0].hypot(p[2])).hypot(p[1]).max(1.0);
+                    let scale = best_r / len;
+                    let p64 = [p[0] * scale, p[1] * scale, p[2] * scale];
+                    positions_f64[vi] = p64;
+                    positions[vi] = [p64[0] as f32, p64[1] as f32, p64[2] as f32];
+                }
+            }
+        }
     }
 
     // Analytical DEM normals on all clipmap verts (parallelized across CPU cores).

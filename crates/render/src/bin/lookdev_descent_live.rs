@@ -566,10 +566,13 @@ fn build_live_pose_and_camera(
         r_hat[0] * east[1] - r_hat[1] * east[0],
     ];
 
-    // Smooth cinematic chase camera scaled to live HAT
+    // Smooth cinematic chase camera scaled to live HAT.
+    // CloseField extends down to 45 m so mid-approach (120-400 m) keeps a wide
+    // shadow volume; DescentPriCutoff 24 m cascade painted a bright circular
+    // halo / grey smudge / outer arc under the lander at 120-167 m.
     let view = if telem.hat_m > 3_500.0 {
         LookdevView::NearField
-    } else if telem.hat_m > 400.0 {
+    } else if telem.hat_m > 45.0 {
         LookdevView::CloseField
     } else if telem.throttle > 0.02 && telem.hat_m <= 15.0 {
         LookdevView::DescentPri2m
@@ -908,6 +911,13 @@ impl LiveApp {
                     && self.saved_keyframes.insert("cutoff_0m.png")
                 {
                     to_save.push("cutoff_0m.png");
+                }
+                // Post-settle HUD parity with final touchdown metrics (tilt/range).
+                if telem.phase == PdiPhase::LandedRest
+                    && self.rest_hold_frames >= 2
+                    && self.saved_keyframes.insert("settled.png")
+                {
+                    to_save.push("settled.png");
                 }
                 if !to_save.is_empty() {
                     self.pending_keyframes.insert(i, to_save);

@@ -5148,10 +5148,21 @@ impl LookdevSession {
             }
             let shadow_half = shadow_volume.map(|(_, h)| h).unwrap_or(56.0);
             let include_pebbles = cam_alt_m < 80.0;
+            // Adaptive cam-rel anchor reuse: at 0.3-3 km the eye crawls tens of m/frame,
+            // so a fixed 12 m tolerance rebuilt rocks (~28 ms) on ~1/4 of frames. Keep the
+            // previous GPU upload resident and slide it with rock_anchor_cam until the eye
+            // moves farther than ~8% of AGL (clamped).
+            let anchor_tol_m = if req.live_sim_pose.is_some() {
+                (cam_alt_m * 0.08).clamp(24.0, 220.0)
+            } else {
+                12.0
+            };
             let gpu_cache_hit = req.live_sim_pose.is_some()
                 && !need_scatter
                 && self.rock_gpu_cache.as_ref().is_some_and(|(cq, peb, anc, _)| {
-                    *cq == center_q && *peb == include_pebbles && (*anc - eye_out).length() <= 12.0
+                    *cq == center_q
+                        && *peb == include_pebbles
+                        && (*anc - eye_out).length() <= anchor_tol_m
                 });
             let draws = if gpu_cache_hit {
                 let (_, _, anc, cached) = self.rock_gpu_cache.as_ref().unwrap();
@@ -5198,7 +5209,16 @@ impl LookdevSession {
                 uploaded
             };
             timings.rocks_ms = t_rocks.elapsed().as_secs_f64() * 1000.0;
-            if lookdev_profile() {
+            if timings.rocks_ms > 10.0 {
+                eprintln!(
+                    "rocks SPIKE {:.2} ms (agl={:.0} scatter_miss={} gpu_hit={} anchor_tol={:.1})",
+                    timings.rocks_ms,
+                    cam_alt_m,
+                    need_scatter,
+                    gpu_cache_hit,
+                    anchor_tol_m
+                );
+            } else if lookdev_profile() {
                 eprintln!(
                     "rocks stage {:.2} ms (agl={:.0} cache_hit={})",
                     timings.rocks_ms,
@@ -5362,8 +5382,18 @@ impl LookdevSession {
         };
         uniforms.light_view_proj = light_vp.to_cols_array_2d();
         if use_2cascade_csm {
-            let c1_half = 280.0_f32;
-            let light_vp_c1 = crate::vfx::sun_ortho_light_matrix_snapped(sun_dir, center, c1_half, 160.0, shadow_res);
+            // Wider far cascade so long lander shadows at 15 deg sun elevation are not
+            // truncated into a bright circular cut-line (was fixed 280 m).
+            let hat_for_c1 = req
+                .live_sim_pose
+                .as_ref()
+                .map(|sp| sp.hat_m as f32)
+                .unwrap_or_else(|| uniforms.csm_vfx_flags[3].max(half * 0.5));
+            let c1_half = (280.0_f32)
+                .max(hat_for_c1 * 3.5 + 60.0)
+                .min(900.0);
+            let c1_slack = (160.0_f32).max(hat_for_c1 * 0.8).min(420.0);
+            let light_vp_c1 = crate::vfx::sun_ortho_light_matrix_snapped(sun_dir, center, c1_half, c1_slack, shadow_res);
             uniforms.light_view_proj_c1 = light_vp_c1.to_cols_array_2d();
             uniforms.csm_vfx_flags[0] = 1.0;
         }
