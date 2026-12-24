@@ -97,7 +97,8 @@ impl HorizonMapCache {
         if (alt_m < 40_000.0) != (prev_alt_m < 40_000.0) {
             return true;
         }
-        let eff_thresh = self.movement_threshold_m.max(alt_m * 0.015);
+        // Horizon map toroidal tiles are 10.66 km (L8) to 85.3 km (L5); 0.25 * alt stays well inside one L8 tile while avoiding every-frame recomputes during PDI braking.
+        let eff_thresh = self.movement_threshold_m.max(alt_m * 0.25);
         if moved_m >= eff_thresh {
             return true;
         }

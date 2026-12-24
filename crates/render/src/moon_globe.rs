@@ -982,20 +982,25 @@ pub fn build_sldem_clipmap_ex(
 /// needed for the current altitude are built, keeping total vertices <= ~86k.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CollarTier {
-    /// >= 3,000 m AGL: skip CPU landing collar completely (0 verts, 0 ms).
+    /// >= 18,000 m AGL: skip CPU landing collar completely (0 verts, 0 ms; keeps 100 km LLO untouched).
     None,
-    /// 400 m .. 3,000 m AGL: 59 m / 236 m / 946 m rings (~40k verts).
+    /// 3,000 m .. 18,000 m AGL: lightweight 946 m / 3.8 km high-alt rings (~20k verts, ±136 km)
+    /// so 25-40 km craters (e.g. Reiner at RNG 206 km) never facet into 2 coarse-globe quads.
+    High,
+    /// 400 m .. 3,000 m AGL: 74 m / 325 m / 1.3 km rings (~23k verts).
     Mid,
-    /// 80 m .. 400 m AGL: adds 0.46 m and 5.9 m inner rings (~79k verts).
+    /// 80 m .. 400 m AGL: adds 0.62 m and 7.1 m inner rings (~46k verts).
     Low,
-    /// < 80 m AGL: adds 0.23 m innermost pad ring (±10.9 m) for <= 0.5 mm seating (~86k verts).
+    /// < 80 m AGL: adds 0.23 m innermost pad ring (±10.9 m) for <= 0.5 mm seating (~55k verts).
     Touchdown,
 }
 
 impl CollarTier {
     pub const fn for_altitude_m(alt_m: f64) -> Self {
-        if alt_m >= 3_000.0 {
+        if alt_m >= 40_000.0 {
             Self::None
+        } else if alt_m >= 3_000.0 {
+            Self::High
         } else if alt_m >= 400.0 {
             Self::Mid
         } else if alt_m >= 80.0 {
@@ -1008,6 +1013,7 @@ impl CollarTier {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::High => "high",
             Self::Mid => "mid",
             Self::Low => "low",
             Self::Touchdown => "touchdown",
@@ -1016,28 +1022,33 @@ impl CollarTier {
 
     /// Ring table: (spacing_deg, outer_half_extent_deg).
     pub const fn levels(self) -> &'static [(f64, f64)] {
+        const HIGH: [(f64, f64); 2] = [
+            (16.0 / 512.0, 2.00), // ~946 m over ±60.6 km (~16.6k verts)
+            (64.0 / 512.0, 4.50), // ~3.8 km over ±136 km (~4.0k verts)
+        ];
         const MID: [(f64, f64); 3] = [
-            (1.0 / 512.0, 0.10),  // ~59 m over ±3.0 km (~10.6k verts)
-            (4.0 / 512.0, 0.50),  // ~236 m over ±15.2 km (~14.7k verts)
-            (16.0 / 512.0, 2.00), // ~946 m over ±60.6 km (~15.4k verts)
+            (1.25 / 512.0, 0.10), // ~74 m over ±3.0 km (~6.8k verts)
+            (5.5 / 512.0, 0.50),  // ~325 m over ±15.2 km (~7.8k verts)
+            (22.0 / 512.0, 2.00), // ~1.3 km over ±60.6 km (~8.2k verts)
         ];
         const LOW: [(f64, f64); 5] = [
-            (1.0 / (512.0 * 128.0), 0.0012), // ~0.46 m over ±36.4 m (~24.5k verts)
-            (1.0 / (512.0 * 10.0), 0.012),   // ~5.9 m over ±364 m (~15.0k verts)
-            (1.0 / 512.0, 0.10),
-            (4.0 / 512.0, 0.50),
-            (16.0 / 512.0, 2.00),
+            (1.35 / (512.0 * 128.0), 0.0012), // ~0.62 m over ±36.4 m (~12.4k verts)
+            (1.20 / (512.0 * 10.0), 0.012),   // ~7.1 m over ±364 m (~10.4k verts)
+            (1.25 / 512.0, 0.10),
+            (5.5 / 512.0, 0.50),
+            (22.0 / 512.0, 2.00),
         ];
         const TOUCHDOWN: [(f64, f64); 6] = [
-            (1.0 / (512.0 * 256.0), 0.00036), // ~0.23 m over ±10.9 m (~9.2k verts)
-            (1.0 / (512.0 * 128.0), 0.0012),  // ~0.46 m over ±36.4 m (~22.6k verts)
-            (1.0 / (512.0 * 10.0), 0.012),    // ~5.9 m over ±364 m (~15.0k verts)
-            (1.0 / 512.0, 0.10),
-            (4.0 / 512.0, 0.50),
-            (16.0 / 512.0, 2.00),
+            (1.0 / (512.0 * 256.0), 0.00036), // ~0.23 m over ±10.9 m (~9.2k verts, exact pad parity)
+            (1.35 / (512.0 * 128.0), 0.0012), // ~0.62 m over ±36.4 m (~12.4k verts)
+            (1.20 / (512.0 * 10.0), 0.012),   // ~7.1 m over ±364 m (~10.4k verts)
+            (1.25 / 512.0, 0.10),
+            (5.5 / 512.0, 0.50),
+            (22.0 / 512.0, 2.00),
         ];
         match self {
             Self::None => &[],
+            Self::High => &HIGH,
             Self::Mid => &MID,
             Self::Low => &LOW,
             Self::Touchdown => &TOUCHDOWN,
@@ -1049,8 +1060,9 @@ impl CollarTier {
     pub const fn snap_and_hysteresis_deg(self) -> (f64, f64) {
         match self {
             Self::None => (0.02, 0.0),
-            Self::Mid => (0.01, 0.007),        // ~303 m snap, ~212 m hysteresis
-            Self::Low => (0.0005, 0.00035),    // ~15.2 m snap, ~10.6 m hysteresis
+            Self::High => (0.25, 0.18),            // ~7.6 km snap, ~5.5 km hysteresis
+            Self::Mid => (0.01, 0.007),            // ~303 m snap, ~212 m hysteresis
+            Self::Low => (0.0005, 0.00035),        // ~15.2 m snap, ~10.6 m hysteresis
             Self::Touchdown => (0.00025, 0.00018), // ~7.6 m snap, ~5.5 m hysteresis
         }
     }

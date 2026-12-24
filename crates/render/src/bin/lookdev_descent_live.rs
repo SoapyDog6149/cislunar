@@ -656,6 +656,10 @@ struct LiveApp {
     footpad_imprint: f32,
     cutoff_t_s: Option<f64>,
     rest_hold_frames: usize,
+    logged_settled_clearance: bool,
+    settled_pose_cache: Option<LiveSimLanderPose>,
+    saved_closeup_done: bool,
+    kf_threads: Vec<std::thread::JoinHandle<()>>,
     frame_times_ms: Vec<f64>,
     recorder: Option<Mp4Recorder>,
     timing_log: Option<std::fs::File>,
@@ -711,6 +715,12 @@ impl LiveApp {
                 "6-DOF PdiDescentSim initialized: site=({:.3},{:.3}) pdi_alt={:.1}m pdi_v={:.1}m/s",
                 self.cfg.site.0, self.cfg.site.1, sim.pdi_alt_m, sim.pdi_speed_mps
             );
+            // Pre-warm fixed 2-slot live toroidal atlas at initial PDI eye so frame 0 has no 2s spike.
+            if let Some(sess) = self.session.as_mut() {
+                let init_telem = sim.last_telem;
+                let (_, init_cam, _) = build_live_pose_and_camera(&init_telem, 0.0, 0.0, 0.0, sess);
+                sess.prewarm_toroidal(init_cam.eye);
+            }
             self.pdi_sim = Some(sim);
         }
         Ok(())
@@ -745,31 +755,48 @@ impl LiveApp {
         self.rest_hold_frames >= (self.cfg.capture_fps * 1.5).round().max(3.0) as usize
     }
 
-    fn consume_completed(&mut self, completed: Vec<CompletedReadback>) -> Result<f64, String> {
-        let t_ff = Instant::now();
+    fn consume_completed(&mut self, completed: Vec<CompletedReadback>) -> Result<(f64, f64), String> {
+        let mut ff_ms = 0.0_f64;
+        let mut kf_ms = 0.0_f64;
         for done in completed {
             let fi = done.frame_index;
             if self.cfg.save_all_pngs {
+                let t_k = Instant::now();
                 let png_path = self.frames_dir.join(format!("frame_{fi:04}.png"));
-                image::RgbaImage::from_raw(done.width, done.height, done.rgba.clone())
-                    .ok_or_else(|| "rgba size mismatch".to_string())?
-                    .save(&png_path)
-                    .map_err(|e| format!("save {png_path:?}: {e}"))?;
+                let rgba_copy = done.rgba.clone();
+                let (w, h) = (done.width, done.height);
+                self.kf_threads.push(std::thread::spawn(move || {
+                    if let Some(img) = image::RgbaImage::from_raw(w, h, rgba_copy) {
+                        let _ = img.save(&png_path);
+                    }
+                }));
+                kf_ms += t_k.elapsed().as_secs_f64() * 1000.0;
             } else if let Some(names) = self.pending_keyframes.remove(&fi) {
+                let t_k = Instant::now();
+                let rgba_arc = std::sync::Arc::new(done.rgba.clone());
+                let (w, h) = (done.width, done.height);
                 for name in names {
                     let png_path = self.frames_dir.join(name);
-                    image::RgbaImage::from_raw(done.width, done.height, done.rgba.clone())
-                        .ok_or_else(|| "rgba size mismatch".to_string())?
-                        .save(&png_path)
-                        .map_err(|e| format!("save {png_path:?}: {e}"))?;
-                    eprintln!("saved keyframe {name} -> {} (frame=#{fi})", png_path.display());
+                    let buf = std::sync::Arc::clone(&rgba_arc);
+                    self.kf_threads.push(std::thread::spawn(move || {
+                        if let Some(img) = image::RgbaImage::from_raw(w, h, (*buf).clone()) {
+                            if let Err(e) = img.save(&png_path) {
+                                eprintln!("keyframe save failed {name}: {e}");
+                            } else {
+                                eprintln!("saved keyframe {name} -> {} (frame=#{fi})", png_path.display());
+                            }
+                        }
+                    }));
                 }
+                kf_ms += t_k.elapsed().as_secs_f64() * 1000.0;
             }
             if let Some(rec) = self.recorder.as_mut() {
+                let t_f = Instant::now();
                 rec.write_rgba(&done.rgba)?;
+                ff_ms += t_f.elapsed().as_secs_f64() * 1000.0;
             }
         }
-        Ok(t_ff.elapsed().as_secs_f64() * 1000.0)
+        Ok((ff_ms, kf_ms))
     }
 
     fn render_next(&mut self) -> Result<(), String> {
@@ -781,6 +808,7 @@ impl LiveApp {
             .and_then(|s| QualityTier::parse(&s))
             .unwrap_or(QualityTier::Medium);
         let t0 = Instant::now();
+        let t_sim = Instant::now();
 
         let (view, cam, live_pose, hud_box, log_line) = if self.cfg.legacy_path {
             let total = self
@@ -857,13 +885,17 @@ impl LiveApp {
                 if i == 0 && self.saved_keyframes.insert("pdi_15.25km.png") {
                     to_save.push("pdi_15.25km.png");
                 }
-                const ALT_GATES: [(&str, f64); 7] = [
+                if telem.range_to_site_m <= 206_500.0 && self.saved_keyframes.insert("rng_206km.png") {
+                    to_save.push("rng_206km.png");
+                }
+                const ALT_GATES: [(&str, f64); 8] = [
                     ("alt_8.5km.png", 8_500.0),
                     ("alt_4.0km.png", 4_000.0),
                     ("alt_2.5km.png", 2_500.0),
                     ("alt_1.33km.png", 1_330.0),
                     ("alt_556m.png", 556.0),
                     ("alt_167m.png", 167.0),
+                    ("alt_120m.png", 120.0),
                     ("pri_2m.png", 2.5),
                 ];
                 for &(name, gate_m) in &ALT_GATES {
@@ -903,8 +935,47 @@ impl LiveApp {
                 telem.main_prop_kg,
                 telem.tilt_deg
             );
+            if telem.phase == PdiPhase::LandedRest {
+                self.settled_pose_cache = Some(live_pose.clone());
+            }
             (view, cam, Some(live_pose), hud_box, line)
         };
+        let sim_ms = t_sim.elapsed().as_secs_f64() * 1000.0;
+
+        // One-time post-touchdown (settled) CPU/GPU footpad clearance parity check (live per-frame seating stays 0.00 ms).
+        if !self.logged_settled_clearance && self.rest_hold_frames >= 1 {
+            if let (Some(sim), Some(sess)) = (self.pdi_sim.as_ref(), self.session.as_mut()) {
+                let summary = sim.summary();
+                let gpu_check = sess.measure_settled_gpu_clearance(
+                    sim.last_telem.pos_mci,
+                    sim.last_telem.quat_body_to_mci,
+                );
+                let sim_mm = summary.settled_footpad_clearance_mm;
+                let min_clear = sim_mm.iter().copied().fold(f64::INFINITY, f64::min);
+                let max_clear = sim_mm.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let msg = if let Some((gpu_mm, max_diff_mm)) = gpu_check {
+                    format!(
+                        "SETTLED_FOOTPAD_CLEARANCE cpu_gpu_max_diff_mm={:.3} min_clear_mm={:.2} max_clear_mm={:.2} sim_mm=[{:+.2},{:+.2},{:+.2},{:+.2},{:+.2},{:+.2}] gpu_mm=[{:+.2},{:+.2},{:+.2},{:+.2},{:+.2},{:+.2}]",
+                        max_diff_mm,
+                        min_clear,
+                        max_clear,
+                        sim_mm[0], sim_mm[1], sim_mm[2], sim_mm[3], sim_mm[4], sim_mm[5],
+                        gpu_mm[0], gpu_mm[1], gpu_mm[2], gpu_mm[3], gpu_mm[4], gpu_mm[5]
+                    )
+                } else {
+                    format!(
+                        "SETTLED_FOOTPAD_CLEARANCE cpu_gpu_max_diff_mm=n/a min_clear_mm={:.2} max_clear_mm={:.2} sim_mm=[{:+.2},{:+.2},{:+.2},{:+.2},{:+.2},{:+.2}]",
+                        min_clear, max_clear,
+                        sim_mm[0], sim_mm[1], sim_mm[2], sim_mm[3], sim_mm[4], sim_mm[5]
+                    )
+                };
+                eprintln!("{msg}");
+                if let Some(log) = self.timing_log.as_mut() {
+                    let _ = writeln!(log, "{msg}");
+                }
+                self.logged_settled_clearance = true;
+            }
+        }
 
         let req = LookdevRequest {
             assets_root: &self.cfg.assets,
@@ -963,7 +1034,7 @@ impl LiveApp {
             w.set_title(&format!("{}  [frame {}]", self.title_base, i + 1));
         }
 
-        let ffmpeg_ms = self.consume_completed(live_res.completed)?;
+        let (ffmpeg_ms, kf_ms) = self.consume_completed(live_res.completed)?;
         let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let tm = live_res.timings;
         self.frame_times_ms.push(render_ms);
@@ -983,17 +1054,24 @@ impl LiveApp {
             .map(|mb| format!(" rss={mb:.0}MB"))
             .unwrap_or_default();
         let stages = format!(
-            "stages[tor={:.1} col={:.1} cr={:.1} rk={:.1} ld={:.1} hud={:.1} sub={:.1} prs={:.1} rb={:.1} ff={:.1}]",
+            "stages[sim={:.1} tor={:.1} hz={:.1} col={:.1} cr={:.1} rk={:.1} ld={:.1} prep={:.1} enc={:.1} hud={:.1} acq={:.1} sub={:.1} prs={:.1} rb={:.1} poll={:.1} ff={:.1} kf={:.1}]",
+            sim_ms,
             tm.toroidal_ms,
+            tm.horizon_ms,
             tm.collar_ms,
             tm.camrel_ms,
             tm.rocks_ms,
             tm.lander_ms,
+            tm.prep_ms,
+            tm.enc_ms,
             tm.hud_ms,
+            tm.acq_ms,
             tm.gpu_submit_ms,
             tm.present_ms,
             tm.readback_wait_ms,
-            ffmpeg_ms
+            tm.poll_ms,
+            ffmpeg_ms,
+            kf_ms
         );
         eprintln!("live #{i} render_ms={render_ms:.1} {stages}{rss_s}{spike_note} {log_line}");
 
@@ -1026,6 +1104,77 @@ impl LiveApp {
                 Err(e) => {
                     eprintln!("drain readback ring failed: {e}");
                     self.fatal = Some(format!("drain readback ring: {e}"));
+                }
+            }
+        }
+        for h in self.kf_threads.drain(..) {
+            let _ = h.join();
+        }
+        if self.cfg.save_closeup && !self.saved_closeup_done {
+            self.saved_closeup_done = true;
+            if let Some(sess) = self.session.as_mut() {
+                let manual_tier = std::env::var("NOVA_LOOKDEV_TIER")
+                    .ok()
+                    .and_then(|s| QualityTier::parse(&s))
+                    .unwrap_or(QualityTier::Medium);
+                let (pose, live_sp) = if let Some(sp) = self.settled_pose_cache.clone() {
+                    let lo = glam::DVec3::from_array(sp.lander_origin_mci);
+                    let r_hat = lo.normalize();
+                    let elen = (r_hat.z * r_hat.z + r_hat.x * r_hat.x).sqrt().max(1e-9);
+                    let east = glam::DVec3::new(-r_hat.z / elen, 0.0, r_hat.x / elen);
+                    let north = r_hat.cross(east);
+                    let b_up = glam::DVec3::from_array(sp.body_up_mci).normalize();
+                    let eye = lo + east * 3.8 - north * 5.8 + r_hat * 1.45;
+                    let target = lo + b_up * 0.55;
+                    let elev = 15.0_f64.to_radians();
+                    let side = (-east * 8.0 + north * 16.0).normalize();
+                    let sun_dir = (r_hat * elev.sin() + side * elev.cos()).as_vec3();
+                    let cam = LookdevCameraPose {
+                        eye,
+                        target,
+                        up: Some(r_hat),
+                        z_near: 0.15,
+                        fovy_deg: 36.0,
+                        sun_dir: Some(sun_dir),
+                        ambient: Some(0.0083),
+                        exposure: Some(render::vfx::unified_surface_exposure(elev as f32)),
+                    };
+                    (cam, Some(sp))
+                } else {
+                    let site = DescentSite {
+                        lat_deg: self.cfg.site.0,
+                        lon_east_deg: self.cfg.site.1,
+                        ground_h_m: sess.sample_ground_h_m(self.cfg.site.0, self.cfg.site.1),
+                    };
+                    (build_closeup_pose(site), None)
+                };
+                let req = LookdevRequest {
+                    assets_root: &self.cfg.assets,
+                    out_png: None,
+                    width: self.cfg.width,
+                    height: self.cfg.height,
+                    backend: GraphicsBackend::Dx12,
+                    tier_selection: TierSelection::Manual,
+                    manual_tier,
+                    terrain_stride: 1,
+                    view: LookdevView::FootpadCloseup,
+                    camera_override: Some(pose),
+                    live_sim_pose: live_sp,
+                };
+                match sess.render_frame(req) {
+                    Ok(frame) => {
+                        let p = self.frames_dir.join("footpad_closeup.png");
+                        if let Some(img) = image::RgbaImage::from_raw(self.cfg.width, self.cfg.height, frame.rgba) {
+                            let _ = img.save(&p);
+                            eprintln!(
+                                "saved live settled footpad closeup ({}x{}) -> {}",
+                                self.cfg.width,
+                                self.cfg.height,
+                                p.display()
+                            );
+                        }
+                    }
+                    Err(e) => eprintln!("live settled footpad closeup failed: {e}"),
                 }
             }
         }
@@ -1529,6 +1678,10 @@ fn main() {
         footpad_imprint: 0.0,
         cutoff_t_s: None,
         rest_hold_frames: 0,
+        logged_settled_clearance: false,
+        settled_pose_cache: None,
+        saved_closeup_done: false,
+        kf_threads: Vec::new(),
         frame_times_ms: Vec::new(),
         recorder: None,
         timing_log: Some(timing_log),
@@ -1555,40 +1708,7 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        if save_closeup
-            && let Some(sess) = app.session.as_mut()
-        {
-                let site = DescentSite {
-                    lat_deg: app.cfg.site.0,
-                    lon_east_deg: app.cfg.site.1,
-                    ground_h_m: sess.sample_ground_h_m(app.cfg.site.0, app.cfg.site.1),
-                };
-                let pose = build_closeup_pose(site);
-                let manual_tier = std::env::var("NOVA_LOOKDEV_TIER")
-                    .ok()
-                    .and_then(|s| QualityTier::parse(&s))
-                    .unwrap_or(QualityTier::Medium);
-                let req = LookdevRequest {
-                    assets_root: &app.cfg.assets,
-                    out_png: None,
-                    width: app.cfg.width,
-                    height: app.cfg.height,
-                    backend: GraphicsBackend::Dx12,
-                    tier_selection: TierSelection::Manual,
-                    manual_tier,
-                    terrain_stride: 1,
-                    view: LookdevView::FootpadCloseup,
-                    camera_override: Some(pose),
-                    live_sim_pose: None,
-                };
-                if let Ok(frame) = sess.render_frame(req) {
-                    let p = app.frames_dir.join("footpad_closeup.png");
-                    if let Some(img) = image::RgbaImage::from_raw(app.cfg.width, app.cfg.height, frame.rgba) {
-                        let _ = img.save(&p);
-                        eprintln!("saved footpad closeup -> {}", p.display());
-                    }
-            }
-        }
+        let _ = save_closeup;
         app.finish_capture();
         if let Some(err) = app.fatal {
             eprintln!("headless capture fatal: {err}");

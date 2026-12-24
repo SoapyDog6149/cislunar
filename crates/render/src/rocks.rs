@@ -1098,6 +1098,7 @@ pub fn build_rock_pass_for_tier(
 
 
 /// Per-frame GPU instance buffers referencing persistent `RockRenderer` meshes & pipelines.
+#[derive(Clone)]
 pub struct RockFrameDraws {
     /// Pairs of `(variant_index, instance_buffer, instance_count)`.
     pub draws: Vec<(usize, wgpu::Buffer, u32)>,

@@ -94,7 +94,7 @@ impl RenderSettings {
             },
             QualityTier::Medium => Self {
                 tier,
-                aniso_max: 8,
+                aniso_max: 16,
                 msaa_samples: 4,
                 shadow_cascades: 3,
                 clipmap_levels: 6,

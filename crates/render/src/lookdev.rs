@@ -46,6 +46,9 @@ struct FrameUniforms {
     global_detail_origin: [f32; 4],
     global_detail_du: [f32; 4],
     global_detail_dv: [f32; 4],
+    lander_origin_cam: [f32; 4],
+    lander_body_up: [f32; 4],
+    rock_anchor_cam: [f32; 4],
 }
 
 #[repr(C)]
@@ -76,6 +79,7 @@ struct MaterialUniforms {
     /// Camera-relative unit exhaust direction (local -up), world axes.
     plume_axis_cam: [f32; 3],
     _plume_pad: f32,
+    mesh_origin_cam: [f32; 4],
 }
 
 impl MaterialUniforms {
@@ -97,6 +101,7 @@ impl MaterialUniforms {
             plume_volumetric: 0.0,
             plume_axis_cam: [0.0, -1.0, 0.0],
             _plume_pad: 0.0,
+            mesh_origin_cam: [0.0; 4],
         }
     }
 
@@ -120,6 +125,7 @@ impl MaterialUniforms {
             plume_volumetric: 0.0,
             plume_axis_cam: [0.0, -1.0, 0.0],
             _plume_pad: 0.0,
+            mesh_origin_cam: [0.0; 4],
         }
     }
 
@@ -142,6 +148,7 @@ impl MaterialUniforms {
             plume_volumetric: 0.0,
             plume_axis_cam: [0.0, -1.0, 0.0],
             _plume_pad: 0.0,
+            mesh_origin_cam: [0.0; 4],
         }
     }
 
@@ -163,6 +170,7 @@ impl MaterialUniforms {
             plume_volumetric: 0.0,
             plume_axis_cam: [0.0, -1.0, 0.0],
             _plume_pad: 0.0,
+            mesh_origin_cam: [0.0; 4],
         }
     }
 
@@ -184,6 +192,7 @@ impl MaterialUniforms {
             plume_volumetric: 0.0,
             plume_axis_cam: [0.0, -1.0, 0.0],
             _plume_pad: 0.0,
+            mesh_origin_cam: [0.0; 4],
         }
     }
 }
@@ -981,14 +990,19 @@ pub fn render_lookdev_png(req: LookdevRequest<'_>) -> Result<RenderSettings, Loo
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameStageTimings {
     pub toroidal_ms: f64,
+    pub horizon_ms: f64,
     pub collar_ms: f64,
     pub camrel_ms: f64,
     pub rocks_ms: f64,
     pub lander_ms: f64,
+    pub prep_ms: f64,
+    pub enc_ms: f64,
     pub hud_ms: f64,
+    pub acq_ms: f64,
     pub gpu_submit_ms: f64,
     pub present_ms: f64,
     pub readback_wait_ms: f64,
+    pub poll_ms: f64,
     pub total_ms: f64,
 }
 
@@ -1586,9 +1600,11 @@ pub struct LookdevSession {
     /// Decoupled coarse Moon globe cache (built once per coarse grid size, never rebuilt on collar moves).
     coarse_globe_cache: Option<((u32, u32), moon_globe::MoonGlobe)>,
     globe_gpu_cache: Option<((u32, u32), GpuMesh)>,
+    /// Cached Moon-centered static globe mesh for GPU anchor-offset live frames (zero CPU vertex rewrite).
+    globe_gpu_static_cache: Option<((u32, u32), GpuMesh)>,
     /// Decoupled local landing collar cache (altitude-gated + snap/hysteresis).
     local_collar_cache: Option<LocalCollarCache>,
-    collar_gpu_cache: Option<(LocalCollarKey, GpuMesh)>,
+    collar_gpu_cache: Option<(LocalCollarKey, DVec3, GpuMesh)>,
     /// Lock-free decoded L8 height tile cache for fast collar alignment (bit-identical to TerrainEval).
     l8_tile_cache: std::collections::HashMap<(u8, u32, u32), Option<std::sync::Arc<Vec<u8>>>>,
     collar_cache_hits: u64,
@@ -1602,6 +1618,8 @@ pub struct LookdevSession {
     surround_albedo_cache: Option<(std::path::PathBuf, wgpu::TextureView)>,
     /// World-space rock scatter cache (DEM sample once per snapped cell).
     rock_world_cache: Option<RockWorldCache>,
+    /// Cached anchor-relative GPU rock+pebble instance buffers (rebuilt only on cell/altitude/drift threshold).
+    rock_gpu_cache: Option<((i64, i64), bool, DVec3, Option<crate::rocks::RockFrameDraws>)>,
     /// Reusable lander GPU meshes (in-place vertex updates).
     lander_gpu_meshes: Vec<Option<GpuMesh>>,
     glow_gpu_mesh: Option<GpuMesh>,
@@ -2552,6 +2570,7 @@ impl LookdevSession {
             depth_format,
             coarse_globe_cache: None,
             globe_gpu_cache: None,
+            globe_gpu_static_cache: None,
             local_collar_cache: None,
             collar_gpu_cache: None,
             l8_tile_cache: std::collections::HashMap::new(),
@@ -2562,6 +2581,7 @@ impl LookdevSession {
             flat_gray_albedo_view: None,
             surround_albedo_cache: None,
             rock_world_cache: None,
+            rock_gpu_cache: None,
             lander_gpu_meshes: Vec::new(),
             glow_gpu_mesh: None,
             plume_gpu_mesh: None,
@@ -2722,6 +2742,15 @@ impl LookdevSession {
             }
         }
         Some((clear_mm, max_cpu_gpu_diff_mm))
+    }
+
+    /// Pre-warm the fixed 2-slot live toroidal atlas before frame 0 timing starts.
+    pub fn prewarm_toroidal(&mut self, eye_mci: DVec3) {
+        self.toroidal_cache.prewarm_live(
+            &self.gpu.device,
+            &self.gpu.queue,
+            [eye_mci.x, eye_mci.y, eye_mci.z],
+        );
     }
 
     pub fn render_frame(&mut self, req: LookdevRequest<'_>) -> Result<LookdevFrame, LookdevError> {
@@ -3269,6 +3298,9 @@ impl LookdevSession {
         global_detail_origin: global_detail_origin_and_jacobian(eye_out).0,
         global_detail_du: global_detail_origin_and_jacobian(eye_out).1,
         global_detail_dv: global_detail_origin_and_jacobian(eye_out).2,
+        lander_origin_cam: [0.0; 4],
+        lander_body_up: [0.0, 1.0, 0.0, 0.0],
+        rock_anchor_cam: [0.0; 4],
     };
 
 
@@ -3838,12 +3870,21 @@ impl LookdevSession {
                     LookdevView::LowLunarOrbit | LookdevView::LowSunLimb | LookdevView::NearField | LookdevView::NearFieldLowSun => 2,
                     _ => 1,
                 };
-                let tor_stats = self.toroidal_cache.update(
-                    device,
-                    queue,
-                    [eye_out.x, eye_out.y, eye_out.z],
-                    max_faces,
-                );
+                let tor_stats = if req.live_sim_pose.is_some() {
+                    self.toroidal_cache.update_live(
+                        device,
+                        queue,
+                        [eye_out.x, eye_out.y, eye_out.z],
+                        2.5,
+                    )
+                } else {
+                    self.toroidal_cache.update(
+                        device,
+                        queue,
+                        [eye_out.x, eye_out.y, eye_out.z],
+                        max_faces,
+                    )
+                };
                 timings.toroidal_ms = tor_stats.page_in_ms;
                 toroidal_active = self.toroidal_cache.height_view().is_some();
                 if toroidal_active {
@@ -3853,6 +3894,7 @@ impl LookdevSession {
                     toroidal_faces_packed = Some(packed);
                     let horizon_off = std::env::var("NOVA_HORIZON_OFF").as_deref() == Ok("1");
                     if !horizon_off && !matches!(req.view, LookdevView::LowLunarOrbit) {
+                        let t_hz = std::time::Instant::now();
                         let h_atlas = self.toroidal_cache.height_view().unwrap();
                         let h_view = self.horizon_runner.ensure_updated(
                             device,
@@ -3864,6 +3906,7 @@ impl LookdevSession {
                             ring,
                             packed as u32,
                         );
+                        timings.horizon_ms = t_hz.elapsed().as_secs_f64() * 1000.0;
                         frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                             label: Some("frame-bg-with-horizon"),
                             layout: &self.frame_bgl,
@@ -4228,7 +4271,48 @@ impl LookdevSession {
                 .get("nasa_lunar_collar")
                 .unwrap_or(&material_bgs["nasa_lunar_global"]);
             let t_camrel = std::time::Instant::now();
-            let globe_mesh_gpu = {
+            // GPU anchor-offset fast path for live descent: upload coarse globe ONCE in Moon-centered
+            // coordinates and pass (-eye_out) in MaterialUniforms.mesh_origin_cam (zero CPU vertex rewrite).
+            // Single-frame lookdev_frame keeps legacy CPU cam-rel so 100 km LLO stays 0-pixel-diff.
+            let (globe_mesh_gpu, globe_draw_bg) = if req.live_sim_pose.is_some() && toroidal_active {
+                let mesh = if let Some((gk, gm)) = self.globe_gpu_static_cache.as_ref() {
+                    if *gk == coarse_key && gm.index_count == globe.mesh.indices.len() as u32 {
+                        gm.clone()
+                    } else {
+                        let m = GpuMesh::upload(device, &globe.mesh.vertices, &globe.mesh.indices);
+                        self.globe_gpu_static_cache = Some((coarse_key, m.clone()));
+                        m
+                    }
+                } else {
+                    let m = GpuMesh::upload(device, &globe.mesh.vertices, &globe.mesh.indices);
+                    self.globe_gpu_static_cache = Some((coarse_key, m.clone()));
+                    m
+                };
+                let globe_albedo_v = self.toroidal_cache.albedo_view().unwrap();
+                let globe_height_v = self.toroidal_cache.height_view().unwrap();
+                let mut gm = MaterialUniforms::underlay(&settings);
+                gm.detail_strength = 0.0;
+                gm.detail_tiling = 4096.0;
+                let (slat, slon) = lookdev_site_deg();
+                gm.site_lat_deg = slat as f32;
+                gm.site_lon_east_deg = slon as f32;
+                gm._plume_pad = 1.0;
+                gm.mesh_origin_cam = [(-eye_out.x) as f32, (-eye_out.y) as f32, (-eye_out.z) as f32, 0.0];
+                let bg = make_material_bind_group(
+                    device,
+                    queue,
+                    &tex_bgl,
+                    &terrain_repeat_sampler,
+                    globe_albedo_v,
+                    &detail_neutral,
+                    &micro_regolith_packed_view,
+                    &surface_detail_view,
+                    globe_height_v,
+                    gm,
+                    "nasa_lunar_globe_gpu_anchor",
+                );
+                (mesh, bg)
+            } else {
                 let positions: Vec<[f32; 3]> =
                     globe.mesh.vertices.iter().map(|v| v.position).collect();
                 let rel = translate_positions_camera_relative(&positions, eye_out, DVec3::ZERO);
@@ -4252,63 +4336,151 @@ impl LookdevSession {
                 } else {
                     None
                 };
-                match reused {
+                let mesh = match reused {
                     Some(m) => m,
                     None => {
                         let m = GpuMesh::upload_updatable(device, &verts, &globe.mesh.indices);
                         self.globe_gpu_cache = Some((coarse_key, m.clone()));
                         m
                     }
-                }
+                };
+                (mesh, globe_bg.clone())
             };
             let mut globe_draw = DrawItem {
                 mesh: globe_mesh_gpu,
-                bind_group: globe_bg.clone(),
+                bind_group: globe_draw_bg,
                 role: DrawRole::Underlay,
             };
             globe_draw.role = DrawRole::Underlay;
             draws.push(globe_draw);
             if let Some((collar, collar_pos64)) = local_collar {
                 let mut collar_draw = if align_collar {
-                    // Below 18 km: subtract eye_out in exact f64 before casting to f32 (eliminates 125 mm f32 quantization).
-                    let mut verts = Vec::with_capacity(collar.vertices.len());
-                    for (v, p64) in collar.vertices.iter().zip(collar_pos64.iter()) {
-                        verts.push(Vertex {
-                            position: [
-                                (p64[0] - eye_out.x) as f32,
-                                (p64[1] - eye_out.y) as f32,
-                                (p64[2] - eye_out.z) as f32,
-                            ],
-                            normal: v.normal,
-                            uv: v.uv,
-                        });
-                    }
                     let collar_key = active_collar_key;
-                    let reused_mesh = if let (Some(k), Some((ck, gm))) =
-                        (collar_key, self.collar_gpu_cache.as_ref())
-                    {
-                        if *ck == k && gm.index_count == collar.indices.len() as u32 && gm.update_vertices(queue, &verts) {
-                            Some(gm.clone())
+                    if req.live_sim_pose.is_some() && toroidal_active {
+                        // GPU anchor-relative collar: upload collar vertices ONCE per cache miss relative
+                        // to collar_anchor_f64 (<50 m from lander -> <0.003 mm f32 precision) and pass
+                        // (collar_anchor - eye_out) in MaterialUniforms.mesh_origin_cam.
+                        let (anchor, mesh) = if let (Some(k), Some((ck, anc, gm))) =
+                            (collar_key, self.collar_gpu_cache.as_ref())
+                        {
+                            if *ck == k && gm.index_count == collar.indices.len() as u32 {
+                                (*anc, gm.clone())
+                            } else {
+                                let anc_new = collar_pos64
+                                    .first()
+                                    .map(|p| DVec3::from_array(*p))
+                                    .unwrap_or(eye_out);
+                                let mut verts = Vec::with_capacity(collar.vertices.len());
+                                for (v, p64) in collar.vertices.iter().zip(collar_pos64.iter()) {
+                                    verts.push(Vertex {
+                                        position: [
+                                            (p64[0] - anc_new.x) as f32,
+                                            (p64[1] - anc_new.y) as f32,
+                                            (p64[2] - anc_new.z) as f32,
+                                        ],
+                                        normal: v.normal,
+                                        uv: v.uv,
+                                    });
+                                }
+                                let m = GpuMesh::upload(device, &verts, &collar.indices);
+                                self.collar_gpu_cache = Some((k, anc_new, m.clone()));
+                                (anc_new, m)
+                            }
                         } else {
-                            None
+                            let anc_new = collar_pos64
+                                .first()
+                                .map(|p| DVec3::from_array(*p))
+                                .unwrap_or(eye_out);
+                            let mut verts = Vec::with_capacity(collar.vertices.len());
+                            for (v, p64) in collar.vertices.iter().zip(collar_pos64.iter()) {
+                                verts.push(Vertex {
+                                    position: [
+                                        (p64[0] - anc_new.x) as f32,
+                                        (p64[1] - anc_new.y) as f32,
+                                        (p64[2] - anc_new.z) as f32,
+                                    ],
+                                    normal: v.normal,
+                                    uv: v.uv,
+                                });
+                            }
+                            let m = GpuMesh::upload(device, &verts, &collar.indices);
+                            if let Some(k) = collar_key {
+                                self.collar_gpu_cache = Some((k, anc_new, m.clone()));
+                            }
+                            (anc_new, m)
+                        };
+                        let col_albedo_v = self.toroidal_cache.albedo_view().unwrap();
+                        let col_height_v = self.toroidal_cache.height_view().unwrap();
+                        let mut cm = MaterialUniforms::underlay(&settings);
+                        cm.detail_strength = 0.0;
+                        cm.detail_tiling = 4096.0;
+                        let (slat, slon) = lookdev_site_deg();
+                        cm.site_lat_deg = slat as f32;
+                        cm.site_lon_east_deg = slon as f32;
+                        cm._plume_pad = 1.0;
+                        cm.mesh_origin_cam = [
+                            (anchor.x - eye_out.x) as f32,
+                            (anchor.y - eye_out.y) as f32,
+                            (anchor.z - eye_out.z) as f32,
+                            0.0,
+                        ];
+                        let cbg = make_material_bind_group(
+                            device,
+                            queue,
+                            &tex_bgl,
+                            &terrain_repeat_sampler,
+                            col_albedo_v,
+                            &detail_neutral,
+                            &micro_regolith_packed_view,
+                            &surface_detail_view,
+                            col_height_v,
+                            cm,
+                            "nasa_lunar_collar_gpu_anchor",
+                        );
+                        DrawItem {
+                            mesh,
+                            bind_group: cbg,
+                            role: DrawRole::Underlay,
                         }
                     } else {
-                        None
-                    };
-                    let mesh = match reused_mesh {
-                        Some(m) => m,
-                        None => {
-                            let m = GpuMesh::upload_updatable(device, &verts, &collar.indices);
-                            if let Some(k) = collar_key {
-                                self.collar_gpu_cache = Some((k, m.clone()));
-                            }
-                            m
+                        let mut verts = Vec::with_capacity(collar.vertices.len());
+                        for (v, p64) in collar.vertices.iter().zip(collar_pos64.iter()) {
+                            verts.push(Vertex {
+                                position: [
+                                    (p64[0] - eye_out.x) as f32,
+                                    (p64[1] - eye_out.y) as f32,
+                                    (p64[2] - eye_out.z) as f32,
+                                ],
+                                normal: v.normal,
+                                uv: v.uv,
+                            });
                         }
-                    };
-                    DrawItem {
-                        mesh,
-                        bind_group: material_bgs["nasa_lunar_collar"].clone(),
-                        role: DrawRole::Underlay,
+                        let reused_mesh = if let (Some(k), Some((ck, _anc, gm))) =
+                            (collar_key, self.collar_gpu_cache.as_ref())
+                        {
+                            if *ck == k && gm.index_count == collar.indices.len() as u32 && gm.update_vertices(queue, &verts) {
+                                Some(gm.clone())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let mesh = match reused_mesh {
+                            Some(m) => m,
+                            None => {
+                                let m = GpuMesh::upload_updatable(device, &verts, &collar.indices);
+                                if let Some(k) = collar_key {
+                                    self.collar_gpu_cache = Some((k, eye_out, m.clone()));
+                                }
+                                m
+                            }
+                        };
+                        DrawItem {
+                            mesh,
+                            bind_group: material_bgs["nasa_lunar_collar"].clone(),
+                            role: DrawRole::Underlay,
+                        }
                     }
                 } else {
                     upload_cpu(collar, &material_bgs["nasa_lunar_collar"])
@@ -4510,6 +4682,13 @@ impl LookdevSession {
                         crate::vfx::cam_rel_f32(up * lander_r, eye_out),
                     )
                 };
+            // Unconditional lander body frame for lit_pbr (altitude- and tilt-invariant across 0..90 deg).
+            {
+                let lo_cam = crate::vfx::cam_rel_f32(lander_origin, eye_out);
+                let up_f32 = Vec3::new(up.x as f32, up.y as f32, up.z as f32).normalize_or(Vec3::Y);
+                uniforms.lander_origin_cam = [lo_cam.x, lo_cam.y, lo_cam.z, 1.0];
+                uniforms.lander_body_up = [up_f32.x, up_f32.y, up_f32.z, 0.0];
+            }
             if matches!(
                 req.view,
                 LookdevView::LanderPad
@@ -4968,36 +5147,56 @@ impl LookdevSession {
                 });
             }
             let shadow_half = shadow_volume.map(|(_, h)| h).unwrap_or(56.0);
-            let mut grouped = {
-                let world_rocks = &self.rock_world_cache.as_ref().unwrap().world_rocks;
-                crate::rocks::instances_from_world_rocks(
-                    world_rocks,
-                    eye_out,
-                    view_proj,
-                    shadow_half,
-                    4,
-                )
-            };
-            // Pebbles are DEM-heavy; only below 80 m AGL (touchdown / pad closeup),
-            // where they are actually visible. Above that, cached basalt instances suffice.
-            if cam_alt_m < 80.0 {
-                let height_src = crate::rocks::DemRockHeightSource {
-                    terrain_eval: self.pak_terrain_eval.as_ref(),
-                    sldem: self.global_sldem.as_ref(),
-                    ldem: self.global_ldem.as_ref(),
-                    fallback_h_m: -1_765.0,
+            let include_pebbles = cam_alt_m < 80.0;
+            let gpu_cache_hit = req.live_sim_pose.is_some()
+                && !need_scatter
+                && self.rock_gpu_cache.as_ref().is_some_and(|(cq, peb, anc, _)| {
+                    *cq == center_q && *peb == include_pebbles && (*anc - eye_out).length() <= 12.0
+                });
+            let draws = if gpu_cache_hit {
+                let (_, _, anc, cached) = self.rock_gpu_cache.as_ref().unwrap();
+                uniforms.rock_anchor_cam = [
+                    (anc.x - eye_out.x) as f32,
+                    (anc.y - eye_out.y) as f32,
+                    (anc.z - eye_out.z) as f32,
+                    0.0,
+                ];
+                cached.clone()
+            } else {
+                uniforms.rock_anchor_cam = [0.0; 4];
+                let mut grouped = {
+                    let world_rocks = &self.rock_world_cache.as_ref().unwrap().world_rocks;
+                    crate::rocks::instances_from_world_rocks(
+                        world_rocks,
+                        eye_out,
+                        view_proj,
+                        shadow_half,
+                        4,
+                    )
                 };
-                let pebbles = crate::rocks::generate_pebble_instances(
-                    site.0,
-                    site.1,
-                    eye_out,
-                    view_proj,
-                    &height_src,
-                    crate::rocks::pebble_cap_for_tier(settings.tier),
-                );
-                grouped.extend(pebbles);
-            }
-            let draws = self.rock_renderer.upload_instances(device, &grouped);
+                if include_pebbles {
+                    let height_src = crate::rocks::DemRockHeightSource {
+                        terrain_eval: self.pak_terrain_eval.as_ref(),
+                        sldem: self.global_sldem.as_ref(),
+                        ldem: self.global_ldem.as_ref(),
+                        fallback_h_m: -1_765.0,
+                    };
+                    let pebbles = crate::rocks::generate_pebble_instances(
+                        site.0,
+                        site.1,
+                        eye_out,
+                        view_proj,
+                        &height_src,
+                        crate::rocks::pebble_cap_for_tier(settings.tier),
+                    );
+                    grouped.extend(pebbles);
+                }
+                let uploaded = self.rock_renderer.upload_instances(device, &grouped);
+                if req.live_sim_pose.is_some() {
+                    self.rock_gpu_cache = Some((center_q, include_pebbles, eye_out, uploaded.clone()));
+                }
+                uploaded
+            };
             timings.rocks_ms = t_rocks.elapsed().as_secs_f64() * 1000.0;
             if lookdev_profile() {
                 eprintln!(
@@ -5193,6 +5392,7 @@ impl LookdevSession {
         &frame_bg_no_shadow
     };
 
+    let t_enc = std::time::Instant::now();
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("lookdev-enc"),
     });
@@ -5465,9 +5665,11 @@ impl LookdevSession {
         timings.hud_ms = t_hud.elapsed().as_secs_f64() * 1000.0;
     }
 
+    timings.enc_ms = (t_enc.elapsed().as_secs_f64() * 1000.0 - timings.hud_ms).max(0.0);
     // 8) Optional native wgpu swapchain blit (replaces softbuffer CPU nearest-neighbor upscale).
     let mut surface_frame: Option<wgpu::SurfaceTexture> = None;
     if let Some((surf, surf_cfg)) = surface {
+        let t_acq = std::time::Instant::now();
         let frame_res = match surf.get_current_texture() {
             Ok(f) => Some(f),
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -5480,6 +5682,8 @@ impl LookdevSession {
             }
             Err(_) => None,
         };
+        timings.acq_ms = t_acq.elapsed().as_secs_f64() * 1000.0;
+        let t_blit = std::time::Instant::now();
         if let Some(sf) = frame_res {
             let sview = sf.texture.create_view(&Default::default());
             self.blit_hud.ensure_swapchain_pipeline(device, surf_cfg.format);
@@ -5504,6 +5708,7 @@ impl LookdevSession {
             bpass.draw(0..3, 0..1);
             surface_frame = Some(sf);
         }
+        timings.enc_ms += t_blit.elapsed().as_secs_f64() * 1000.0;
     }
 
     let mut completed: Vec<CompletedReadback> = Vec::new();
@@ -5655,27 +5860,48 @@ impl LookdevSession {
             offscreen.readback_ring[slot].pending = Some(PendingReadback { frame_index: fi, rx });
             offscreen.ring_cursor = (slot + 1) % offscreen.readback_ring.len();
         }
+        let t_poll = std::time::Instant::now();
         let ready = offscreen.try_pop_ready(device)?;
+        timings.poll_ms = t_poll.elapsed().as_secs_f64() * 1000.0;
         completed.extend(ready);
-        timings.readback_wait_ms = (t_rb.elapsed().as_secs_f64() * 1000.0 - timings.gpu_submit_ms - timings.present_ms).max(0.0);
+        timings.readback_wait_ms = (t_rb.elapsed().as_secs_f64() * 1000.0 - timings.gpu_submit_ms - timings.present_ms - timings.poll_ms).max(0.0);
         sync_frame = None;
     }
 
     timings.total_ms = t_frame.elapsed().as_secs_f64() * 1000.0;
+    let tagged_sum = timings.toroidal_ms
+        + timings.horizon_ms
+        + timings.collar_ms
+        + timings.camrel_ms
+        + timings.rocks_ms
+        + timings.lander_ms
+        + timings.enc_ms
+        + timings.hud_ms
+        + timings.acq_ms
+        + timings.gpu_submit_ms
+        + timings.present_ms
+        + timings.readback_wait_ms
+        + timings.poll_ms;
+    timings.prep_ms = (timings.total_ms - tagged_sum).max(0.0);
     let _ = Mat4::IDENTITY;
     if lookdev_profile() {
         eprintln!(
-            "LOOKDEV_PROFILE total={:.2}ms tor={:.2} collar={:.2} camrel={:.2} rocks={:.2} lander={:.2} hud={:.2} submit={:.2} present={:.2} rb_wait={:.2} view={:?} live={} {}x{} msaa={}x",
+            "LOOKDEV_PROFILE total={:.2}ms tor={:.2} hz={:.2} collar={:.2} camrel={:.2} rocks={:.2} lander={:.2} prep={:.2} enc={:.2} hud={:.2} acq={:.2} submit={:.2} present={:.2} rb={:.2} poll={:.2} view={:?} live={} {}x{} msaa={}x",
             timings.total_ms,
             timings.toroidal_ms,
+            timings.horizon_ms,
             timings.collar_ms,
             timings.camrel_ms,
             timings.rocks_ms,
             timings.lander_ms,
+            timings.prep_ms,
+            timings.enc_ms,
             timings.hud_ms,
+            timings.acq_ms,
             timings.gpu_submit_ms,
             timings.present_ms,
             timings.readback_wait_ms,
+            timings.poll_ms,
             req.view,
             req.live_sim_pose.is_some(),
             req.width,
