@@ -1283,15 +1283,16 @@ fn stitch_collar_ring_gaps(
     ring_index_ranges: &[(usize, usize)],
     center_lat_deg: f64,
     center_lon_east_deg: f64,
-    uvs: &[[f32; 2]],
+    positions_f64: &[[f64; 3]],
     indices: &mut Vec<u32>,
 ) {
     use std::collections::HashMap;
     let two_pi = std::f64::consts::TAU;
     let polar = |vi: u32| -> (f64, f64) {
-        let uv = uvs[vi as usize];
-        let lon = (uv[0] as f64) * 360.0;
-        let lat = 90.0 - (uv[1] as f64) * 180.0;
+        let p = positions_f64[vi as usize];
+        let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1.0);
+        let lat = (p[1] / r).clamp(-1.0, 1.0).asin().to_degrees();
+        let lon = p[2].atan2(p[0]).to_degrees().rem_euclid(360.0);
         let mut dlon = lon - center_lon_east_deg;
         if dlon > 180.0 {
             dlon -= 360.0;
@@ -1350,8 +1351,8 @@ fn stitch_collar_ring_gaps(
         let fine_edges: Vec<(u32, u32)> = boundary_edges_band(
             indices,
             ring_index_ranges[ri],
-            boundary - f_sp * 2.5,
-            boundary + f_sp * 2.5,
+            boundary - f_sp * 4.0,
+            boundary + f_sp * 4.0,
         )
             .into_iter()
             .filter(|&(a, b)| {
@@ -1415,8 +1416,8 @@ fn stitch_collar_ring_gaps(
         let coarse_edges: Vec<(u32, u32)> = boundary_edges_band(
             indices,
             ring_index_ranges[ri + 1],
-            boundary - c_sp * 0.5,
-            boundary + c_sp * 2.5,
+            boundary - c_sp * 2.0,
+            boundary + c_sp * 4.0,
         )
             .into_iter()
             .filter(|&(a, b)| {
@@ -1807,7 +1808,7 @@ pub fn build_sldem_clipmap_levels_f64(
             &ring_index_ranges,
             center_lat_deg,
             center_lon_east_deg,
-            &uvs,
+            &positions_f64,
             &mut indices,
         );
     }
@@ -2374,6 +2375,71 @@ mod tests {
         assert!(!crate::lookdev_includes_nac_for_band(GlobeLodBand::Descent));
         assert!(!crate::lookdev_includes_nac_for_band(GlobeLodBand::Near));
         assert!(!crate::lookdev_includes_nac_for_band(GlobeLodBand::Orbital));
+    }
+
+    #[test]
+    fn touchdown_collar_has_zero_unstitched_interior_edges() {
+        use std::collections::HashMap;
+        // Synthetic flat GlobalLdem so the test runs fast and deterministically without disk I/O.
+        let dem = GlobalLdem {
+            kind: GlobalDemKind::Ldem16,
+            path: PathBuf::from("synthetic"),
+            dn: vec![0i16; 5760 * 2880],
+            spec: DemGridSpec::ldem16(),
+        };
+        let center_lat = 7.5_f64;
+        let center_lon = 301.1_f64; // -58.9 E
+        let (mesh, pos_f64) = build_sldem_clipmap_levels_f64(
+            &dem,
+            None,
+            None,
+            center_lat,
+            center_lon,
+            CollarTier::Touchdown.levels(),
+            true,
+        )
+        .expect("build Touchdown collar");
+
+        let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::new();
+        for tri in mesh.indices.chunks_exact(3) {
+            for (u, v) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                let key = if u < v { (u, v) } else { (v, u) };
+                *edge_counts.entry(key).or_insert(0) += 1;
+            }
+        }
+        let levels = CollarTier::Touchdown.levels();
+        let outer_half = levels.last().unwrap().1;
+        let outer_sp = levels.last().unwrap().0;
+        let cheb = |vi: u32| -> f64 {
+            let p = pos_f64[vi as usize];
+            let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1.0);
+            let lat = (p[1] / r).clamp(-1.0, 1.0).asin().to_degrees();
+            let lon = p[2].atan2(p[0]).to_degrees().rem_euclid(360.0);
+            let mut dlon = lon - center_lon;
+            if dlon > 180.0 {
+                dlon -= 360.0;
+            } else if dlon < -180.0 {
+                dlon += 360.0;
+            }
+            (lat - center_lat).abs().max(dlon.abs())
+        };
+        let mut interior_open = Vec::new();
+        for (&(u, v), &cnt) in &edge_counts {
+            if cnt == 1 {
+                let cu = cheb(u);
+                let cv = cheb(v);
+                // Any open edge not on the outermost perimeter is an unstitched interior ring seam.
+                if cu < outer_half - outer_sp * 1.5 || cv < outer_half - outer_sp * 1.5 {
+                    interior_open.push((u, v, cu, cv));
+                }
+            }
+        }
+        assert!(
+            interior_open.is_empty(),
+            "CollarTier::Touchdown has {} unstitched interior edges (first 5: {:?})",
+            interior_open.len(),
+            &interior_open[..interior_open.len().min(5)]
+        );
     }
 
 }

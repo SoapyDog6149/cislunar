@@ -582,8 +582,11 @@ fn build_live_pose_and_camera(
         LookdevView::DescentPriCutoff
     };
 
-    let (dist_e, dist_n, dist_u, z_near, fovy_deg) = if telem.hat_m > 3_500.0 {
-        (16.0, -28.0, 14.0, 1.0, 48.0)
+    // Smoothly transition from high-alt PDI chase framing to ~75 deg cross-lit hero framing
+    // below 1500 m HAT so sun (from -0.447 E, +0.894 N) comes from upper-left and casts crisp
+    // elongated lander + boulder shadows sideways across the frame.
+    let (base_e, base_n, dist_u, z_near, fovy_deg) = if telem.hat_m > 3_500.0 {
+        (16.0_f64, -28.0_f64, 14.0_f64, 1.0_f32, 48.0_f32)
     } else if telem.hat_m > 400.0 {
         (14.0, -22.0, 11.0, 0.5, 45.0)
     } else if telem.hat_m > 25.0 {
@@ -591,6 +594,21 @@ fn build_live_pose_and_camera(
     } else {
         (9.5, -13.5, 4.8, 0.20, 40.0)
     };
+    let cross_t = ((1500.0 - telem.hat_m) / 1100.0).clamp(0.0, 1.0);
+    let cross_w = cross_t * cross_t * (3.0 - 2.0 * cross_t);
+    let base_r = (base_e * base_e + base_n * base_n).sqrt();
+    let base_ang = base_n.atan2(base_e);
+    // Target ~75 deg cross-light: cam_horiz = (-0.748 E, -0.663 N) -> sun from upper-left.
+    let cross_ang = (-0.663_f64).atan2(-0.748_f64);
+    let mut d_ang = cross_ang - base_ang;
+    if d_ang > std::f64::consts::PI {
+        d_ang -= std::f64::consts::TAU;
+    } else if d_ang < -std::f64::consts::PI {
+        d_ang += std::f64::consts::TAU;
+    }
+    let cam_ang = base_ang + d_ang * cross_w;
+    let dist_e = base_r * cam_ang.cos();
+    let dist_n = base_r * cam_ang.sin();
 
     let mut eye = [
         lander_origin[0] + east[0] * dist_e + north[0] * dist_n + r_hat[0] * dist_u,
@@ -1134,7 +1152,8 @@ impl LiveApp {
                     let east = glam::DVec3::new(-r_hat.z / elen, 0.0, r_hat.x / elen);
                     let north = r_hat.cross(east);
                     let b_up = glam::DVec3::from_array(sp.body_up_mci).normalize();
-                    let eye = lo + east * 3.8 - north * 5.8 + r_hat * 1.45;
+                    // ~75 deg cross-lit closeup (same ~6.9 m distance): sun from upper-left, shadows sweep right.
+                    let eye = lo - east * 5.18 - north * 4.60 + r_hat * 1.45;
                     let target = lo + b_up * 0.55;
                     let elev = 15.0_f64.to_radians();
                     let side = (-east * 8.0 + north * 16.0).normalize();

@@ -129,35 +129,35 @@ const RINGS: [RingSpec; 4] = [
         r_max: 55.0,
         cell_m: 2.6,
         scale_min: 0.07,
-        scale_max: 0.45,
-        base_prob: 0.26,
+        scale_max: 0.48,
+        base_prob: 0.30,
     },
     RingSpec {
         id: 1,
         r_min: 0.0,
-        r_max: 240.0,
+        r_max: 260.0,
         cell_m: 7.5,
-        scale_min: 0.38,
-        scale_max: 1.35,
-        base_prob: 0.22,
+        scale_min: 0.40,
+        scale_max: 1.42,
+        base_prob: 0.28,
     },
     RingSpec {
         id: 2,
         r_min: 0.0,
-        r_max: 680.0,
-        cell_m: 20.0,
-        scale_min: 0.70,
-        scale_max: 2.15,
-        base_prob: 0.16,
+        r_max: 720.0,
+        cell_m: 19.5,
+        scale_min: 0.75,
+        scale_max: 2.25,
+        base_prob: 0.22,
     },
     RingSpec {
         id: 3,
         r_min: 0.0,
         r_max: ROCK_SCATTER_MAX_RADIUS_M,
-        cell_m: 48.0,
-        scale_min: 1.25,
-        scale_max: 3.10,
-        base_prob: 0.13,
+        cell_m: 46.0,
+        scale_min: 1.30,
+        scale_max: 3.20,
+        base_prob: 0.16,
     },
 ];
 
@@ -193,10 +193,10 @@ fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
 
 /// Approximate vertical axis scale per basalt variant for exposed height computation.
 const VARIANT_AXIS_SCALES: [[f32; 3]; 4] = [
-    [1.18, 0.72, 0.96],
-    [1.32, 0.68, 0.88],
-    [1.05, 0.82, 1.15],
-    [1.40, 0.62, 1.08],
+    [1.15, 0.88, 0.95],
+    [1.28, 0.74, 0.86],
+    [1.00, 1.02, 1.08],
+    [1.36, 0.66, 1.04],
 ];
 
 #[inline]
@@ -661,7 +661,7 @@ pub fn generate_world_rocks_with_clearance<H: RockHeightSource>(
                 let rot_quat = (tangent_rot * local_q).normalize();
 
                 let u_albedo = hash_f32(hash_global_cell(face, ring.id, ix, iz, 9));
-                let shade = 0.042 + 0.054 * (u_albedo * u_albedo);
+                let shade = 0.068 + 0.072 * u_albedo;
 
                 rocks.push(WorldRock {
                     world_pos,
@@ -710,7 +710,7 @@ pub fn generate_world_rocks_with_clearance<H: RockHeightSource>(
                                 (hash_f32(hs ^ 7) - 0.5) * 0.6,
                             ))
                             .normalize();
-                        let c_shade = 0.040 + 0.050 * hash_f32(hs ^ 8);
+                        let c_shade = 0.062 + 0.064 * hash_f32(hs ^ 8);
                         rocks.push(WorldRock {
                             world_pos: c_pos,
                             dist_site_m: hd,
@@ -801,11 +801,11 @@ pub fn instances_from_world_rocks(
         let px_diam = (2.0 * r.radius_m / dist_cam) * focal_px;
         // Lower cull threshold + longer fade so lateral rocks do not stop abruptly a short
         // distance from the lander; fade still reaches zero before sub-pixel aliasing.
-        let min_px = if in_shadow_box { 1.4 } else { 1.7 };
+        let min_px = if in_shadow_box { 1.1 } else { 1.3 };
         if px_diam < min_px {
             continue;
         }
-        let subpx_fade = smoothstep_f32(min_px, 5.6, px_diam);
+        let subpx_fade = smoothstep_f32(min_px, 4.4, px_diam);
         let eff_scale = r.scale_m * subpx_fade;
         if eff_scale <= 0.005 {
             continue;
@@ -1097,11 +1097,7 @@ pub fn build_rock_pass_for_tier(
             depth_write_enabled: true,
             depth_compare: wgpu::CompareFunction::LessEqual,
             stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState {
-                    constant: 2,
-                    slope_scale: 2.0,
-                    clamp: 0.0,
-                },
+            bias: wgpu::DepthBiasState::default(),
         }),
         multisample: wgpu::MultisampleState::default(),
         multiview: None,
@@ -1257,11 +1253,7 @@ impl RockRenderer {
                 depth_write_enabled: true,
                 depth_compare: wgpu::CompareFunction::LessEqual,
                 stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState {
-                    constant: 2,
-                    slope_scale: 2.0,
-                    clamp: 0.0,
-                },
+                bias: wgpu::DepthBiasState::default(),
             }),
             multisample: wgpu::MultisampleState::default(),
             multiview: None,

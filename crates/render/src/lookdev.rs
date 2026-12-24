@@ -51,6 +51,8 @@ struct FrameUniforms {
     rock_anchor_cam: [f32; 4],
     /// Per-(level, face_slot) 25-bit toroidal slot residency masks (9 levels x [h0, h1, a0, a1]).
     tor_residency: [[u32; 4]; 9],
+    /// Velocity-led toroidal cache focus point (xyz = world pos, w = 1.0 when active; else camera).
+    tor_focus_world_f32: [f32; 4],
 }
 
 #[repr(C)]
@@ -1561,6 +1563,7 @@ pub struct LookdevSession {
     frame_bgl: wgpu::BindGroupLayout,
     tex_bgl: wgpu::BindGroupLayout,
     shadow_res: u32,
+    shadow_res_csm: u32,
     _shadow_tex_single: wgpu::Texture,
     shadow_view_single: wgpu::TextureView,
     _shadow_tex_csm: wgpu::Texture,
@@ -1592,10 +1595,10 @@ pub struct LookdevSession {
     post_aa_renderer: crate::vfx::PostAaRenderer,
     blit_hud: BlitHudResources,
     toroidal_cache: crate::toroidal::ToroidalCache,
-    pak_terrain_eval: Option<sim::terrain_eval::TerrainEval<crate::terrain_parity::PakHeightProvider>>,
+    pak_terrain_eval: Option<std::sync::Arc<sim::terrain_eval::TerrainEval<crate::terrain_parity::PakHeightProvider>>>,
     horizon_runner: crate::horizon_map::HorizonMapRunner,
-    global_ldem: Option<moon_globe::GlobalLdem>,
-    global_sldem: Option<moon_globe::GlobalSldem>,
+    global_ldem: Option<std::sync::Arc<moon_globe::GlobalLdem>>,
+    global_sldem: Option<std::sync::Arc<moon_globe::GlobalSldem>>,
     offscreen: Option<OffscreenTargets>,
     color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
@@ -1620,6 +1623,12 @@ pub struct LookdevSession {
     surround_albedo_cache: Option<(std::path::PathBuf, wgpu::TextureView)>,
     /// World-space rock scatter cache (DEM sample once per snapped cell).
     rock_world_cache: Option<RockWorldCache>,
+    /// Off-thread rock scatter worker receiver (eliminates synchronous 25-29 ms rk spikes in live descent).
+    rock_worker_rx: Option<std::sync::mpsc::Receiver<RockWorldCache>>,
+    /// Quantized center currently being built by the background rock worker.
+    rock_worker_in_flight_q: Option<(i64, i64)>,
+    /// Previous frame camera world position for high-speed PDI velocity-lead toroidal prefetch.
+    prev_eye_world: Option<DVec3>,
     /// Cached anchor-relative GPU rock+pebble instance buffers (rebuilt only on cell/altitude/drift threshold).
     rock_gpu_cache: Option<((i64, i64), bool, DVec3, Option<crate::rocks::RockFrameDraws>)>,
     /// Reusable lander GPU meshes (in-place vertex updates).
@@ -1964,6 +1973,10 @@ impl LookdevSession {
             crate::QualityTier::Low => 1024,
             _ => 2048,
         };
+        let shadow_res_csm: u32 = match settings.tier {
+            crate::QualityTier::Low => 1024,
+            _ => 3072,
+        };
         let shadow_tex_single = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("lookdev-shadow-single"),
             size: wgpu::Extent3d { width: shadow_res, height: shadow_res, depth_or_array_layers: 1 },
@@ -1977,7 +1990,7 @@ impl LookdevSession {
         let shadow_view_single = shadow_tex_single.create_view(&Default::default());
         let shadow_tex_csm = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("lookdev-shadow-csm"),
-            size: wgpu::Extent3d { width: shadow_res * 2, height: shadow_res, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d { width: shadow_res_csm * 2, height: shadow_res_csm, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -2505,16 +2518,16 @@ impl LookdevSession {
         let blit_hud = BlitHudResources::new(device, color_format);
         let toroidal_cache = crate::toroidal::ToroidalCache::new();
         let pak_terrain_eval = toroidal_cache.height_pak_reader().map(|r| {
-            sim::terrain_eval::TerrainEval::new(
+            std::sync::Arc::new(sim::terrain_eval::TerrainEval::new(
                 crate::terrain_parity::PakHeightProvider::new(r),
                 0.0,
                 0.0,
                 sim::terrain_eval::DEFAULT_LRU_CAPACITY,
-            )
+            ))
         });
         let horizon_runner = crate::horizon_map::HorizonMapRunner::new(device);
-        let global_ldem = moon_globe::GlobalLdem::load_preferred(assets_root).ok();
-        let global_sldem = moon_globe::GlobalSldem::load_optional(assets_root);
+        let global_ldem = moon_globe::GlobalLdem::load_preferred(assets_root).ok().map(std::sync::Arc::new);
+        let global_sldem = moon_globe::GlobalSldem::load_optional(assets_root).map(std::sync::Arc::new);
 
         eprintln!(
             "LookdevSession initialized once: adapter={:?} backend={:?} tier={} aniso={}x msaa={}x in {:.1} ms",
@@ -2535,6 +2548,7 @@ impl LookdevSession {
             frame_bgl,
             tex_bgl,
             shadow_res,
+            shadow_res_csm,
             _shadow_tex_single: shadow_tex_single,
             shadow_view_single,
             _shadow_tex_csm: shadow_tex_csm,
@@ -2586,6 +2600,9 @@ impl LookdevSession {
             flat_gray_albedo_view: None,
             surround_albedo_cache: None,
             rock_world_cache: None,
+            rock_worker_rx: None,
+            rock_worker_in_flight_q: None,
+            prev_eye_world: None,
             rock_gpu_cache: None,
             lander_gpu_meshes: Vec::new(),
             glow_gpu_mesh: None,
@@ -2667,7 +2684,7 @@ impl LookdevSession {
         let (mut mesh, mut pos64) = if let Some(ref ldem) = self.global_ldem {
             moon_globe::build_sldem_clipmap_levels_f64(
                 ldem,
-                self.global_sldem.as_ref(),
+                self.global_sldem.as_deref(),
                 None,
                 lat_deg,
                 lon_0_360,
@@ -3308,6 +3325,7 @@ impl LookdevSession {
         lander_body_up: [0.0, 1.0, 0.0, 0.0],
         rock_anchor_cam: [0.0; 4],
         tor_residency: [[0x01FF_FFFF; 4]; 9],
+        tor_focus_world_f32: [0.0; 4],
     };
 
 
@@ -3325,7 +3343,7 @@ impl LookdevSession {
                 | LookdevView::FootpadCloseup
                 | LookdevView::CloseField
         );
-        let shadow_res = self.shadow_res;
+        let shadow_res = if use_2cascade_csm { self.shadow_res_csm } else { self.shadow_res };
         let shadow_tex_w = if use_2cascade_csm { shadow_res * 2 } else { shadow_res };
         let shadow_view = if use_2cascade_csm {
             &self.shadow_view_csm
@@ -3526,7 +3544,7 @@ impl LookdevSession {
                     moon_globe::build_moon_globe_from_loaded(
                         req.assets_root,
                         ldem,
-                        self.global_sldem.as_ref(),
+                        self.global_sldem.as_deref(),
                         lod.coarse,
                     )
                     .map_err(LookdevError::Globe)?
@@ -3633,7 +3651,7 @@ impl LookdevSession {
                                 if let Some(ref ldem) = self.global_ldem {
                                     moon_globe::build_sldem_clipmap_levels_f64(
                                         ldem,
-                                        self.global_sldem.as_ref(),
+                                        self.global_sldem.as_deref(),
                                         None,
                                         c_lat,
                                         c_lon,
@@ -3647,7 +3665,7 @@ impl LookdevSession {
                                             .map_err(LookdevError::Globe)?;
                                     moon_globe::build_sldem_clipmap_levels_f64(
                                         &ldem,
-                                        self.global_sldem.as_ref(),
+                                        self.global_sldem.as_deref(),
                                         None,
                                         c_lat,
                                         c_lon,
@@ -3731,7 +3749,7 @@ impl LookdevSession {
                         {
                             moon_globe::build_sldem_clipmap_ex_f64(
                                 ldem,
-                                self.global_sldem.as_ref(),
+                                self.global_sldem.as_deref(),
                                 None,
                                 opts.center_lat_deg,
                                 opts.center_lon_east_deg,
@@ -3883,18 +3901,39 @@ impl LookdevSession {
                     LookdevView::LowLunarOrbit | LookdevView::LowSunLimb | LookdevView::NearField | LookdevView::NearFieldLowSun => 2,
                     _ => 1,
                 };
+                // High-speed PDI velocity-lead toroidal prefetch: shift 5x5 window focus forward
+                // along horizontal velocity so horizon tiles decode well before entering the silhouette.
+                let mut tor_focus = [eye_out.x, eye_out.y, eye_out.z];
+                let mut tor_lead_active = false;
+                if req.live_sim_pose.is_some() {
+                    let cam_alt_tor = (eye_out.length() - MOON_RADIUS_M).max(0.0);
+                    if let Some(prev_eye) = self.prev_eye_world {
+                        let d_eye = eye_out - prev_eye;
+                        let up_e = eye_out.normalize();
+                        let d_horiz = d_eye - up_e * d_eye.dot(up_e);
+                        let step_m = d_horiz.length();
+                        if cam_alt_tor > 1_000.0 && step_m > 10.0 && step_m < 8_000.0 {
+                            let lead_m = (cam_alt_tor * 0.90).clamp(1_500.0, 22_000.0);
+                            let led = (eye_out + d_horiz.normalize() * lead_m).normalize() * eye_out.length();
+                            tor_focus = [led.x, led.y, led.z];
+                            tor_lead_active = true;
+                        }
+                    }
+                    self.prev_eye_world = Some(eye_out);
+                }
                 let tor_stats = if req.live_sim_pose.is_some() {
+                    let budget_ms = if tor_lead_active { 3.5 } else { 2.5 };
                     self.toroidal_cache.update_live(
                         device,
                         queue,
-                        [eye_out.x, eye_out.y, eye_out.z],
-                        2.5,
+                        tor_focus,
+                        budget_ms,
                     )
                 } else {
                     self.toroidal_cache.update(
                         device,
                         queue,
-                        [eye_out.x, eye_out.y, eye_out.z],
+                        tor_focus,
                         max_faces,
                     )
                 };
@@ -3905,7 +3944,10 @@ impl LookdevSession {
                     let ring = self.toroidal_cache.ring();
                     let packed = crate::toroidal::pack_faces_uniform_with_ring(&faces, ring);
                     toroidal_faces_packed = Some(packed);
-                    uniforms.tor_residency = self.toroidal_cache.residency_masks([eye_out.x, eye_out.y, eye_out.z]);
+                    uniforms.tor_residency = self.toroidal_cache.residency_masks(tor_focus);
+                    if tor_lead_active {
+                        uniforms.tor_focus_world_f32 = [tor_focus[0] as f32, tor_focus[1] as f32, tor_focus[2] as f32, 1.0];
+                    }
                     let horizon_off = std::env::var("NOVA_HORIZON_OFF").as_deref() == Ok("1");
                     if !horizon_off && !matches!(req.view, LookdevView::LowLunarOrbit) {
                         let t_hz = std::time::Instant::now();
@@ -5160,37 +5202,93 @@ impl LookdevSession {
                     (dx * dx + dy * dy).sqrt() > LIVE_SCATTER_HYST_M
                 }
             };
-            if need_scatter {
-                let t_sc = std::time::Instant::now();
-                let height_src = crate::rocks::DemRockHeightSource {
-                    terrain_eval: self.pak_terrain_eval.as_ref(),
-                    sldem: self.global_sldem.as_ref(),
-                    ldem: self.global_ldem.as_ref(),
-                    fallback_h_m: -1_765.0,
-                };
-                let world_rocks = crate::rocks::generate_world_rocks(
-                    site.0,
-                    site.1,
-                    crate::rocks::ROCK_SCATTER_MAX_RADIUS_M,
-                    &height_src,
-                    4,
-                );
-                if lookdev_profile() || lookdev_verbose() {
-                    eprintln!(
-                        "rock world scatter cache miss q={:?} n={} in {:.2} ms",
-                        center_q,
-                        world_rocks.len(),
-                        t_sc.elapsed().as_secs_f64() * 1000.0
-                    );
+            // Poll off-thread rock scatter worker (non-blocking swap).
+            let mut worker_swapped = false;
+            if let Some(ref rx) = self.rock_worker_rx {
+                if let Ok(done) = rx.try_recv() {
+                    self.rock_world_cache = Some(done);
+                    self.rock_worker_rx = None;
+                    self.rock_worker_in_flight_q = None;
+                    self.rock_gpu_cache = None;
+                    worker_swapped = true;
                 }
-                self.rock_world_cache = Some(RockWorldCache {
-                    center_q,
-                    center_lat_deg: site.0,
-                    center_lon_east_deg: site.1,
-                    world_rocks,
-                });
             }
-            let shadow_half = shadow_volume.map(|(_, h)| h).unwrap_or(56.0);
+            if need_scatter && !worker_swapped {
+                if req.live_sim_pose.is_some() && self.rock_world_cache.is_some() {
+                    // Live descent with warm cache: run 25-29 ms DEM scatter off-thread so
+                    // render thread stays < 1 ms and p99 stays well under 20 ms.
+                    if self.rock_worker_rx.is_none() && self.rock_worker_in_flight_q != Some(center_q) {
+                        let te = self.pak_terrain_eval.clone();
+                        let sldem = self.global_sldem.clone();
+                        let ldem = self.global_ldem.clone();
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        self.rock_worker_rx = Some(rx);
+                        self.rock_worker_in_flight_q = Some(center_q);
+                        let (lat_bg, lon_bg) = site;
+                        std::thread::spawn(move || {
+                            let height_src = crate::rocks::DemRockHeightSource {
+                                terrain_eval: te.as_deref(),
+                                sldem: sldem.as_deref(),
+                                ldem: ldem.as_deref(),
+                                fallback_h_m: -1_765.0,
+                            };
+                            let world_rocks = crate::rocks::generate_world_rocks(
+                                lat_bg,
+                                lon_bg,
+                                crate::rocks::ROCK_SCATTER_MAX_RADIUS_M,
+                                &height_src,
+                                4,
+                            );
+                            let _ = tx.send(RockWorldCache {
+                                center_q,
+                                center_lat_deg: lat_bg,
+                                center_lon_east_deg: lon_bg,
+                                world_rocks,
+                            });
+                        });
+                    }
+                } else {
+                    let t_sc = std::time::Instant::now();
+                    let height_src = crate::rocks::DemRockHeightSource {
+                        terrain_eval: self.pak_terrain_eval.as_deref(),
+                        sldem: self.global_sldem.as_deref(),
+                        ldem: self.global_ldem.as_deref(),
+                        fallback_h_m: -1_765.0,
+                    };
+                    let world_rocks = crate::rocks::generate_world_rocks(
+                        site.0,
+                        site.1,
+                        crate::rocks::ROCK_SCATTER_MAX_RADIUS_M,
+                        &height_src,
+                        4,
+                    );
+                    if lookdev_profile() || lookdev_verbose() {
+                        eprintln!(
+                            "rock world scatter cache miss q={:?} n={} in {:.2} ms",
+                            center_q,
+                            world_rocks.len(),
+                            t_sc.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    self.rock_world_cache = Some(RockWorldCache {
+                        center_q,
+                        center_lat_deg: site.0,
+                        center_lon_east_deg: site.1,
+                        world_rocks,
+                    });
+                }
+            }
+            // Keep rocks inside Cascade 1 shadow frustum so off-screen boulders cast elongated shadows into view.
+            let shadow_half = if use_2cascade_csm {
+                let hat_s = req
+                    .live_sim_pose
+                    .as_ref()
+                    .map(|sp| sp.hat_m as f32)
+                    .unwrap_or(10.0);
+                (140.0_f32).max(hat_s * 3.2 + 50.0).min(850.0)
+            } else {
+                shadow_volume.map(|(_, h)| h).unwrap_or(56.0)
+            };
             let include_pebbles = cam_alt_m < 80.0;
             // Adaptive cam-rel anchor reuse: at 0.3-3 km the eye crawls tens of m/frame,
             // so a fixed 12 m tolerance rebuilt rocks (~28 ms) on ~1/4 of frames. Keep the
@@ -5202,7 +5300,7 @@ impl LookdevSession {
                 12.0
             };
             let gpu_cache_hit = req.live_sim_pose.is_some()
-                && !need_scatter
+                && !worker_swapped
                 && self.rock_gpu_cache.as_ref().is_some_and(|(_cq, peb, anc, _)| {
                     *peb == include_pebbles && (*anc - eye_out).length() <= anchor_tol_m
                 });
@@ -5229,9 +5327,9 @@ impl LookdevSession {
                 };
                 if include_pebbles {
                     let height_src = crate::rocks::DemRockHeightSource {
-                        terrain_eval: self.pak_terrain_eval.as_ref(),
-                        sldem: self.global_sldem.as_ref(),
-                        ldem: self.global_ldem.as_ref(),
+                        terrain_eval: self.pak_terrain_eval.as_deref(),
+                        sldem: self.global_sldem.as_deref(),
+                        ldem: self.global_ldem.as_deref(),
                         fallback_h_m: -1_765.0,
                     };
                     let pebbles = crate::rocks::generate_pebble_instances(
@@ -5411,7 +5509,8 @@ impl LookdevSession {
         // Depth slack: pad needs lander+nearby craters; close/near need NAC relief
         // (~133 m) plus margin for sun-oblique paths through the volume.
         let depth_slack = match req.view {
-            LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup | LookdevView::CloseField => 48.0_f32,
+            LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup | LookdevView::DescentPri2m => 24.0_f32,
+            LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::CloseField => 36.0_f32,
             LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::NearFieldLowSunUpright => 420.0_f32,
             LookdevView::LowLunarOrbit | LookdevView::LowSunLimb => 900.0_f32,
             LookdevView::Orbital | LookdevView::EarthLimb => 80.0_f32,
@@ -5430,10 +5529,10 @@ impl LookdevSession {
                 .as_ref()
                 .map(|sp| sp.hat_m as f32)
                 .unwrap_or_else(|| uniforms.csm_vfx_flags[3].max(half * 0.5));
-            let c1_half = (280.0_f32)
-                .max(hat_for_c1 * 3.5 + 60.0)
-                .min(900.0);
-            let c1_slack = (160.0_f32).max(hat_for_c1 * 0.8).min(420.0);
+            let c1_half = (140.0_f32)
+                .max(hat_for_c1 * 3.2 + 50.0)
+                .min(850.0);
+            let c1_slack = (75.0_f32).max(hat_for_c1 * 0.75).min(380.0);
             let light_vp_c1 = crate::vfx::sun_ortho_light_matrix_snapped(sun_dir, center, c1_half, c1_slack, shadow_res);
             uniforms.light_view_proj_c1 = light_vp_c1.to_cols_array_2d();
             uniforms.csm_vfx_flags[0] = 1.0;
@@ -5441,7 +5540,7 @@ impl LookdevSession {
         uniforms.shadow_enabled = 1.0;
         // Constant bias kept modest; slope-scale lives in sample_shadow (WGSL).
         uniforms.shadow_bias = match (req.view, settings.tier) {
-            (LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup | LookdevView::CloseField, _) => 0.00055,
+            (LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup | LookdevView::CloseField, _) => 0.00028,
             (_, crate::QualityTier::Low) => 0.0025,
             _ => 0.0015,
         };

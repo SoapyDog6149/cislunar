@@ -50,6 +50,8 @@ struct FrameUniforms {
     rock_anchor_cam: vec4<f32>,
     // Per-(level, face_slot) 25-bit toroidal residency masks: [h_slot0, h_slot1, a_slot0, a_slot1].
     tor_residency: array<vec4<u32>, 9>,
+    // Velocity-led toroidal cache focus point (xyz = world pos, w > 0.5 when active; else camera_pos_world_f32).
+    tor_focus_world_f32: vec4<f32>,
 };
 
 struct MaterialUniforms {
@@ -534,43 +536,24 @@ fn sample_shadow_cascade_tile(
     let up_geom = safe_normalize3(cam_rel + frame.camera_pos_world_f32, vec3<f32>(0.0, 1.0, 0.0));
     let nd_geom = clamp(min(ndotl, max(dot(up_geom, normalize(frame.sun_dir_world)), 0.05)), 0.05, 1.0);
     let tan_geom = sqrt(max(1.0 - nd_geom * nd_geom, 0.0)) / nd_geom;
-    let bias = (frame.shadow_bias + 0.00072 * min(tan_geom, 6.0)) * bias_scale;
+    let bias = (frame.shadow_bias + 0.00032 * min(tan_geom, 5.0)) * bias_scale;
     let recv = max(saturate(ndc.z) - bias, 0.0);
     let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    // Step 9b: Crisp 2x2 bilinear depth compare on tight Cascade 0 (2.15 cm/texel) for razor-sharp
-    // strut/hull shadows matching im3_gold_front.png; 3x3 PCF on wider Cascade 1.
-    if (tile_x_off == 0) {
-        // Smooth 4x4 bilinear-weighted tent PCF on tight Cascade 0 (~1.0-1.4 cm/texel).
-        // Eliminates diagonal stair-step aliasing on thin landing-leg struts without blurring.
-        let base_uv = vec2<f32>(uv.x * f32(tile_w) - 0.5, uv.y * f32(tile_h) - 0.5);
-        let base_px = vec2<i32>(i32(floor(base_uv.x)), i32(floor(base_uv.y)));
-        let f = fract(base_uv);
-        var wx = array<f32, 4>(1.0 - f.x, 1.0, 1.0, f.x);
-        var wy = array<f32, 4>(1.0 - f.y, 1.0, 1.0, f.y);
-        var sum0 = 0.0;
-        for (var yi = 0; yi < 4; yi++) {
-            let py = clamp(base_px.y + yi - 1, 0, tile_h - 1);
-            for (var xi = 0; xi < 4; xi++) {
-                let px = clamp(base_px.x + xi - 1, 0, tile_w - 1);
-                let lit = select(0.0, 1.0, textureLoad(shadow_map, vec2<i32>(px, py), 0) >= recv);
-                sum0 += lit * wx[xi] * wy[yi];
-            }
-        }
-        return vec2<f32>(sum0 / 9.0, edge);
-    }
-    let base_px = vec2<i32>(i32(uv.x * f32(tile_w)), i32(uv.y * f32(tile_h)));
-    var sum = 0.0;
-    for (var yi = -1; yi <= 1; yi++) {
-        for (var xi = -1; xi <= 1; xi++) {
-            let px = vec2<i32>(
-                tile_x_off + clamp(base_px.x + xi, 0, tile_w - 1),
-                clamp(base_px.y + yi, 0, tile_h - 1),
-            );
-            let closest = textureLoad(shadow_map, px, 0);
-            sum += select(0.0, 1.0, closest >= recv);
-        }
-    }
-    return vec2<f32>(sum / 9.0, edge);
+    // Crisp 2x2 bilinear depth compare (~0.5 deg lunar vacuum solar disc) on both cascades:
+    // razor-clean leg struts & elongated boulder shadows without over-blurring or stair-stepping.
+    let base_uv = vec2<f32>(uv.x * f32(tile_w) - 0.5, uv.y * f32(tile_h) - 0.5);
+    let base_px = vec2<i32>(i32(floor(base_uv.x)), i32(floor(base_uv.y)));
+    let f = fract(base_uv);
+    let x0 = tile_x_off + clamp(base_px.x, 0, tile_w - 1);
+    let x1 = tile_x_off + clamp(base_px.x + 1, 0, tile_w - 1);
+    let y0 = clamp(base_px.y, 0, tile_h - 1);
+    let y1 = clamp(base_px.y + 1, 0, tile_h - 1);
+    let s00 = select(0.0, 1.0, textureLoad(shadow_map, vec2<i32>(x0, y0), 0) >= recv);
+    let s10 = select(0.0, 1.0, textureLoad(shadow_map, vec2<i32>(x1, y0), 0) >= recv);
+    let s01 = select(0.0, 1.0, textureLoad(shadow_map, vec2<i32>(x0, y1), 0) >= recv);
+    let s11 = select(0.0, 1.0, textureLoad(shadow_map, vec2<i32>(x1, y1), 0) >= recv);
+    let bil = mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+    return vec2<f32>(bil, edge);
 }
 
 fn sample_shadow(cam_rel: vec3<f32>, ndotl: f32) -> f32 {
@@ -590,7 +573,7 @@ fn sample_shadow(cam_rel: vec3<f32>, ndotl: f32) -> f32 {
         if (c0.y > 0.14) {
             return c0.x;
         }
-        let c1 = sample_shadow_cascade_tile(frame.light_view_proj_c1, cam_rel, ndotl, tile_w, tile_w, tile_h, 1.45);
+        let c1 = sample_shadow_cascade_tile(frame.light_view_proj_c1, cam_rel, ndotl, tile_w, tile_w, tile_h, 0.55);
         let c1_fade = smoothstep(0.0, 0.12, c1.y);
         let s1 = mix(1.0, c1.x, c1_fade);
         if (c0.y <= 0.0) {
@@ -942,7 +925,7 @@ fn oren_nayar_factor(n: vec3<f32>, l: vec3<f32>, v: vec3<f32>, sigma: f32) -> f3
 fn close_regolith_lift_gain(micro_w: f32) -> f32 {
     let cam_alt_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
     let close_w = (1.0 - smoothstep(1200.0, 4000.0, cam_alt_m)) * micro_w;
-    return mix(1.0, 1.40, close_w);
+    return mix(1.0, 1.58, close_w);
 }
 
 // Step 4c: powdery dry lunar regolith BRDF with energy-preserving Oren-Nayar roughness,
@@ -961,8 +944,12 @@ fn lit_lunar_micro(
     let globe = material._plume_pad > 0.5;
     var albedo = albedo_in;
     if (globe) {
+        let cam_alt_c = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
+        let close_c_w = (1.0 - smoothstep(1200.0, 4000.0, cam_alt_c)) * micro_w;
+        let eff_contrast = mix(GLOBE_CONTRAST, 1.08, close_c_w);
+        let eff_pivot = mix(GLOBE_PIVOT, 0.14, close_c_w);
         let lum = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let lum_c = GLOBE_PIVOT * pow(max(lum, 1e-5) / GLOBE_PIVOT, GLOBE_CONTRAST);
+        let lum_c = eff_pivot * pow(max(lum, 1e-5) / eff_pivot, eff_contrast);
         albedo = albedo * (lum_c / max(lum, 1e-5));
     }
     let raw_ndotl = dot(n, sun);
@@ -979,7 +966,7 @@ fn lit_lunar_micro(
     photo = photo * mix(0.84, 1.0, graze);
     let world_p = cam_rel + frame.camera_pos_world_f32;
     let up_terr_s = safe_normalize3(world_p, n);
-    let terr_n_off = up_terr_s * clamp(length(cam_rel) * 0.0022, 0.025, 0.09);
+    let terr_n_off = up_terr_s * clamp(length(cam_rel) * 0.0012, 0.012, 0.045);
     let local_shadow_raw = sample_shadow(cam_rel + terr_n_off, max(raw_ndotl, 0.0));
     let local_shadow = mix(1.0, local_shadow_raw, smoothstep(0.0, 0.20, max(raw_ndotl, 0.0)));
     let h_info = sample_horizon_info(world_p, sun);
@@ -1327,8 +1314,8 @@ fn tor_locate(level: i32, face: i32, uv: vec2<f32>) -> TorLoc {
     let n = i32(1u << u32(level));
     let px = clamp(uv, vec2<f32>(0.0), vec2<f32>(0.999999)) * f32(n * 256);
     let tile = vec2<i32>(i32(floor(px.x / 256.0)), i32(floor(px.y / 256.0)));
-    let cam = frame.camera_pos_world_f32;
-    // Window origin is recentred per resident face from the camera's UV on that face.
+    let cam = select(frame.camera_pos_world_f32, frame.tor_focus_world_f32.xyz, frame.tor_focus_world_f32.w > 0.5);
+    // Window origin is recentred per resident face from the focus point's UV on that face.
     let cuv = tor_face_uv(face, cam);
     let ct = vec2<i32>(
         clamp(i32(cuv.x * f32(n)), 0, n - 1),
@@ -1367,7 +1354,7 @@ fn tor_locate_albedo(level: i32, face: i32, uv: vec2<f32>) -> TorLoc {
     let n = i32(1u << u32(level));
     let px = clamp(uv, vec2<f32>(0.0), vec2<f32>(0.999999)) * f32(n * 256);
     let tile = vec2<i32>(i32(floor(px.x / 256.0)), i32(floor(px.y / 256.0)));
-    let cam = frame.camera_pos_world_f32;
+    let cam = select(frame.camera_pos_world_f32, frame.tor_focus_world_f32.xyz, frame.tor_focus_world_f32.w > 0.5);
     let cuv = tor_face_uv(face, cam);
     let ct = vec2<i32>(
         clamp(i32(cuv.x * f32(n)), 0, n - 1),
@@ -1470,7 +1457,7 @@ fn tor_ring_margin_blend(level: i32, face: i32, uv: vec2<f32>) -> f32 {
         return 0.0;
     }
     let span = min(ring, n);
-    let cam = frame.camera_pos_world_f32;
+    let cam = select(frame.camera_pos_world_f32, frame.tor_focus_world_f32.xyz, frame.tor_focus_world_f32.w > 0.5);
     let cuv = tor_face_uv(face, cam);
     let ct = vec2<i32>(
         clamp(i32(cuv.x * f32(n)), 0, n - 1),
@@ -2364,16 +2351,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // the old floor flattened lateral terrain past the collar seam into featureless clay.
             let graze_view_w = smoothstep(0.04, 0.40, max(dot(geom_n, view_dir), 0.0));
             let sun_graze_w = smoothstep(-0.02, 0.32, dot(lunar_n, sun));
-            let bump_att = mix(0.62, 1.0, graze_view_w) * mix(0.55, 1.0, sun_graze_w) * footprint_damp;
-            let n_ts_att = safe_normalize3(vec3<f32>(n_ts.xy * bump_att, max(n_ts.z, 0.20)), vec3<f32>(0.0, 0.0, 1.0));
+            // Close-range tactile relief boost (< 55 m dist & < 60 m alt) so cutoff/settled/closeup
+            // regolith looks deeply dusty & sculpted while keeping footprint_damp active in live descent.
+            let cam_alt_t = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
+            let close_tactile_w = (1.0 - smoothstep(18.0, 55.0, dist_m)) * (1.0 - smoothstep(15.0, 60.0, cam_alt_t));
+            let tactile_boost = mix(1.0, 1.50, close_tactile_w);
+            let bump_att = mix(0.62, 1.0, graze_view_w) * mix(0.55, 1.0, sun_graze_w) * footprint_damp * tactile_boost;
+            let n_ts_att = safe_normalize3(vec3<f32>(n_ts.xy * bump_att, max(n_ts.z, 0.18)), vec3<f32>(0.0, 0.0, 1.0));
             let micro_n_world = safe_normalize3(
-                du_world * n_ts_att.x + dv_world * n_ts_att.y + lunar_n * max(n_ts_att.z, 0.20),
+                du_world * n_ts_att.x + dv_world * n_ts_att.y + lunar_n * max(n_ts_att.z, 0.18),
                 lunar_n,
             );
             let detail_blend_w = max(micro_w, macro_w * 0.72);
             lunar_n = safe_normalize3(mix(lunar_n, micro_n_world, detail_blend_w), lunar_n);
-            micro_cavity_ao = mix(1.0, clamp(cav, 0.90, 1.0), 0.42 * micro_w);
-            let alb_mod = 1.0 + clamp(alb_delta * detail_blend_w, -0.13, 0.13);
+            micro_cavity_ao = mix(1.0, clamp(cav, mix(0.90, 0.74, close_tactile_w), 1.0), mix(0.42, 0.78, close_tactile_w) * micro_w);
+            let alb_mod = 1.0 + clamp(alb_delta * detail_blend_w * mix(1.0, 1.25, close_tactile_w), -0.16, 0.16);
             albedo = albedo * alb_mod;
 
             let march_w = (1.0 - smoothstep(85.0, 320.0, dist_m)) * micro_w;
@@ -2762,10 +2754,10 @@ fn fs_rock(in: VsRockOut) -> @location(0) vec4<f32> {
     let dust_w = clamp(top_dust + lower_skirt, 0.0, 0.65);
     // Weathered mid-gray lunar basalt close to regolith dust luminance so front-lit rocks sit
     // anchored rather than chalky, while keeping crisp sunlit/shadow contrast under cross-light.
-    let dust_albedo = vec3<f32>(0.058, 0.058, 0.058);
-    var base_albedo = mix(in.tint_ao.rgb * 0.65, dust_albedo, dust_w);
+    let dust_albedo = vec3<f32>(0.072, 0.072, 0.072);
+    var base_albedo = mix(in.tint_ao.rgb * 0.66, dust_albedo, dust_w);
     let r_lum = dot(base_albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let r_lum_c = GLOBE_PIVOT * pow(max(r_lum, 1e-5) / GLOBE_PIVOT, GLOBE_CONTRAST);
+    let r_lum_c = 0.14 * pow(max(r_lum, 1e-5) / 0.14, 1.08);
     base_albedo = base_albedo * (r_lum_c / max(r_lum, 1e-5));
     let albedo = base_albedo * contact_ao;
 
