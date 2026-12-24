@@ -238,16 +238,20 @@ fn sample_keys(u: f64) -> (Keyframe, Keyframe, f64) {
     (last, last, 0.0)
 }
 
-fn phase_label_for_altitude(alt_agl_m: f64) -> &'static str {
+pub fn phase_label_for_altitude(alt_agl_m: f64) -> &'static str {
     if alt_agl_m >= 40_000.0 {
         "llo_100km"
     } else if alt_agl_m >= 5_000.0 {
         "near_12km"
-    } else if alt_agl_m >= 250.0 {
+    } else if alt_agl_m >= 1_500.0 {
         "close_2.5km"
-    } else if alt_agl_m >= 25.0 {
+    } else if alt_agl_m >= 300.0 {
+        "approach_1km"
+    } else if alt_agl_m >= 80.0 {
+        "approach_150m"
+    } else if alt_agl_m >= 20.0 {
         "approach_50m"
-    } else if alt_agl_m >= 5.0 {
+    } else if alt_agl_m >= 4.0 {
         "pri_10m"
     } else if alt_agl_m > 0.05 {
         "pri_2m"

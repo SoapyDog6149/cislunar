@@ -968,7 +968,7 @@ pub fn build_sldem_clipmap_ex(
     center_lat_deg: f64,
     center_lon_east_deg: f64,
 ) -> Result<CpuMesh, MoonGlobeError> {
-    build_sldem_clipmap_ex_f64(dem, sldem_global, sldem, center_lat_deg, center_lon_east_deg)
+    build_sldem_clipmap_ex_f64(dem, sldem_global, sldem, center_lat_deg, center_lon_east_deg, false)
         .map(|(m, _)| m)
 }
 
@@ -982,10 +982,11 @@ pub fn build_sldem_clipmap_ex_f64(
     sldem: Option<&RegionalSldem>,
     center_lat_deg: f64,
     center_lon_east_deg: f64,
+    include_near_rings: bool,
 ) -> Result<(CpuMesh, Vec<[f64; 3]>), MoonGlobeError> {
     // (spacing_deg, outer_half_extent_deg).
     // Budget: wgpu default max buffer size 256 MiB ⇒ ≲8.3M verts at 32 B/vert.
-    let levels: [(f64, f64); 6] = [
+    let near_levels: [(f64, f64); 6] = [
         (1.0 / (512.0 * 96.0), 0.0015), // ~0.62 m spacing over ±45 m (~21k verts, <= 3.5 mm bowl parity)
         (1.0 / (512.0 * 12.0), 0.020),  // ~4.9 m spacing over ±606 m (~60k verts)
         (1.0 / 512.0, 1.25),
@@ -993,12 +994,23 @@ pub fn build_sldem_clipmap_ex_f64(
         (4.0 / 512.0, 7.0),
         (16.0 / 512.0, 20.0),
     ];
+    let far_levels: [(f64, f64); 4] = [
+        (1.0 / 512.0, 1.25),
+        (2.0 / 512.0, 3.0),
+        (4.0 / 512.0, 7.0),
+        (16.0 / 512.0, 20.0),
+    ];
+    let levels: &[(f64, f64)] = if include_near_rings {
+        &near_levels
+    } else {
+        &far_levels
+    };
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut positions_f64: Vec<[f64; 3]> = Vec::new();
     let mut uvs: Vec<[f32; 2]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     let mut inner = 0.0_f64;
-    for &(spacing, outer) in &levels {
+    for &(spacing, outer) in levels {
         let spacing = spacing.max(1.0 / (512.0 * 128.0));
         let n = ((2.0 * outer / spacing).ceil() as u32).max(2);
         let posts = n + 1;
@@ -1145,13 +1157,14 @@ pub fn load_moon_globe_with_lod(
     assets_root: &Path,
     lod: &GlobeLod,
 ) -> Result<(MoonGlobe, Option<CpuMesh>), MoonGlobeError> {
-    load_moon_globe_with_lod_f64(assets_root, lod)
+    load_moon_globe_with_lod_f64(assets_root, lod, false)
         .map(|(g, local)| (g, local.map(|(m, _)| m)))
 }
 
 pub fn load_moon_globe_with_lod_f64(
     assets_root: &Path,
     lod: &GlobeLod,
+    include_near_rings: bool,
 ) -> Result<(MoonGlobe, Option<(CpuMesh, Vec<[f64; 3]>)>), MoonGlobeError> {
     let dem = GlobalLdem::load_preferred(assets_root)?;
     // Full ±60° SLDEM2015 when converted; else regional crop; poles stay LDEM.
@@ -1191,6 +1204,7 @@ pub fn load_moon_globe_with_lod_f64(
                     sldem.as_ref(),
                     opts.center_lat_deg,
                     opts.center_lon_east_deg,
+                    include_near_rings,
                 )?)
             } else {
                 Some(build_ldem_local_patch_ex_f64(&dem, sldem.as_ref(), opts)?)

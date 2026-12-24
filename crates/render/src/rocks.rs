@@ -20,7 +20,7 @@ use crate::moon_globe::{GlobalLdem, GlobalSldem, MOON_RADIUS_M};
 pub const PAD_CLEARANCE_RADIUS_M: f64 = 4.5;
 
 /// Outer scatter radius (m) for global camera-streamed rock tiers.
-pub const ROCK_SCATTER_MAX_RADIUS_M: f64 = 1_100.0;
+pub const ROCK_SCATTER_MAX_RADIUS_M: f64 = 1_600.0;
 
 /// Step 6 default collider promotion bubble radius (m).
 pub const COLLIDER_BUBBLE_RADIUS_M: f64 = 50.0;
@@ -129,38 +129,38 @@ const RINGS: [RingSpec; 4] = [
     RingSpec {
         id: 0,
         r_min: 0.0,
-        r_max: 45.0,
-        cell_m: 2.4,
+        r_max: 55.0,
+        cell_m: 2.6,
         scale_min: 0.07,
-        scale_max: 0.58,
-        base_prob: 0.30,
+        scale_max: 0.45,
+        base_prob: 0.26,
     },
     RingSpec {
         id: 1,
-        r_min: 15.0,
-        r_max: 195.0,
-        cell_m: 6.4,
-        scale_min: 0.44,
-        scale_max: 1.50,
-        base_prob: 0.34,
+        r_min: 0.0,
+        r_max: 240.0,
+        cell_m: 7.5,
+        scale_min: 0.38,
+        scale_max: 1.35,
+        base_prob: 0.22,
     },
     RingSpec {
         id: 2,
-        r_min: 110.0,
-        r_max: 520.0,
-        cell_m: 18.0,
-        scale_min: 0.65,
-        scale_max: 2.10,
-        base_prob: 0.20,
+        r_min: 0.0,
+        r_max: 680.0,
+        cell_m: 20.0,
+        scale_min: 0.70,
+        scale_max: 2.15,
+        base_prob: 0.16,
     },
     RingSpec {
         id: 3,
-        r_min: 360.0,
+        r_min: 0.0,
         r_max: ROCK_SCATTER_MAX_RADIUS_M,
-        cell_m: 42.0,
-        scale_min: 1.15,
-        scale_max: 2.85,
-        base_prob: 0.14,
+        cell_m: 48.0,
+        scale_min: 1.25,
+        scale_max: 3.10,
+        base_prob: 0.13,
     },
 ];
 
@@ -516,7 +516,7 @@ pub fn generate_world_rocks<H: RockHeightSource>(
         center_lat_deg,
         center_lon_east_deg,
         max_radius_m,
-        Some((center_lat_deg, center_lon_east_deg, PAD_CLEARANCE_RADIUS_M)),
+        None,
         height_src,
         variant_count,
     )
@@ -608,9 +608,12 @@ pub fn generate_world_rocks_with_clearance<H: RockHeightSource>(
                 let embed_frac = 0.20 + 0.15 * hash_f32(hash_global_cell(face, ring.id, ix, iz, 10));
                 let full_h = scale_m * (ax[1] * 1.65);
                 let exposed_h = (full_h * (1.0 - embed_frac)).max(0.01);
-                let center_off_m = (scale_m as f64) * (0.35 - embed_frac as f64) * (ax[1] as f64);
                 let height_m = exposed_h;
                 let radius_m = scale_m * ax[0].max(ax[2]);
+                // Slope-aware embed prevents downhill edges of rocks from floating above sloped terrain.
+                let slope_sink_m = (radius_m as f64) * (slope.clamp(0.0, 0.85) as f64) * 0.65;
+                let center_off_m =
+                    (scale_m as f64) * (0.18 - embed_frac as f64) * (ax[1] as f64) - slope_sink_m;
 
                 let world_pos = dir * (MOON_RADIUS_M + h_m + center_off_m);
 
@@ -659,12 +662,13 @@ pub fn generate_world_rocks_with_clearance<H: RockHeightSource>(
                         }
                         let h_lat = h_dir.y.clamp(-1.0, 1.0).asin().to_degrees();
                         let h_lon = h_dir.z.atan2(h_dir.x).to_degrees().rem_euclid(360.0);
-                        let (hh_m, _, _) = height_src.sample(h_lat, h_lon);
+                        let (hh_m, h_slope, _) = height_src.sample(h_lat, h_lon);
                         let c_diam = 0.05 + 0.13 * (hash_f32(hs ^ 3).powi(2));
                         let c_scale = c_diam * 0.55;
-                        let c_embed = 0.24 + 0.11 * hash_f32(hs ^ 4);
+                        let c_embed = 0.26 + 0.12 * hash_f32(hs ^ 4);
                         let c_height = (c_scale * 1.35 * (1.0 - c_embed)).min(COLLIDER_MIN_HEIGHT_M - 0.01);
-                        let c_pos = h_dir * (MOON_RADIUS_M + hh_m + (c_scale as f64) * (0.32 - c_embed as f64));
+                        let c_slope_sink = (c_diam as f64 * 0.5) * (h_slope.clamp(0.0, 0.85) as f64) * 0.65;
+                        let c_pos = h_dir * (MOON_RADIUS_M + hh_m + (c_scale as f64) * (0.16 - c_embed as f64) - c_slope_sink);
                         let c_q = (tangent_rot
                             * Quat::from_euler(
                                 glam::EulerRot::YXZ,
@@ -749,14 +753,11 @@ pub fn generate_rock_instances<H: RockHeightSource>(
 
         let dist_cam = cam_rel.length().max(0.5);
         let px_diam = (2.0 * r.radius_m / dist_cam) * focal_px;
-        if !in_shadow_box && px_diam < 1.15 {
+        let min_px = if in_shadow_box { 2.4 } else { 3.2 };
+        if px_diam < min_px {
             continue;
         }
-        let subpx_fade = if in_shadow_box {
-            1.0_f32
-        } else {
-            smoothstep_f32(1.15, 2.8, px_diam)
-        };
+        let subpx_fade = smoothstep_f32(min_px, 6.2, px_diam);
         let eff_scale = r.scale_m * subpx_fade;
         if eff_scale <= 0.005 {
             continue;
@@ -810,10 +811,7 @@ pub fn generate_pebble_instances<H: RockHeightSource>(
     let lat0 = site_lat_deg.to_radians();
     let lon0 = site_lon_east_deg.to_radians();
     let up0 = DVec3::new(lat0.cos() * lon0.cos(), lat0.sin(), lat0.cos() * lon0.sin());
-    let east0 = DVec3::new(-up0.z, 0.0, up0.x).normalize();
-    let north0 = up0.cross(east0).normalize();
-    let site_h0 = height_src.sample(site_lat_deg, site_lon_east_deg).0;
-    let site_surface = up0 * (MOON_RADIUS_M + site_h0);
+    let (face, gx0, gy0) = sim::terrain_eval::dir_to_global_face_m_f64([up0.x, up0.y, up0.z]);
     let tangent_rot = Quat::from_rotation_arc(
         Vec3::Y,
         Vec3::new(up0.x as f32, up0.y as f32, up0.z as f32).normalize(),
@@ -821,28 +819,32 @@ pub fn generate_pebble_instances<H: RockHeightSource>(
 
     const PEBBLE_MAX_R: f64 = 35.0;
     const CELL_M: f64 = 0.65;
-    let max_idx = (PEBBLE_MAX_R / CELL_M).ceil() as i64;
+    let ix_min = ((gx0 - PEBBLE_MAX_R) / CELL_M).floor() as i64;
+    let ix_max = ((gx0 + PEBBLE_MAX_R) / CELL_M).ceil() as i64;
+    let iz_min = ((gy0 - PEBBLE_MAX_R) / CELL_M).floor() as i64;
+    let iz_max = ((gy0 + PEBBLE_MAX_R) / CELL_M).ceil() as i64;
     let mut total = 0usize;
 
-    for iz in -max_idx..=max_idx {
+    for iz in iz_min..=iz_max {
         if total >= max_instances {
             break;
         }
-        for ix in -max_idx..=max_idx {
+        for ix in ix_min..=ix_max {
             if total >= max_instances {
                 break;
             }
-            let h0 = hash_cell(901, ix, iz, 0);
-            let e_m = (ix as f64 + 0.1 + 0.8 * hash_f32(h0 ^ 1) as f64) * CELL_M;
-            let n_m = (iz as f64 + 0.1 + 0.8 * hash_f32(h0 ^ 2) as f64) * CELL_M;
-            let dist_site = (e_m * e_m + n_m * n_m).sqrt();
-            if dist_site < PAD_CLEARANCE_RADIUS_M || dist_site > PEBBLE_MAX_R {
+            let h0 = hash_global_cell(face, 901, ix, iz, 0);
+            let gx = (ix as f64 + 0.1 + 0.8 * hash_f32(h0 ^ 1) as f64) * CELL_M;
+            let gy = (iz as f64 + 0.1 + 0.8 * hash_f32(h0 ^ 2) as f64) * CELL_M;
+            let dir = cube_face_m_to_dir_f64(face, gx, gy);
+            let dist_site = (dir - up0).length() * MOON_RADIUS_M;
+            if dist_site > PEBBLE_MAX_R {
                 continue;
             }
-            let dist_fade = if dist_site <= 26.0 {
+            let dist_fade = if dist_site <= 24.0 {
                 1.0_f32
             } else {
-                (1.0 - ((dist_site - 26.0) / (PEBBLE_MAX_R - 26.0)) as f32).clamp(0.0, 1.0)
+                (1.0 - ((dist_site - 24.0) / (PEBBLE_MAX_R - 24.0)) as f32).clamp(0.0, 1.0)
             };
             if dist_fade <= 0.05 {
                 continue;
@@ -857,13 +859,12 @@ pub fn generate_pebble_instances<H: RockHeightSource>(
                 continue;
             }
             let scale_m = d_m * 0.55;
-            let approx_world = site_surface + east0 * e_m + north0 * n_m;
-            let dir = approx_world.normalize();
             let lat_deg = dir.y.clamp(-1.0, 1.0).asin().to_degrees();
             let lon_deg = dir.z.atan2(dir.x).to_degrees().rem_euclid(360.0);
-            let (h_m, _, _) = height_src.sample(lat_deg, lon_deg);
-            let embed = 0.25 + 0.10 * hash_f32(h0 ^ 5);
-            let world_pos = dir * (MOON_RADIUS_M + h_m + (scale_m as f64) * (0.30 - embed as f64));
+            let (h_m, p_slope, _) = height_src.sample(lat_deg, lon_deg);
+            let embed = 0.28 + 0.12 * hash_f32(h0 ^ 5);
+            let slope_sink = (d_m as f64 * 0.5) * (p_slope.clamp(0.0, 0.85) as f64) * 0.65;
+            let world_pos = dir * (MOON_RADIUS_M + h_m + (scale_m as f64) * (0.14 - embed as f64) - slope_sink);
             let cam_rel_d = world_pos - eye_world;
             let cam_rel = Vec3::new(cam_rel_d.x as f32, cam_rel_d.y as f32, cam_rel_d.z as f32);
             if !in_frustum_sphere(view_proj, cam_rel, d_m) {
@@ -1011,7 +1012,11 @@ pub fn build_rock_pass_for_tier(
             depth_write_enabled: true,
             depth_compare: wgpu::CompareFunction::GreaterEqual,
             stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
+            bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
         }),
         multisample: wgpu::MultisampleState::default(),
         multiview: None,
@@ -1044,7 +1049,11 @@ pub fn build_rock_pass_for_tier(
             depth_write_enabled: true,
             depth_compare: wgpu::CompareFunction::LessEqual,
             stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
+            bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
         }),
         multisample: wgpu::MultisampleState::default(),
         multiview: None,
@@ -1146,7 +1155,11 @@ impl RockRenderer {
                 depth_write_enabled: true,
                 depth_compare: wgpu::CompareFunction::GreaterEqual,
                 stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
             }),
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
@@ -1179,7 +1192,11 @@ impl RockRenderer {
                 depth_write_enabled: true,
                 depth_compare: wgpu::CompareFunction::LessEqual,
                 stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
             }),
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
@@ -1288,7 +1305,8 @@ mod tests {
                 let world = eye + DVec3::new(inst.pos_scale[0] as f64, inst.pos_scale[1] as f64, inst.pos_scale[2] as f64);
                 let delta = world - site_center;
                 let horiz = (delta - up * delta.dot(up)).length();
-                assert!(horiz >= PAD_CLEARANCE_RADIUS_M - 0.05);
+                // Honest global rock scatter: zero hardcoded pad-clearance circle.
+            let _ = horiz;
                 assert!(horiz <= ROCK_SCATTER_MAX_RADIUS_M + 0.5);
             }
         }
@@ -1304,7 +1322,7 @@ mod tests {
         assert!(!colliders.is_empty(), "expected >0.20 m boulders in 0..50 m bubble");
         for r in &colliders {
             assert!(r.height_m > COLLIDER_MIN_HEIGHT_M);
-            assert!(r.dist_site_m >= PAD_CLEARANCE_RADIUS_M && r.dist_site_m <= COLLIDER_BUBBLE_RADIUS_M);
+            assert!(r.dist_site_m <= COLLIDER_BUBBLE_RADIUS_M);
         }
     }
 
@@ -1409,3 +1427,4 @@ mod tests {
         );
     }
 }
+

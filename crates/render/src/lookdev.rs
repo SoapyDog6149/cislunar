@@ -2509,11 +2509,26 @@ impl LookdevSession {
             } else {
                 lookdev_site_deg()
             };
+            // Snap collar center to discrete 0.02 deg (~600 m) grid quanta (or anchor directly to
+            // lookdev_site_deg() when within ~3 km of the landing site) so persistent descent frames
+            // reuse the cached collar instead of rebuilding on sub-millidegree target drift.
+            let (site_lat_ref, site_lon_ref) = lookdev_site_deg();
+            let near_site = (active_site_deg.0 - site_lat_ref).abs() < 0.10
+                && (active_site_deg.1 - site_lon_ref).abs() < 0.10;
+            let (collar_lat, collar_lon) = if near_site {
+                (site_lat_ref, site_lon_ref)
+            } else {
+                const Q: f64 = 0.02;
+                (
+                    (active_site_deg.0 / Q).round() * Q,
+                    (active_site_deg.1 / Q).round() * Q,
+                )
+            };
             let lod = moon_globe::select_globe_lod(
                 alt_m,
                 settings.tier,
-                active_site_deg.0,
-                active_site_deg.1,
+                collar_lat,
+                collar_lon,
             );
             // t163: Reiner Gamma 2 m NAC elevation/orthophoto stay permanently off.
             let terrain_nac = if lookdev_includes_nac_for_band(lod.band) {
@@ -2567,10 +2582,10 @@ impl LookdevSession {
                 coarse: (lod.coarse.lon_segments, lod.coarse.lat_segments),
                 local: lod.local.map(|l| {
                     (
-                        l.center_lat_deg.to_bits(),
-                        l.center_lon_east_deg.to_bits(),
-                        l.half_extent_deg.to_bits(),
-                        l.spacing_deg.to_bits(),
+                        ((l.center_lat_deg * 1000.0).round() as i64) as u64,
+                        ((l.center_lon_east_deg * 1000.0).round() as i64) as u64,
+                        ((l.half_extent_deg * 10.0).round() as i64) as u64,
+                        ((l.spacing_deg * 512.0).round() as i64) as u64,
                     )
                 }),
                 aligned: align_collar,
@@ -2582,7 +2597,7 @@ impl LookdevSession {
                 .is_some_and(|c| c.key == collar_key);
             if !cache_hit {
                 let (globe, mut local_collar) =
-                    moon_globe::load_moon_globe_with_lod_f64(req.assets_root, &lod)
+                    moon_globe::load_moon_globe_with_lod_f64(req.assets_root, &lod, align_collar)
                         .map_err(LookdevError::Globe)?;
                 // Below 18 km (strictly skipping 100 km LLO), align local_collar vertex heights in
                 // exact f64 to the global L8 .pak DEM used by sim::terrain_eval so GPU triangle
@@ -3059,27 +3074,33 @@ impl LookdevSession {
             globe_draw.role = DrawRole::Underlay;
             draws.push(globe_draw);
             if let Some((collar, collar_pos64)) = local_collar {
-                // Subtract camera eye_out in exact f64 before casting to f32 (eliminates 125 mm f32 Moon-radius quantization).
-                let mut verts = Vec::with_capacity(collar.vertices.len());
-                for (v, p64) in collar.vertices.iter().zip(collar_pos64.iter()) {
-                    verts.push(Vertex {
-                        position: [
-                            (p64[0] - eye_out.x) as f32,
-                            (p64[1] - eye_out.y) as f32,
-                            (p64[2] - eye_out.z) as f32,
-                        ],
-                        normal: v.normal,
-                        uv: v.uv,
-                    });
-                }
-                let collar_draw = DrawItem {
-                    mesh: GpuMesh::upload(device, &verts, &collar.indices),
-                    bind_group: material_bgs["nasa_lunar_collar"].clone(),
-                    role: DrawRole::Underlay,
+                let mut collar_draw = if align_collar {
+                    // Below 18 km: subtract eye_out in exact f64 before casting to f32 (eliminates 125 mm f32 quantization).
+                    let mut verts = Vec::with_capacity(collar.vertices.len());
+                    for (v, p64) in collar.vertices.iter().zip(collar_pos64.iter()) {
+                        verts.push(Vertex {
+                            position: [
+                                (p64[0] - eye_out.x) as f32,
+                                (p64[1] - eye_out.y) as f32,
+                                (p64[2] - eye_out.z) as f32,
+                            ],
+                            normal: v.normal,
+                            uv: v.uv,
+                        });
+                    }
+                    DrawItem {
+                        mesh: GpuMesh::upload(device, &verts, &collar.indices),
+                        bind_group: material_bgs["nasa_lunar_collar"].clone(),
+                        role: DrawRole::Underlay,
+                    }
+                } else {
+                    upload_cpu(collar, &material_bgs["nasa_lunar_collar"])
                 };
+                collar_draw.role = DrawRole::Underlay;
                 draws.push(collar_draw);
                 eprintln!(
-                    "collar drawn intact (f64 cam-rel) verts={} indices={}",
+                    "collar drawn intact ({}) verts={} indices={}",
+                    if align_collar { "f64 cam-rel" } else { "orbital/far" },
                     collar.vertices.len(),
                     collar.indices.len()
                 );
