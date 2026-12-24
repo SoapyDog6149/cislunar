@@ -80,7 +80,10 @@ struct CliConfig {
     legacy_path: bool,
     legacy_duration_s: f64,
     max_frames: Option<usize>,
-    save_pngs: bool,
+    /// Save keyframe PNGs only (PDI, 8.5k, 4.0k, 2.5k, 1.33k, 556m, 167m, PRI_2M, CUTOFF).
+    save_keyframes: bool,
+    /// Explicit legacy flag to dump every rendered frame as a PNG (never enabled by --save-pngs).
+    save_all_pngs: bool,
     save_closeup: bool,
 }
 
@@ -115,7 +118,8 @@ fn parse_cli() -> CliConfig {
         legacy_path: false,
         legacy_duration_s: 36.0,
         max_frames: None,
-        save_pngs: false,
+        save_keyframes: false,
+        save_all_pngs: false,
         save_closeup: std::env::var("NOVA_DESCENT_CLOSEUP").as_deref() == Ok("1"),
     };
 
@@ -181,8 +185,12 @@ fn parse_cli() -> CliConfig {
                 cfg.max_frames = raw_args[i + 1].parse().ok();
                 i += 2;
             }
-            "--save-pngs" => {
-                cfg.save_pngs = true;
+            "--save-pngs" | "--save-keyframes" => {
+                cfg.save_keyframes = true;
+                i += 1;
+            }
+            "--save-all-pngs" => {
+                cfg.save_all_pngs = true;
                 i += 1;
             }
             "--closeup" => {
@@ -191,7 +199,7 @@ fn parse_cli() -> CliConfig {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "Usage: lookdev_descent_live [--assets DIR] [--out DIR] [--site LAT,LON]                      [--width W] [--height H] [--fps F] [--realtime | --adaptive-warp | --time-warp N]                      [--headless | --headless-sim] [--max-frames N] [--save-pngs] [--closeup] [--legacy-path]"
+                    "Usage: lookdev_descent_live [--assets DIR] [--out DIR] [--site LAT,LON]                      [--width W] [--height H] [--fps F] [--realtime | --adaptive-warp | --time-warp N]                      [--headless | --headless-sim] [--max-frames N] [--save-pngs | --save-keyframes | --save-all-pngs] [--closeup] [--legacy-path]"
                 );
                 std::process::exit(0);
             }
@@ -667,6 +675,7 @@ struct LiveApp {
     surface: Option<Surface<Arc<Window>, Arc<Window>>>,
     cfg: CliConfig,
     frames_dir: PathBuf,
+    saved_keyframes: std::collections::HashSet<&'static str>,
     index: usize,
     session: Option<LookdevSession>,
     pdi_sim: Option<PdiDescentSim<render::terrain_parity::PakHeightProvider>>,
@@ -767,6 +776,7 @@ impl LiveApp {
             .unwrap_or(QualityTier::Medium);
         let t0 = Instant::now();
 
+        let mut keyframe_telem: Option<PdiTelemetry> = None;
         let (rgba, frame_adapter, frame_backend, frame_tier, log_line) = if self.cfg.legacy_path
         {
             let total = self
@@ -889,6 +899,7 @@ impl LiveApp {
                 .map_err(|e| format!("render frame {i}: {e}"))?;
             let mut rgba = frame.rgba;
             burn_pdi_telemetry(&mut rgba, self.cfg.width, &telem, warp);
+            keyframe_telem = Some(telem.clone());
             let line = format!(
                 "frame={i} mode=6dof t={:.2}s warp={:.1}x phase={} alt_m={:.2} hat_m={:.2} vv={:.2} vh={:.2} rng={:.1} thr={:.3} prop={:.1} tilt={:.2}",
                 telem.t_s,
@@ -952,12 +963,58 @@ impl LiveApp {
             window.set_title(&format!("{}  [frame {}]", self.title_base, i + 1));
         }
 
-        if self.cfg.save_pngs {
+        if self.cfg.save_all_pngs {
             let png_path = self.frames_dir.join(format!("frame_{i:04}.png"));
             image::RgbaImage::from_raw(self.cfg.width, self.cfg.height, rgba.clone())
                 .ok_or_else(|| "rgba size mismatch".to_string())?
                 .save(&png_path)
                 .map_err(|e| format!("save {png_path:?}: {e}"))?;
+        } else if self.cfg.save_keyframes {
+            let mut to_save: Vec<&'static str> = Vec::new();
+            if let Some(ref t) = keyframe_telem {
+                if i == 0 && self.saved_keyframes.insert("pdi_15.25km.png") {
+                    to_save.push("pdi_15.25km.png");
+                }
+                const ALT_GATES: [(&str, f64); 7] = [
+                    ("alt_8.5km.png", 8_500.0),
+                    ("alt_4.0km.png", 4_000.0),
+                    ("alt_2.5km.png", 2_500.0),
+                    ("alt_1.33km.png", 1_330.0),
+                    ("alt_556m.png", 556.0),
+                    ("alt_167m.png", 167.0),
+                    ("pri_2m.png", 2.5),
+                ];
+                for &(name, gate_m) in &ALT_GATES {
+                    if t.hat_m <= gate_m && self.saved_keyframes.insert(name) {
+                        to_save.push(name);
+                    }
+                }
+                if (t.phase == PdiPhase::LandedRest
+                    || (t.phase == PdiPhase::TouchdownSettle && t.throttle <= 0.01))
+                    && self.saved_keyframes.insert("cutoff_0m.png")
+                {
+                    to_save.push("cutoff_0m.png");
+                }
+            } else if i == 0 && self.saved_keyframes.insert("pdi_15.25km.png") {
+                to_save.push("pdi_15.25km.png");
+            }
+            for name in to_save {
+                let png_path = self.frames_dir.join(name);
+                image::RgbaImage::from_raw(self.cfg.width, self.cfg.height, rgba.clone())
+                    .ok_or_else(|| "rgba size mismatch".to_string())?
+                    .save(&png_path)
+                    .map_err(|e| format!("save {png_path:?}: {e}"))?;
+                if let Some(ref t) = keyframe_telem {
+                    eprintln!(
+                        "saved keyframe {name} -> {} (frame=#{i} hat_m={:.2} phase={})",
+                        png_path.display(),
+                        t.hat_m,
+                        t.phase.as_str()
+                    );
+                } else {
+                    eprintln!("saved keyframe {name} -> {} (frame=#{i})", png_path.display());
+                }
+            }
         }
 
         self.recorder
@@ -1003,6 +1060,18 @@ impl LiveApp {
                     self.fatal = Some(e);
                 }
             }
+        }
+        if let Some(ref sess) = self.session {
+            let (hits, misses, skipped) = sess.collar_cache_stats();
+            let active = hits + misses;
+            let hit_pct = if active > 0 {
+                (hits as f64) * 100.0 / (active as f64)
+            } else {
+                100.0
+            };
+            eprintln!(
+                "collar cache summary: hits={hits} misses={misses} skipped_high_alt={skipped} hit_rate={hit_pct:.1}%"
+            );
         }
         if !self.frame_times_ms.is_empty() {
             let mut sorted = self.frame_times_ms.clone();
@@ -1405,6 +1474,7 @@ fn main() {
         surface: None,
         cfg,
         frames_dir,
+        saved_keyframes: std::collections::HashSet::new(),
         index: 0,
         session: None,
         pdi_sim: None,

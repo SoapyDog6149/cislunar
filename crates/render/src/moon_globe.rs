@@ -976,6 +976,113 @@ pub fn build_sldem_clipmap_ex(
 /// Includes sub-2 m (~1.23 m) and ~7.4 m near-field inner rings around the active site so
 /// GPU triangle heights match CPU `sim::terrain_eval` (L8 .pak DEM + 5–50 m crater bowls)
 /// within <= 2–5 mm with zero f32 Moon-radius quantization.
+/// Altitude-gated landing collar ring tiers for live descent (< 18 km AGL).
+/// Above 3 km AGL the coarse globe + toroidal L8 height/albedo atlas carries full
+/// surface relief with zero CPU collar rebuild cost. Below 3 km, only the rings
+/// needed for the current altitude are built, keeping total vertices <= ~86k.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CollarTier {
+    /// >= 3,000 m AGL: skip CPU landing collar completely (0 verts, 0 ms).
+    None,
+    /// 400 m .. 3,000 m AGL: 59 m / 236 m / 946 m rings (~40k verts).
+    Mid,
+    /// 80 m .. 400 m AGL: adds 0.46 m and 5.9 m inner rings (~79k verts).
+    Low,
+    /// < 80 m AGL: adds 0.23 m innermost pad ring (±10.9 m) for <= 0.5 mm seating (~86k verts).
+    Touchdown,
+}
+
+impl CollarTier {
+    pub const fn for_altitude_m(alt_m: f64) -> Self {
+        if alt_m >= 3_000.0 {
+            Self::None
+        } else if alt_m >= 400.0 {
+            Self::Mid
+        } else if alt_m >= 80.0 {
+            Self::Low
+        } else {
+            Self::Touchdown
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Mid => "mid",
+            Self::Low => "low",
+            Self::Touchdown => "touchdown",
+        }
+    }
+
+    /// Ring table: (spacing_deg, outer_half_extent_deg).
+    pub const fn levels(self) -> &'static [(f64, f64)] {
+        const MID: [(f64, f64); 3] = [
+            (1.0 / 512.0, 0.10),  // ~59 m over ±3.0 km (~10.6k verts)
+            (4.0 / 512.0, 0.50),  // ~236 m over ±15.2 km (~14.7k verts)
+            (16.0 / 512.0, 2.00), // ~946 m over ±60.6 km (~15.4k verts)
+        ];
+        const LOW: [(f64, f64); 5] = [
+            (1.0 / (512.0 * 128.0), 0.0012), // ~0.46 m over ±36.4 m (~24.5k verts)
+            (1.0 / (512.0 * 10.0), 0.012),   // ~5.9 m over ±364 m (~15.0k verts)
+            (1.0 / 512.0, 0.10),
+            (4.0 / 512.0, 0.50),
+            (16.0 / 512.0, 2.00),
+        ];
+        const TOUCHDOWN: [(f64, f64); 6] = [
+            (1.0 / (512.0 * 256.0), 0.00036), // ~0.23 m over ±10.9 m (~9.2k verts)
+            (1.0 / (512.0 * 128.0), 0.0012),  // ~0.46 m over ±36.4 m (~22.6k verts)
+            (1.0 / (512.0 * 10.0), 0.012),    // ~5.9 m over ±364 m (~15.0k verts)
+            (1.0 / 512.0, 0.10),
+            (4.0 / 512.0, 0.50),
+            (16.0 / 512.0, 2.00),
+        ];
+        match self {
+            Self::None => &[],
+            Self::Mid => &MID,
+            Self::Low => &LOW,
+            Self::Touchdown => &TOUCHDOWN,
+        }
+    }
+
+    /// (snap_quantum_deg, hysteresis_deg) proportional to altitude.
+    /// Touchdown keeps the lander within ±5.5 m of the ±10.9 m 0.23 m pad ring.
+    pub const fn snap_and_hysteresis_deg(self) -> (f64, f64) {
+        match self {
+            Self::None => (0.02, 0.0),
+            Self::Mid => (0.01, 0.007),        // ~303 m snap, ~212 m hysteresis
+            Self::Low => (0.0005, 0.00035),    // ~15.2 m snap, ~10.6 m hysteresis
+            Self::Touchdown => (0.00025, 0.00018), // ~7.6 m snap, ~5.5 m hysteresis
+        }
+    }
+}
+
+/// Build the coarse MoonGlobe mesh from already-loaded DEMs (zero disk I/O, zero SHA-256).
+pub fn build_moon_globe_from_loaded(
+    assets_root: &Path,
+    dem: &GlobalLdem,
+    sldem_global: Option<&GlobalSldem>,
+    coarse: SphereMeshOptions,
+) -> Result<MoonGlobe, MoonGlobeError> {
+    let albedo_path = assets_root.join(WAC_GLOBAL_ALBEDO_REL);
+    if !albedo_path.is_file() {
+        return Err(MoonGlobeError::Missing(format!(
+            "missing global albedo {albedo_path:?}"
+        )));
+    }
+    let mesh = build_ldem_displaced_sphere_ex(dem, sldem_global, coarse)?;
+    Ok(MoonGlobe {
+        mesh,
+        albedo_path,
+        dem_path: dem.path.clone(),
+        dem_kind: dem.kind,
+        height_min_m: -9_128.0,
+        height_max_m: 10_786.0,
+    })
+}
+
+/// Spherical clipmap returning exact f64 Moon-centered positions alongside the CpuMesh.
+/// Includes sub-2 m (~0.23 m / ~0.46 m) near-field inner rings when `include_near_rings`
+/// is true; `include_near_rings == false` preserves the exact legacy 4-ring orbital/LLO mesh.
 pub fn build_sldem_clipmap_ex_f64(
     dem: &GlobalLdem,
     sldem_global: Option<&GlobalSldem>,
@@ -984,76 +1091,226 @@ pub fn build_sldem_clipmap_ex_f64(
     center_lon_east_deg: f64,
     include_near_rings: bool,
 ) -> Result<(CpuMesh, Vec<[f64; 3]>), MoonGlobeError> {
-    // (spacing_deg, outer_half_extent_deg).
-    // Budget: wgpu default max buffer size 256 MiB ⇒ ≲8.3M verts at 32 B/vert.
-    let near_levels: [(f64, f64); 7] = [
-        (1.0 / (512.0 * 256.0), 0.00036), // ~0.23 m spacing over ±10.9 m (~9k verts, <= 2.5 mm curved bowl parity)
-        (1.0 / (512.0 * 128.0), 0.0014),  // ~0.46 m spacing over ±42 m (~32k verts)
-        (1.0 / (512.0 * 12.0), 0.020),    // ~4.9 m spacing over ±606 m (~60k verts)
-        (1.0 / 512.0, 1.25),
-        (2.0 / 512.0, 3.0),
-        (4.0 / 512.0, 7.0),
-        (16.0 / 512.0, 20.0),
-    ];
-    let far_levels: [(f64, f64); 4] = [
+    const FAR_LEVELS: [(f64, f64); 4] = [
         (1.0 / 512.0, 1.25),
         (2.0 / 512.0, 3.0),
         (4.0 / 512.0, 7.0),
         (16.0 / 512.0, 20.0),
     ];
     let levels: &[(f64, f64)] = if include_near_rings {
-        &near_levels
+        CollarTier::Touchdown.levels()
     } else {
-        &far_levels
+        &FAR_LEVELS
     };
+    build_sldem_clipmap_levels_f64(
+        dem,
+        sldem_global,
+        sldem,
+        center_lat_deg,
+        center_lon_east_deg,
+        levels,
+    )
+}
+
+/// Build an altitude-gated spherical clipmap from an explicit ring table.
+/// Hoists per-row trig, eliminates dead cross-product passes, and parallelizes
+/// vertex/normal evaluation across CPU cores via `std::thread::scope`.
+pub fn build_sldem_clipmap_levels_f64(
+    dem: &GlobalLdem,
+    sldem_global: Option<&GlobalSldem>,
+    sldem: Option<&RegionalSldem>,
+    center_lat_deg: f64,
+    center_lon_east_deg: f64,
+    levels: &[(f64, f64)],
+) -> Result<(CpuMesh, Vec<[f64; 3]>), MoonGlobeError> {
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut positions_f64: Vec<[f64; 3]> = Vec::new();
     let mut uvs: Vec<[f32; 2]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     let mut inner = 0.0_f64;
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|p| p.get().min(8))
+        .unwrap_or(1);
+
     for &(spacing, outer) in levels {
         let spacing = spacing.max(1.0 / (512.0 * 256.0));
         let n = ((2.0 * outer / spacing).ceil() as u32).max(2);
         let posts = n + 1;
+        let inv_n = 1.0 / (n as f64);
         let base = positions.len() as u32;
         let mut local_index = vec![u32::MAX; (posts * posts) as usize];
+
+        // Pre-pass: assign compact indices for kept annulus posts (fast pure-math loop).
         let mut live = 0_u32;
+        let mut row_counts = vec![0_u32; posts as usize];
         for j in 0..posts {
-            let v = j as f64 / n as f64;
-            let dlat = outer - v * 2.0 * outer; // +outer..-outer
+            let v = (j as f64) * inv_n;
+            let dlat = outer - v * 2.0 * outer;
+            let adlat = dlat.abs();
+            let row_off = (j * posts) as usize;
+            let mut rc = 0_u32;
             for i in 0..posts {
-                let u = i as f64 / n as f64;
+                let u = (i as f64) * inv_n;
                 let dlon = -outer + u * 2.0 * outer;
-                let cheb = dlat.abs().max(dlon.abs());
-                // Annulus: keep posts in (inner, outer]; innermost includes center.
+                let cheb = adlat.max(dlon.abs());
                 let keep = if inner <= 0.0 {
                     cheb <= outer + 1e-9
                 } else {
                     cheb <= outer + 1e-9 && cheb > inner - spacing * 0.5
                 };
-                if !keep {
+                if keep {
+                    local_index[row_off + i as usize] = base + live;
+                    live += 1;
+                    rc += 1;
+                }
+            }
+            row_counts[j as usize] = rc;
+        }
+
+        let live_usize = live as usize;
+        positions.resize(base as usize + live_usize, [0.0; 3]);
+        positions_f64.resize(base as usize + live_usize, [0.0; 3]);
+        uvs.resize(base as usize + live_usize, [0.0; 2]);
+
+        let pos_slice = &mut positions[base as usize..];
+        let pos64_slice = &mut positions_f64[base as usize..];
+        let uv_slice = &mut uvs[base as usize..];
+
+        // Compute prefix offsets per row so rows can be filled independently in parallel.
+        let mut row_starts = Vec::with_capacity(posts as usize);
+        let mut acc = 0usize;
+        for &rc in &row_counts {
+            row_starts.push(acc);
+            acc += rc as usize;
+        }
+
+        let fill_row = |j: u32,
+                        out_p: &mut [[f32; 3]],
+                        out_p64: &mut [[f64; 3]],
+                        out_uv: &mut [[f32; 2]]| {
+            let v = (j as f64) * inv_n;
+            let dlat = outer - v * 2.0 * outer;
+            let lat = (center_lat_deg + dlat).clamp(-89.9, 89.9);
+            let lat_rad = lat.to_radians();
+            let (slat, clat) = lat_rad.sin_cos();
+            let uv_v = ((90.0 - lat) / 180.0) as f32;
+            let row_off = (j * posts) as usize;
+            let mut k = 0usize;
+            for i in 0..posts {
+                if local_index[row_off + i as usize] == u32::MAX {
                     continue;
                 }
-                let lat = (center_lat_deg + dlat).clamp(-89.9, 89.9);
+                let u = (i as f64) * inv_n;
+                let dlon = -outer + u * 2.0 * outer;
                 let lon = (center_lon_east_deg + dlon).rem_euclid(360.0);
                 let h = height_m_sldem_global_or_regional(lon, lat, sldem_global, sldem, dem);
                 let r = MOON_RADIUS_M + h as f64;
-                let dir = latlon_to_unit(lat, lon);
-                local_index[(j * posts + i) as usize] = base + live;
-                live += 1;
-                let p64 = [dir[0] * r, dir[1] * r, dir[2] * r];
-                positions_f64.push(p64);
-                positions.push([p64[0] as f32, p64[1] as f32, p64[2] as f32]);
-                uvs.push([(lon / 360.0) as f32, ((90.0 - lat) / 180.0) as f32]);
+                let (slon, clon) = lon.to_radians().sin_cos();
+                let p64 = [clat * clon * r, slat * r, clat * slon * r];
+                out_p64[k] = p64;
+                out_p[k] = [p64[0] as f32, p64[1] as f32, p64[2] as f32];
+                out_uv[k] = [(lon / 360.0) as f32, uv_v];
+                k += 1;
+            }
+        };
+
+        if n_threads > 1 && live_usize >= 8_192 {
+            let rows_per_chunk = (posts as usize).div_ceil(n_threads);
+            let mut p_rem = pos_slice;
+            let mut p64_rem = pos64_slice;
+            let mut uv_rem = uv_slice;
+            let mut chunks = Vec::with_capacity(n_threads);
+            let mut r0 = 0usize;
+            while r0 < posts as usize {
+                let r1 = (r0 + rows_per_chunk).min(posts as usize);
+                let start_v = row_starts[r0];
+                let end_v = if r1 < posts as usize {
+                    row_starts[r1]
+                } else {
+                    live_usize
+                };
+                let len = end_v - start_v;
+                let (p_head, p_tail) = p_rem.split_at_mut(len);
+                let (p64_head, p64_tail) = p64_rem.split_at_mut(len);
+                let (uv_head, uv_tail) = uv_rem.split_at_mut(len);
+                p_rem = p_tail;
+                p64_rem = p64_tail;
+                uv_rem = uv_tail;
+                chunks.push((r0, r1, start_v, p_head, p64_head, uv_head));
+                r0 = r1;
+            }
+            let row_starts_ref = &row_starts;
+            let row_counts_ref = &row_counts;
+            let local_index_ref = &local_index;
+            std::thread::scope(|s| {
+                for (r0, r1, chunk_base, p_ch, p64_ch, uv_ch) in chunks {
+                    s.spawn(move || {
+                        for j in r0..r1 {
+                            let rc = row_counts_ref[j] as usize;
+                            if rc == 0 {
+                                continue;
+                            }
+                            let off = row_starts_ref[j] - chunk_base;
+                            let v = (j as f64) * inv_n;
+                            let dlat = outer - v * 2.0 * outer;
+                            let lat = (center_lat_deg + dlat).clamp(-89.9, 89.9);
+                            let (slat, clat) = lat.to_radians().sin_cos();
+                            let uv_v = ((90.0 - lat) / 180.0) as f32;
+                            let row_off = j * (posts as usize);
+                            let mut k = 0usize;
+                            for i in 0..posts {
+                                if local_index_ref[row_off + i as usize] == u32::MAX {
+                                    continue;
+                                }
+                                let u = (i as f64) * inv_n;
+                                let dlon = -outer + u * 2.0 * outer;
+                                let lon = (center_lon_east_deg + dlon).rem_euclid(360.0);
+                                let h = height_m_sldem_global_or_regional(
+                                    lon,
+                                    lat,
+                                    sldem_global,
+                                    sldem,
+                                    dem,
+                                );
+                                let r = MOON_RADIUS_M + h as f64;
+                                let (slon, clon) = lon.to_radians().sin_cos();
+                                let p64 = [clat * clon * r, slat * r, clat * slon * r];
+                                p64_ch[off + k] = p64;
+                                p_ch[off + k] = [p64[0] as f32, p64[1] as f32, p64[2] as f32];
+                                uv_ch[off + k] = [(lon / 360.0) as f32, uv_v];
+                                k += 1;
+                            }
+                        }
+                    });
+                }
+            });
+        } else {
+            for j in 0..posts {
+                let rc = row_counts[j as usize] as usize;
+                if rc == 0 {
+                    continue;
+                }
+                let off = row_starts[j as usize];
+                fill_row(
+                    j,
+                    &mut pos_slice[off..off + rc],
+                    &mut pos64_slice[off..off + rc],
+                    &mut uv_slice[off..off + rc],
+                );
             }
         }
-        // Triangles for this level's grid where all 4 corners exist.
+
+        indices.reserve(live_usize * 6);
         for j in 0..n {
+            let r0 = (j * posts) as usize;
+            let r1 = ((j + 1) * posts) as usize;
             for i in 0..n {
-                let i00 = local_index[(j * posts + i) as usize];
-                let i10 = local_index[(j * posts + i + 1) as usize];
-                let i01 = local_index[((j + 1) * posts + i) as usize];
-                let i11 = local_index[((j + 1) * posts + i + 1) as usize];
+                let ii = i as usize;
+                let i00 = local_index[r0 + ii];
+                let i10 = local_index[r0 + ii + 1];
+                let i01 = local_index[r1 + ii];
+                let i11 = local_index[r1 + ii + 1];
                 if i00 == u32::MAX || i10 == u32::MAX || i01 == u32::MAX || i11 == u32::MAX {
                     continue;
                 }
@@ -1065,85 +1322,54 @@ pub fn build_sldem_clipmap_ex_f64(
                 indices.push(i11);
             }
         }
-        eprintln!(
-            "clipmap level spacing={spacing:.5} outer={outer:.2} live_verts={live}"
-        );
         inner = outer;
     }
     if positions.is_empty() {
         return Err(MoonGlobeError::Decode("clipmap produced no verts".into()));
     }
-    // Vertex normals: area-weighted cross products with a degeneracy guard, then
-    // replace with analytical Catmull-Rom SLDEM slopes. f32 world positions at
-    // lunar radius make skinny-triangle cross products unstable under the pad
-    // key-light (sun ~1–2° below the local horizon), which produced isolated
-    // ambient-only ground dots when DEM fragment normals were off.
-    let mut normals = vec![[0.0_f32; 3]; positions.len()];
-    let mut accum_len2 = vec![0.0_f32; positions.len()];
-    let mut degenerate_tris = 0u32;
-    for tri in indices.chunks_exact(6) {
-        for (a, b, c) in [(tri[0], tri[1], tri[2]), (tri[3], tri[4], tri[5])] {
-            let pa = positions[a as usize];
-            let pb = positions[b as usize];
-            let pc = positions[c as usize];
-            let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
-            let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
-            let mut n = [
-                e1[1] * e2[2] - e1[2] * e2[1],
-                e1[2] * e2[0] - e1[0] * e2[2],
-                e1[0] * e2[1] - e1[1] * e2[0],
-            ];
-            let nlen2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
-            // Guard SLDEM-cell / T-junction degenerates: skip zero-area faces.
-            if nlen2 < 1.0e-4 {
-                degenerate_tris += 1;
-                continue;
+
+    // Analytical DEM normals on all clipmap verts (parallelized across CPU cores).
+    let mut vertices = vec![
+        Vertex {
+            position: [0.0; 3],
+            normal: [0.0; 3],
+            uv: [0.0; 2],
+        };
+        positions.len()
+    ];
+    if n_threads > 1 && positions.len() >= 16_384 {
+        let chunk_sz = positions.len().div_ceil(n_threads);
+        let pos_ref = &positions;
+        let uv_ref = &uvs;
+        std::thread::scope(|s| {
+            for (ci, v_chunk) in vertices.chunks_mut(chunk_sz).enumerate() {
+                let start = ci * chunk_sz;
+                s.spawn(move || {
+                    for (k, vtx) in v_chunk.iter_mut().enumerate() {
+                        let idx = start + k;
+                        let uv = uv_ref[idx];
+                        let lon = (uv[0] as f64) * 360.0;
+                        let lat = 90.0 - (uv[1] as f64) * 180.0;
+                        vtx.position = pos_ref[idx];
+                        vtx.normal = analytical_sldem_normal(dem, sldem_global, lon, lat, 1.0);
+                        vtx.uv = uv;
+                    }
+                });
             }
-            if n[0] * pa[0] + n[1] * pa[1] + n[2] * pa[2] < 0.0 {
-                n = [-n[0], -n[1], -n[2]];
-            }
-            for idx in [a, b, c] {
-                let i = idx as usize;
-                normals[i][0] += n[0];
-                normals[i][1] += n[1];
-                normals[i][2] += n[2];
-                accum_len2[i] += nlen2;
-            }
-        }
-    }
-    // Always publish analytical DEM normals on clipmap verts. Cross-product
-    // pass above only measures degeneracy for the log; f32 mesh slopes are not
-    // trusted under the pad key-light grazing geometry.
-    let mut weak_cross = 0u32;
-    for i in 0..positions.len() {
-        let lon = (uvs[i][0] as f64) * 360.0;
-        let lat = 90.0 - (uvs[i][1] as f64) * 180.0;
-        if accum_len2[i] < 1.0e-4 {
-            weak_cross += 1;
-        }
-        normals[i] = analytical_sldem_normal(dem, sldem_global, lon, lat, 1.0);
-    }
-    eprintln!(
-        "clipmap normals: analytical={}/{} weak_cross_accum={} degenerate_tris_skipped={}",
-        positions.len(),
-        positions.len(),
-        weak_cross,
-        degenerate_tris
-    );
-    let mut vertices = Vec::with_capacity(positions.len());
-    for i in 0..positions.len() {
-        vertices.push(Vertex {
-            position: positions[i],
-            normal: normals[i],
-            uv: uvs[i],
         });
+    } else {
+        for i in 0..positions.len() {
+            let uv = uvs[i];
+            let lon = (uv[0] as f64) * 360.0;
+            let lat = 90.0 - (uv[1] as f64) * 180.0;
+            vertices[i] = Vertex {
+                position: positions[i],
+                normal: analytical_sldem_normal(dem, sldem_global, lon, lat, 1.0),
+                uv,
+            };
+        }
     }
-    eprintln!(
-        "clipmap total verts={} tris~{} sldem={}",
-        vertices.len(),
-        indices.len() / 3,
-        sldem.is_some()
-    );
+
     Ok((
         CpuMesh {
             vertices,
