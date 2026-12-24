@@ -1,114 +1,139 @@
-//! Step 9c: Dedicated visual-only Plume–Regolith Interaction (PRI) & Lunar Dust System (< 40 m AGL).
+//! Phase 4A Vacuum Lunar Plume-Regolith Interaction (PSI) & RCS Gas Exhaust Jets.
 //!
-//! Strictly visual-only (non-coupled to rigid-body forces). Leaves accepted vacuum nozzle-glow
-//! math in `plume.rs` (be5a9ac/4fa1f0a) untouched and keeps orbital / high-altitude views (>= 40 m)
-//! strictly unaffected.
-//!
-//! Driven by live physics state: HAT (< 40 m), throttle (> 0.05), thrust_N, impingement hit point
-//! & terrain normal (from `sim::terrain_eval`), and time since engine cutoff (rapid ballistic clear-out).
-//!
-//! Uses a unified premultiplied-alpha pipeline:
-//! - Optically thin ionized vacuum exhaust cone (`kind == 2`) outputs `(emissive * a, 0.0)` (pure
-//!   additive emission -> zero horizon-line brightness/alpha step between black sky and sunlit terrain).
-//! - Lunar dust core, grazing veil, and ballistic grit cards (`kind == 0, 1`) output `(dust * a, a)`
-//!   (physical alpha-blended scattering that genuinely veils footpads, lower struts, and midground rocks).
+//! Strictly physically grounded for lunar vacuum:
+//! - NO billowing Earth smoke clouds or self-lit grey fog washing out footpads.
+//! - Low-angle radial ballistic dust sheet & streaks racing nearly tangentially in a 360°
+//!   annulus, curving down under lunar gravity (1.6242 m/s²), shaded strictly by `sun_dir`
+//!   with analytic lander-body shadow occlusion (bright sunlit arcs, dark in lander shadow).
+//! - Subtle coarse grit / pebble ejecta along ballistic arcs + radial surface-impingement
+//!   disturbance ring expanding as HAT -> 0.
+//! - Crisp, narrow, diverging translucent icy-white/pale-cyan RCS vacuum gas jets
+//!   (~0.6–1.4 m visible close up, clearly legible against black sky, faint against sunlit
+//!   ground, zero smoke curls), plus minor dust kicks if a downward-angled jet fires within ~5 m.
+//! - Strictly gated off in `llo` / orbital views and at HAT > 50 m (unless RCS jets fire).
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
-use crate::mesh::{GpuMesh, Vertex};
+use crate::mesh::GpuMesh;
+use crate::mesh::Vertex;
 
-/// Maximum AGL height (m) at which PRI dust / glow / vacuum cone interaction is active.
-pub const PRI_MAX_HAT_M: f32 = 40.0;
-/// Minimum throttle required to sustain active PRI dust kick-up.
+/// Maximum height above terrain (m) where lunar PSI dust activates (scales strongly below 15–20 m).
+pub const PRI_MAX_HAT_M: f32 = 50.0;
+/// Minimum throttle required to sustain active plume impingement.
 pub const PRI_MIN_THROTTLE: f32 = 0.05;
-/// Lunar surface gravity (m/s^2) used for ballistic streak trajectory curvature.
+/// Lunar surface gravity (m/s²).
 pub const LUNAR_G_MPS2: f32 = 1.6242;
 
-/// Live physics inputs driving the visual-only PRI dust & plume interaction system.
+/// One active RCS vacuum gas jet in camera-relative world space.
 #[derive(Clone, Copy, Debug)]
+pub struct RcsJetVisual {
+    /// Thruster nozzle position in camera-relative world space (m).
+    pub origin_cam: Vec3,
+    /// Unit exhaust jet direction in world space (m).
+    pub dir_world: Vec3,
+    /// Jet intensity [0, 1].
+    pub intensity: f32,
+}
+
+/// Per-frame physical state driving lunar PSI dust, far-field vacuum plume, and RCS jets.
+#[derive(Clone, Debug)]
 pub struct PriDustState {
     pub hat_m: f32,
     pub throttle: f32,
     pub thrust_n: f32,
-    /// Camera-relative nozzle exit position (world axes).
+    /// Gimbaled nozzle exit center in camera-relative world space (m).
     pub nozzle_origin_cam: Vec3,
-    /// Unit exhaust thrust direction (world axes; downward toward terrain).
+    /// Gimbaled unit exhaust direction in world space (pointing downstream).
     pub thrust_dir_world: Vec3,
-    /// Camera-relative impingement ray hit point on terrain (from terrain_eval).
+    /// Raycasted terrain impingement point along the gimbaled thrust axis (camera-relative, m).
     pub hit_point_cam: Vec3,
-    /// Terrain surface normal at impingement point (from terrain_eval).
+    /// Local terrain unit surface normal at `hit_point_cam`.
     pub hit_normal: Vec3,
+    /// Unit sun direction in world space.
     pub sun_dir: Vec3,
     pub exposure: f32,
     pub ambient: f32,
-    /// Seconds elapsed since engine cutoff (0.0 while burning); drives rapid ballistic clear-out.
+    /// Seconds elapsed since MECO / CUTOFF (0.0 while thrusting).
     pub time_since_cutoff_s: f32,
-    /// Integrated pad contact load (N) once footpads touch down.
+    /// Total footpad contact load (N).
     pub pad_contact_load_n: f32,
+    /// Simulation clock (s) for ballistic streak advection & subtle high-freq plume flicker.
+    pub sim_time_s: f32,
+    /// Camera-relative lander footpad-plane origin (for analytic lander shadow on dust).
+    pub lander_origin_cam: Vec3,
+    /// Unit lander body +up vector in world space.
+    pub lander_up: Vec3,
+    /// Active RCS gas jets (0..=16).
+    pub rcs_jets: Vec<RcsJetVisual>,
 }
 
 impl PriDustState {
-    /// Smoothly gated PRI intensity [0..1.25]: active only when HAT < 40 m and throttle > 0.05,
-    /// decaying rapidly via ballistic clear-out once throttle drops to 0.
+    /// Active PSI dust drive in [0, 1]. Zero above 50 m or after cutoff ballistic drain.
+    /// Scales strongly below 15–20 m down to CUTOFF.
     pub fn active_drive(&self) -> f32 {
-        if self.hat_m >= PRI_MAX_HAT_M || self.hat_m < 0.0 {
+        if !self.hat_m.is_finite() || self.hat_m >= PRI_MAX_HAT_M {
             return 0.0;
         }
-        let cutoff_decay = if self.time_since_cutoff_s > 0.0 {
-            (-self.time_since_cutoff_s * 3.8).exp()
-        } else {
-            1.0
-        };
-        let eff_throttle = if self.throttle > PRI_MIN_THROTTLE {
-            ((self.throttle - PRI_MIN_THROTTLE) / (1.0 - PRI_MIN_THROTTLE)).clamp(0.0, 1.0)
-        } else if self.time_since_cutoff_s > 0.0 {
-            cutoff_decay * 0.5
+        let h = self.hat_m.max(0.0);
+        // Gentle onset 50 -> 20 m, strong ramp 20 -> 0 m.
+        let far_t = ((PRI_MAX_HAT_M - h) / (PRI_MAX_HAT_M - 18.0)).clamp(0.0, 1.0);
+        let near_t = ((20.0 - h) / 20.0).clamp(0.0, 1.0);
+        let alt_factor = 0.12 * far_t * far_t + 0.88 * near_t.powf(1.35);
+
+        if self.throttle >= PRI_MIN_THROTTLE {
+            (self.throttle.clamp(0.0, 1.0) * alt_factor).clamp(0.0, 1.0)
+        } else if self.time_since_cutoff_s > 0.0 && self.time_since_cutoff_s < 2.2 {
+            // Vacuum ballistic drain: particles clear out cleanly within ~2 s (zero lingering smoke).
+            let decay = (-self.time_since_cutoff_s * 3.1).exp();
+            let post_drive = 0.55 * alt_factor * decay;
+            if post_drive < 0.004 { 0.0 } else { post_drive }
         } else {
             0.0
-        };
-        if eff_throttle <= 0.002 {
-            return 0.0;
         }
-        let alt_t = (1.0 - self.hat_m / PRI_MAX_HAT_M).clamp(0.0, 1.0);
-        let alt_gain = alt_t.powf(1.05);
-        let thrust_scale = (self.thrust_n / 3100.0).clamp(0.25, 1.5);
-        (eff_throttle * alt_gain * thrust_scale * cutoff_decay).clamp(0.0, 1.25)
     }
 
-    /// Ground impingement glow pool intensity proportional to throttle / max(HAT, 0.5)^2.
+    /// Subtle ground impingement glow intensity [0, 1] directly under the nozzle.
     pub fn ground_glow_intensity(&self) -> f32 {
-        if self.hat_m >= PRI_MAX_HAT_M || self.throttle <= PRI_MIN_THROTTLE {
+        if self.throttle < PRI_MIN_THROTTLE || self.hat_m >= 18.0 {
             return 0.0;
         }
-        let h = self.hat_m.max(0.5);
-        let inv_sq = 1.0 / (h * h);
-        let alt_fade = (1.0 - self.hat_m / PRI_MAX_HAT_M).clamp(0.0, 1.0);
-        (self.throttle * (4.8 * inv_sq + 0.65 / h) * alt_fade).clamp(0.0, 1.45)
+        let h = self.hat_m.max(0.15);
+        let inv = (2.6 / (h + 1.4)).powf(1.6).clamp(0.0, 1.0);
+        (self.throttle.clamp(0.0, 1.0) * inv * 0.55).clamp(0.0, 0.55)
     }
 
-    /// Organic scour dynamic pressure factor [0..1] for terrain fragment shader.
+    /// Dynamic impingement scour pressure factor [0, 1].
     pub fn scour_pressure(&self) -> f32 {
-        let d = self.active_drive();
-        let proximity = (1.0 - (self.hat_m / 24.0).clamp(0.0, 1.0)).powf(0.85);
-        (d * (0.45 + 0.75 * proximity)).clamp(0.0, 1.0)
+        if self.throttle < PRI_MIN_THROTTLE || self.hat_m >= 28.0 {
+            return 0.0;
+        }
+        let h = self.hat_m.max(0.2);
+        let alt = ((28.0 - h) / 28.0).clamp(0.0, 1.0).powf(1.8);
+        (self.throttle.clamp(0.0, 1.0) * alt).clamp(0.0, 1.0)
     }
 
-    /// Footpad contact load factor [0..1] for footpad depression rims.
+    /// Normalized footpad contact load factor [0, 1].
     pub fn footpad_load_factor(&self) -> f32 {
-        (self.pad_contact_load_n / 1200.0).clamp(0.0, 1.0)
+        (self.pad_contact_load_n / 6000.0).clamp(0.0, 1.0)
     }
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct PriInstance {
-    /// Camera-relative center + billboard radius (m).
+    /// World camera-relative center (xyz) + base half-width radius (w).
     pub pos_radius: [f32; 4],
-    /// Outward radial/plume direction (unit) + stretch aspect ratio.
+    /// Outward radial/plume/jet direction (unit xyz) + length aspect ratio (w).
     pub dir_aspect: [f32; 4],
-    /// x = opacity, y = sun forward/side scatter factor, z = kind (0=dust puff/veil, 1=grit streak, 2=vacuum plume), w = radial_t.
+    /// x = opacity, y = sun_lit_factor (incl. lander shadow), z = kind, w = radial_t.
+    /// kind:
+    ///   0.0 = ballistic radial vacuum dust sheet / low-angle streak
+    ///   1.0 = coarse grit / pebble ballistic ejecta
+    ///   2.0 = tenuous far-field vacuum plume expansion slice (strictly downstream of lip)
+    ///   3.0 = radial surface-impingement disturbance ring card
+    ///   4.0 = crisp narrow diverging RCS vacuum gas jet
     pub params: [f32; 4],
 }
 
@@ -164,185 +189,273 @@ fn tangent_basis(n: Vec3) -> (Vec3, Vec3) {
     (t1, t2)
 }
 
-/// Build all PRI visual instances:
-/// 1. Curved parabolic Prandtl-Meyer vacuum exhaust plume (optically thin additive emission).
-/// 2. Churned impingement core dust cloud directly beneath the bell & lower legs (< 5 m AGL).
-/// 3. Multi-layered domain-warped grazing radial dust veil blanket (2-10 deg loft, veiling legs/rocks).
-/// 4. Softer varied-width dusty lunar-gray ballistic grit/clod cards (lunar 1.624 m/s^2 arcs).
+/// Analytic lander-body shadow occlusion test along `sun_dir`.
+/// Returns a light visibility multiplier in [0.06, 1.0]: dark in lander shadow, bright in sun.
+fn lander_shadow_visibility(p_cam: Vec3, state: &PriDustState) -> f32 {
+    let sun = state.sun_dir.normalize_or_zero();
+    if sun.length_squared() < 0.5 {
+        return 1.0;
+    }
+    let up = state.lander_up.normalize_or_zero();
+    // Approximate lander core + solar bus cylinder: height 0.55..4.15 m above sole, radius 1.18 m.
+    let cyl_c = state.lander_origin_cam + up * 2.25;
+    let rel = cyl_c - p_cam;
+    let t_along = rel.dot(sun);
+    if t_along <= 0.1 {
+        return 1.0; // point is sunward of lander
+    }
+    let closest = p_cam + sun * t_along;
+    let d_vec = closest - cyl_c;
+    let h_off = d_vec.dot(up).abs();
+    let r_off = (d_vec - up * d_vec.dot(up)).length();
+    if h_off < 1.95 && r_off < 1.25 {
+        let edge_r = ((1.25 - r_off) / 0.35).clamp(0.0, 1.0);
+        let edge_h = ((1.95 - h_off) / 0.40).clamp(0.0, 1.0);
+        let occ = edge_r * edge_h;
+        1.0 - 0.92 * occ
+    } else {
+        1.0
+    }
+}
+
+/// Build all Phase 4A GPU-instanced propulsion & PSI visual cards:
+/// 1. Tenuous far-field Prandtl-Meyer vacuum plume expansion (strictly downstream of CAD exit lip).
+/// 2. Low-angle 360° radial ballistic lunar dust sheet & streaks curving under 1.6242 m/s².
+/// 3. Coarse grit / pebble ballistic ejecta arcs.
+/// 4. Expanding radial surface-impingement disturbance ring as HAT -> 0.
+/// 5. Crisp, narrow, diverging icy-white/pale-cyan RCS vacuum gas jets + low-HAT dust kicks.
 pub fn build_pri_instances(state: &PriDustState) -> Vec<PriInstance> {
     let drive = state.active_drive();
-    if drive <= 0.005 {
+    let has_plume = state.throttle >= PRI_MIN_THROTTLE;
+    let has_rcs = !state.rcs_jets.is_empty();
+    if drive <= 0.001 && !has_plume && !has_rcs {
         return Vec::new();
     }
 
-    let up = state.hit_normal.normalize();
-    let (east, north) = tangent_basis(up);
+    let mut out = Vec::with_capacity(380);
+    let sun = state.sun_dir.normalize_or_zero();
+    let n = state.hit_normal.normalize_or_zero();
+    let (t1, t2) = tangent_basis(n);
+    let t_s = state.sim_time_s;
 
-    // Tilt-aware downrange bias: horizontal component of exhaust thrust sweeps dust asymmetrically.
-    let thrust_horiz = state.thrust_dir_world - up * state.thrust_dir_world.dot(up);
-    let tilt_mag = thrust_horiz.length().clamp(0.0, 0.85);
-    let tilt_dir = if tilt_mag > 1e-4 {
-        thrust_horiz / tilt_mag
-    } else {
-        east
-    };
-
-    let close_boost = (1.0 - (state.hat_m / 10.0).clamp(0.0, 1.0)).powf(1.0);
-    let r_ring = (1.1 + state.hat_m * 0.14).clamp(1.1, 3.6);
-    let max_r = (12.0 + 14.0 * drive + 5.0 * close_boost).clamp(12.0, 26.0);
-
-    let mut out = Vec::with_capacity(1100);
-
-    // 1) Curved parabolic/bell-shaped vacuum exhaust plume (optically thin additive emission).
-    //    Runs cleanly from nozzle exit to exact terrain_eval hit point with inverse-square axial
-    //    falloff, squared transverse Gaussian feathering, and soft ground-intersection fade.
-    let cone_slices: u32 = 32;
-    let plume_vec = state.hit_point_cam - state.nozzle_origin_cam;
-    let plume_len = plume_vec.length().clamp(0.8, 22.0);
-    let plume_axis = plume_vec / plume_len;
-    for i in 0..cone_slices {
-        let t = (i as f32 + 0.5) / (cone_slices as f32);
-        let dist = t * plume_len;
-        let pos = state.nozzle_origin_cam + plume_axis * dist;
-        // Parabolic Prandtl-Meyer vacuum flare (wider, softer flared lower bell near ground contact).
-        let rad = 0.24 + 0.19 * dist + 0.062 * dist * dist;
-        // Physical inverse-square axial density falloff + softer ground-intersection fade.
-        let axial_inv2 = 1.0 / (1.0 + 0.56 * dist).powi(2);
-        let ground_fade = ((plume_len - dist) / 2.4).clamp(0.0, 1.0).powf(0.85);
-        // Delicate translucent vacuum exhaust (brightest near bell, wispy/near-transparent mid-to-lower).
-        let opacity = (0.085 + 0.050 * close_boost)
-            * axial_inv2
-            * (0.30 + 0.70 * ground_fade)
-            * state.throttle.clamp(0.0, 1.0);
-        if opacity > 0.0012 {
-            out.push(PriInstance {
-                pos_radius: [pos.x, pos.y, pos.z, rad],
-                dir_aspect: [plume_axis.x, plume_axis.y, plume_axis.z, 0.85],
-                params: [opacity, 1.0, 2.0, t],
-            });
+    // -------------------------------------------------------------------------
+    // 1. Tenuous far-field Prandtl-Meyer vacuum plume over-expansion (kind = 2.0)
+    // Strictly anchored downstream of the CAD exit lip (s >= 0.14 m, r0 = 0.184 m < 0.204 m)
+    // so it NEVER clips the outer bell skirt from any angle.
+    // -------------------------------------------------------------------------
+    if has_plume {
+        let thr = state.throttle.clamp(0.0, 1.0);
+        let axis = state.thrust_dir_world.normalize_or_zero();
+        // High-frequency subtle chamber flicker (~42 Hz + 73 Hz, ±6% amplitude).
+        let flicker = 1.0 + 0.055 * (t_s * 265.0).sin() * (t_s * 458.0 + 1.1).cos();
+        let max_len = (1.6 + 2.4 * thr).min((state.hat_m + 0.20).max(0.35));
+        let slices = 14usize;
+        for si in 0..slices {
+            let f = (si as f32 + 0.5) / slices as f32;
+            let s = 0.14 + f * (max_len - 0.14).max(0.10);
+            // Rapid Prandtl-Meyer vacuum over-expansion (r_exit = 0.184 m -> wide tenuous fan).
+            let r = 0.184 + s * (0.48 + 0.22 * thr) * (0.75 + 0.55 * f);
+            let pos = state.nozzle_origin_cam + axis * s;
+            let axial_fade = (-f * 3.1).exp() * (1.0 - f).powf(1.35);
+            let opacity = (0.095 * thr * axial_fade * flicker).clamp(0.0, 0.14);
+            if opacity > 0.002 {
+                out.push(PriInstance {
+                    pos_radius: [pos.x, pos.y, pos.z, r],
+                    dir_aspect: [axis.x, axis.y, axis.z, 0.42 + 0.25 * f],
+                    params: [opacity, 1.0, 2.0, f],
+                });
+            }
         }
     }
 
-    // 2) Churned impingement core dust ring directly beneath nozzle & lower legs (softens center,
-    //    veils footpads & lower struts at < 5 m AGL with warm nozzle bounce + bright-gray dust).
-    let core_count: u32 = 128;
-    for i in 0..core_count {
-        let u0 = hash_u32(i * 4 + 31);
-        let u1 = hash_u32(i * 4 + 67);
-        let u2 = hash_u32(i * 4 + 127);
-        let u3 = hash_u32(i * 4 + 193);
+    // -------------------------------------------------------------------------
+    // 2. Low-angle 360° radial ballistic vacuum dust sheet & streaks (kind = 0.0)
+    // Races nearly tangentially (3°..12° elevation), curves down under lunar g = 1.6242 m/s².
+    // Shaded strictly by sun_dir + analytic lander-body shadow occlusion.
+    // -------------------------------------------------------------------------
+    if drive > 0.002 {
+        let h = state.hat_m.max(0.15);
+        // Inner stagnation clearance expands slightly with altitude, shrinks tight as HAT -> 0.
+        let r_inner = (0.65 + 0.14 * h).clamp(0.65, 5.5);
+        let r_outer = (9.0 + 18.0 * drive + 0.45 * h).clamp(9.0, 34.0);
+        let v_sheet = 14.0 + 22.0 * drive; // ballistic horizontal speed (m/s)
+        let n_streaks = 96usize;
+        let rings = 2usize;
 
-        let ang = u0 * std::f32::consts::TAU;
-        let radial = (east * ang.cos() + north * ang.sin()).normalize();
-        // Annular + filled churned cloud around stagnation zone & footpad ring (0.25 m .. 5.2 m)
-        let r_m = (0.25 + u1.powf(0.82) * (2.8 + 2.2 * close_boost)) * (0.85 + 0.30 * u2);
-        // Billows up around footpads & lower struts (0.16 m .. 1.95 m at 2 m AGL so footpads feel partially engulfed)
-        let h_m = 0.16 + u2 * (0.50 + 1.30 * close_boost);
-        let pos = state.hit_point_cam + radial * r_m + up * h_m;
+        for ring in 0..rings {
+            for si in 0..n_streaks {
+                let seed = (ring as u32) * 1009 + (si as u32) * 37 + 17;
+                let h0 = hash_u32(seed);
+                let h1 = hash_u32(seed + 11);
+                let h2 = hash_u32(seed + 23);
 
-        let radius = (0.95 + 1.50 * u3) * (0.78 + 0.60 * close_boost);
-        let aspect = 1.25 + 0.70 * u1; // Soft billowing puffs, NOT speed-lines
-        let r_t = (r_m / 5.2).clamp(0.0, 1.0);
-        let opacity = (0.11 + 0.27 * close_boost) * (1.0 - r_t * 0.50) * drive;
-        let sun_dot = radial.dot(state.sun_dir);
-        let scatter = 0.65 + 0.55 * (0.5 + 0.5 * sun_dot);
+                let az = ((si as f32 + (h0 - 0.5) * 0.72) / n_streaks as f32) * std::f32::consts::TAU;
+                let rad_dir = (t1 * az.cos() + t2 * az.sin()).normalize();
 
-        out.push(PriInstance {
-            pos_radius: [pos.x, pos.y, pos.z, radius],
-            dir_aspect: [radial.x, radial.y, radial.z, aspect],
-            params: [opacity.min(0.48), scatter, 0.0, r_t * 0.35],
-        });
+                // Continuous ballistic advection outward along rad_dir.
+                let phase = (h1 + t_s * (0.45 + 0.35 * drive) + (ring as f32) * 0.47).fract();
+                let radial_t = (0.04 + 0.96 * phase).clamp(0.04, 1.0);
+                let dist = r_inner + radial_t * (r_outer - r_inner);
+
+                // Ballistic arc: low grazing launch angle (3°..11°), dropping under lunar g = 1.6242 m/s².
+                let flight_t = (dist - r_inner).max(0.0) / v_sheet;
+                let launch_vy = (0.055 + 0.135 * h2) * v_sheet * (0.55 + 0.45 * drive);
+                let y_ballistic = (launch_vy * flight_t - 0.5 * LUNAR_G_MPS2 * flight_t * flight_t)
+                    .clamp(0.03, 0.38 + 0.12 * dist.min(12.0));
+
+                let pos = state.hit_point_cam + rad_dir * dist + n * y_ballistic;
+
+                // Strict sun_dir shading + lander-body shadow occlusion.
+                let sun_elev = n.dot(sun).max(0.0);
+                let fwd_scatter = 0.55 + 0.45 * (0.5 + 0.5 * rad_dir.dot(sun));
+                let shadow_vis = lander_shadow_visibility(pos, state);
+                let lit_factor = (sun_elev.powf(0.65) * fwd_scatter * shadow_vis).clamp(0.02, 1.0);
+
+                // Long grazing ballistic streaks (high aspect ratio, low height -> sheet, not cloud).
+                let half_w = (0.38 + 1.15 * radial_t) * (0.75 + 0.5 * h2);
+                let aspect = 2.6 + 2.8 * (1.0 - 0.45 * radial_t);
+                let env = (radial_t / 0.12).min(1.0) * (1.0 - radial_t).powf(1.45);
+                let opacity = (drive * env * (0.19 + 0.14 * h0)).clamp(0.0, 0.34);
+
+                if opacity > 0.004 {
+                    // Tilt streak velocity slightly downward as ballistic arc curves under lunar g.
+                    let vy_now = launch_vy - LUNAR_G_MPS2 * flight_t;
+                    let vel_dir = (rad_dir * v_sheet + n * vy_now).normalize();
+                    out.push(PriInstance {
+                        pos_radius: [pos.x, pos.y, pos.z, half_w],
+                        dir_aspect: [vel_dir.x, vel_dir.y, vel_dir.z, aspect],
+                        params: [opacity, lit_factor, 0.0, radial_t],
+                    });
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // 3. Coarse grit / pebble ballistic ejecta (kind = 1.0)
+        // ---------------------------------------------------------------------
+        let n_grit = 64usize;
+        for gi in 0..n_grit {
+            let seed = 4099 + (gi as u32) * 53;
+            let h0 = hash_u32(seed);
+            let h1 = hash_u32(seed + 7);
+            let h2 = hash_u32(seed + 19);
+            let az = ((gi as f32 + h0) / n_grit as f32) * std::f32::consts::TAU;
+            let rad_dir = (t1 * az.cos() + t2 * az.sin()).normalize();
+
+            let phase = (h1 + t_s * (0.75 + 0.45 * drive)).fract();
+            let dist = r_inner * 0.85 + phase * (7.5 + 11.0 * drive);
+            let v_grit = 9.0 + 13.0 * h2;
+            let ft = (dist - r_inner * 0.85).max(0.0) / v_grit;
+            let vy0 = (0.14 + 0.24 * h0) * v_grit;
+            let y_arc = (vy0 * ft - 0.5 * LUNAR_G_MPS2 * ft * ft).max(0.02);
+            let pos = state.hit_point_cam + rad_dir * dist + n * y_arc;
+
+            let sun_elev = n.dot(sun).max(0.0);
+            let shadow_vis = lander_shadow_visibility(pos, state);
+            let lit_factor = (sun_elev.powf(0.6) * (0.6 + 0.4 * h2) * shadow_vis).clamp(0.02, 1.0);
+            let vy_now = vy0 - LUNAR_G_MPS2 * ft;
+            let vel_dir = (rad_dir * v_grit + n * vy_now).normalize();
+
+            let radius = 0.055 + 0.095 * h2;
+            let aspect = 3.2 + 3.5 * drive;
+            let env = (1.0 - phase).powf(1.2);
+            let opacity = (drive * env * (0.34 + 0.22 * h1)).clamp(0.0, 0.52);
+            if opacity > 0.006 {
+                out.push(PriInstance {
+                    pos_radius: [pos.x, pos.y, pos.z, radius],
+                    dir_aspect: [vel_dir.x, vel_dir.y, vel_dir.z, aspect],
+                    params: [opacity, lit_factor, 1.0, phase],
+                });
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // 4. Radial surface-impingement disturbance ring expanding as HAT -> 0 (kind = 3.0)
+        // ---------------------------------------------------------------------
+        let ring_r = (1.35 + (1.0 - (h / 20.0).clamp(0.0, 1.0)) * 3.4).clamp(1.35, 4.8);
+        let n_ring = 32usize;
+        for ri in 0..n_ring {
+            let az = (ri as f32 / n_ring as f32) * std::f32::consts::TAU;
+            let rad_dir = (t1 * az.cos() + t2 * az.sin()).normalize();
+            let jitter = 0.90 + 0.20 * hash_u32(7919 + (ri as u32) * 29);
+            let pos = state.hit_point_cam + rad_dir * (ring_r * jitter) + n * 0.06;
+            let sun_elev = n.dot(sun).max(0.0);
+            let shadow_vis = lander_shadow_visibility(pos, state);
+            let lit_factor = (sun_elev.powf(0.65) * shadow_vis).clamp(0.02, 1.0);
+            let opacity = (drive * 0.24).clamp(0.0, 0.26);
+            if opacity > 0.004 {
+                out.push(PriInstance {
+                    pos_radius: [pos.x, pos.y, pos.z, 0.42 + 0.25 * drive],
+                    dir_aspect: [rad_dir.x, rad_dir.y, rad_dir.z, 1.85],
+                    params: [opacity, lit_factor, 3.0, 0.15],
+                });
+            }
+        }
     }
 
-    // 3) Multi-layered organic grazing radial dust veil blanket (2-10 deg loft, undulating over terrain).
-    //    Domain-warped angular/tangential offsets break up any geometric pinwheel spokes; muted dusty
-    //    lunar-gray billows genuinely veil midground rocks and lower struts.
-    let veil_count: u32 = 420;
-    for i in 0..veil_count {
-        let u0 = hash_u32(i * 5 + 311);
-        let u1 = hash_u32(i * 5 + 419);
-        let u2 = hash_u32(i * 5 + 521);
-        let u3 = hash_u32(i * 5 + 631);
-        let u4 = hash_u32(i * 5 + 739);
+    // -------------------------------------------------------------------------
+    // 5. Crisp, narrow, diverging icy-white/pale-cyan RCS vacuum gas jets (kind = 4.0)
+    // Plus minor dust kick if a downward-angled jet fires within ~5 m of regolith.
+    // -------------------------------------------------------------------------
+    for (ji, jet) in state.rcs_jets.iter().enumerate() {
+        let inten = jet.intensity.clamp(0.0, 1.0);
+        if inten <= 0.01 {
+            continue;
+        }
+        let dir = jet.dir_world.normalize_or_zero();
+        if dir.length_squared() < 0.5 {
+            continue;
+        }
+        // 3 overlapping narrow diverging slices from 0.04 m to ~1.25 m downstream.
+        let jet_len = 0.85 + 0.45 * inten;
+        for si in 0..4usize {
+            let f = (si as f32 + 0.5) / 4.0;
+            let dist = 0.04 + f * jet_len;
+            // Narrow 11° diverging vacuum jet: r = 0.028 + dist * 0.19
+            let r = 0.028 + dist * 0.19;
+            let pos = jet.origin_cam + dir * dist;
+            let fade = (-f * 2.2).exp() * (1.0 - f).powf(0.8);
+            let opacity = (0.52 * inten * fade).clamp(0.0, 0.58);
+            if opacity > 0.004 {
+                out.push(PriInstance {
+                    pos_radius: [pos.x, pos.y, pos.z, r],
+                    dir_aspect: [dir.x, dir.y, dir.z, 2.2 + 0.8 * f],
+                    params: [opacity, 1.0, 4.0, f],
+                });
+            }
+        }
 
-        let ang = u0 * std::f32::consts::TAU;
-        // Organic domain-warp swirl in angle & tangential offset to break straight spokes
-        let warp_ang = (ang * 3.0).sin() * 0.14 + (ang * 7.0 + 1.3).cos() * 0.08;
-        let a_w = ang + warp_ang;
-        let base_radial = (east * a_w.cos() + north * a_w.sin()).normalize();
-        let downrange_align = base_radial.dot(tilt_dir);
-        let asym = (1.0 + tilt_mag * 0.75 * downrange_align).max(0.35);
-
-        let r_t = u1.powf(1.15);
-        let r_m = (r_ring + r_t * max_r) * asym;
-        // Low-angle grazing blanket (~2 to 8 deg, loft 0.15 m .. 1.5 m, strictly below horizon)
-        let loft_tan = 0.024 + 0.042 * u2;
-        let wave = ((a_w * 4.0 + r_m * 0.35).sin() * 0.5 + 0.5) * 0.14 * r_t;
-        let h_m = (0.15 + (r_m - r_ring).max(0.0) * loft_tan + wave + 0.28 * close_boost * (1.0 - r_t)).min(1.18);
-        let tang = up.cross(base_radial).normalize_or_zero();
-        let jitter = tang * ((u3 - 0.5) * (1.8 + 4.0 * r_t));
-        let pos = state.hit_point_cam + base_radial * r_m + jitter + up * h_m;
-
-        // Soft billowing cloud-sheet cards (low aspect 1.3..2.3 -> dusty veil, NOT chalk lines)
-        let radius = (0.80 + 1.35 * r_t) * (0.70 + 0.45 * u4) * (0.85 + 0.35 * close_boost);
-        let aspect = 1.35 + 1.05 * u3;
-        let radial_fade = (1.0 - r_t).powf(1.45);
-        let opacity = (0.13 + 0.22 * close_boost) * (0.60 + 0.40 * u2) * radial_fade * drive * asym.min(1.3);
-
-        let sun_dot = base_radial.dot(state.sun_dir);
-        let scatter = 0.55 + 0.60 * (0.5 + 0.5 * sun_dot).powf(1.3);
-
-        out.push(PriInstance {
-            pos_radius: [pos.x, pos.y, pos.z, radius],
-            dir_aspect: [base_radial.x, base_radial.y, base_radial.z, aspect],
-            params: [opacity.min(0.38), scatter, 0.0, r_t],
-        });
-    }
-
-    // 4) Softer varied-width dusty lunar-gray ballistic grit/clod streaks (lunar 1.624 m/s^2 arcs).
-    let streak_count: u32 = 480;
-    for i in 0..streak_count {
-        let u0 = hash_u32(i * 5 + 1009);
-        let u1 = hash_u32(i * 5 + 2017);
-        let u2 = hash_u32(i * 5 + 3023);
-        let u3 = hash_u32(i * 5 + 4027);
-        let u4 = hash_u32(i * 5 + 5039);
-
-        let ang = u0 * std::f32::consts::TAU;
-        let radial = (east * ang.cos() + north * ang.sin()).normalize();
-        let downrange_align = radial.dot(tilt_dir);
-        let asym = (1.0 + tilt_mag * 0.85 * downrange_align).max(0.30);
-
-        let v0 = (13.0 + 22.0 * u3) * (0.65 + 0.55 * drive) * asym;
-        let launch_elev = (2.0 + 5.0 * u2).to_radians();
-        let t_flight = u1.powf(1.10) * (max_r / v0.max(6.0));
-        let r_m = r_ring + v0 * launch_elev.cos() * t_flight;
-        let h_m = (0.08 + v0 * launch_elev.sin() * t_flight - 0.5 * LUNAR_G_MPS2 * t_flight * t_flight)
-            .clamp(0.05, 1.45);
-        let pos = state.hit_point_cam + radial * r_m + up * h_m;
-
-        let vz = v0 * launch_elev.sin() - LUNAR_G_MPS2 * t_flight;
-        let streak_dir = (radial * (v0 * launch_elev.cos()) + up * vz).normalize();
-
-        let r_t = ((r_m - r_ring) / max_r).clamp(0.0, 1.0);
-        // Varied-width soft dusty grit cards (NOT razor-thin white laser streaks)
-        let radius = (0.14 + 0.34 * u4) * (0.75 + 0.55 * close_boost);
-        let aspect = 2.2 + 2.4 * (1.0 - r_t * 0.4);
-        let fade = (1.0 - r_t).powf(1.25);
-        let opacity = (0.14 + 0.16 * close_boost) * fade * drive;
-        let sun_dot = radial.dot(state.sun_dir);
-        let scatter = 0.60 + 0.55 * (0.5 + 0.5 * sun_dot);
-
-        out.push(PriInstance {
-            pos_radius: [pos.x, pos.y, pos.z, radius],
-            dir_aspect: [streak_dir.x, streak_dir.y, streak_dir.z, aspect],
-            params: [opacity.min(0.38), scatter, 1.0, r_t],
-        });
+        // Minor dust kick if a downward-angled RCS jet fires within ~5 m of regolith.
+        let down_dot = -dir.dot(n);
+        if down_dot > 0.25 && state.hat_m < 5.0 {
+            let t_hit = (state.hit_point_cam - jet.origin_cam).dot(n) / dir.dot(n).min(-0.05);
+            if t_hit > 0.2 && t_hit < 8.0 {
+                let kick_p = jet.origin_cam + dir * t_hit + n * 0.05;
+                let shadow_vis = lander_shadow_visibility(kick_p, state);
+                let sun_elev = n.dot(sun).max(0.0);
+                let lit_factor = (sun_elev.powf(0.65) * shadow_vis).clamp(0.02, 1.0);
+                for ki in 0..4usize {
+                    let az = ((ki as f32 + 0.25 * ji as f32) / 4.0) * std::f32::consts::TAU;
+                    let rdir = (t1 * az.cos() + t2 * az.sin()).normalize();
+                    out.push(PriInstance {
+                        pos_radius: [
+                            kick_p.x + rdir.x * 0.35,
+                            kick_p.y + rdir.y * 0.35,
+                            kick_p.z + rdir.z * 0.35,
+                            0.22,
+                        ],
+                        dir_aspect: [rdir.x, rdir.y, rdir.z, 1.8],
+                        params: [0.14 * inten * (1.0 - state.hat_m / 5.0), lit_factor, 0.0, 0.35],
+                    });
+                }
+            }
+        }
     }
 
     out
 }
 
+/// One-shot PRI dust pass (kept for legacy callers).
 pub struct PriDustPass {
     pub pipeline: wgpu::RenderPipeline,
     pub bind_group: wgpu::BindGroup,
@@ -351,48 +464,23 @@ pub struct PriDustPass {
     pub instance_count: u32,
 }
 
-fn unit_quad() -> (Vec<Vertex>, Vec<u32>) {
-    let verts = vec![
+fn unit_quad_mesh(device: &wgpu::Device) -> GpuMesh {
+    let verts = [
         Vertex { position: [-1.0, -1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [-1.0, -1.0] },
         Vertex { position: [ 1.0, -1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [ 1.0, -1.0] },
         Vertex { position: [ 1.0,  1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [ 1.0,  1.0] },
         Vertex { position: [-1.0,  1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [-1.0,  1.0] },
     ];
-    let idx = vec![0, 1, 2, 0, 2, 3];
-    (verts, idx)
+    let indices = [0u32, 1, 2, 0, 2, 3];
+    GpuMesh::upload(device, &verts, &indices)
 }
 
-pub fn build_pri_dust_pass(
+fn create_pri_pipeline(
     device: &wgpu::Device,
     color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
-    view_proj: Mat4,
-    state: &PriDustState,
-) -> Option<PriDustPass> {
-    let instances = build_pri_instances(state);
-    if instances.is_empty() {
-        return None;
-    }
-
-    let u = PriUniforms {
-        view_proj: view_proj.to_cols_array_2d(),
-        sun_dir: [state.sun_dir.x, state.sun_dir.y, state.sun_dir.z, 0.0],
-        up_dir: [state.hit_normal.x, state.hit_normal.y, state.hit_normal.z, 0.0],
-        params: [state.exposure, state.ambient, state.ground_glow_intensity(), state.hat_m],
-    };
-    let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("pri-dust-uniforms"),
-        contents: bytemuck::bytes_of(&u),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
-    let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("pri-dust-instances"),
-        contents: bytemuck::cast_slice(&instances),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
-    let (verts, idx) = unit_quad();
-    let mesh = GpuMesh::upload(device, &verts, &idx);
-
+    sample_count: u32,
+) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("pri-dust-bgl"),
         entries: &[wgpu::BindGroupLayoutEntry {
@@ -406,17 +494,9 @@ pub fn build_pri_dust_pass(
             count: None,
         }],
     });
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("pri-dust-bg"),
-        layout: &bgl,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: ubuf.as_entire_binding(),
-        }],
-    });
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("pri-dust-shader"),
-        source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(PRI_DUST_WGSL)),
+        source: wgpu::ShaderSource::Wgsl(PRI_DUST_WGSL.into()),
     });
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("pri-dust-pl"),
@@ -437,9 +517,6 @@ pub fn build_pri_dust_pass(
             entry_point: Some("fs_pri"),
             targets: &[Some(wgpu::ColorTargetState {
                 format: color_format,
-                // Premultiplied alpha:
-                // - Vacuum plume outputs (emissive * a, 0.0) => pure additive emission (zero horizon step).
-                // - Dust veil/core/grit outputs (dust * a, a) => physical alpha-blended veiling.
                 blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
@@ -453,15 +530,58 @@ pub fn build_pri_dust_pass(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: depth_format,
             depth_write_enabled: false,
-            depth_compare: wgpu::CompareFunction::GreaterEqual, // reversed-Z
+            depth_compare: wgpu::CompareFunction::GreaterEqual,
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
-        multisample: wgpu::MultisampleState::default(),
+        multisample: wgpu::MultisampleState {
+            count: sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
         multiview: None,
         cache: None,
     });
+    (pipeline, bgl)
+}
 
+pub fn build_pri_dust_pass(
+    device: &wgpu::Device,
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+    view_proj: Mat4,
+    state: &PriDustState,
+) -> Option<PriDustPass> {
+    let instances = build_pri_instances(state);
+    if instances.is_empty() {
+        return None;
+    }
+    let (pipeline, bgl) = create_pri_pipeline(device, color_format, depth_format, 1);
+    let mesh = unit_quad_mesh(device);
+    let u = PriUniforms {
+        view_proj: view_proj.to_cols_array_2d(),
+        sun_dir: [state.sun_dir.x, state.sun_dir.y, state.sun_dir.z, 0.0],
+        up_dir: [state.hit_normal.x, state.hit_normal.y, state.hit_normal.z, 0.0],
+        params: [state.exposure, state.ambient, state.ground_glow_intensity(), state.hat_m],
+    };
+    let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("pri-dust-ubuf"),
+        contents: bytemuck::bytes_of(&u),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("pri-dust-bg"),
+        layout: &bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: ubuf.as_entire_binding(),
+        }],
+    });
+    let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("pri-dust-instances"),
+        contents: bytemuck::cast_slice(&instances),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
     Some(PriDustPass {
         pipeline,
         bind_group,
@@ -471,11 +591,10 @@ pub fn build_pri_dust_pass(
     })
 }
 
-
-/// Persistent PRI dust pipeline + unit quad mesh (compiles `PRI_DUST_WGSL` once).
+/// Persistent GPU-instanced PRI dust + vacuum plume + RCS gas jet renderer.
 pub struct PriDustRenderer {
     pub pipeline: wgpu::RenderPipeline,
-    bgl: wgpu::BindGroupLayout,
+    _bgl: wgpu::BindGroupLayout,
     pub mesh: GpuMesh,
     ubuf: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
@@ -496,95 +615,34 @@ impl PriDustRenderer {
         depth_format: wgpu::TextureFormat,
         sample_count: u32,
     ) -> Self {
-        let (verts, idx) = unit_quad();
-        let mesh = GpuMesh::upload(device, &verts, &idx);
-        let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pri-dust-uniforms-cached"),
-            size: std::mem::size_of::<PriUniforms>() as u64,
+        let (pipeline, bgl) = create_pri_pipeline(device, color_format, depth_format, sample_count);
+        let mesh = unit_quad_mesh(device);
+        let u = PriUniforms {
+            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            sun_dir: [0.0, 1.0, 0.0, 0.0],
+            up_dir: [0.0, 1.0, 0.0, 0.0],
+            params: [1.0, 0.008, 0.0, 100.0],
+        };
+        let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pri-dust-ubuf-persistent"),
+            contents: bytemuck::bytes_of(&u),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("pri-dust-bgl-cached"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pri-dust-bg-cached"),
+            label: Some("pri-dust-bg-persistent"),
             layout: &bgl,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: ubuf.as_entire_binding(),
             }],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pri-dust-shader-cached"),
-            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(PRI_DUST_WGSL)),
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("pri-dust-pl-cached"),
-            bind_group_layouts: &[&bgl],
-            push_constant_ranges: &[],
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("pri-dust-pipeline-cached"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_pri"),
-                buffers: &[Vertex::layout(), PriInstance::layout()],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_pri"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::LessEqual,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: sample_count,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview: None,
-            cache: None,
-        });
-        Self { pipeline, bgl, mesh, ubuf, bind_group }
+        Self {
+            pipeline,
+            _bgl: bgl,
+            mesh,
+            ubuf,
+            bind_group,
+        }
     }
 
     pub fn prepare_frame(
@@ -594,7 +652,6 @@ impl PriDustRenderer {
         view_proj: Mat4,
         state: &PriDustState,
     ) -> Option<(wgpu::Buffer, u32)> {
-        let _ = &self.bgl;
         let instances = build_pri_instances(state);
         if instances.is_empty() {
             return None;
@@ -631,7 +688,7 @@ struct VsIn {
     @location(2) uv: vec2<f32>,
     @location(3) pos_radius: vec4<f32>,
     @location(4) dir_aspect: vec4<f32>,
-    @location(5) params: vec4<f32>, // x=opacity, y=scatter, z=kind, w=radial_t
+    @location(5) params: vec4<f32>, // x=opacity, y=sun_lit, z=kind, w=radial_t
 };
 
 struct VsOut {
@@ -668,31 +725,42 @@ fn vs_pri(in: VsIn) -> VsOut {
     }
 
     var world_p: vec3<f32>;
-    if (kind > 1.5) {
-        // Curved vacuum exhaust plume slice: soft transverse Gaussian disc.
+    if (kind > 3.5) {
+        // Crisp narrow diverging RCS vacuum gas jet.
+        let cone_w = 0.55 + 0.65 * (0.5 + 0.5 * in.corner.x);
+        world_p = center + dir * (in.corner.x * radius * aspect) + side * (in.corner.y * radius * cone_w);
+    } else if (kind > 2.5) {
+        // Surface-impingement disturbance ring card (low grazing profile).
+        world_p = center + dir * (in.corner.x * radius * aspect) + side * (in.corner.y * radius * 0.32);
+    } else if (kind > 1.5) {
+        // Far-field Prandtl-Meyer vacuum plume expansion slice.
         world_p = center + dir * (in.corner.x * radius * aspect) + side * (in.corner.y * radius);
     } else if (kind > 0.5) {
-        // Varied-width soft dusty grit card aligned along lunar ballistic velocity.
-        world_p = center + dir * (in.corner.x * radius * aspect) + side * (in.corner.y * radius * 0.42);
+        // Coarse ballistic grit / pebble streak.
+        world_p = center + dir * (in.corner.x * radius * aspect) + side * (in.corner.y * radius * 0.28);
     } else {
-        // Billowing dust puff / grazing veil card.
-        world_p = center + dir * (in.corner.x * radius * aspect) + side * (in.corner.y * radius * 0.45);
+        // Low-angle radial ballistic vacuum dust sheet / streak.
+        world_p = center + dir * (in.corner.x * radius * aspect) + side * (in.corner.y * radius * 0.30);
     }
 
     var col: vec3<f32>;
-    if (kind > 1.5) {
-        // Delicate pale-cool-white core -> ultra-faint ionized pale-amber/blue edge haze.
-        let core_tint = mix(vec3<f32>(0.96, 0.92, 0.86), vec3<f32>(0.76, 0.84, 0.96), radial_t);
-        col = tonemap_filmic_pri(core_tint * (0.48 + 0.42 * (1.0 - radial_t)) * u.params.x * 0.34);
+    if (kind > 3.5) {
+        // Icy-white / pale-cyan vacuum RCS cold-gas / bipropellant jet.
+        let rcs_tint = mix(vec3<f32>(0.90, 0.97, 1.00), vec3<f32>(0.68, 0.88, 1.00), radial_t);
+        col = tonemap_filmic_pri(rcs_tint * (0.85 + 0.55 * (1.0 - radial_t)) * u.params.x * 0.42);
+    } else if (kind > 1.5 && kind < 2.5) {
+        // Pale blue-violet / white vacuum methalox plume over-expansion (no orange campfire flame).
+        let core_tint = mix(vec3<f32>(0.84, 0.90, 1.00), vec3<f32>(0.62, 0.72, 0.96), radial_t);
+        col = tonemap_filmic_pri(core_tint * (0.42 + 0.48 * (1.0 - radial_t)) * u.params.x * 0.36);
     } else {
-        // Muted dusty lunar-gray regolith haze (matches lit regolith, NOT pure 255 white).
-        let sun_elev = max(dot(normalize(u.up_dir.xyz), normalize(u.sun_dir.xyz)), 0.08);
-        let scatter = in.params.y;
-        let base_dust = vec3<f32>(0.118, 0.116, 0.113);
-        // Warm amber-white nozzle impingement glow inside the churned dust core.
+        // Strict sun_dir-shaded lunar regolith dust (bright sunlit arcs, dark in lander shadow).
+        let lit_s = in.params.y;
+        let base_dust = vec3<f32>(0.125, 0.122, 0.118);
+        // Zero self-lit grey fog: only subtle ambient floor + strict directional sunlight.
+        let sun_lit = base_dust * (u.params.y * 0.6 + 2.15 * lit_s);
+        // Subtle warm bell-reflection tint only very close to the stagnation zone.
         let core_w = (1.0 - radial_t) * (1.0 - radial_t);
-        let glow_inner = vec3<f32>(1.0, 0.80, 0.56) * u.params.z * core_w * 0.22;
-        let sun_lit = base_dust * (u.params.y + (1.0 - u.params.y) * (0.45 + 0.95 * sun_elev) * scatter) * 1.65;
+        let glow_inner = vec3<f32>(0.95, 0.74, 0.52) * u.params.z * core_w * 0.14;
         col = tonemap_filmic_pri((sun_lit + glow_inner) * u.params.x);
     }
 
@@ -711,37 +779,50 @@ fn fs_pri(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
     let kind = in.kind_rt.x;
-    if (kind > 1.5) {
-        // Squared transverse Gaussian feathering + soft axial falloff -> zero razor-sharp cone edges.
-        let trans_gauss = exp(-in.uv.y * in.uv.y * 5.8);
+
+    // RCS vacuum gas jet (kind = 4): crisp narrow diverging additive cone, legible against black sky.
+    if (kind > 3.5) {
+        let trans = exp(-in.uv.y * in.uv.y * 7.5);
+        let axial = (1.0 - in.uv.x * in.uv.x) * smoothstep(-1.0, -0.55, in.uv.x);
+        let a = clamp(in.color_alpha.a * trans * axial, 0.0, 0.72);
+        if (a < 0.002) {
+            discard;
+        }
+        return vec4<f32>(in.color_alpha.rgb * a, 0.0);
+    }
+
+    // Far-field vacuum plume slice (kind = 2): pure additive emission, soft Gaussian feather.
+    if (kind > 1.5 && kind < 2.5) {
+        let trans_gauss = exp(-in.uv.y * in.uv.y * 5.2);
         let axial_soft = (1.0 - in.uv.x * in.uv.x);
-        let radial_edge = pow(1.0 - r2, 2.25);
-        let a = clamp(in.color_alpha.a * trans_gauss * axial_soft * radial_edge, 0.0, 0.45);
+        let radial_edge = pow(1.0 - r2, 2.0);
+        let a = clamp(in.color_alpha.a * trans_gauss * axial_soft * radial_edge, 0.0, 0.36);
         if (a < 0.001) {
             discard;
         }
-        // Subtle ionized pale-amber/blue edge shift at outer transverse fringes.
-        let edge_tint = mix(vec3<f32>(1.0, 1.0, 1.0), vec3<f32>(0.82, 0.88, 1.02), abs(in.uv.y));
-        // Premultiplied additive emission (alpha=0 -> dst + emissive*a, zero horizon-line step!).
-        return vec4<f32>(in.color_alpha.rgb * edge_tint * a, 0.0);
+        return vec4<f32>(in.color_alpha.rgb * a, 0.0);
     }
 
+    // Dust sheet (kind = 0), ballistic grit (kind = 1), impingement ring (kind = 3).
     var falloff: f32;
-    if (kind > 0.5) {
-        // Soft dusty ballistic grit card
+    if (kind > 2.5) {
+        // Disturbance ring
+        falloff = pow(1.0 - r2, 1.9);
+    } else if (kind > 0.5) {
+        // Crisp ballistic grit / pebble streak
         let along = (1.0 - in.uv.x * in.uv.x);
-        let across = exp(-in.uv.y * in.uv.y * 3.2);
+        let across = exp(-in.uv.y * in.uv.y * 6.5);
         falloff = along * across * (1.0 - r2);
     } else {
-        // Billowing domain-warped dust puff / veil card with subtle internal fBm-like variation
-        let wisp = 0.78 + 0.22 * sin(in.uv.x * 4.2 + in.uv.y * 3.1) * cos(in.uv.y * 3.7 - in.uv.x * 2.3);
-        falloff = pow(1.0 - r2, 2.1) * wisp;
+        // Directional ballistic dust sheet streak (clean laminar vacuum flow, no smoke curls)
+        let along = (1.0 - in.uv.x * in.uv.x);
+        let across = exp(-in.uv.y * in.uv.y * 3.8);
+        falloff = along * across * pow(1.0 - r2, 1.35);
     }
-    let a = clamp(in.color_alpha.a * falloff, 0.0, 0.82);
+    let a = clamp(in.color_alpha.a * falloff, 0.0, 0.72);
     if (a < 0.002) {
         discard;
     }
-    // Premultiplied alpha-blended dust scattering (genuinely veils footpads, struts & rocks).
     return vec4<f32>(in.color_alpha.rgb * a, a);
 }
 "#;
@@ -755,7 +836,7 @@ mod tests {
             hat_m,
             throttle,
             thrust_n: 3100.0 * throttle,
-            nozzle_origin_cam: Vec3::new(0.0, hat_m + 0.65, -15.0),
+            nozzle_origin_cam: Vec3::new(0.0, hat_m + 0.21, -15.0),
             thrust_dir_world: -Vec3::Y,
             hit_point_cam: Vec3::new(0.0, 0.0, -15.0),
             hit_normal: Vec3::Y,
@@ -764,15 +845,20 @@ mod tests {
             ambient: 0.0083,
             time_since_cutoff_s: cutoff_s,
             pad_contact_load_n: 0.0,
+            sim_time_s: 1.0,
+            lander_origin_cam: Vec3::new(0.0, hat_m, -15.0),
+            lander_up: Vec3::Y,
+            rcs_jets: Vec::new(),
         }
     }
 
     #[test]
-    fn pri_dust_gates_strictly_below_40m_and_throttle_above_005() {
-        assert_eq!(sample_state(40.0, 0.8, 0.0).active_drive(), 0.0);
+    fn pri_dust_gates_strictly_below_50m_and_throttle_above_005() {
+        assert_eq!(sample_state(50.0, 0.8, 0.0).active_drive(), 0.0);
         assert_eq!(sample_state(100_000.0, 1.0, 0.0).active_drive(), 0.0);
         assert_eq!(sample_state(5.0, 0.04, 0.0).active_drive(), 0.0);
-        assert!(sample_state(10.0, 0.65, 0.0).active_drive() > 0.2);
+        assert!(sample_state(20.0, 0.65, 0.0).active_drive() > 0.02);
+        assert!(sample_state(10.0, 0.65, 0.0).active_drive() > 0.20);
         assert!(sample_state(2.0, 0.60, 0.0).ground_glow_intensity() > sample_state(10.0, 0.65, 0.0).ground_glow_intensity());
     }
 
@@ -786,5 +872,18 @@ mod tests {
         assert!(after_05s < burning * 0.25, "t=0.5s should drain rapidly: {after_05s} vs {burning}");
         assert!(after_15s < 0.01, "t=1.5s should be nearly cleared: {after_15s}");
         assert_eq!(after_25s, 0.0, "t=2.5s should be fully cleared");
+    }
+
+    #[test]
+    fn rcs_jets_emit_instances_even_at_high_altitude() {
+        let mut st = sample_state(1000.0, 0.0, 10.0);
+        st.rcs_jets.push(RcsJetVisual {
+            origin_cam: Vec3::new(0.8, 3.4, -10.0),
+            dir_world: Vec3::X,
+            intensity: 1.0,
+        });
+        let inst = build_pri_instances(&st);
+        assert_eq!(inst.len(), 4);
+        assert!((inst[0].params[2] - 4.0).abs() < 1e-4);
     }
 }

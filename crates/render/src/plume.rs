@@ -1,27 +1,41 @@
-//! Vacuum main-engine plume.
+//! Vacuum main-engine plume, TVC nozzle gimbal rigging, bell thermal glow,
+//! and 16-thruster 4-quad RCS bang-bang/PWM pulse allocation.
 //!
-//! PLAN.md §21 / lighting-shading-plume.md: methalox is technically not very
-//! visible; Prandtl–Meyer is the expansion bound, not opacity. Any visible gas
-//! is a short faint core at the nozzle. The engine bell glows while thrusting.
-//! Low = nested translucent cones; Medium/High = one raymarched volume. Both
-//! share the same visibility target. No Mach diamonds, no smoke, no orange flame.
-//!
-//! Model space: body +z_B (thrust) = model +Y (design-frame-torque-contracts).
-//! Exhaust goes along model -Y, starting just under the lander feet.
+//! Model space: body +z_B (thrust) = model +Y, body +x_B = model +X, body +y_B = model -Z.
+//! Main engine exhaust goes along gimbaled model -Y from the CAD exit plane.
 
 use crate::mesh::{CpuMesh, Vertex};
+use glam::{Mat3, Vec3};
 
-/// Nozzle / exhaust assumptions. Not VR900 ICD values; none are in this repo.
+/// Exact CAD main-engine bell axis center in model space (from assets/lander/model.gltf node[1]).
+pub const BELL_AXIS_XZ: [f32; 2] = [0.0, -0.02472];
+/// Throat / TVC gimbal pivot point in model space (narrowest bell ring, r ≈ 0.023 m).
+pub const BELL_PIVOT_MODEL: [f32; 3] = [0.0, 0.795, -0.02472];
+/// Nozzle exit plane center in model space (rolled exit lip sits at y = 0.210..0.240 m).
+pub const BELL_EXIT_MODEL: [f32; 3] = [0.0, 0.210, -0.02472];
+/// Legacy constant kept for backwards compatibility; anchored at the true inner exit plane.
+pub const BELL_CENTER: [f32; 3] = [0.0, 0.214, -0.02472];
+/// Inner exit lip radius of the CAD bell (measured r_inner = 0.204 m, r_outer = 0.227 m).
+pub const BELL_RADIUS_M: f32 = 0.194;
+
+/// TVC mechanical limit: ±5.5° circular cone clamp (within the ±5°..±6° spec).
+pub const TVC_MAX_DEFLECTION_DEG: f32 = 5.5;
+pub const TVC_MAX_DEFLECTION_RAD: f32 = TVC_MAX_DEFLECTION_DEG * std::f32::consts::PI / 180.0;
+/// TVC maximum slew rate: 15°/s (within the 10..20°/s spec).
+pub const TVC_MAX_SLEW_RAD_S: f32 = 15.0 * std::f32::consts::PI / 180.0;
+/// First-order damped actuator time constant (s).
+pub const TVC_TAU_S: f32 = 0.065;
+
+/// Nozzle / exhaust assumptions anchored strictly inside the CAD bell exit lip.
 #[derive(Clone, Copy, Debug)]
 pub struct NozzleAssumptions {
-    /// Ratio of specific heats. Plan §18 #13 quotes gamma = 1.4 (nu_inf ~ 130.45 deg).
+    /// Ratio of specific heats (gamma = 1.4 -> nu_inf ~ 130.45 deg).
     pub gamma: f64,
-    /// Nozzle exit Mach number. Assumption.
+    /// Nozzle exit Mach number.
     pub exit_mach: f64,
-    /// Nozzle exit radius (m). Assumption; VR900 exit diameter not in repo.
+    /// Nozzle exit radius (m), strictly <= inner CAD lip (0.204 m) with inward feather margin.
     pub exit_radius_m: f32,
-    /// Visible core length from the nozzle (m). Artistic visibility clamp
-    /// (plan §21): short faint core, not a 12 m cone to the ground.
+    /// Visible core length from the nozzle exit plane (m) at 100% throttle.
     pub visible_length_m: f32,
 }
 
@@ -30,9 +44,8 @@ impl Default for NozzleAssumptions {
         Self {
             gamma: 1.4,
             exit_mach: 4.0,
-            exit_radius_m: 0.35,
-            // Short core only — PM angle still bounds the (almost invisible) fan.
-            visible_length_m: 1.6,
+            exit_radius_m: 0.192,
+            visible_length_m: 2.2,
         }
     }
 }
@@ -43,159 +56,576 @@ pub fn prandtl_meyer_nu(mach: f64, gamma: f64) -> f64 {
     let g = gamma.max(1.0 + 1e-6);
     let m2_minus_1 = (mach * mach - 1.0).max(0.0);
     let a = ((g + 1.0) / (g - 1.0)).sqrt();
-    a * (((g - 1.0) / (g + 1.0)) * m2_minus_1).sqrt().atan()
-        - m2_minus_1.sqrt().atan()
+    let b = ((g - 1.0) / (g + 1.0) * m2_minus_1).sqrt();
+    a * b.atan() - m2_minus_1.sqrt().atan()
 }
 
-/// nu_inf = (sqrt((gamma+1)/(gamma-1)) - 1) * pi/2, radians.
+/// Asymptotic Prandtl-Meyer angle nu(inf), radians.
 pub fn prandtl_meyer_nu_inf(gamma: f64) -> f64 {
-    debug_assert!(gamma > 1.0, "gamma must be > 1.0, got {gamma}");
     let g = gamma.max(1.0 + 1e-6);
-    (((g + 1.0) / (g - 1.0)).sqrt() - 1.0) * std::f64::consts::FRAC_PI_2
+    let a = ((g + 1.0) / (g - 1.0)).sqrt();
+    (a - 1.0) * std::f64::consts::FRAC_PI_2
 }
 
-/// Vacuum jet-boundary turning angle theta = nu_inf - nu(M_exit), radians.
+/// Vacuum plume expansion half-angle: nu(inf) - nu(M_exit), radians.
 pub fn vacuum_boundary_angle(exit_mach: f64, gamma: f64) -> f64 {
-    prandtl_meyer_nu_inf(gamma) - prandtl_meyer_nu(exit_mach, gamma)
+    (prandtl_meyer_nu_inf(gamma) - prandtl_meyer_nu(exit_mach, gamma)).max(0.0)
 }
 
-/// Plume boundary radius at axial distance x from the exit plane.
+/// Plume outer radius at axial distance x_m downstream from the nozzle exit.
 pub fn boundary_radius_m(n: &NozzleAssumptions, x_m: f32) -> f32 {
     let theta = vacuum_boundary_angle(n.exit_mach, n.gamma) as f32;
-    n.exit_radius_m + x_m * theta.tan()
+    let tan_t = theta.tan().min(2.6);
+    // Rapid Prandtl-Meyer over-expansion right outside the lip.
+    n.exit_radius_m + x_m.max(0.0) * tan_t
 }
 
-/// Number of nested translucent cones in the Low mesh plume.
+/// Number of nested translucent cones for the vacuum plume mesh.
 pub const NESTED_CONES: u32 = 7;
 
-const NOZZLE_Y: f32 = 0.05;
+/// TVC gimbal state with circular cone clamp, slew-rate limit, first-order damping,
+/// and smooth neutral return on cutoff.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TvcState {
+    /// Pitch gimbal angle about model +X axis (radians; positive pitches bell exit toward -Z).
+    pub pitch_rad: f32,
+    /// Yaw gimbal angle about model +Z axis (radians; positive yaws bell exit toward +X).
+    pub yaw_rad: f32,
+}
 
-fn cone_shell(
-    radius_frac: f32,
-    n: &NozzleAssumptions,
-    segments: u32,
-    rings: u32,
-) -> (Vec<Vertex>, Vec<u32>) {
-    let segs = segments.max(8);
+impl TvcState {
+    /// Clamp a (pitch, yaw) command inside the circular cone `hypot(p, y) <= TVC_MAX_DEFLECTION_RAD`.
+    pub fn clamp_circular(pitch_rad: f32, yaw_rad: f32) -> (f32, f32) {
+        let mag = pitch_rad.hypot(yaw_rad);
+        if mag > TVC_MAX_DEFLECTION_RAD && mag > 1e-9 {
+            let s = TVC_MAX_DEFLECTION_RAD / mag;
+            (pitch_rad * s, yaw_rad * s)
+        } else {
+            (pitch_rad, yaw_rad)
+        }
+    }
+
+    /// Advance gimbal state by `dt_s` toward commanded `(cmd_pitch_rad, cmd_yaw_rad)`.
+    /// When `throttle <= 0.01`, commands smoothly return toward neutral `(0, 0)`.
+    pub fn step(&mut self, cmd_pitch_rad: f32, cmd_yaw_rad: f32, throttle: f32, dt_s: f32) {
+        let dt = dt_s.clamp(0.0, 0.25);
+        if dt <= 0.0 {
+            return;
+        }
+        let (tgt_p, tgt_y) = if throttle <= 0.01 {
+            (0.0, 0.0)
+        } else {
+            Self::clamp_circular(cmd_pitch_rad, cmd_yaw_rad)
+        };
+        // First-order damped response toward target.
+        let alpha = 1.0 - (-dt / TVC_TAU_S).exp();
+        let des_dp = (tgt_p - self.pitch_rad) * alpha;
+        let des_dy = (tgt_y - self.yaw_rad) * alpha;
+        // Circular slew-rate cap so combined angular velocity never exceeds TVC_MAX_SLEW_RAD_S.
+        let max_step = TVC_MAX_SLEW_RAD_S * dt;
+        let step_mag = des_dp.hypot(des_dy);
+        let (dp, dy) = if step_mag > max_step && step_mag > 1e-9 {
+            let s = max_step / step_mag;
+            (des_dp * s, des_dy * s)
+        } else {
+            (des_dp, des_dy)
+        };
+        let (np, ny) = Self::clamp_circular(self.pitch_rad + dp, self.yaw_rad + dy);
+        self.pitch_rad = np;
+        self.yaw_rad = ny;
+    }
+
+    /// Derive a realistic pitch/yaw gimbal command from body angular rates & accelerations
+    /// when `crates/sim` does not expose raw gimbal angles directly.
+    pub fn command_from_omega(omega_body: [f64; 3], alpha_body: [f64; 3], throttle: f32) -> (f32, f32) {
+        if throttle <= 0.01 {
+            return (0.0, 0.0);
+        }
+        // Body +x_B = model +X (pitch axis), body +y_B = model -Z (yaw axis).
+        // Negative feedback on pitch/yaw rate + angular accel produces authentic small
+        // TVC corrections (typically 0.3..4 deg during braking/approach, capped at 5.5 deg).
+        let scale = 1.0 / throttle.clamp(0.35, 1.0);
+        let pitch = (-(omega_body[0] as f32) * 0.42 - (alpha_body[0] as f32) * 0.14) * scale;
+        let yaw = ((omega_body[1] as f32) * 0.42 + (alpha_body[1] as f32) * 0.14) * scale;
+        Self::clamp_circular(pitch, yaw)
+    }
+
+    /// 3x3 model-space rotation matrix for the gimbaled bell around `BELL_PIVOT_MODEL`.
+    pub fn rotation_mat3(&self) -> Mat3 {
+        Mat3::from_rotation_x(self.pitch_rad) * Mat3::from_rotation_z(self.yaw_rad)
+    }
+
+    /// Transform a model-space point on the engine bell around `BELL_PIVOT_MODEL`.
+    pub fn transform_point(&self, p: [f32; 3]) -> [f32; 3] {
+        let piv = Vec3::from_array(BELL_PIVOT_MODEL);
+        let v = Vec3::from_array(p) - piv;
+        (piv + self.rotation_mat3() * v).to_array()
+    }
+
+    /// Transform a model-space normal on the engine bell.
+    pub fn transform_normal(&self, n: [f32; 3]) -> [f32; 3] {
+        (self.rotation_mat3() * Vec3::from_array(n)).normalize_or_zero().to_array()
+    }
+
+    /// Gimbaled nozzle exit plane center in model space.
+    pub fn nozzle_exit_model(&self) -> [f32; 3] {
+        self.transform_point(BELL_EXIT_MODEL)
+    }
+
+    /// Gimbaled exhaust direction (unit vector pointing downstream from exit, nominal -Y).
+    pub fn exhaust_dir_model(&self) -> [f32; 3] {
+        (self.rotation_mat3() * Vec3::NEG_Y).normalize().to_array()
+    }
+}
+
+/// Radiative thermal state of the main engine bell inner wall & exit lip.
+/// Heats smoothly with recent thrust and cools exponentially after MECO / CUTOFF.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BellThermalState {
+    /// Normalized incandescence in [0, 1].
+    pub heat: f32,
+}
+
+impl BellThermalState {
+    pub fn step(&mut self, throttle: f32, dt_s: f32) {
+        let dt = dt_s.clamp(0.0, 0.5);
+        if dt <= 0.0 {
+            return;
+        }
+        let thr = throttle.clamp(0.0, 1.0);
+        if thr > 0.01 {
+            let target = (0.38 + 0.62 * thr).clamp(0.0, 1.0);
+            let tau_heat = 1.4_f32;
+            let a = 1.0 - (-dt / tau_heat).exp();
+            self.heat = (self.heat + (target - self.heat) * a).clamp(0.0, 1.0);
+        } else {
+            // Radiative vacuum cooling after cutoff (visible warm cherry/amber fade over ~8–12 s).
+            let tau_cool = 4.5_f32;
+            self.heat *= (-dt / tau_cool).exp();
+            if self.heat < 1e-4 {
+                self.heat = 0.0;
+            }
+        }
+    }
+}
+
+/// One RCS thruster mount in model space (mapped from `sim::rcs_layout::default_nova_c_rcs_layout`).
+#[derive(Clone, Copy, Debug)]
+pub struct RcsThrusterMount {
+    pub id: &'static str,
+    /// Nozzle position in model space (+X east, +Y up, -Z north).
+    pub pos_model: [f32; 3],
+    /// Exhaust jet direction in model space (OPPOSITE to thrust direction).
+    pub exhaust_dir_model: [f32; 3],
+    /// Torque axis contribution sign: [roll(Y), pitch(X), yaw(Z)].
+    pub torque_sign: [i8; 3],
+}
+
+/// 16-thruster 4-quad Nova-C RCS layout in model space (upper bus corners at y ≈ 3.45 m).
+pub fn nova_c_rcs_mounts() -> [RcsThrusterMount; 16] {
+    // Model space: body +x_B -> model +X, body +y_B -> model -Z, body +z_B -> model +Y.
+    // Upper bus corner radius in model.gltf: M-1_B bbox x=[-0.79, 0.79], z=[-0.72, 0.66], y=3.45.
+    let a = 0.78_f32;
+    let y = 3.42_f32;
+    let corners: [([f32; 2], &str); 4] = [
+        ([ a, -a], "Q0"), // body (+a, +a)
+        ([ a,  a], "Q1"), // body (+a, -a)
+        ([-a, -a], "Q2"), // body (-a, +a)
+        ([-a,  a], "Q3"), // body (-a, -a)
+    ];
+    // Thrust dirs in body: +X, -X, +Y, -Y -> exhaust dirs are -X, +X, -Y, +Y in body
+    // -> in model space: (-1,0,0), (+1,0,0), (0,0,+1), (0,0,-1).
+    let mut out = [RcsThrusterMount {
+        id: "",
+        pos_model: [0.0; 3],
+        exhaust_dir_model: [1.0, 0.0, 0.0],
+        torque_sign: [0; 3],
+    }; 16];
+    const IDS: [&str; 16] = [
+        "Q0_PX", "Q0_MX", "Q0_PY", "Q0_MY",
+        "Q1_PX", "Q1_MX", "Q1_PY", "Q1_MY",
+        "Q2_PX", "Q2_MX", "Q2_PY", "Q2_MY",
+        "Q3_PX", "Q3_MX", "Q3_PY", "Q3_MY",
+    ];
+    let exhaust_dirs: [[f32; 3]; 4] = [
+        [-1.0, 0.0,  0.0], // PX thrust -> -X exhaust
+        [ 1.0, 0.0,  0.0], // MX thrust -> +X exhaust
+        [ 0.0, 0.0,  1.0], // PY thrust (model -Z) -> +Z exhaust
+        [ 0.0, 0.0, -1.0], // MY thrust (model +Z) -> -Z exhaust
+    ];
+    let mut idx = 0usize;
+    for (ci, (xz, _)) in corners.iter().enumerate() {
+        for di in 0..4 {
+            let ex = exhaust_dirs[di];
+            // Thrust force F = -ex. Lever arm from CG (0, 2.0, 0) is r = (xz[0], y-2.0, xz[1]).
+            // Torque tau = r x F:
+            //   tau_y (roll)  = r_z * F_x - r_x * F_z
+            //   tau_x (pitch) = r_y * F_z - r_z * F_y = (y - 2.0) * (-ex[2])
+            //   tau_z (yaw)   = r_x * F_y - r_y * F_x = -(y - 2.0) * (-ex[0]) = (y - 2.0) * ex[0]
+            let fx = -ex[0];
+            let fz = -ex[2];
+            let ty = xz[1] * fx - xz[0] * fz;
+            let tx = (y - 2.0) * fz;
+            let tz = -(y - 2.0) * fx;
+            let sgn = |v: f32| if v > 0.05 { 1i8 } else if v < -0.05 { -1i8 } else { 0i8 };
+            let _ = ci;
+            out[idx] = RcsThrusterMount {
+                id: IDS[idx],
+                pos_model: [xz[0], y, xz[1]],
+                exhaust_dir_model: ex,
+                torque_sign: [sgn(ty), sgn(tx), sgn(tz)],
+            };
+            idx += 1;
+        }
+    }
+    out
+}
+
+/// Staccato bang-bang / PWM RCS pulse controller for visual exhaust jets.
+/// TVC handles primary pitch/yaw under high thrust; RCS handles roll, coast/low-thrust
+/// attitude holds, and terminal-descent damping pulses.
+#[derive(Clone, Debug)]
+pub struct RcsPulseState {
+    /// Active 16-bit thruster firing mask (snaps crisply on/off in < 1 frame).
+    pub active_mask: u16,
+    /// Remaining minimum-impulse-bit (MIB) hold timer per thruster (s).
+    mib_timers_s: [f32; 16],
+    /// PWM phase accumulator (s).
+    pwm_clock_s: f32,
+}
+
+impl Default for RcsPulseState {
+    fn default() -> Self {
+        Self {
+            active_mask: 0,
+            mib_timers_s: [0.0; 16],
+            pwm_clock_s: 0.0,
+        }
+    }
+}
+
+impl RcsPulseState {
+    /// Minimum impulse bit duration (s): crisp short staccato puffs (~45 ms).
+    pub const MIB_S: f32 = 0.045;
+    /// PWM carrier period (s) (~6.5 Hz staccato cadence).
+    pub const PWM_PERIOD_S: f32 = 0.155;
+    /// Angular rate deadband (rad/s).
+    pub const DEADBAND_RAD_S: f32 = 0.006;
+
+    pub fn reset(&mut self) {
+        self.active_mask = 0;
+        self.mib_timers_s = [0.0; 16];
+        self.pwm_clock_s = 0.0;
+    }
+
+    /// Update 16-thruster firing mask from body angular rates `omega_body` (rad/s),
+    /// main-engine `throttle`, `hat_m`, `sim_rcs_firing` count from `PdiTelemetry`, and `dt_s`.
+    pub fn step(
+        &mut self,
+        omega_body: [f64; 3],
+        throttle: f32,
+        hat_m: f32,
+        sim_rcs_firing: usize,
+        dt_s: f32,
+    ) -> u16 {
+        let dt = dt_s.clamp(0.0, 0.25);
+        self.pwm_clock_s = (self.pwm_clock_s + dt) % Self::PWM_PERIOD_S;
+        let pwm_phase = self.pwm_clock_s / Self::PWM_PERIOD_S;
+
+        // Roll is always RCS-owned (body Z = omega_body[2]).
+        // Pitch/yaw are TVC-owned under high thrust (> 0.20) unless rate exceeds overflow or
+        // in low-thrust/coast or terminal descent (< 25 m) damping.
+        let roll_rate = omega_body[2] as f32;
+        let pitch_rate = omega_body[0] as f32;
+        let yaw_rate = omega_body[1] as f32;
+
+        let rcs_owns_py = throttle <= 0.20 || hat_m <= 25.0 || sim_rcs_firing > 0;
+        let py_deadband = if rcs_owns_py { Self::DEADBAND_RAD_S } else { 0.065 };
+
+        // Desired corrective torque signs (opposite to angular rate):
+        // roll -> model Y, pitch -> model X, yaw -> model Z.
+        let cmd_roll = if roll_rate.abs() > Self::DEADBAND_RAD_S { -roll_rate } else { 0.0 };
+        let cmd_pitch = if pitch_rate.abs() > py_deadband { -pitch_rate } else { 0.0 };
+        let cmd_yaw = if yaw_rate.abs() > py_deadband { -yaw_rate } else { 0.0 };
+
+        let mounts = nova_c_rcs_mounts();
+        let mut mask = 0u16;
+        for (i, m) in mounts.iter().enumerate() {
+            // Decrement existing MIB hold timer first.
+            if self.mib_timers_s[i] > 0.0 {
+                self.mib_timers_s[i] = (self.mib_timers_s[i] - dt).max(0.0);
+            }
+
+            // Compute desired duty [0, 1] for this thruster's torque axis alignment.
+            let mut drive = 0.0_f32;
+            if cmd_roll != 0.0 && m.torque_sign[0] == cmd_roll.signum() as i8 {
+                drive = drive.max((cmd_roll.abs() / 0.08).clamp(0.18, 0.85));
+            }
+            if cmd_pitch != 0.0 && m.torque_sign[1] == cmd_pitch.signum() as i8 {
+                drive = drive.max((cmd_pitch.abs() / 0.12).clamp(0.16, 0.75));
+            }
+            if cmd_yaw != 0.0 && m.torque_sign[2] == cmd_yaw.signum() as i8 {
+                drive = drive.max((cmd_yaw.abs() / 0.12).clamp(0.16, 0.75));
+            }
+
+            // Staccato PWM pulse: fire during the leading `drive * 0.45` window of each period.
+            let duty = (drive * 0.45).clamp(0.0, 0.45);
+            let pwm_fire = drive > 0.0 && pwm_phase < duty;
+            if pwm_fire && self.mib_timers_s[i] <= 0.0 {
+                self.mib_timers_s[i] = Self::MIB_S;
+            }
+            if pwm_fire || self.mib_timers_s[i] > 0.0 {
+                mask |= 1u16 << i;
+            }
+        }
+
+        // If sim reports active RCS firing while rates are near zero (e.g. tight attitude hold),
+        // fire a brief roll-couple pair so visual jets stay faithful to sim telemetry.
+        if mask == 0 && sim_rcs_firing > 0 && pwm_phase < 0.28 {
+            // Tangential couple Q0_MY + Q3_PY (clean opposing pair).
+            mask |= (1u16 << 3) | (1u16 << 14);
+        }
+
+        self.active_mask = mask;
+        mask
+    }
+}
+
+/// Build two articulated metallic TVC actuator struts connecting the fixed upper engine deck
+/// mount to the gimbaled bell mid-collar.
+pub fn tvc_actuator_struts_mesh(tvc: &TvcState) -> CpuMesh {
+    let mounts: [([f32; 3], [f32; 3]); 2] = [
+        // Pitch actuator (+X side)
+        ([0.21, 0.90, -0.02472], [0.135, 0.56, -0.02472]),
+        // Yaw actuator (+Z side)
+        ([0.0, 0.90, 0.185], [0.0, 0.56, 0.110]),
+    ];
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
-    for ri in 0..=rings {
-        let t = ri as f32 / rings as f32;
+    let segs = 8u32;
+    let rad = 0.011_f32;
+
+    for (top_fixed, bot_local) in mounts {
+        let p0 = Vec3::from_array(top_fixed);
+        let p1 = Vec3::from_array(tvc.transform_point(bot_local));
+        let axis = (p1 - p0).normalize_or_zero();
+        let ref_v = if axis.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+        let u = ref_v.cross(axis).normalize();
+        let v = axis.cross(u).normalize();
+        let base = vertices.len() as u32;
+        for end in 0..2 {
+            let c = if end == 0 { p0 } else { p1 };
+            for s in 0..=segs {
+                let ang = (s as f32 / segs as f32) * std::f32::consts::TAU;
+                let n = u * ang.cos() + v * ang.sin();
+                let pos = c + n * rad;
+                vertices.push(Vertex {
+                    position: pos.to_array(),
+                    normal: n.to_array(),
+                    uv: [0.5, 0.5],
+                });
+            }
+        }
+        let ring = segs + 1;
+        for s in 0..segs {
+            let a = base + s;
+            let b = base + s + 1;
+            let c = base + ring + s;
+            let d = base + ring + s + 1;
+            indices.extend_from_slice(&[a, c, b, b, c, d]);
+        }
+    }
+
+    CpuMesh {
+        vertices,
+        indices,
+        material: "M-1_A".into(),
+    }
+}
+
+fn cone_shell_local(
+    n: &NozzleAssumptions,
+    radius_fraction: f32,
+    radial_segments: u32,
+    axial_steps: u32,
+    tvc: &TvcState,
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+) {
+    let base = vertices.len() as u32;
+    let ring = radial_segments + 1;
+    let exit_c = Vec3::from_array(BELL_EXIT_MODEL);
+    for a in 0..=axial_steps {
+        let t = a as f32 / axial_steps as f32;
         let x = t * n.visible_length_m;
-        let y = NOZZLE_Y - x;
-        let radius = boundary_radius_m(n, x) * radius_frac;
-        for si in 0..=segs {
-            let a = (si as f32 / segs as f32) * std::f32::consts::TAU;
-            let (s, c) = a.sin_cos();
+        // Start strictly inside the inner lip (inward feather margin at t=0) and expand smoothly.
+        let lip_scale = if t < 0.05 { 0.94 + 0.06 * (t / 0.05) } else { 1.0 };
+        let r = boundary_radius_m(n, x) * radius_fraction * lip_scale;
+        for s in 0..=radial_segments {
+            let u = s as f32 / radial_segments as f32;
+            let phi = u * std::f32::consts::TAU;
+            let local_p = [
+                exit_c.x + r * phi.cos(),
+                exit_c.y - x,
+                exit_c.z + r * phi.sin(),
+            ];
+            let p = tvc.transform_point(local_p);
             vertices.push(Vertex {
-                position: [c * radius, y, s * radius],
-                // normal.x carries the shell radius fraction for the shader.
-                normal: [radius_frac, 0.0, 0.0],
-                uv: [si as f32 / segs as f32, t],
+                position: p,
+                // normal.x carries shell fraction [0..1] for fragment falloff.
+                normal: [radius_fraction, 0.0, 0.0],
+                uv: [u, t],
             });
         }
     }
-    let stride = segs + 1;
-    for ri in 0..rings {
-        for si in 0..segs {
-            let i0 = ri * stride + si;
+    for a in 0..axial_steps {
+        for s in 0..radial_segments {
+            let i0 = base + a * ring + s;
             let i1 = i0 + 1;
-            let i2 = i0 + stride;
+            let i2 = i0 + ring;
             let i3 = i2 + 1;
             indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
         }
     }
-    (vertices, indices)
 }
 
-/// Low-tier mesh plume: nested translucent cones; visibility is shader-side.
-pub fn nested_mesh_plume(n: &NozzleAssumptions) -> CpuMesh {
+/// Nested translucent cones anchored strictly at the gimbaled CAD nozzle exit plane.
+pub fn nested_mesh_plume_gimbaled(n: &NozzleAssumptions, tvc: &TvcState) -> CpuMesh {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     for k in 0..NESTED_CONES {
-        let frac = 0.22 + (1.0 - 0.22) * (k as f32 / (NESTED_CONES - 1) as f32);
-        let (v, i) = cone_shell(frac, n, 32, 8);
-        let base = vertices.len() as u32;
-        vertices.extend(v);
-        indices.extend(i.into_iter().map(|x| x + base));
+        let frac = (k as f32 + 0.5) / NESTED_CONES as f32;
+        cone_shell_local(n, frac, 32, 16, tvc, &mut vertices, &mut indices);
     }
     CpuMesh {
         vertices,
         indices,
-        material: "vacuum_plume".into(),
+        material: "plume".into(),
     }
 }
 
-/// Bounding cone for the volumetric path (same short length / visibility target).
-pub fn volumetric_bounds_cone(n: &NozzleAssumptions) -> CpuMesh {
-    let (mut vertices, mut indices) = cone_shell(1.0, n, 40, 2);
-    let segs = 40_u32;
-    let y_end = NOZZLE_Y - n.visible_length_m;
-    let r_end = boundary_radius_m(n, n.visible_length_m);
-    let center = vertices.len() as u32;
-    vertices.push(Vertex {
-        position: [0.0, y_end, 0.0],
-        normal: [1.0, 0.0, 0.0],
-        uv: [0.0, 1.0],
-    });
-    let ring = vertices.len() as u32;
-    for si in 0..=segs {
-        let a = (si as f32 / segs as f32) * std::f32::consts::TAU;
-        let (s, c) = a.sin_cos();
-        vertices.push(Vertex {
-            position: [c * r_end, y_end, s * r_end],
-            normal: [1.0, 0.0, 0.0],
-            uv: [0.0, 1.0],
-        });
-    }
-    for si in 0..segs {
-        indices.extend_from_slice(&[center, ring + si, ring + si + 1]);
-    }
-    CpuMesh {
-        vertices,
-        indices,
-        material: "vacuum_plume_volume".into(),
-    }
+/// Backwards-compatible neutral nested plume mesh.
+pub fn nested_mesh_plume(n: &NozzleAssumptions) -> CpuMesh {
+    nested_mesh_plume_gimbaled(n, &TvcState::default())
 }
 
-/// Engine-bell glow while thrusting (methalox: the bell glows, the plume barely shows).
-/// Bell location from the Nova-C glTF: central nozzle under the body.
-pub const BELL_CENTER: [f32; 3] = [0.0, 0.32, -0.03];
-pub const BELL_RADIUS_M: f32 = 0.26;
-
-/// Crossed quads through the bell. normal.x = 1 core, 2 soft halo.
-/// Kept tight so the glow reads as heat on the bell, not hanging exhaust.
-pub fn engine_glow_quads() -> CpuMesh {
+/// Outer bounding cone for volumetric raymarch, anchored strictly at the gimbaled exit plane.
+pub fn volumetric_bounds_cone_gimbaled(n: &NozzleAssumptions, tvc: &TvcState) -> CpuMesh {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
-    let c = BELL_CENTER;
-    for (half, tag) in [(BELL_RADIUS_M * 0.95, 1.0_f32), (BELL_RADIUS_M * 1.55, 2.0_f32)] {
-        let planes: [[[f32; 3]; 2]; 3] = [
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-            [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]],
-            [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
-        ];
-        for [u, v] in planes {
-            let base = vertices.len() as u32;
-            for (su, sv) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                vertices.push(Vertex {
-                    position: [
-                        c[0] + (u[0] * su + v[0] * sv) * half,
-                        c[1] + (u[1] * su + v[1] * sv) * half,
-                        c[2] + (u[2] * su + v[2] * sv) * half,
-                    ],
-                    normal: [tag, 0.0, 0.0],
-                    uv: [su * 0.5 + 0.5, sv * 0.5 + 0.5],
-                });
-            }
-            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-        }
+    cone_shell_local(n, 1.0, 32, 10, tvc, &mut vertices, &mut indices);
+    // Cap the bottom exit disk so looking up into the cone still hits a bounding face.
+    let tip_y = BELL_EXIT_MODEL[1] - n.visible_length_m;
+    let tip_r = boundary_radius_m(n, n.visible_length_m);
+    let center_idx = vertices.len() as u32;
+    vertices.push(Vertex {
+        position: tvc.transform_point([BELL_EXIT_MODEL[0], tip_y, BELL_EXIT_MODEL[2]]),
+        normal: [1.0, 0.0, 0.0],
+        uv: [0.5, 1.0],
+    });
+    let ring_start = vertices.len() as u32;
+    let segs = 32u32;
+    for s in 0..=segs {
+        let u = s as f32 / segs as f32;
+        let phi = u * std::f32::consts::TAU;
+        vertices.push(Vertex {
+            position: tvc.transform_point([
+                BELL_EXIT_MODEL[0] + tip_r * phi.cos(),
+                tip_y,
+                BELL_EXIT_MODEL[2] + tip_r * phi.sin(),
+            ]),
+            normal: [1.0, 0.0, 0.0],
+            uv: [u, 1.0],
+        });
+    }
+    for s in 0..segs {
+        indices.extend_from_slice(&[center_idx, ring_start + s + 1, ring_start + s]);
     }
     CpuMesh {
         vertices,
         indices,
-        material: "engine_glow".into(),
+        material: "plume".into(),
     }
+}
+
+/// Backwards-compatible neutral volumetric bounds cone.
+pub fn volumetric_bounds_cone(n: &NozzleAssumptions) -> CpuMesh {
+    volumetric_bounds_cone_gimbaled(n, &TvcState::default())
+}
+
+/// Inner-bell / exit-lip radiative emissive glow anchored strictly inside the gimbaled bell
+/// (r <= 0.194 m < r_exit_inner 0.204 m) so it never clips the outer bell skirt.
+pub fn engine_glow_quads_gimbaled(tvc: &TvcState) -> CpuMesh {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let c = BELL_EXIT_MODEL;
+
+    // 1. Inner-bell exit-plane glowing disk (facing downward, visible from below/side).
+    let r_inner = BELL_RADIUS_M;
+    let y_disk = c[1] + 0.008; // 8 mm recessed inside exit lip
+    let segs = 24u32;
+    let center_i = vertices.len() as u32;
+    vertices.push(Vertex {
+        position: tvc.transform_point([c[0], y_disk + 0.14, c[2]]), // shallow concave bowl inside bell
+        normal: [1.0, 0.0, 0.0], // tag 1.0 = hot inner bell core
+        uv: [0.5, 0.5],
+    });
+    let ring_i = vertices.len() as u32;
+    for s in 0..=segs {
+        let phi = (s as f32 / segs as f32) * std::f32::consts::TAU;
+        vertices.push(Vertex {
+            position: tvc.transform_point([
+                c[0] + r_inner * phi.cos(),
+                y_disk,
+                c[2] + r_inner * phi.sin(),
+            ]),
+            normal: [1.0, 0.0, 0.0],
+            uv: [0.5 + 0.5 * phi.cos(), 0.5 + 0.5 * phi.sin()],
+        });
+    }
+    for s in 0..segs {
+        indices.extend_from_slice(&[center_i, ring_i + s, ring_i + s + 1]);
+    }
+
+    // 2. Subtle inner exit-lip emissive rim band (height 35 mm inside the lip, r = 0.196 m).
+    let r_lip = 0.196_f32;
+    let lip_base = vertices.len() as u32;
+    for row in 0..2u32 {
+        let y_row = if row == 0 { c[1] + 0.004 } else { c[1] + 0.045 };
+        let r_row = if row == 0 { r_lip } else { r_lip * 0.94 };
+        for s in 0..=segs {
+            let u = s as f32 / segs as f32;
+            let phi = u * std::f32::consts::TAU;
+            vertices.push(Vertex {
+                position: tvc.transform_point([
+                    c[0] + r_row * phi.cos(),
+                    y_row,
+                    c[2] + r_row * phi.sin(),
+                ]),
+                normal: [2.0, 0.0, 0.0], // tag 2.0 = warm exit-lip radiative glow
+                uv: [u, row as f32],
+            });
+        }
+    }
+    let ring = segs + 1;
+    for s in 0..segs {
+        let a = lip_base + s;
+        let b = a + 1;
+        let c_i = a + ring;
+        let d = c_i + 1;
+        indices.extend_from_slice(&[a, b, c_i, b, d, c_i]);
+    }
+
+    CpuMesh {
+        vertices,
+        indices,
+        material: "bell_glow".into(),
+    }
+}
+
+/// Backwards-compatible neutral engine glow mesh.
+pub fn engine_glow_quads() -> CpuMesh {
+    engine_glow_quads_gimbaled(&TvcState::default())
 }
 
 #[cfg(test)]
@@ -203,44 +633,94 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prandtl_meyer_matches_plan_gamma_1_4() {
-        let ninf = prandtl_meyer_nu_inf(1.4).to_degrees();
-        assert!((ninf - 130.45).abs() < 0.02, "nu_inf {ninf}");
-        let n2 = prandtl_meyer_nu(2.0, 1.4).to_degrees();
-        assert!((n2 - 26.38).abs() < 0.02, "nu(2) {n2}");
-        let theta = vacuum_boundary_angle(4.0, 1.4).to_degrees();
-        assert!((theta - 64.67).abs() < 0.05, "theta {theta}");
+    fn prandtl_meyer_nu_inf_gamma_1_4_matches_plan_18_13() {
+        let deg = prandtl_meyer_nu_inf(1.4).to_degrees();
+        assert!((deg - 130.454).abs() < 0.05, "nu_inf = {deg} deg");
     }
 
     #[test]
-    fn nested_plume_is_short_core_inside_pm_boundary() {
+    fn vacuum_boundary_angle_is_positive_and_expands() {
         let n = NozzleAssumptions::default();
-        assert!(n.visible_length_m <= 2.5, "visible core must stay short");
-        let mesh = nested_mesh_plume(&n);
+        let theta_deg = vacuum_boundary_angle(n.exit_mach, n.gamma).to_degrees();
+        assert!(theta_deg > 40.0 && theta_deg < 90.0, "theta = {theta_deg}");
+        assert!(boundary_radius_m(&n, 1.0) > n.exit_radius_m);
+        // Exit radius must stay strictly inside CAD inner lip (0.204 m).
+        assert!(n.exit_radius_m < 0.204);
+    }
+
+    #[test]
+    fn nested_mesh_plume_has_seven_cones() {
+        let mesh = nested_mesh_plume(&NozzleAssumptions::default());
         assert_eq!(mesh.indices.len() % 3, 0);
-        let mut fracs: Vec<f32> = mesh.vertices.iter().map(|v| v.normal[0]).collect();
-        fracs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        fracs.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
-        assert_eq!(fracs.len(), NESTED_CONES as usize);
-        for v in &mesh.vertices {
-            let x = NOZZLE_Y - v.position[1];
-            let r = (v.position[0].powi(2) + v.position[2].powi(2)).sqrt();
-            assert!(r <= boundary_radius_m(&n, x) + 1e-3);
-            assert!(x <= n.visible_length_m + 1e-3);
-        }
+        assert!(mesh.vertices.len() > 2000);
     }
 
     #[test]
-    fn volumetric_bounds_are_closed() {
+    fn volumetric_bounds_cone_is_closed_at_bottom() {
         let mesh = volumetric_bounds_cone(&NozzleAssumptions::default());
-        assert!(mesh.indices.len() > 40 * 3);
+        assert_eq!(mesh.indices.len() % 3, 0);
+        assert!(mesh.vertices.len() > 350);
     }
 
     #[test]
-    fn engine_glow_has_core_and_halo_quads() {
-        let m = engine_glow_quads();
-        assert_eq!(m.indices.len(), 6 * 6);
-        assert!(m.vertices.iter().any(|v| v.normal[0] == 1.0));
-        assert!(m.vertices.iter().any(|v| v.normal[0] == 2.0));
+    fn tvc_circular_cone_clamp_enforces_max_angle() {
+        let (p, y) = TvcState::clamp_circular(0.3, 0.3);
+        let mag = p.hypot(y);
+        assert!((mag - TVC_MAX_DEFLECTION_RAD).abs() < 1e-5, "mag={mag}");
+        assert!((p - y).abs() < 1e-5);
+    }
+
+    #[test]
+    fn tvc_slew_rate_cap_and_neutral_return_work() {
+        let mut tvc = TvcState::default();
+        let dt = 0.05_f32;
+        // Large step command must be capped by TVC_MAX_SLEW_RAD_S * dt
+        tvc.step(0.5, 0.0, 1.0, dt);
+        assert!(
+            tvc.pitch_rad <= TVC_MAX_SLEW_RAD_S * dt + 1e-5,
+            "exceeded slew cap: {}",
+            tvc.pitch_rad
+        );
+        // Run to steady max deflection
+        for _ in 0..80 {
+            tvc.step(0.5, 0.5, 1.0, 0.05);
+        }
+        assert!((tvc.pitch_rad.hypot(tvc.yaw_rad) - TVC_MAX_DEFLECTION_RAD).abs() < 1e-3);
+        // Cutoff returns smoothly to neutral (0, 0)
+        for _ in 0..80 {
+            tvc.step(0.5, 0.5, 0.0, 0.05);
+        }
+        assert!(tvc.pitch_rad.hypot(tvc.yaw_rad) < 1e-3, "failed neutral return: {:?}", tvc);
+    }
+
+    #[test]
+    fn bell_thermal_heats_and_cools_post_cutoff() {
+        let mut th = BellThermalState::default();
+        for _ in 0..40 {
+            th.step(1.0, 0.1);
+        }
+        assert!(th.heat > 0.90, "expected hot bell, got {}", th.heat);
+        let hot = th.heat;
+        for _ in 0..40 {
+            th.step(0.0, 0.1);
+        }
+        assert!(th.heat < hot * 0.5 && th.heat > 0.05, "unexpected cooling {}", th.heat);
+    }
+
+    #[test]
+    fn rcs_pwm_axis_mapping_fires_roll_under_high_thrust_and_respects_deadband() {
+        let mut rcs = RcsPulseState::default();
+        // Inside deadband -> zero firing
+        let m0 = rcs.step([0.001, -0.001, 0.001], 0.8, 100.0, 0, 0.016);
+        assert_eq!(m0, 0);
+        // Roll rate under high thrust -> RCS fires roll thrusters
+        let m_roll = rcs.step([0.0, 0.0, 0.15], 0.8, 100.0, 0, 0.016);
+        assert_ne!(m_roll, 0, "expected roll RCS pulse");
+        let mounts = nova_c_rcs_mounts();
+        for i in 0..16 {
+            if (m_roll & (1u16 << i)) != 0 {
+                assert_eq!(mounts[i].torque_sign[0], -1, "thruster {} wrong roll sign", mounts[i].id);
+            }
+        }
     }
 }

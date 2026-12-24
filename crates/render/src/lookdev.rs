@@ -357,6 +357,16 @@ pub struct LiveSimLanderPose {
     pub time_since_cutoff_s: f32,
     /// Total footpad contact load (N).
     pub pad_contact_load_n: f32,
+    /// TVC pitch gimbal angle (rad, about model +X).
+    pub tvc_pitch_rad: f32,
+    /// TVC yaw gimbal angle (rad, about model +Z).
+    pub tvc_yaw_rad: f32,
+    /// Radiative inner-bell thermal glow in [0, 1] (heats with thrust, cools post-CUTOFF).
+    pub bell_heat: f32,
+    /// Active 16-bit RCS thruster firing mask (Nova-C 4-quad layout).
+    pub rcs_mask: u16,
+    /// Simulation clock (s) for ballistic PSI advection & subtle chamber flicker.
+    pub sim_time_s: f32,
 }
 
 pub struct LookdevRequest<'a> {
@@ -1641,6 +1651,9 @@ pub struct LookdevSession {
     rock_gpu_cache: Option<((i64, i64), bool, DVec3, Option<crate::rocks::RockFrameDraws>)>,
     /// Reusable lander GPU meshes (in-place vertex updates).
     lander_gpu_meshes: Vec<Option<GpuMesh>>,
+    bell_gpu_mesh: Option<GpuMesh>,
+    tvc_struts_gpu_mesh: Option<GpuMesh>,
+    cached_lander_split: Option<(Vec<crate::mesh::CpuMesh>, Option<crate::mesh::CpuMesh>)>,
     glow_gpu_mesh: Option<GpuMesh>,
     plume_gpu_mesh: Option<GpuMesh>,
 }
@@ -2633,6 +2646,9 @@ impl LookdevSession {
             prev_eye_world: None,
             rock_gpu_cache: None,
             lander_gpu_meshes: Vec::new(),
+            bell_gpu_mesh: None,
+            tvc_struts_gpu_mesh: None,
+            cached_lander_split: None,
             glow_gpu_mesh: None,
             plume_gpu_mesh: None,
         })
@@ -3445,7 +3461,9 @@ impl LookdevSession {
         {
             let mut glow_mat = MaterialUniforms::plume();
             glow_mat.lighting_mode = 4.0;
-            glow_mat.plume_throttle = if matches!(req.view, LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup) {
+            glow_mat.plume_throttle = if let Some(ref sp) = req.live_sim_pose {
+                sp.bell_heat.clamp(0.0, 1.0)
+            } else if matches!(req.view, LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup) {
                 0.0
             } else {
                 std::env::var("NOVA_PLUME_THROTTLE")
@@ -4893,10 +4911,38 @@ impl LookdevSession {
                         _ => (0.0_f32, 0.0_f32, 6.0_f32, 0.0_f32),
                     }
                 };
+                let tvc_vfx = if let Some(ref sp) = req.live_sim_pose {
+                    plume::TvcState { pitch_rad: sp.tvc_pitch_rad, yaw_rad: sp.tvc_yaw_rad }
+                } else {
+                    plume::TvcState::default()
+                };
+                let noz_cam_arr = model_to_camera_relative_pad(
+                    tvc_vfx.nozzle_exit_model(), east, north, up, lander_origin, eye_out,
+                );
+                let noz_cam = Vec3::from_array(noz_cam_arr);
+                let thr_dir = Vec3::from_array(model_normal_to_world(
+                    tvc_vfx.exhaust_dir_model(), east, north, up,
+                )).normalize_or(-Vec3::Y);
+                let local_up = Vec3::new(
+                    lander_origin.normalize().x as f32,
+                    lander_origin.normalize().y as f32,
+                    lander_origin.normalize().z as f32,
+                ).normalize_or(Vec3::Y);
+                let denom = thr_dir.dot(local_up);
+                let ray_hit_cam = if denom < -0.08 && hover_m < 60.0 {
+                    let t_hit = (ground_origin_cam - noz_cam).dot(local_up) / denom;
+                    if t_hit > 0.0 && t_hit < 120.0 {
+                        noz_cam + thr_dir * t_hit
+                    } else {
+                        ground_origin_cam
+                    }
+                } else {
+                    ground_origin_cam
+                };
                 uniforms.csm_vfx_flags[1] = scour_s;
                 uniforms.csm_vfx_flags[2] = foot_s;
                 uniforms.csm_vfx_flags[3] = hover_m as f32;
-                uniforms.vfx_origin_cam = [ground_origin_cam.x, ground_origin_cam.y, ground_origin_cam.z, scour_r];
+                uniforms.vfx_origin_cam = [ray_hit_cam.x, ray_hit_cam.y, ray_hit_cam.z, scour_r];
                 uniforms.pri_glow_params = [pri_glow, scour_s, foot_s, hover_m as f32];
             }
             {
@@ -4935,9 +4981,14 @@ impl LookdevSession {
                 };
                 shadow_volume = Some((center_cam, half));
             }
-            // Engine-bell glow (throttle-driven), additive like the plume.
+            let tvc_cur = if let Some(ref sp) = req.live_sim_pose {
+                plume::TvcState { pitch_rad: sp.tvc_pitch_rad, yaw_rad: sp.tvc_yaw_rad }
+            } else {
+                plume::TvcState::default()
+            };
+            // Engine-bell glow (thermal-driven, anchored inside gimbaled bell), additive like the plume.
             {
-                let cpu = plume::engine_glow_quads();
+                let cpu = plume::engine_glow_quads_gimbaled(&tvc_cur);
                 let rel: Vec<[f32; 3]> = cpu
                     .vertices
                     .iter()
@@ -4988,11 +5039,15 @@ impl LookdevSession {
                 });
             }
 
-            if self.lander_gpu_meshes.len() < lander.meshes.len() {
-                self.lander_gpu_meshes.resize(lander.meshes.len(), None);
+            if self.cached_lander_split.is_none() {
+                self.cached_lander_split = Some(lander.split_main_engine_bell());
+            }
+            let (body_meshes, bell_mesh_opt) = self.cached_lander_split.as_ref().unwrap();
+            if self.lander_gpu_meshes.len() < body_meshes.len() {
+                self.lander_gpu_meshes.resize(body_meshes.len(), None);
             }
             let t_lander = std::time::Instant::now();
-            for (mi, cpu) in lander.meshes.iter().enumerate() {
+            for (mi, cpu) in body_meshes.iter().enumerate() {
                 let rel: Vec<[f32; 3]> = cpu
                     .vertices
                     .iter()
@@ -5041,6 +5096,68 @@ impl LookdevSession {
                     .clone();
                 draws.push(DrawItem { mesh, bind_group: bg, role: DrawRole::Other });
             }
+            // Gimbaled CAD main engine bell (pivots around BELL_PIVOT_MODEL) + 2 TVC actuator struts.
+            if let Some(bell_cpu) = bell_mesh_opt {
+                let mut verts = Vec::with_capacity(bell_cpu.vertices.len());
+                for v in &bell_cpu.vertices {
+                    let gp = tvc_cur.transform_point(v.position);
+                    let gn = tvc_cur.transform_normal(v.normal);
+                    verts.push(Vertex {
+                        position: model_to_camera_relative_pad(gp, east, north, up, lander_origin, eye_out),
+                        normal: model_normal_to_world(gn, east, north, up),
+                        uv: v.uv,
+                    });
+                }
+                let mesh = {
+                    let reused = self.bell_gpu_mesh.as_ref().and_then(|gm| {
+                        if gm.index_count == bell_cpu.indices.len() as u32 && gm.update_vertices(queue, &verts) {
+                            Some(gm.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    match reused {
+                        Some(m) => m,
+                        None => {
+                            let m = GpuMesh::upload_updatable(device, &verts, &bell_cpu.indices);
+                            self.bell_gpu_mesh = Some(m.clone());
+                            m
+                        }
+                    }
+                };
+                let bg = material_bgs.get(&bell_cpu.material).or_else(|| material_bgs.get("fallback")).expect("fallback").clone();
+                draws.push(DrawItem { mesh, bind_group: bg, role: DrawRole::Other });
+            }
+            {
+                let struts_cpu = plume::tvc_actuator_struts_mesh(&tvc_cur);
+                let mut verts = Vec::with_capacity(struts_cpu.vertices.len());
+                for v in &struts_cpu.vertices {
+                    verts.push(Vertex {
+                        position: model_to_camera_relative_pad(v.position, east, north, up, lander_origin, eye_out),
+                        normal: model_normal_to_world(v.normal, east, north, up),
+                        uv: v.uv,
+                    });
+                }
+                let mesh = {
+                    let reused = self.tvc_struts_gpu_mesh.as_ref().and_then(|gm| {
+                        if gm.index_count == struts_cpu.indices.len() as u32 && gm.update_vertices(queue, &verts) {
+                            Some(gm.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    match reused {
+                        Some(m) => m,
+                        None => {
+                            let m = GpuMesh::upload_updatable(device, &verts, &struts_cpu.indices);
+                            self.tvc_struts_gpu_mesh = Some(m.clone());
+                            m
+                        }
+                    }
+                };
+                let bg = material_bgs.get("M-1_A").or_else(|| material_bgs.get("fallback")).expect("fallback").clone();
+                draws.push(DrawItem { mesh, bind_group: bg, role: DrawRole::Other });
+            }
             timings.lander_ms = t_lander.elapsed().as_secs_f64() * 1000.0;
             if lookdev_profile() {
                 eprintln!(
@@ -5057,9 +5174,9 @@ impl LookdevSession {
                 let nozzle = plume::NozzleAssumptions::default();
                 let volumetric = matches!(settings.plume_mode, PlumeMode::Volumetric);
                 let cpu = if volumetric {
-                    plume::volumetric_bounds_cone(&nozzle)
+                    plume::volumetric_bounds_cone_gimbaled(&nozzle, &tvc_cur)
                 } else {
-                    plume::nested_mesh_plume(&nozzle)
+                    plume::nested_mesh_plume_gimbaled(&nozzle, &tvc_cur)
                 };
                 let rel: Vec<[f32; 3]> = cpu
                     .vertices
@@ -5113,20 +5230,23 @@ impl LookdevSession {
                         .unwrap_or(1.0)
                         .clamp(0.0, 1.0)
                 };
-                let nozzle_model = [0.0_f32, 0.05, 0.0];
+                let nozzle_model = tvc_cur.nozzle_exit_model();
                 let origin_cam = model_to_camera_relative_pad(
                     nozzle_model, east, north, up, lander_origin, eye_out,
                 );
-                let axis = (-up).as_vec3();
+                let axis = Vec3::from_array(model_normal_to_world(
+                    tvc_cur.exhaust_dir_model(), east, north, up,
+                )).normalize_or(-Vec3::Y);
                 let mut pm = MaterialUniforms::plume();
                 pm.plume_throttle = throttle;
-                pm.plume_length_m = nozzle.visible_length_m;
+                pm.plume_length_m = nozzle.visible_length_m * (0.55 + 0.45 * throttle);
                 pm.plume_exit_radius_m = nozzle.exit_radius_m;
                 pm.plume_tan_theta =
                     (plume::vacuum_boundary_angle(nozzle.exit_mach, nozzle.gamma) as f32).tan();
                 pm.plume_origin_cam = origin_cam;
                 pm.plume_volumetric = if volumetric { 1.0 } else { 0.0 };
                 pm.plume_axis_cam = axis.to_array();
+                pm._plume_pad = req.live_sim_pose.as_ref().map(|sp| sp.sim_time_s).unwrap_or(0.0);
                 let bg = make_material_bind_group(
                     device,
                     queue,
@@ -5498,31 +5618,59 @@ impl LookdevSession {
             None
         };
 
-        // Step 9b: Visual-only PRI dust using persistent PriDustRenderer.
-        let pri_dust_draw = if let Some(ref sp) = req.live_sim_pose {
-            if sp.throttle > 0.02 && sp.hat_m < 45.0 {
+        // Phase 4A: Vacuum lunar PSI dust + far-field plume + RCS gas jets (strictly gated off in llo/Orbital).
+        let pri_dust_draw = if matches!(req.view, LookdevView::Orbital | LookdevView::EarthLimb) {
+            None
+        } else if let Some(ref sp) = req.live_sim_pose {
+            let need_pri = (sp.throttle > 0.02)
+                || (sp.hat_m < 50.0 && sp.time_since_cutoff_s < 2.2)
+                || sp.rcs_mask != 0;
+            if need_pri {
                 let lo = DVec3::from_array(sp.lander_origin_mci);
                 let ldir = lo.normalize();
                 let up_v = Vec3::new(ldir.x as f32, ldir.y as f32, ldir.z as f32).normalize();
-                let body_up = Vec3::new(
-                    sp.body_up_mci[0] as f32,
-                    sp.body_up_mci[1] as f32,
-                    sp.body_up_mci[2] as f32,
-                )
-                .normalize();
+                let be = DVec3::from_array(sp.body_east_mci).normalize();
+                let bn = DVec3::from_array(sp.body_north_mci).normalize();
+                let bu = DVec3::from_array(sp.body_up_mci).normalize();
+                let body_up = Vec3::new(bu.x as f32, bu.y as f32, bu.z as f32).normalize();
+                let tvc = plume::TvcState { pitch_rad: sp.tvc_pitch_rad, yaw_rad: sp.tvc_yaw_rad };
+                let nozzle_cam = Vec3::from_array(model_to_camera_relative_pad(
+                    tvc.nozzle_exit_model(), be, bn, bu, lo, eye_out,
+                ));
+                let thrust_dir = Vec3::from_array(model_normal_to_world(
+                    tvc.exhaust_dir_model(), be, bn, bu,
+                )).normalize_or(-body_up);
                 let hit_cam = Vec3::new(
                     uniforms.vfx_origin_cam[0],
                     uniforms.vfx_origin_cam[1],
                     uniforms.vfx_origin_cam[2],
                 );
                 let lo_cam = crate::vfx::cam_rel_f32(lo, eye_out);
-                let nozzle_cam = lo_cam + body_up * 0.65;
+                let mut rcs_jets = Vec::new();
+                if sp.rcs_mask != 0 {
+                    let mounts = plume::nova_c_rcs_mounts();
+                    for (mi, m) in mounts.iter().enumerate() {
+                        if (sp.rcs_mask & (1u16 << mi)) != 0 {
+                            let j_orig = Vec3::from_array(model_to_camera_relative_pad(
+                                m.pos_model, be, bn, bu, lo, eye_out,
+                            ));
+                            let j_dir = Vec3::from_array(model_normal_to_world(
+                                m.exhaust_dir_model, be, bn, bu,
+                            )).normalize_or(Vec3::X);
+                            rcs_jets.push(crate::pri_dust::RcsJetVisual {
+                                origin_cam: j_orig,
+                                dir_world: j_dir,
+                                intensity: 1.0,
+                            });
+                        }
+                    }
+                }
                 let state = crate::pri_dust::PriDustState {
                     hat_m: sp.hat_m as f32,
                     throttle: sp.throttle,
                     thrust_n: 4000.0 * sp.throttle,
                     nozzle_origin_cam: nozzle_cam,
-                    thrust_dir_world: -body_up,
+                    thrust_dir_world: thrust_dir,
                     hit_point_cam: hit_cam,
                     hit_normal: up_v,
                     sun_dir,
@@ -5530,6 +5678,10 @@ impl LookdevSession {
                     ambient,
                     time_since_cutoff_s: sp.time_since_cutoff_s,
                     pad_contact_load_n: sp.pad_contact_load_n,
+                    sim_time_s: sp.sim_time_s,
+                    lander_origin_cam: lo_cam,
+                    lander_up: body_up,
+                    rcs_jets,
                 };
                 uniforms.pri_glow_params[0] = state.ground_glow_intensity();
                 uniforms.pri_glow_params[1] = state.scour_pressure();
@@ -5548,7 +5700,7 @@ impl LookdevSession {
                 uniforms.vfx_origin_cam[1],
                 uniforms.vfx_origin_cam[2],
             );
-            let nozzle_cam = hit_cam + up_v * (hat_m + 0.65);
+            let nozzle_cam = hit_cam + up_v * (hat_m + 0.21);
             let state = crate::pri_dust::PriDustState {
                 hat_m,
                 throttle,
@@ -5562,6 +5714,10 @@ impl LookdevSession {
                 ambient,
                 time_since_cutoff_s: 0.0,
                 pad_contact_load_n: 0.0,
+                sim_time_s: 1.0,
+                lander_origin_cam: hit_cam + up_v * hat_m,
+                lander_up: up_v,
+                rcs_jets: Vec::new(),
             };
             uniforms.pri_glow_params[0] = state.ground_glow_intensity();
             uniforms.pri_glow_params[1] = state.scour_pressure();

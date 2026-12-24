@@ -281,6 +281,83 @@ impl LanderCpu {
             pad_min_y_m,
         }
     }
+
+    /// Split the CAD main-engine bell (node[1] M-1_A, below throat y <= 0.805 m around
+    /// `BELL_AXIS_XZ`) out of the static lander body meshes so it can gimbal cleanly around
+    /// `BELL_PIVOT_MODEL` without detached gaps or clipping.
+    pub fn split_main_engine_bell(&self) -> (Vec<CpuMesh>, Option<CpuMesh>) {
+        let [cx, cz] = crate::plume::BELL_AXIS_XZ;
+        let is_bell_vert = |p: [f32; 3]| -> bool {
+            let r = (p[0] - cx).hypot(p[2] - cz);
+            p[1] >= 0.185 && p[1] <= 0.805 && r < 0.268
+        };
+        let mut body_meshes = Vec::with_capacity(self.meshes.len());
+        let mut bell_verts: Vec<Vertex> = Vec::new();
+        let mut bell_indices: Vec<u32> = Vec::new();
+        let mut bell_mat = String::from("M-1_A");
+
+        for m in &self.meshes {
+            let mut body_v: Vec<Vertex> = Vec::new();
+            let mut body_i: Vec<u32> = Vec::new();
+            let mut body_remap = vec![u32::MAX; m.vertices.len()];
+            let mut bell_remap = vec![u32::MAX; m.vertices.len()];
+            let mut any_bell = false;
+
+            for tri in m.indices.chunks_exact(3) {
+                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                let b0 = is_bell_vert(m.vertices[i0].position);
+                let b1 = is_bell_vert(m.vertices[i1].position);
+                let b2 = is_bell_vert(m.vertices[i2].position);
+                if b0 && b1 && b2 {
+                    any_bell = true;
+                    bell_mat = m.material.clone();
+                    for &idx in &[i0, i1, i2] {
+                        let mapped = if bell_remap[idx] != u32::MAX {
+                            bell_remap[idx]
+                        } else {
+                            let ni = bell_verts.len() as u32;
+                            bell_verts.push(m.vertices[idx]);
+                            bell_remap[idx] = ni;
+                            ni
+                        };
+                        bell_indices.push(mapped);
+                    }
+                } else {
+                    for &idx in &[i0, i1, i2] {
+                        let mapped = if body_remap[idx] != u32::MAX {
+                            body_remap[idx]
+                        } else {
+                            let ni = body_v.len() as u32;
+                            body_v.push(m.vertices[idx]);
+                            body_remap[idx] = ni;
+                            ni
+                        };
+                        body_i.push(mapped);
+                    }
+                }
+            }
+            if !any_bell {
+                body_meshes.push(m.clone());
+            } else if !body_i.is_empty() {
+                body_meshes.push(CpuMesh {
+                    vertices: body_v,
+                    indices: body_i,
+                    material: m.material.clone(),
+                });
+            }
+        }
+
+        let bell = if bell_indices.is_empty() {
+            None
+        } else {
+            Some(CpuMesh {
+                vertices: bell_verts,
+                indices: bell_indices,
+                material: bell_mat,
+            })
+        };
+        (body_meshes, bell)
+    }
 }
 
 #[cfg(test)]
