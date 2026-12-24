@@ -156,6 +156,83 @@ fn eval_bowl_octave_s6(
     return h_sum;
 }
 
+// Step 10 v4: organic, weathered variant of the rimmed bowl octave for the mid-altitude
+// 448 / 168 / 84 m crater bridge (fragment normal/albedo only; vertex displacement and
+// sim parity keep eval_bowl_octave_s6 unchanged).
+// - domain-warped position + 2nd/3rd angular harmonics -> irregular, non-circular rims
+// - per-crater depth / rim variety from the cell hash
+// - continuous power-law ejecta blanket out to ~2.3 r (no hard circular outer edge)
+// Returns vec4(height_m, bowl_mask 0..1, rim_mask 0..1, ejecta_mask 0..1).
+fn eval_bowl_octave_organic(
+    en_m: vec2<f32>,
+    cell_m: f32,
+    seed_off: vec2<f32>,
+    occupancy: f32,
+    r_min_m: f32,
+    r_max_m: f32,
+) -> vec4<f32> {
+    let wx = gnoise2_rot_periodic(en_m, 48.0, 90.0, seed_off + vec2<f32>(2.3, 5.1));
+    let wy = gnoise2_rot_periodic(en_m, 90.0, -48.0, seed_off + vec2<f32>(-7.7, 1.9));
+    let p = (en_m + vec2<f32>(wx, wy) * (cell_m * 0.035)) / cell_m + seed_off;
+    let ip = floor(p);
+    let fp = p - ip;
+    let period = max(round(4032.0 / cell_m), 1.0);
+    var h_sum = 0.0;
+    var bowl_m = 0.0;
+    var rim_m = 0.0;
+    var ej_m = 0.0;
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let cell = ip + vec2<f32>(f32(dx), f32(dy));
+            let wcell = cell - floor(cell / period) * period;
+            let rnd = hash23_bowl_s6(wcell);
+            if (rnd.x > occupancy) {
+                continue;
+            }
+            let rnd2 = hash23_bowl_s6(wcell + vec2<f32>(41.3, -27.9));
+            let ctr = vec2<f32>(f32(dx), f32(dy)) + vec2<f32>(0.18 + 0.64 * rnd.y, 0.18 + 0.64 * rnd.z);
+            let v = (fp - ctr) * cell_m;
+            let dist_m = length(v);
+            let r_m = r_min_m + (r_max_m - r_min_m) * (rnd2.x * rnd2.x);
+            if (dist_m > r_m * 2.35) {
+                continue;
+            }
+            let d = v / max(dist_m, 1e-3);
+            let c2 = d.x * d.x - d.y * d.y;
+            let s2 = 2.0 * d.x * d.y;
+            let c3 = d.x * c2 - d.y * s2;
+            let s3 = d.x * s2 + d.y * c2;
+            let ph2 = rnd.y * 6.2831853;
+            let ph3 = rnd.z * 6.2831853;
+            let irr = 0.040 * (c2 * cos(ph2) + s2 * sin(ph2)) + 0.022 * (c3 * cos(ph3) + s3 * sin(ph3));
+            let q = dist_m / max(r_m * (1.0 + irr), 0.5);
+            if (q > 2.3) {
+                continue;
+            }
+            let age = 0.50 + 0.50 * rnd2.y;
+            let depth_m = (2.0 * r_m) * 0.10 * age * (0.80 + 0.40 * rnd.z);
+            let rim_h_m = depth_m * (0.07 + 0.07 * rnd2.z);
+            var h = 0.0;
+            if (q < 1.0) {
+                let bowl = (q * q - 1.0) * depth_m;
+                let inner_lip = smoothstep(0.62, 1.0, q) * rim_h_m;
+                h = bowl + inner_lip;
+                bowl_m = max(bowl_m, 1.0 - smoothstep(0.15, 1.0, q));
+            }
+            // Raised rim crest at q=1 decaying as a soft ejecta blanket (continuous at q=1).
+            let rim_prof = rim_h_m * exp(-pow((q - 1.0) / 0.62, 2.0));
+            let ej_prof = rim_h_m * 0.55 * (1.0 - smoothstep(1.0, 2.3, q)) * smoothstep(0.9, 1.15, q);
+            h += select(rim_prof + ej_prof, 0.0, q < 1.0);
+            if (q >= 1.0) {
+                rim_m = max(rim_m, rim_prof / max(rim_h_m, 1e-4));
+                ej_m = max(ej_m, (1.0 - smoothstep(1.05, 2.2, q)) * smoothstep(0.95, 1.1, q));
+            }
+            h_sum += h;
+        }
+    }
+    return vec4<f32>(h_sum, bowl_m, rim_m, ej_m);
+}
+
 fn eval_step6_crater_bowls_en(en_m: vec2<f32>) -> f32 {
     // Globally uniform sparse weathered 5-50 m crater bowls (zero pad-centered flattening).
     let b1 = eval_bowl_octave_s6(en_m, 84.0, vec2<f32>(11.3, -19.7), 0.24, 9.0, 25.0);
@@ -844,7 +921,7 @@ fn lit_lunar_micro(
     let up_terr_s = safe_normalize3(world_p, n);
     let terr_n_off = up_terr_s * clamp(length(cam_rel) * 0.0022, 0.025, 0.09);
     let local_shadow_raw = sample_shadow(cam_rel + terr_n_off, max(raw_ndotl, 0.0));
-    let local_shadow = mix(1.0, local_shadow_raw, smoothstep(0.015, 0.10, max(raw_ndotl, 0.0)));
+    let local_shadow = mix(1.0, local_shadow_raw, smoothstep(0.0, 0.20, max(raw_ndotl, 0.0)));
     let h_info = sample_horizon_info(world_p, sun);
     let horiz_shadow = h_info.x;
     let shadow = min(local_shadow, horiz_shadow) * micro_shadow;
@@ -1590,6 +1667,36 @@ fn eval_meso_ridged_fbm(en_m: vec2<f32>, px_m: f32) -> f32 {
         acc += r3 * 0.08 * w3;
     }
 
+    // Step 10 v4 Octave 4: ~24.0 m sandy hummocks (rotated 44.5 deg; a=120, b=118)
+    let w4 = micro_band_weight(24.0, px_m);
+    if (w4 > 0.005) {
+        let r4 = gnoise2_rot_periodic(en_m, 120.0, 118.0, vec2<f32>(-8.3, 27.6));
+        acc += r4 * 0.085 * w4;
+    }
+
+    // Step 10 v4 Octave 5: ~11.0 m fine regolith grain (rotated 40.1 deg; a=280, b=236)
+    let w5 = micro_band_weight(11.0, px_m);
+    if (w5 > 0.005) {
+        let r5 = gnoise2_rot_periodic(en_m, 280.0, 236.0, vec2<f32>(22.1, -3.8));
+        acc += r5 * 0.040 * w5;
+    }
+
+    return acc;
+}
+
+// Step 10 v4: ~24 / ~11 / ~6.8 m rotated 4032 m-periodic relief for the 15-80 m bridge.
+fn bridge_height(en_m: vec2<f32>, w24: f32, w11: f32, w7: f32) -> f32 {
+    var acc = 0.0;
+    if (w24 > 0.005) {
+        acc += gnoise2_rot_periodic(en_m, 120.0, 118.0, vec2<f32>(-8.3, 27.6)) * 0.30 * w24;
+    }
+    if (w11 > 0.005) {
+        acc += gnoise2_rot_periodic(en_m, 280.0, 236.0, vec2<f32>(22.1, -3.8)) * 0.13 * w11;
+    }
+    if (w7 > 0.005) {
+        // ~6.8 m (4032/592.9; a=455, b=380)
+        acc += gnoise2_rot_periodic(en_m, 455.0, 380.0, vec2<f32>(9.4, 15.2)) * 0.055 * w7;
+    }
     return acc;
 }
 
@@ -1906,56 +2013,71 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // 1) Footprint-band-limited ridged meso-relief (~36-500 m rocky hummocks & ridges) +
             //    dual-octave rimmed meso-craters (420 m + 168 m cells) so 2.5 km and 8-12 km
             //    mid-altitude slopes read crisp with zero smeared clay.
+            // Step 10 v4: mid-altitude detail boost by camera-to-surface distance dist_m.
+            // Legacy camera-to-target distance: 556 m alt ~0.66 km, 944 m ~1.1 km, 1.33 km ~1.6 km,
+            // 2.50 km ~3.0 km, 4.0 km ~6.6 km, 8.5 km ~18 km. 0 at dist <= 1.5 km (keeps 556 m look),
+            // 1 at dist >= 2.7 km (2.50 km view and above), fading out 16-30 km.
+            let mid_boost = smoothstep(1500.0, 2700.0, dist_m) * (1.0 - smoothstep(16000.0, 30000.0, dist_m));
             let meso_w = micro_w * smoothstep(180.0, 900.0, dist_m) * (1.0 - smoothstep(14000.0, 28000.0, dist_m));
             if (meso_w > 0.002) {
                 let meps = max(px_m * 1.3, 2.5);
                 let mh0 = eval_meso_ridged_fbm(uv_m, px_m);
                 let mhe = eval_meso_ridged_fbm(uv_m + vec2<f32>(meps, 0.0), px_m);
                 let mhn = eval_meso_ridged_fbm(uv_m + vec2<f32>(0.0, meps), px_m);
-                let mg_e = ((mhe - mh0) / meps) * 12.0;
-                let mg_n = ((mhn - mh0) / meps) * 12.0;
+                let mg_e = ((mhe - mh0) / meps) * (15.0 + 30.0 * mid_boost);
+                let mg_n = ((mhn - mh0) / meps) * (15.0 + 30.0 * mid_boost);
                 let mg = (tang_e * mg_e + tang_n * mg_n) * meso_w;
                 lunar_n = safe_normalize3(lunar_n - (mg - lunar_n * dot(mg, lunar_n)), lunar_n);
-                albedo = albedo * (1.0 + clamp(mh0 * 0.11 * meso_w, -0.11, 0.11));
+                albedo = albedo * (1.0 + clamp(mh0 * (0.11 + 0.17 * mid_boost) * meso_w, -0.22, 0.22));
             }
-            // Macro-meso rimmed craters (448 m cell = 4032/9, 45-135 m radius) bridging 1 km -> 16 km
+            // Macro-meso organic craters (448 m cell, 45-135 m radius) bridging 1 km -> 16 km.
+            // Step 10 v4: visibility driven by directional bowl/rim normal lighting + soft
+            // sun-opposed inner-wall shading instead of a flat floor-darkening tint.
+            let sun_t_raw = vec2<f32>(dot(sun, tang_e), dot(sun, tang_n));
+            let sun_t_dir = sun_t_raw / max(length(sun_t_raw), 1e-4);
             let macro_crater_w = micro_w * micro_band_weight(90.0, px_m) * smoothstep(450.0, 1300.0, dist_m) * (1.0 - smoothstep(11000.0, 22000.0, dist_m));
             if (macro_crater_w > 0.002) {
                 let ceps_m = max(px_m * 1.1, 3.0);
-                let cm0 = eval_bowl_octave_s6(uv_m, 448.0, vec2<f32>(-13.7, 29.1), 0.44, 45.0, 135.0);
-                let cm_e = (eval_bowl_octave_s6(uv_m + vec2<f32>(ceps_m, 0.0), 448.0, vec2<f32>(-13.7, 29.1), 0.44, 45.0, 135.0)
-                          - eval_bowl_octave_s6(uv_m - vec2<f32>(ceps_m, 0.0), 448.0, vec2<f32>(-13.7, 29.1), 0.44, 45.0, 135.0)) / (2.0 * ceps_m);
-                let cm_n = (eval_bowl_octave_s6(uv_m + vec2<f32>(0.0, ceps_m), 448.0, vec2<f32>(-13.7, 29.1), 0.44, 45.0, 135.0)
-                          - eval_bowl_octave_s6(uv_m - vec2<f32>(0.0, ceps_m), 448.0, vec2<f32>(-13.7, 29.1), 0.44, 45.0, 135.0)) / (2.0 * ceps_m);
-                let cmg = (tang_e * cm_e + tang_n * cm_n) * (macro_crater_w * 1.55);
+                let cm0 = eval_bowl_octave_organic(uv_m, 448.0, vec2<f32>(-13.7, 29.1), 0.44, 45.0, 135.0);
+                let cm_e = (eval_bowl_octave_organic(uv_m + vec2<f32>(ceps_m, 0.0), 448.0, vec2<f32>(-13.7, 29.1), 0.44, 45.0, 135.0).x
+                          - eval_bowl_octave_organic(uv_m - vec2<f32>(ceps_m, 0.0), 448.0, vec2<f32>(-13.7, 29.1), 0.44, 45.0, 135.0).x) / (2.0 * ceps_m);
+                let cm_n = (eval_bowl_octave_organic(uv_m + vec2<f32>(0.0, ceps_m), 448.0, vec2<f32>(-13.7, 29.1), 0.44, 45.0, 135.0).x
+                          - eval_bowl_octave_organic(uv_m - vec2<f32>(0.0, ceps_m), 448.0, vec2<f32>(-13.7, 29.1), 0.44, 45.0, 135.0).x) / (2.0 * ceps_m);
+                let cmg = (tang_e * cm_e + tang_n * cm_n) * (macro_crater_w * 1.75);
                 lunar_n = safe_normalize3(lunar_n - (cmg - lunar_n * dot(cmg, lunar_n)), lunar_n);
-                albedo = albedo * (1.0 + clamp(cm0 * 0.022 * macro_crater_w, -0.09, 0.09));
+                let cm_sun = cm_e * sun_t_dir.x + cm_n * sun_t_dir.y;
+                let cm_shade = clamp(cm_sun * 0.55, -0.10, 0.12) * cm0.y;
+                albedo = albedo * (1.0 + (cm_shade - 0.030 * cm0.y) * macro_crater_w);
             }
-            // Mid-meso rimmed craters (168 m cell = 4032/24, 18-52 m radius) bridging 250 m -> 12 km
+            // Mid-meso organic craters (168 m cell, 18-52 m radius) bridging 250 m -> 12 km
             let meso_crater_w = micro_w * micro_band_weight(36.0, px_m) * smoothstep(220.0, 850.0, dist_m) * (1.0 - smoothstep(8500.0, 18000.0, dist_m));
             if (meso_crater_w > 0.002) {
                 let ceps = max(px_m * 0.95, 1.6);
-                let c0 = eval_bowl_octave_s6(uv_m, 168.0, vec2<f32>(7.1, 13.9), 0.44, 18.0, 52.0);
-                let c_e = (eval_bowl_octave_s6(uv_m + vec2<f32>(ceps, 0.0), 168.0, vec2<f32>(7.1, 13.9), 0.44, 18.0, 52.0)
-                         - eval_bowl_octave_s6(uv_m - vec2<f32>(ceps, 0.0), 168.0, vec2<f32>(7.1, 13.9), 0.44, 18.0, 52.0)) / (2.0 * ceps);
-                let c_n = (eval_bowl_octave_s6(uv_m + vec2<f32>(0.0, ceps), 168.0, vec2<f32>(7.1, 13.9), 0.44, 18.0, 52.0)
-                         - eval_bowl_octave_s6(uv_m - vec2<f32>(0.0, ceps), 168.0, vec2<f32>(7.1, 13.9), 0.44, 18.0, 52.0)) / (2.0 * ceps);
-                let cg = (tang_e * c_e + tang_n * c_n) * (meso_crater_w * 1.45);
+                let c0 = eval_bowl_octave_organic(uv_m, 168.0, vec2<f32>(7.1, 13.9), 0.44, 18.0, 52.0);
+                let c_e = (eval_bowl_octave_organic(uv_m + vec2<f32>(ceps, 0.0), 168.0, vec2<f32>(7.1, 13.9), 0.44, 18.0, 52.0).x
+                         - eval_bowl_octave_organic(uv_m - vec2<f32>(ceps, 0.0), 168.0, vec2<f32>(7.1, 13.9), 0.44, 18.0, 52.0).x) / (2.0 * ceps);
+                let c_n = (eval_bowl_octave_organic(uv_m + vec2<f32>(0.0, ceps), 168.0, vec2<f32>(7.1, 13.9), 0.44, 18.0, 52.0).x
+                         - eval_bowl_octave_organic(uv_m - vec2<f32>(0.0, ceps), 168.0, vec2<f32>(7.1, 13.9), 0.44, 18.0, 52.0).x) / (2.0 * ceps);
+                let cg = (tang_e * c_e + tang_n * c_n) * (meso_crater_w * 1.65);
                 lunar_n = safe_normalize3(lunar_n - (cg - lunar_n * dot(cg, lunar_n)), lunar_n);
-                albedo = albedo * (1.0 + clamp(c0 * 0.024 * meso_crater_w, -0.08, 0.08));
+                let c_sun = c_e * sun_t_dir.x + c_n * sun_t_dir.y;
+                let c_shade = clamp(c_sun * 0.45, -0.10, 0.12) * c0.y;
+                albedo = albedo * (1.0 + (c_shade - 0.028 * c0.y) * meso_crater_w);
             }
-            // Fine-meso rimmed craters (84 m cell = 4032/48, 8-24 m radius) sharpening 500 m -> 7 km
+            // Fine-meso organic craters (84 m cell, 8-24 m radius) sharpening 500 m -> 7 km
             let sub_meso_crater_w = micro_w * micro_band_weight(16.0, px_m) * smoothstep(320.0, 1100.0, dist_m) * (1.0 - smoothstep(5500.0, 11000.0, dist_m));
             if (sub_meso_crater_w > 0.002) {
                 let seps = max(px_m * 0.85, 1.0);
-                let s0 = eval_bowl_octave_s6(uv_m, 84.0, vec2<f32>(-23.4, -17.1), 0.40, 8.0, 24.0);
-                let s_e = (eval_bowl_octave_s6(uv_m + vec2<f32>(seps, 0.0), 84.0, vec2<f32>(-23.4, -17.1), 0.40, 8.0, 24.0)
-                         - eval_bowl_octave_s6(uv_m - vec2<f32>(seps, 0.0), 84.0, vec2<f32>(-23.4, -17.1), 0.40, 8.0, 24.0)) / (2.0 * seps);
-                let s_n = (eval_bowl_octave_s6(uv_m + vec2<f32>(0.0, seps), 84.0, vec2<f32>(-23.4, -17.1), 0.40, 8.0, 24.0)
-                         - eval_bowl_octave_s6(uv_m - vec2<f32>(0.0, seps), 84.0, vec2<f32>(-23.4, -17.1), 0.40, 8.0, 24.0)) / (2.0 * seps);
-                let sg = (tang_e * s_e + tang_n * s_n) * (sub_meso_crater_w * 1.25);
+                let s0 = eval_bowl_octave_organic(uv_m, 84.0, vec2<f32>(-23.4, -17.1), 0.40, 8.0, 24.0);
+                let s_e = (eval_bowl_octave_organic(uv_m + vec2<f32>(seps, 0.0), 84.0, vec2<f32>(-23.4, -17.1), 0.40, 8.0, 24.0).x
+                         - eval_bowl_octave_organic(uv_m - vec2<f32>(seps, 0.0), 84.0, vec2<f32>(-23.4, -17.1), 0.40, 8.0, 24.0).x) / (2.0 * seps);
+                let s_n = (eval_bowl_octave_organic(uv_m + vec2<f32>(0.0, seps), 84.0, vec2<f32>(-23.4, -17.1), 0.40, 8.0, 24.0).x
+                         - eval_bowl_octave_organic(uv_m - vec2<f32>(0.0, seps), 84.0, vec2<f32>(-23.4, -17.1), 0.40, 8.0, 24.0).x) / (2.0 * seps);
+                let sg = (tang_e * s_e + tang_n * s_n) * (sub_meso_crater_w * 1.40);
                 lunar_n = safe_normalize3(lunar_n - (sg - lunar_n * dot(sg, lunar_n)), lunar_n);
-                albedo = albedo * (1.0 + clamp(s0 * 0.018 * sub_meso_crater_w, -0.06, 0.06));
+                let s_sun = s_e * sun_t_dir.x + s_n * sun_t_dir.y;
+                let s_shade = clamp(s_sun * 0.40, -0.09, 0.10) * s0.y;
+                albedo = albedo * (1.0 + (s_shade - 0.020 * s0.y) * sub_meso_crater_w);
             }
 
             // 2) Analytical normal slope of sparse 5-50 m crater bowls, blended smoothly out to 4.8 km.
@@ -1977,10 +2099,27 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let duv_dx_m = select(duv_dx_raw, duv_dx_raw * (max_aniso_len / max(len_dx, 1e-6)), len_dx > max_aniso_len);
             let duv_dy_m = select(duv_dy_raw, duv_dy_raw * (max_aniso_len / max(len_dy, 1e-6)), len_dy > max_aniso_len);
 
+            // Step 10 v4: near/mid bridge (2.4 m -> ~7 m -> ~11 m -> ~24 m) so the 15-80 m ground
+            // behind the lander keeps footprint-filtered regolith relief instead of dropping to clay
+            // where meso_w (smoothstep 180..900 m) is still ~0. Fades in 6..20 m, out 260..820 m.
+            let bridge_w = micro_w * smoothstep(6.0, 20.0, dist_m) * (1.0 - smoothstep(260.0, 820.0, dist_m));
+            if (bridge_w > 0.003) {
+                let bw24 = micro_band_weight(24.0, px_m);
+                let bw11 = micro_band_weight(11.0, px_m);
+                let bw7 = micro_band_weight(6.8, px_m);
+                let beps_b = max(px_m * 0.9, 0.45);
+                let bh = bridge_height(uv_m, bw24, bw11, bw7);
+                let bh_e = (bridge_height(uv_m + vec2<f32>(beps_b, 0.0), bw24, bw11, bw7) - bh) / beps_b;
+                let bh_n = (bridge_height(uv_m + vec2<f32>(0.0, beps_b), bw24, bw11, bw7) - bh) / beps_b;
+                let bg_b = (tang_e * bh_e + tang_n * bh_n) * bridge_w;
+                lunar_n = safe_normalize3(lunar_n - (bg_b - lunar_n * dot(bg_b, lunar_n)), lunar_n);
+                albedo = albedo * (1.0 + clamp(bh * 0.05 * bridge_w, -0.05, 0.05));
+            }
+
             // 3) Continuous 4-octave hex-tiled regolith cascade (168 m -> 48 m -> 14 m -> 2.4 m).
             let fine_w = micro_band_weight(0.65, px_minor) * (1.0 - smoothstep(180.0, 1200.0, dist_m));
-            let broad_w = smoothstep(10.0, 55.0, dist_m) * (1.0 - smoothstep(1800.0, 6000.0, dist_m));
-            let ultra_broad_w = smoothstep(120.0, 600.0, dist_m) * (1.0 - smoothstep(6500.0, 18000.0, dist_m));
+            let broad_w = smoothstep(6.0, 30.0, dist_m) * (1.0 - smoothstep(1800.0, 6000.0, dist_m)) * micro_band_weight(9.0, px_minor);
+            let ultra_broad_w = smoothstep(60.0, 320.0, dist_m) * (1.0 - smoothstep(6500.0, 18000.0, dist_m)) * micro_band_weight(30.0, px_m);
             let macro_s = sample_hex_regolith_layer(uv_m, 14.0, duv_dx_m, duv_dy_m);
             var n_ts = vec3<f32>(macro_s.normal_ts.xy * 0.74, macro_s.normal_ts.z);
             var cav = macro_s.cavity_ao;
@@ -1990,16 +2129,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             if (ultra_broad_w > 0.005) {
                 let ub_s = sample_hex_regolith_layer(uv_m + vec2<f32>(43.1, -29.7), 168.0, duv_dx_m, duv_dy_m);
                 n_ts = safe_normalize3(
-                    vec3<f32>(n_ts.xy + ub_s.normal_ts.xy * 0.95 * ultra_broad_w, n_ts.z * ub_s.normal_ts.z),
+                    vec3<f32>(n_ts.xy + ub_s.normal_ts.xy * (0.95 + 0.55 * mid_boost) * ultra_broad_w, n_ts.z * ub_s.normal_ts.z),
                     vec3<f32>(0.0, 0.0, 1.0),
                 );
                 alb_delta += ub_s.albedo_mod * 0.95 * ultra_broad_w;
             }
-            let macro_hex_w = smoothstep(650.0, 2000.0, dist_m) * (1.0 - smoothstep(10000.0, 18000.0, dist_m));
+            let macro_hex_w = smoothstep(380.0, 1400.0, dist_m) * (1.0 - smoothstep(10000.0, 18000.0, dist_m)) * micro_band_weight(85.0, px_m);
             if (macro_hex_w > 0.005) {
                 let mh_s = sample_hex_regolith_layer(uv_m + vec2<f32>(-87.3, 61.4), 480.0, duv_dx_m, duv_dy_m);
                 n_ts = safe_normalize3(
-                    vec3<f32>(n_ts.xy + mh_s.normal_ts.xy * 1.05 * macro_hex_w, n_ts.z * mh_s.normal_ts.z),
+                    vec3<f32>(n_ts.xy + mh_s.normal_ts.xy * (1.05 + 0.45 * mid_boost) * macro_hex_w, n_ts.z * mh_s.normal_ts.z),
                     vec3<f32>(0.0, 0.0, 1.0),
                 );
                 alb_delta += mh_s.albedo_mod * 1.05 * macro_hex_w;
@@ -2008,7 +2147,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             if (broad_w > 0.005) {
                 let broad_s = sample_hex_regolith_layer(uv_m + vec2<f32>(-19.3, 11.7), 48.0, duv_dx_m, duv_dy_m);
                 n_ts = safe_normalize3(
-                    vec3<f32>(n_ts.xy + broad_s.normal_ts.xy * 0.88 * broad_w, n_ts.z * broad_s.normal_ts.z),
+                    vec3<f32>(n_ts.xy + broad_s.normal_ts.xy * (0.88 + 0.40 * mid_boost) * broad_w, n_ts.z * broad_s.normal_ts.z),
                     vec3<f32>(0.0, 0.0, 1.0),
                 );
                 alb_delta += broad_s.albedo_mod * 0.68 * broad_w;
@@ -2028,8 +2167,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // Attenuate high-frequency tangent bump & micro-shadowing at grazing view angles
             // (eliminates horizontal dark-dash aliasing on steep distant crater/ridge slopes).
             let graze_view_w = smoothstep(0.02, 0.22, max(dot(geom_n, view_dir), 0.0));
-            let sun_graze_w = smoothstep(0.02, 0.22, max(dot(lunar_n, sun), 0.0));
-            let bump_att = mix(0.72, 1.0, graze_view_w) * mix(0.32, 1.0, sun_graze_w);
+            // Step 10 v4: wider, later sun-graze ramp keeps subtle regolith grain on ~10-20 deg
+            // sun-grazing bowl walls instead of a crisp band where bump drops to 32%.
+            let sun_graze_w = smoothstep(-0.02, 0.30, dot(lunar_n, sun));
+            let bump_att = mix(0.72, 1.0, graze_view_w) * mix(0.55, 1.0, sun_graze_w);
             let n_ts_att = safe_normalize3(vec3<f32>(n_ts.xy * bump_att, max(n_ts.z, 0.15)), vec3<f32>(0.0, 0.0, 1.0));
             let micro_n_world = safe_normalize3(
                 tang_e * n_ts_att.x + tang_n * n_ts_att.y + lunar_n * max(n_ts_att.z, 0.15),
