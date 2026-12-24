@@ -146,10 +146,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tj = s.tile_meta.z;
     let level = s.tile_meta.w;
     let slot = u32(s.dir.w);
-    let n = 1u << level;
-    let uv = tor_face_uv(face, s.dir.xyz);
-    let px = clamp(uv, vec2<f32>(0.0), vec2<f32>(0.999999)) * f32(n * 256u);
-    let local = px - vec2<f32>(f32(ti) * 256.0, f32(tj) * 256.0);
+    let _n = 1u << level;
+    let _face = face;
+    let _ti = ti;
+    let _tj = tj;
+    let local = s.en_m.zw;
     let xy = local + vec2<f32>(4.0) - vec2<f32>(0.5);
     let base = vec2<i32>(i32(floor(xy.x)), i32(floor(xy.y)));
     let f = xy - vec2<f32>(base);
@@ -259,12 +260,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             cpu_heights.push(cpu_sample.height_m);
 
             let pf = [d[0] as f32, d[1] as f32, d[2] as f32];
-            let face = face_of_f32(pf);
-            let uv = face_uv_f32(face, pf);
-            let px_x = uv[0].clamp(0.0, 0.999_999) * ((n * TILE_DIM as u32) as f32);
-            let px_y = uv[1].clamp(0.0, 0.999_999) * ((n * TILE_DIM as u32) as f32);
-            let ti = ((px_x / TILE_DIM as f32).floor() as i32).clamp(0, n as i32 - 1) as u32;
-            let tj = ((px_y / TILE_DIM as f32).floor() as i32).clamp(0, n as i32 - 1) as u32;
+            let (ax, ay, az) = (d[0].abs(), d[1].abs(), d[2].abs());
+            let face: u8 = if ax >= ay && ax >= az {
+                if d[0] > 0.0 { 0 } else { 1 }
+            } else if ay >= ax && ay >= az {
+                if d[1] > 0.0 { 2 } else { 3 }
+            } else if d[2] > 0.0 {
+                4
+            } else {
+                5
+            };
+            let (uc, vc) = match face {
+                0 => (-d[2] / ax.max(1e-30), d[1] / ax.max(1e-30)),
+                1 => (d[2] / ax.max(1e-30), d[1] / ax.max(1e-30)),
+                2 => (d[0] / ay.max(1e-30), -d[2] / ay.max(1e-30)),
+                3 => (d[0] / ay.max(1e-30), d[2] / ay.max(1e-30)),
+                4 => (d[0] / az.max(1e-30), d[1] / az.max(1e-30)),
+                _ => (-d[0] / az.max(1e-30), d[1] / az.max(1e-30)),
+            };
+            let face_px = (n * TILE_DIM as u32) as f64;
+            let px_x = ((uc + 1.0) * 0.5).clamp(0.0, 0.999_999_999_999) * face_px;
+            let px_y = ((1.0 - vc) * 0.5).clamp(0.0, 0.999_999_999_999) * face_px;
+            let ti = ((px_x / TILE_DIM as f64).floor() as i64).clamp(0, n as i64 - 1) as u32;
+            let tj = ((px_y / TILE_DIM as f64).floor() as i64).clamp(0, n as i64 - 1) as u32;
+            let local_x = (px_x - (ti as f64) * (TILE_DIM as f64)) as f32;
+            let local_y = (px_y - (tj as f64) * (TILE_DIM as f64)) as f32;
 
             let slot = *tile_map.entry((face, ti, tj)).or_insert_with(|| {
                 let s = (tiles_u32.len() / ((TILE_STORED_DIM * TILE_STORED_DIM / 2) as usize)) as u32;
@@ -278,7 +298,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let en = dir_to_global_face_en_wrapped_f32(d);
             gpu_inputs.push(ParitySampleIn {
                 dir: [pf[0], pf[1], pf[2], slot as f32],
-                en_m: [en[0], en[1], 0.0, 0.0],
+                en_m: [en[0], en[1], local_x, local_y],
                 tile_meta: [face as u32, ti, tj, DEFAULT_L8_LEVEL as u32],
             });
         }

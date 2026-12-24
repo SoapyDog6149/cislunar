@@ -209,6 +209,8 @@ pub struct ContactStepStats {
     pub hull_contacts: usize,
     pub max_penetration_m: f64,
     pub max_normal_force_n: f64,
+    /// Exact peak normal contact force (spring + damping, terrain + boulder) per footpad probe 0..6.
+    pub footpad_normal_forces_n: [f64; 6],
     pub swept_clamps: usize,
 }
 
@@ -228,6 +230,9 @@ pub fn step_200hz_with_400hz_contact<S: LocalSurfaceQuery>(
         agg.hull_contacts = agg.hull_contacts.max(st.hull_contacts);
         agg.max_penetration_m = agg.max_penetration_m.max(st.max_penetration_m);
         agg.max_normal_force_n = agg.max_normal_force_n.max(st.max_normal_force_n);
+        for i in 0..6 {
+            agg.footpad_normal_forces_n[i] = agg.footpad_normal_forces_n[i].max(st.footpad_normal_forces_n[i]);
+        }
         agg.swept_clamps += st.swept_clamps;
     }
     agg
@@ -248,7 +253,15 @@ fn step_400hz_substep<S: LocalSurfaceQuery>(
 
     let mut max_swept_lift = 0.0_f64;
 
+    let mut footpad_idx = 0usize;
     for probe in probes {
+        let cur_fp = if probe.is_footpad && footpad_idx < 6 {
+            let idx = footpad_idx;
+            footpad_idx += 1;
+            Some(idx)
+        } else {
+            None
+        };
         let r_world = quat_rotate(state.quat, probe.pos_body_m);
         let p_world = add3(state.pos_m, r_world);
         let v_probe = add3(state.vel_mps, cross3(omega_world, r_world));
@@ -274,6 +287,9 @@ fn step_400hz_substep<S: LocalSurfaceQuery>(
             // Unilateral inelastic spring-damper (Fn >= 0)
             let fn_mag = (params.k_normal_n_per_m * eff_pen - params.c_normal_ns_per_m * vn).max(0.0);
             stats.max_normal_force_n = stats.max_normal_force_n.max(fn_mag);
+            if let Some(fi) = cur_fp {
+                stats.footpad_normal_forces_n[fi] = stats.footpad_normal_forces_n[fi].max(fn_mag);
+            }
 
             // Tangential velocity for Coulomb static / kinetic friction
             let v_tang = sub3(v_probe, scale3(gnorm, vn));
@@ -327,6 +343,9 @@ fn step_400hz_substep<S: LocalSurfaceQuery>(
                         - params.c_normal_ns_per_m * 1.15 * vn)
                         .max(0.0);
                     stats.max_normal_force_n = stats.max_normal_force_n.max(fn_mag);
+                    if let Some(fi) = cur_fp {
+                        stats.footpad_normal_forces_n[fi] = stats.footpad_normal_forces_n[fi].max(fn_mag);
+                    }
 
                     let v_tang = sub3(v_probe, scale3(bnorm, vn));
                     let vt_speed = norm3(v_tang);

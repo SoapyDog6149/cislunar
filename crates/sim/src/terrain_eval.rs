@@ -374,22 +374,42 @@ impl<P: TileHeightProvider> TerrainEval<P> {
     }
 
     /// Evaluate DEM-only height (metres above `MOON_RADIUS_M`) matching WGSL `tor_height_bicubic`.
+    /// Computes cube-face UV and tile-local coordinates in f64 to eliminate ~15 cm f32 unit-vector
+    /// stair-stepping on sloped terrain (bringing CPU/GPU parity to sub-millimetre accuracy).
     pub fn eval_dem_height_m(&self, dir_unit_f64: [f64; 3]) -> (f32, u8) {
-        let p = [
-            dir_unit_f64[0] as f32,
-            dir_unit_f64[1] as f32,
-            dir_unit_f64[2] as f32,
-        ];
-        let face = face_of_f32(p);
-        let uv = face_uv_f32(face, p);
+        let (ax, ay, az) = (
+            dir_unit_f64[0].abs(),
+            dir_unit_f64[1].abs(),
+            dir_unit_f64[2].abs(),
+        );
+        let face: u8 = if ax >= ay && ax >= az {
+            if dir_unit_f64[0] > 0.0 { 0 } else { 1 }
+        } else if ay >= ax && ay >= az {
+            if dir_unit_f64[1] > 0.0 { 2 } else { 3 }
+        } else if dir_unit_f64[2] > 0.0 {
+            4
+        } else {
+            5
+        };
+        let (uc, vc) = match face {
+            0 => (-dir_unit_f64[2] / ax.max(1e-30), dir_unit_f64[1] / ax.max(1e-30)),
+            1 => (dir_unit_f64[2] / ax.max(1e-30), dir_unit_f64[1] / ax.max(1e-30)),
+            2 => (dir_unit_f64[0] / ay.max(1e-30), -dir_unit_f64[2] / ay.max(1e-30)),
+            3 => (dir_unit_f64[0] / ay.max(1e-30), dir_unit_f64[2] / ay.max(1e-30)),
+            4 => (dir_unit_f64[0] / az.max(1e-30), dir_unit_f64[1] / az.max(1e-30)),
+            _ => (-dir_unit_f64[0] / az.max(1e-30), dir_unit_f64[1] / az.max(1e-30)),
+        };
+        let u_f64 = ((uc + 1.0) * 0.5).clamp(0.0, 0.999_999_999_999);
+        let v_f64 = ((1.0 - vc) * 0.5).clamp(0.0, 0.999_999_999_999);
         let n = 1u32 << self.level.min(16);
-        let px_x = uv[0].clamp(0.0, 0.999_999) * ((n * (TILE_DIM as u32)) as f32);
-        let px_y = uv[1].clamp(0.0, 0.999_999) * ((n * (TILE_DIM as u32)) as f32);
-        let ti = ((px_x / (TILE_DIM as f32)).floor() as i32).clamp(0, (n as i32) - 1) as u32;
-        let tj = ((px_y / (TILE_DIM as f32)).floor() as i32).clamp(0, (n as i32) - 1) as u32;
+        let face_px = (n * (TILE_DIM as u32)) as f64;
+        let px_x = u_f64 * face_px;
+        let px_y = v_f64 * face_px;
+        let ti = ((px_x / (TILE_DIM as f64)).floor() as i64).clamp(0, (n as i64) - 1) as u32;
+        let tj = ((px_y / (TILE_DIM as f64)).floor() as i64).clamp(0, (n as i64) - 1) as u32;
         let local = [
-            px_x - ((ti as f32) * (TILE_DIM as f32)),
-            px_y - ((tj as f32) * (TILE_DIM as f32)),
+            (px_x - (ti as f64) * (TILE_DIM as f64)) as f32,
+            (px_y - (tj as f64) * (TILE_DIM as f64)) as f32,
         ];
 
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());

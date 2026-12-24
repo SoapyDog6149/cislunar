@@ -986,9 +986,10 @@ pub fn build_sldem_clipmap_ex_f64(
 ) -> Result<(CpuMesh, Vec<[f64; 3]>), MoonGlobeError> {
     // (spacing_deg, outer_half_extent_deg).
     // Budget: wgpu default max buffer size 256 MiB ⇒ ≲8.3M verts at 32 B/vert.
-    let near_levels: [(f64, f64); 6] = [
-        (1.0 / (512.0 * 128.0), 0.0014), // ~0.46 m spacing over ±42 m (~32k verts, <= 3.5 mm bowl parity)
-        (1.0 / (512.0 * 12.0), 0.020),  // ~4.9 m spacing over ±606 m (~60k verts)
+    let near_levels: [(f64, f64); 7] = [
+        (1.0 / (512.0 * 256.0), 0.00036), // ~0.23 m spacing over ±10.9 m (~9k verts, <= 2.5 mm curved bowl parity)
+        (1.0 / (512.0 * 128.0), 0.0014),  // ~0.46 m spacing over ±42 m (~32k verts)
+        (1.0 / (512.0 * 12.0), 0.020),    // ~4.9 m spacing over ±606 m (~60k verts)
         (1.0 / 512.0, 1.25),
         (2.0 / 512.0, 3.0),
         (4.0 / 512.0, 7.0),
@@ -1011,7 +1012,7 @@ pub fn build_sldem_clipmap_ex_f64(
     let mut indices: Vec<u32> = Vec::new();
     let mut inner = 0.0_f64;
     for &(spacing, outer) in levels {
-        let spacing = spacing.max(1.0 / (512.0 * 128.0));
+        let spacing = spacing.max(1.0 / (512.0 * 256.0));
         let n = ((2.0 * outer / spacing).ceil() as u32).max(2);
         let posts = n + 1;
         let base = positions.len() as u32;

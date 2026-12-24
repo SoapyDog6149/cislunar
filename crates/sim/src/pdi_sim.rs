@@ -668,17 +668,7 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
         }
         self.peak_leg_load_n = self.peak_leg_load_n.max(st.max_normal_force_n);
         for i in 0..6 {
-            // Track per-footpad load estimate when in contact
-            let fp_w = quat_rotate(cs.quat, FOOTPADS_BODY_M[i]);
-            let px = cs.pos_m[0] + fp_w[0];
-            let py = cs.pos_m[1] + fp_w[1];
-            let pz = cs.pos_m[2] + fp_w[2];
-            let (gz, _) = surface.query_enu(px, py);
-            let pen = (gz - (pz - 0.16)).max(0.0);
-            if pen > 0.0 {
-                let fn_i = self.contact_params.k_normal_n_per_m * pen;
-                self.peak_leg_loads_n[i] = self.peak_leg_loads_n[i].max(fn_i);
-            }
+            self.peak_leg_loads_n[i] = self.peak_leg_loads_n[i].max(st.footpad_normal_forces_n[i]);
         }
         let tilt = cs.tilt_deg();
         self.max_tilt_deg = self.max_tilt_deg.max(tilt);
@@ -848,6 +838,13 @@ mod tests {
             assert!(s.prop_remaining_kg > 10.0, "ran out of propellant: {}", s.prop_remaining_kg);
             assert!(s.touchdown_v_vert_mps.abs() < 3.5, "hard vertical touchdown: {}", s.touchdown_v_vert_mps);
             assert!(s.settled_tilt_deg < 20.0, "tipped over: {}", s.settled_tilt_deg);
+            let max_6 = s.peak_leg_loads_n.iter().copied().fold(0.0_f64, f64::max);
+            assert!(
+                (s.peak_leg_load_n - max_6).abs() < 1e-3,
+                "peak_leg_load_n ({}) must match max of 6 legs ({})",
+                s.peak_leg_load_n,
+                max_6
+            );
         }
     }
 }
