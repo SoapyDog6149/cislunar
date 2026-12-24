@@ -3291,8 +3291,11 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "egui",
+ "glam",
  "image",
+ "render",
  "serde",
+ "sim",
  "toml",
 ]
 

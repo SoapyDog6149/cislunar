@@ -5,6 +5,7 @@
 //! utilitarian aerospace design system.
 
 pub mod contracts;
+pub mod flight;
 pub mod mock;
 pub mod screens;
 pub mod theme;
@@ -12,6 +13,7 @@ pub mod theme;
 use std::time::Instant;
 
 use contracts::{LoaderHandle, ScenarioManifest, Settings, VehicleManifest};
+use flight::{LiveFlightSession, RealScenarioLoader};
 use mock::{MockLoader, StartPhase, curated_apollo_slides, default_scenario, default_vehicle};
 use screens::boot::{BootAction, BootSplashState};
 use screens::config::{ConfigAction, CustomizeTab, MapZoomMode, MissionConfigState, RightScrollTarget};
@@ -53,6 +55,9 @@ pub struct CislunarUiApp {
     pub loading_state: ScenarioLoadingState,
     pub boot_loader: MockLoader,
     pub scenario_loader: MockLoader,
+    pub real_loader: RealScenarioLoader,
+    pub live_flight: Option<Box<LiveFlightSession>>,
+    viewport_tex: Option<egui::TextureHandle>,
     boot_finish_dwell_s: f32,
     demo_tour_active: bool,
     demo_tour_start: Option<Instant>,
@@ -71,6 +76,13 @@ impl Default for CislunarUiApp {
 }
 
 impl CislunarUiApp {
+    /// Cleanly shut down active flight session & async worker threads.
+    pub fn shutdown_flight(&mut self) {
+        if let Some(flight) = self.live_flight.take() {
+            flight.shutdown();
+        }
+    }
+
     pub fn new() -> Self {
         let mut config_state = MissionConfigState::new();
         // Start decoding LRO WAC global mosaic & vehicle renders immediately during BootLoading.
@@ -88,6 +100,9 @@ impl CislunarUiApp {
             loading_state: ScenarioLoadingState::default(),
             boot_loader: MockLoader::boot_default(),
             scenario_loader: MockLoader::scenario_default(),
+            real_loader: RealScenarioLoader::default(),
+            live_flight: None,
+            viewport_tex: None,
             boot_finish_dwell_s: 0.0_f32,
             demo_tour_active: false,
             demo_tour_start: None,
@@ -381,7 +396,8 @@ impl eframe::App for CislunarUiApp {
                         &self.scenario,
                     ) {
                         MenuAction::ResumeLastMission => {
-                            self.scenario_loader.reset();
+                            self.shutdown_flight();
+                            self.real_loader.start(&self.scenario, self.settings.quality_tier, 1280, 720);
                             self.state = AppState::ScenarioLoading;
                         }
                         MenuAction::NewMission => {
@@ -405,7 +421,8 @@ impl eframe::App for CislunarUiApp {
                     }
                     ConfigAction::LaunchMission => {
                         self.sync_from_config();
-                        self.scenario_loader.reset();
+                        self.shutdown_flight();
+                        self.real_loader.start(&self.scenario, self.settings.quality_tier, 1280, 720);
                         self.state = AppState::ScenarioLoading;
                     }
                     ConfigAction::None => {}
@@ -417,8 +434,13 @@ impl eframe::App for CislunarUiApp {
                     SettingsAction::Applied | SettingsAction::None => {}
                 },
                 AppState::ScenarioLoading => {
-                    self.scenario_loader.tick(raw_dt_s);
-                    let progress = self.scenario_loader.progress();
+                    let progress = if self.demo_tour_active {
+                        self.scenario_loader.tick(raw_dt_s);
+                        self.scenario_loader.progress()
+                    } else {
+                        self.real_loader.tick(raw_dt_s);
+                        self.real_loader.progress()
+                    };
                     let backdrop_path = self.config_state.selected_site().backdrop_photo_path;
                     match screens::loading::show(
                         ui,
@@ -428,20 +450,49 @@ impl eframe::App for CislunarUiApp {
                         &self.scenario,
                         &progress,
                     ) {
-                        LoadingAction::BackToMenu => self.state = AppState::MissionConfig,
+                        LoadingAction::BackToMenu => {
+                            self.real_loader.cancel();
+                            self.state = AppState::MissionConfig;
+                        }
                         LoadingAction::EnterInGame => {
                             if !self.demo_tour_active {
-                                self.state = AppState::InGame;
+                                if let Some(flight) = self.real_loader.take_ready_flight() {
+                                    self.live_flight = Some(flight);
+                                    self.state = AppState::InGame;
+                                }
                             }
                         }
                         LoadingAction::None => {}
                     }
                 }
                 AppState::InGame => {
-                    if screens::hud::show(ui, &self.vehicle, &self.scenario)
-                        == HudAction::ReturnToMenu
-                    {
-                        self.state = AppState::MainMenu;
+                    if let Some(ref mut flight) = self.live_flight {
+                        flight.step_and_render(raw_dt_s);
+                        match screens::hud::show(
+                            ctx,
+                            ui,
+                            &self.vehicle,
+                            &self.scenario,
+                            flight,
+                            &mut self.viewport_tex,
+                        ) {
+                            HudAction::Restart => {
+                                self.shutdown_flight();
+                                self.real_loader.start(&self.scenario, self.settings.quality_tier, 1280, 720);
+                                self.state = AppState::ScenarioLoading;
+                            }
+                            HudAction::ReturnToSiteSelect => {
+                                self.shutdown_flight();
+                                self.state = AppState::MissionConfig;
+                            }
+                            HudAction::ReturnToMenu => {
+                                self.shutdown_flight();
+                                self.state = AppState::MainMenu;
+                            }
+                            HudAction::None => {}
+                        }
+                    } else {
+                        self.state = AppState::MissionConfig;
                     }
                 }
             });
