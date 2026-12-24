@@ -50,9 +50,10 @@ impl WarpMode {
             WarpMode::Realtime => 1.0,
             WarpMode::Fixed(w) => w.max(0.1),
             WarpMode::Adaptive => {
-                if telem.phase == PdiPhase::LandedRest || telem.phase == PdiPhase::TouchdownSettle {
-                    1.0
-                } else if telem.hat_m < 45.0 {
+                if telem.phase == PdiPhase::LandedRest
+                    || telem.phase == PdiPhase::TouchdownSettle
+                    || telem.hat_m < 45.0
+                {
                     1.0
                 } else if telem.hat_m < 300.0 {
                     2.0
@@ -249,7 +250,7 @@ impl Drop for Mp4Recorder {
 
 impl Mp4Recorder {
     fn start(out_dir: &Path, width: u32, height: u32, fps: f64) -> Result<Self, String> {
-        if width % 2 != 0 || height % 2 != 0 {
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(format!(
                 "MP4 capture needs even width/height for yuv420p, got {width}x{height}"
             ));
@@ -741,10 +742,10 @@ impl LiveApp {
     }
 
     fn is_done(&self) -> bool {
-        if let Some(max_f) = self.cfg.max_frames {
-            if self.index >= max_f {
-                return true;
-            }
+        if let Some(max_f) = self.cfg.max_frames
+            && self.index >= max_f
+        {
+            return true;
         }
         if self.cfg.legacy_path {
             let total = self
@@ -1120,6 +1121,12 @@ impl ApplicationHandler for LiveApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if interrupted() && !self.finished {
+            eprintln!("interrupted (Ctrl-C/SIGTERM): finalizing MP4 after {} frames", self.index);
+            self.finish_capture();
+            event_loop.exit();
+            return;
+        }
         if self.fatal.is_some() {
             event_loop.exit();
             return;
@@ -1305,8 +1312,56 @@ fn run_headless_sim(cfg: &CliConfig) {
     }
 }
 
+/// Set by the Ctrl-C / SIGTERM / console-close handler. The render loops poll it and finalize
+/// the MP4 (moov atom) cleanly instead of dying with an unfinished recording.
+static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn interrupted() -> bool {
+    INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(unix)]
+fn install_interrupt_handler() {
+    extern "C" fn on_signal(_sig: i32) {
+        INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    // SAFETY: the handler only stores to a lock-free atomic, which is async-signal-safe.
+    unsafe {
+        signal(SIGINT, on_signal);
+        signal(SIGTERM, on_signal);
+    }
+}
+
+#[cfg(windows)]
+fn install_interrupt_handler() {
+    unsafe extern "system" fn on_ctrl(_ctrl_type: u32) -> i32 {
+        INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+        1 // handled: keep the process alive until the MP4 is finalized
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    // SAFETY: the handler only stores to a lock-free atomic.
+    unsafe {
+        SetConsoleCtrlHandler(Some(on_ctrl), 1);
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn install_interrupt_handler() {}
+
 fn main() {
     let cfg = parse_cli();
+    install_interrupt_handler();
 
     if cfg.headless_sim {
         run_headless_sim(&cfg);
@@ -1373,14 +1428,19 @@ fn main() {
 
     if headless {
         while !app.is_done() {
+            if interrupted() {
+                eprintln!("interrupted (Ctrl-C/SIGTERM): finalizing MP4 after {} frames", app.index);
+                break;
+            }
             if let Err(e) = app.render_next() {
                 eprintln!("headless render failed: {e}");
                 app.finish_capture();
                 std::process::exit(1);
             }
         }
-        if save_closeup {
-            if let Some(sess) = app.session.as_mut() {
+        if save_closeup
+            && let Some(sess) = app.session.as_mut()
+        {
                 let site = DescentSite {
                     lat_deg: app.cfg.site.0,
                     lon_east_deg: app.cfg.site.1,
@@ -1410,7 +1470,6 @@ fn main() {
                         let _ = img.save(&p);
                         eprintln!("saved footpad closeup -> {}", p.display());
                     }
-                }
             }
         }
         app.finish_capture();

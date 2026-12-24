@@ -37,6 +37,7 @@ impl Vertex {
     }
 }
 
+#[derive(Clone)]
 pub struct GpuMesh {
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
@@ -61,6 +62,38 @@ impl GpuMesh {
             index_buffer,
             index_count: indices.len() as u32,
             index_format: wgpu::IndexFormat::Uint32,
+        }
+    }
+
+    /// Upload a reusable GPU mesh whose vertex buffer supports in-place `queue.write_buffer`
+    /// updates without reallocating VRAM every frame (prevents DX12 heap churn on 6 GB GPUs).
+    pub fn upload_updatable(device: &wgpu::Device, vertices: &[Vertex], indices: &[u32]) -> Self {
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("mesh-vertices-reusable"),
+            contents: bytemuck::cast_slice(vertices),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("mesh-indices-reusable"),
+            contents: bytemuck::cast_slice(indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        Self {
+            vertex_buffer,
+            index_buffer,
+            index_count: indices.len() as u32,
+            index_format: wgpu::IndexFormat::Uint32,
+        }
+    }
+
+    /// Update vertex positions in-place when vertex/index counts match, avoiding buffer reallocation.
+    pub fn update_vertices(&self, queue: &wgpu::Queue, vertices: &[Vertex]) -> bool {
+        let bytes = bytemuck::cast_slice::<Vertex, u8>(vertices);
+        if bytes.len() as u64 == self.vertex_buffer.size() {
+            queue.write_buffer(&self.vertex_buffer, 0, bytes);
+            true
+        } else {
+            false
         }
     }
 }

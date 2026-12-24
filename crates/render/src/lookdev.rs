@@ -1083,6 +1083,7 @@ pub struct LookdevSession {
     color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
     globe_collar_cache: Option<GlobeCollarCache>,
+    collar_gpu_cache: Option<(GlobeCollarKey, GpuMesh)>,
 }
 
 
@@ -1887,6 +1888,7 @@ impl LookdevSession {
             color_format,
             depth_format,
             globe_collar_cache: None,
+            collar_gpu_cache: None,
         })
     }
 
@@ -2644,19 +2646,25 @@ impl LookdevSession {
             } else {
                 lookdev_site_deg()
             };
-            // Snap collar center to discrete 0.02 deg (~600 m) grid quanta (or anchor directly to
-            // lookdev_site_deg() when within ~3 km of the landing site) so persistent descent frames
-            // reuse the cached collar instead of rebuilding on sub-millidegree target drift.
+            // Snap collar center to discrete grid quanta so persistent descent frames reuse the
+            // cached collar instead of rebuilding on sub-millidegree target drift.
+            // Below 18 km the collar carries ~0.46 m near rings spanning only +/-42 m around its
+            // centre, so snap the centre to ~12 m quanta (max offset ~8.5 m per axis) and keep it
+            // on the active camera target: the fine rings then always sit under the lander at any
+            // lunar coordinate (no anchor to the fixed Reiner Gamma lookdev site). Above 18 km
+            // (incl. 100 km LLO) keep the previous 0.02 deg snap / Reiner anchor bit-unchanged.
+            let collar_near_field = (eye.length() - MOON_RADIUS_M).max(0.0) < 18_000.0;
             let (site_lat_ref, site_lon_ref) = lookdev_site_deg();
-            let near_site = (active_site_deg.0 - site_lat_ref).abs() < 0.10
+            let near_site = !collar_near_field
+                && (active_site_deg.0 - site_lat_ref).abs() < 0.10
                 && (active_site_deg.1 - site_lon_ref).abs() < 0.10;
             let (collar_lat, collar_lon) = if near_site {
                 (site_lat_ref, site_lon_ref)
             } else {
-                const Q: f64 = 0.02;
+                let q: f64 = if collar_near_field { 0.0004 } else { 0.02 };
                 (
-                    (active_site_deg.0 / Q).round() * Q,
-                    (active_site_deg.1 / Q).round() * Q,
+                    (active_site_deg.0 / q).round() * q,
+                    (active_site_deg.1 / q).round() * q,
                 )
             };
             let lod = moon_globe::select_globe_lod(
@@ -3223,8 +3231,30 @@ impl LookdevSession {
                             uv: v.uv,
                         });
                     }
+                    let collar_key = self.globe_collar_cache.as_ref().map(|c| c.key);
+                    let reused_mesh = if let (Some(k), Some((ck, gm))) =
+                        (collar_key, self.collar_gpu_cache.as_ref())
+                    {
+                        if *ck == k && gm.index_count == collar.indices.len() as u32 && gm.update_vertices(queue, &verts) {
+                            Some(gm.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let mesh = match reused_mesh {
+                        Some(m) => m,
+                        None => {
+                            let m = GpuMesh::upload_updatable(device, &verts, &collar.indices);
+                            if let Some(k) = collar_key {
+                                self.collar_gpu_cache = Some((k, m.clone()));
+                            }
+                            m
+                        }
+                    };
                     DrawItem {
-                        mesh: GpuMesh::upload(device, &verts, &collar.indices),
+                        mesh,
                         bind_group: material_bgs["nasa_lunar_collar"].clone(),
                         role: DrawRole::Underlay,
                     }
@@ -4301,7 +4331,7 @@ mod tests {
             -58.9,
             8,
         );
-        let spacing_deg = 1.0 / (512.0 * 96.0); // ~1.23 m inner ring spacing
+        let spacing_deg = 1.0 / (512.0 * 128.0); // ~0.46 m inner ring spacing matching moon_globe
         let half_deg = 0.0010_f64; // ±30 m test patch
         let mut worst_diff_mm = 0.0_f64;
         let mut worst_jac_mm = 0.0_f64;

@@ -59,6 +59,50 @@ fn find_dll_path(dll_name: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+/// Read the VS_FIXEDFILEINFO file version of a PE DLL without extra dependencies.
+/// Returns (major, minor, build, revision), e.g. (1, 8, 2502, 11).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn pe_file_version(path: &std::path::Path) -> Option<(u16, u16, u16, u16)> {
+    pe_file_version_from_bytes(&std::fs::read(path).ok()?)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn pe_file_version_from_bytes(data: &[u8]) -> Option<(u16, u16, u16, u16)> {
+    let sig = [0xbd, 0x04, 0xef, 0xfe]; // VS_FIXEDFILEINFO signature 0xFEEF04BD, little endian
+    let mut i = 0usize;
+    while i + 16 <= data.len() {
+        if data[i..i + 4] == sig {
+            let ms = u32::from_le_bytes(data[i + 8..i + 12].try_into().ok()?);
+            let ls = u32::from_le_bytes(data[i + 12..i + 16].try_into().ok()?);
+            return Some((
+                (ms >> 16) as u16,
+                (ms & 0xffff) as u16,
+                (ls >> 16) as u16,
+                (ls & 0xffff) as u16,
+            ));
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn dll_version_note(path: &std::path::Path) -> String {
+    match pe_file_version(path) {
+        Some((a, b, c, d)) => {
+            let v = format!("{a}.{b}.{c}.{d}");
+            if a == 1 && b >= 8 {
+                format!(" [version {v} OK]")
+            } else {
+                format!(
+                    " [version {v} OUTDATED/MISMATCHED: DXC 1.8.x required; this DLL can cause Device(Lost)]"
+                )
+            }
+        }
+        None => " [version unreadable]".to_string(),
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn log_windows_dxc_diagnostic() -> (String, String) {
     let dxc = find_dll_path("dxcompiler.dll");
@@ -66,9 +110,11 @@ fn log_windows_dxc_diagnostic() -> (String, String) {
     match (&dxc, &dxil) {
         (Some(dxc_p), Some(dxil_p)) => {
             eprintln!(
-                "dx12 DynamicDxc: dxcompiler={} dxil={} (require matching Windows SDK 10.0.26100 / 1.8.2502.11 pair; outdated dxil.dll 101.6.2112.13 causes Device(Lost))",
+                "dx12 DynamicDxc: dxcompiler={}{} dxil={}{} (require matching Windows SDK 10.0.26100 / 1.8.2502.11 pair; outdated dxil.dll 101.6.2112.13 causes Device(Lost))",
                 dxc_p.display(),
-                dxil_p.display()
+                dll_version_note(dxc_p),
+                dxil_p.display(),
+                dll_version_note(dxil_p)
             );
             (
                 dxc_p.to_string_lossy().into_owned(),
@@ -196,4 +242,36 @@ fn detect_tier(info: &wgpu::AdapterInfo) -> QualityTier {
         return QualityTier::Low;
     }
     QualityTier::Medium
+}
+
+#[cfg(test)]
+mod pe_version_tests {
+    use super::pe_file_version_from_bytes;
+
+    fn fixed_info(ms: u32, ls: u32) -> Vec<u8> {
+        let mut v = b"MZ\x00synthetic PE prefix".to_vec();
+        v.extend_from_slice(&[0xbd, 0x04, 0xef, 0xfe]); // dwSignature
+        v.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // dwStrucVersion
+        v.extend_from_slice(&ms.to_le_bytes());
+        v.extend_from_slice(&ls.to_le_bytes());
+        v
+    }
+
+    #[test]
+    fn parses_dxc_1_8_2502_11() {
+        let bytes = fixed_info((1 << 16) | 8, (2502 << 16) | 11);
+        assert_eq!(pe_file_version_from_bytes(&bytes), Some((1, 8, 2502, 11)));
+    }
+
+    #[test]
+    fn parses_outdated_dxil_101_6_2112_13() {
+        let bytes = fixed_info((101 << 16) | 6, (2112 << 16) | 13);
+        assert_eq!(pe_file_version_from_bytes(&bytes), Some((101, 6, 2112, 13)));
+    }
+
+    #[test]
+    fn missing_or_truncated_signature_returns_none() {
+        assert_eq!(pe_file_version_from_bytes(b"no version resource here"), None);
+        assert_eq!(pe_file_version_from_bytes(&[0xbd, 0x04, 0xef, 0xfe, 0, 0]), None);
+    }
 }

@@ -120,15 +120,17 @@ fn eval_bowl_octave_s6(
     let p = en_m / cell_m + seed_off;
     let ip = floor(p);
     let fp = p - ip;
+    let period = max(round(4032.0 / cell_m), 1.0);
     var h_sum = 0.0;
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
             let cell = ip + vec2<f32>(f32(dx), f32(dy));
-            let rnd = hash23_bowl_s6(cell);
+            let wcell = cell - floor(cell / period) * period;
+            let rnd = hash23_bowl_s6(wcell);
             if (rnd.x > occupancy) {
                 continue;
             }
-            let rnd2 = hash23_bowl_s6(cell + vec2<f32>(41.3, -27.9));
+            let rnd2 = hash23_bowl_s6(wcell + vec2<f32>(41.3, -27.9));
             let ctr = vec2<f32>(f32(dx), f32(dy)) + vec2<f32>(0.18 + 0.64 * rnd.y, 0.18 + 0.64 * rnd.z);
             let v = (fp - ctr) * cell_m;
             let dist_m = length(v);
@@ -1473,15 +1475,28 @@ fn hash23_micro(p: vec2<f32>) -> vec3<f32> {
     return fract((p3.xxy + p3.yzz) * p3.zyx);
 }
 
-fn vnoise2(p: vec2<f32>) -> f32 {
+// Wrap integer lattice indices into [0, period) so noise is exactly periodic over the
+// GLOBAL_DETAIL_WRAP_M (4032 m) tile (period = lattice cells per tile; 0 = no wrapping).
+fn wrap_lattice(i: vec2<f32>, period: vec2<f32>) -> vec2<f32> {
+    if (period.x <= 0.0) {
+        return i;
+    }
+    return i - floor(i / period) * period;
+}
+
+fn vnoise2_periodic(p: vec2<f32>, period: vec2<f32>) -> f32 {
     let i = floor(p);
     let f = fract(p);
     let u = f * f * (3.0 - 2.0 * f);
-    let a = hash23_micro(i + vec2<f32>(0.0, 0.0)).x;
-    let b = hash23_micro(i + vec2<f32>(1.0, 0.0)).x;
-    let c = hash23_micro(i + vec2<f32>(0.0, 1.0)).x;
-    let d = hash23_micro(i + vec2<f32>(1.0, 1.0)).x;
+    let a = hash23_micro(wrap_lattice(i + vec2<f32>(0.0, 0.0), period)).x;
+    let b = hash23_micro(wrap_lattice(i + vec2<f32>(1.0, 0.0), period)).x;
+    let c = hash23_micro(wrap_lattice(i + vec2<f32>(0.0, 1.0), period)).x;
+    let d = hash23_micro(wrap_lattice(i + vec2<f32>(1.0, 1.0), period)).x;
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y) * 2.0 - 1.0;
+}
+
+fn vnoise2(p: vec2<f32>) -> f32 {
+    return vnoise2_periodic(p, vec2<f32>(0.0, 0.0));
 }
 
 // Band-limit an octave smoothly when octave_wavelength < ~2.5 * pixel_world_footprint.
@@ -1501,22 +1516,24 @@ fn eval_meso_ridged_fbm(en_m: vec2<f32>, px_m: f32) -> f32 {
     var acc = 0.0;
     var wsum = 0.0;
 
-    // Octave 0: ~220 m rocky ridges/hummocks
-    let w0 = micro_band_weight(220.0, px_m);
+    // Octave 0: ~224 m rocky ridges/hummocks. Wavelengths are exact divisors of the 4032 m
+    // detail wrap (224 m: 18 cells, warp at 0.5x: 36 cells) and lattices wrap, so the field is
+    // seamless and does not pop when the camera crosses a 4032 m wrap boundary.
+    let w0 = micro_band_weight(224.0, px_m);
     if (w0 > 0.005) {
-        let p0 = en_m / 220.0;
-        let q0 = vec2<f32>(vnoise2(p0 * 0.65 + vec2<f32>(3.1, 7.4)), vnoise2(p0 * 0.65 + vec2<f32>(19.7, -11.2))) * 0.35;
-        let r0 = (1.0 - abs(vnoise2(p0 + q0))) * 2.0 - 1.0;
+        let p0 = en_m / 224.0;
+        let q0 = vec2<f32>(vnoise2_periodic(p0 * 0.5 + vec2<f32>(3.1, 7.4), vec2<f32>(36.0)), vnoise2_periodic(p0 * 0.5 + vec2<f32>(19.7, -11.2), vec2<f32>(36.0))) * 0.35;
+        let r0 = (1.0 - abs(vnoise2_periodic(p0 + q0, vec2<f32>(18.0)))) * 2.0 - 1.0;
         acc += r0 * 0.55 * w0;
         wsum += 0.55 * w0;
     }
 
-    // Octave 1: ~90 m hummocky micro-topography
-    let w1 = micro_band_weight(90.0, px_m);
+    // Octave 1: ~96 m hummocky micro-topography (42 cells per 4032 m; warp at 0.5x: 84 cells)
+    let w1 = micro_band_weight(96.0, px_m);
     if (w1 > 0.005) {
-        let p1 = en_m / 90.0 + vec2<f32>(13.7, -21.3);
-        let q1 = vec2<f32>(vnoise2(p1 * 0.72 + vec2<f32>(-5.3, 9.1)), vnoise2(p1 * 0.72 + vec2<f32>(14.2, 6.8))) * 0.30;
-        let r1 = (1.0 - abs(vnoise2(p1 + q1))) * 2.0 - 1.0;
+        let p1 = en_m / 96.0 + vec2<f32>(13.7, -21.3);
+        let q1 = vec2<f32>(vnoise2_periodic(p1 * 0.5 + vec2<f32>(-5.3, 9.1), vec2<f32>(84.0)), vnoise2_periodic(p1 * 0.5 + vec2<f32>(14.2, 6.8), vec2<f32>(84.0))) * 0.30;
+        let r1 = (1.0 - abs(vnoise2_periodic(p1 + q1, vec2<f32>(42.0)))) * 2.0 - 1.0;
         acc += r1 * 0.32 * w1;
         wsum += 0.32 * w1;
     }
@@ -1525,7 +1542,7 @@ fn eval_meso_ridged_fbm(en_m: vec2<f32>, px_m: f32) -> f32 {
     let w2 = micro_band_weight(36.0, px_m);
     if (w2 > 0.005) {
         let p2 = en_m / 36.0 + vec2<f32>(-31.4, 17.9);
-        let r2 = (1.0 - abs(vnoise2(p2))) * 2.0 - 1.0;
+        let r2 = (1.0 - abs(vnoise2_periodic(p2, vec2<f32>(112.0)))) * 2.0 - 1.0;
         acc += r2 * 0.18 * w2;
         wsum += 0.18 * w2;
     }
@@ -1832,15 +1849,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 lunar_n = safe_normalize3(lunar_n - (mg - lunar_n * dot(mg, lunar_n)), lunar_n);
                 albedo = albedo * (1.0 + clamp(mh0 * 0.095 * meso_w, -0.10, 0.10));
             }
-            // Macro-meso rimmed craters (420 m cell, 45-135 m radius) bridging 1 km -> 16 km
+            // Macro-meso rimmed craters (448 m cell = 4032/9, 45-135 m radius) bridging 1 km -> 16 km
             let macro_crater_w = micro_w * micro_band_weight(90.0, px_m) * smoothstep(450.0, 1400.0, dist_m) * (1.0 - smoothstep(11000.0, 22000.0, dist_m));
             if (macro_crater_w > 0.002) {
                 let ceps_m = max(px_m * 1.2, 3.5);
-                let cm0 = eval_bowl_octave_s6(uv_m, 420.0, vec2<f32>(-13.7, 29.1), 0.32, 45.0, 135.0);
-                let cm_e = (eval_bowl_octave_s6(uv_m + vec2<f32>(ceps_m, 0.0), 420.0, vec2<f32>(-13.7, 29.1), 0.32, 45.0, 135.0)
-                          - eval_bowl_octave_s6(uv_m - vec2<f32>(ceps_m, 0.0), 420.0, vec2<f32>(-13.7, 29.1), 0.32, 45.0, 135.0)) / (2.0 * ceps_m);
-                let cm_n = (eval_bowl_octave_s6(uv_m + vec2<f32>(0.0, ceps_m), 420.0, vec2<f32>(-13.7, 29.1), 0.32, 45.0, 135.0)
-                          - eval_bowl_octave_s6(uv_m - vec2<f32>(0.0, ceps_m), 420.0, vec2<f32>(-13.7, 29.1), 0.32, 45.0, 135.0)) / (2.0 * ceps_m);
+                let cm0 = eval_bowl_octave_s6(uv_m, 448.0, vec2<f32>(-13.7, 29.1), 0.32, 45.0, 135.0);
+                let cm_e = (eval_bowl_octave_s6(uv_m + vec2<f32>(ceps_m, 0.0), 448.0, vec2<f32>(-13.7, 29.1), 0.32, 45.0, 135.0)
+                          - eval_bowl_octave_s6(uv_m - vec2<f32>(ceps_m, 0.0), 448.0, vec2<f32>(-13.7, 29.1), 0.32, 45.0, 135.0)) / (2.0 * ceps_m);
+                let cm_n = (eval_bowl_octave_s6(uv_m + vec2<f32>(0.0, ceps_m), 448.0, vec2<f32>(-13.7, 29.1), 0.32, 45.0, 135.0)
+                          - eval_bowl_octave_s6(uv_m - vec2<f32>(0.0, ceps_m), 448.0, vec2<f32>(-13.7, 29.1), 0.32, 45.0, 135.0)) / (2.0 * ceps_m);
                 let cmg = (tang_e * cm_e + tang_n * cm_n) * (macro_crater_w * 1.15);
                 lunar_n = safe_normalize3(lunar_n - (cmg - lunar_n * dot(cmg, lunar_n)), lunar_n);
                 albedo = albedo * (1.0 + clamp(cm0 * 0.012 * macro_crater_w, -0.07, 0.07));

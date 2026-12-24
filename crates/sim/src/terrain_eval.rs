@@ -177,16 +177,19 @@ fn eval_bowl_octave_f32(
     let fpx = px - ipx;
     let fpy = py - ipy;
 
+    let period = ((GLOBAL_DETAIL_WRAP_M as f32) / cell_m).round().max(1.0);
     let mut h_sum = 0.0_f32;
     for dy in -1..=1 {
         for dx in -1..=1 {
             let cx = ipx + (dx as f32);
             let cy = ipy + (dy as f32);
-            let rnd = hash23_bowl_f32([cx, cy]);
+            let wx = cx - (cx / period).floor() * period;
+            let wy = cy - (cy / period).floor() * period;
+            let rnd = hash23_bowl_f32([wx, wy]);
             if rnd[0] > occupancy {
                 continue;
             }
-            let rnd2 = hash23_bowl_f32([cx + 41.3, cy - 27.9]);
+            let rnd2 = hash23_bowl_f32([wx + 41.3, wy - 27.9]);
             let ctr_x = (dx as f32) + 0.18 + 0.64 * rnd[1];
             let ctr_y = (dy as f32) + 0.18 + 0.64 * rnd[2];
             let vx = (fpx - ctr_x) * cell_m;
@@ -540,5 +543,25 @@ mod tests {
     fn decode_r16_texel_handles_short_slice_without_panic() {
         assert_eq!(decode_r16_texel_m(&[], 0, 0), 0.0);
         assert_eq!(decode_r16_texel_m(&[0u8; 16], 100, 100), 0.0);
+    }
+
+    #[test]
+    fn sparse_crater_bowls_seamless_across_4032m_wrap() {
+        let half = (GLOBAL_DETAIL_WRAP_M * 0.5) as f32;
+        for step in -20..=20 {
+            let y = (step as f32) * 87.3;
+            let h_pos = eval_sparse_crater_bowls_en_f32([half - 0.01, y]);
+            let h_neg = eval_sparse_crater_bowls_en_f32([-half + 0.01, y]);
+            assert!(
+                (h_pos - h_neg).abs() < 0.02,
+                "4032m X wrap seam discontinuity at y={y}: h_pos={h_pos} h_neg={h_neg}"
+            );
+            let hx_pos = eval_sparse_crater_bowls_en_f32([y, half - 0.01]);
+            let hx_neg = eval_sparse_crater_bowls_en_f32([y, -half + 0.01]);
+            assert!(
+                (hx_pos - hx_neg).abs() < 0.02,
+                "4032m Y wrap seam discontinuity at x={y}: h_pos={hx_pos} h_neg={hx_neg}"
+            );
+        }
     }
 }

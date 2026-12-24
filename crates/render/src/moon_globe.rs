@@ -987,7 +987,7 @@ pub fn build_sldem_clipmap_ex_f64(
     // (spacing_deg, outer_half_extent_deg).
     // Budget: wgpu default max buffer size 256 MiB ⇒ ≲8.3M verts at 32 B/vert.
     let near_levels: [(f64, f64); 6] = [
-        (1.0 / (512.0 * 96.0), 0.0015), // ~0.62 m spacing over ±45 m (~21k verts, <= 3.5 mm bowl parity)
+        (1.0 / (512.0 * 128.0), 0.0014), // ~0.46 m spacing over ±42 m (~32k verts, <= 3.5 mm bowl parity)
         (1.0 / (512.0 * 12.0), 0.020),  // ~4.9 m spacing over ±606 m (~60k verts)
         (1.0 / 512.0, 1.25),
         (2.0 / 512.0, 3.0),

@@ -101,13 +101,15 @@ fn eval_bowl_octave_s6(en_m: vec2<f32>, cell_m: f32, seed_off: vec2<f32>, occupa
     let p = en_m / cell_m + seed_off;
     let ip = floor(p);
     let fp = p - ip;
+    let period = max(round(4032.0 / cell_m), 1.0);
     var h_sum = 0.0;
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
             let cell = ip + vec2<f32>(f32(dx), f32(dy));
-            let rnd = hash23_bowl_s6(cell);
+            let wcell = cell - floor(cell / period) * period;
+            let rnd = hash23_bowl_s6(wcell);
             if (rnd.x > occupancy) { continue; }
-            let rnd2 = hash23_bowl_s6(cell + vec2<f32>(41.3, -27.9));
+            let rnd2 = hash23_bowl_s6(wcell + vec2<f32>(41.3, -27.9));
             let ctr = vec2<f32>(f32(dx), f32(dy)) + vec2<f32>(0.18 + 0.64 * rnd.y, 0.18 + 0.64 * rnd.z);
             let v = (fp - ctr) * cell_m;
             let dist_m = length(v);
