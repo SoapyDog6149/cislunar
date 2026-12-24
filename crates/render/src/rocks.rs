@@ -319,6 +319,40 @@ fn build_faceted_rock(kind: u32, seed: u64, axis_scale: [f32; 3]) -> CpuMesh {
         indices.extend_from_slice(&[base, base + 1, base + 2]);
     }
 
+    // Bevelled shading: blend each face normal toward the area-weighted average of the
+    // faces meeting at its corners, so basalt reads as rounded/bevelled stone instead of
+    // flat-shaded polygons, while fracture creases stay visible.
+    {
+        let key = |p: [f32; 3]| -> (i32, i32, i32) {
+            (
+                (p[0] * 20000.0).round() as i32,
+                (p[1] * 20000.0).round() as i32,
+                (p[2] * 20000.0).round() as i32,
+            )
+        };
+        let mut acc: std::collections::HashMap<(i32, i32, i32), Vec3> =
+            std::collections::HashMap::new();
+        for tri in vertices.chunks_exact(3) {
+            let p0 = Vec3::from_array(tri[0].position);
+            let p1 = Vec3::from_array(tri[1].position);
+            let p2 = Vec3::from_array(tri[2].position);
+            let wn = (p1 - p0).cross(p2 - p0);
+            for v in tri {
+                *acc.entry(key(v.position)).or_insert(Vec3::ZERO) += wn;
+            }
+        }
+        for v in vertices.iter_mut() {
+            if let Some(sn) = acc.get(&key(v.position)) {
+                if sn.length_squared() > 1e-12 {
+                    let f = Vec3::from_array(v.normal);
+                    let sm = sn.normalize();
+                    let sm = if sm.dot(f) < 0.0 { -sm } else { sm };
+                    v.normal = f.lerp(sm, 0.6).normalize_or(f).to_array();
+                }
+            }
+        }
+    }
+
     CpuMesh {
         vertices,
         indices,
@@ -607,8 +641,10 @@ pub fn generate_world_rocks_with_clearance<H: RockHeightSource>(
                 let exposed_h = (full_h * (1.0 - embed_frac)).max(0.01);
                 let height_m = exposed_h;
                 let radius_m = scale_m * ax[0].max(ax[2]);
-                // Slope-aware embed prevents downhill edges of rocks from floating above sloped terrain.
-                let slope_sink_m = (radius_m as f64) * (slope.clamp(0.0, 0.85) as f64) * 0.65;
+                // Slope-aware embed prevents downhill edges of rocks from floating above sloped terrain,
+                // capped at 35% of exposed height so flat slabs don't bury into razor-thin crescent slivers.
+                let slope_sink_m = ((radius_m as f64) * (slope.clamp(0.0, 0.85) as f64) * 0.65)
+                    .min((exposed_h as f64) * 0.35);
                 let center_off_m =
                     (scale_m as f64) * (0.18 - embed_frac as f64) * (ax[1] as f64) - slope_sink_m;
 
@@ -763,11 +799,13 @@ pub fn instances_from_world_rocks(
 
         let dist_cam = cam_rel.length().max(0.5);
         let px_diam = (2.0 * r.radius_m / dist_cam) * focal_px;
-        let min_px = if in_shadow_box { 2.4 } else { 3.2 };
+        // Lower cull threshold + longer fade so lateral rocks do not stop abruptly a short
+        // distance from the lander; fade still reaches zero before sub-pixel aliasing.
+        let min_px = if in_shadow_box { 1.4 } else { 1.7 };
         if px_diam < min_px {
             continue;
         }
-        let subpx_fade = smoothstep_f32(min_px, 6.2, px_diam);
+        let subpx_fade = smoothstep_f32(min_px, 5.6, px_diam);
         let eff_scale = r.scale_m * subpx_fade;
         if eff_scale <= 0.005 {
             continue;

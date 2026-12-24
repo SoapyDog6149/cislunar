@@ -999,7 +999,7 @@ impl CollarTier {
     pub const fn for_altitude_m(alt_m: f64) -> Self {
         if alt_m >= 40_000.0 {
             Self::None
-        } else if alt_m >= 6_000.0 {
+        } else if alt_m >= 3_000.0 {
             Self::High
         } else if alt_m >= 400.0 {
             Self::Mid
@@ -1140,26 +1140,77 @@ pub fn append_collar_edge_skirts_mesh(
     if mesh.indices.len() < 3 || positions_f64.is_empty() || mesh.vertices.len() != positions_f64.len() {
         return;
     }
-    use std::collections::HashMap;
-    let mut edge_use: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut edge_tri: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
+    // Zero-hash O(T) boundary edge extraction: each vertex u has <= 6 neighbors v > u
+    // on a regular grid (rare spills go to overflow), avoiding SipHash over ~500k half-edges.
+    let nv = positions_f64.len();
+    #[derive(Clone, Copy)]
+    struct VertEdges {
+        nbr: [u32; 6],
+        cnt: [u8; 6],
+        dir: [u8; 6], // 1 if original directed edge was (u -> v), 0 if (v -> u)
+        len: u8,
+    }
+    let mut table = vec![
+        VertEdges {
+            nbr: [0; 6],
+            cnt: [0; 6],
+            dir: [0; 6],
+            len: 0,
+        };
+        nv
+    ];
+    let mut overflow: std::collections::HashMap<(u32, u32), (u8, bool)> =
+        std::collections::HashMap::new();
     for tri in mesh.indices.chunks_exact(3) {
         let (a, b, c) = (tri[0], tri[1], tri[2]);
         for (i0, i1) in [(a, b), (b, c), (c, a)] {
-            let key = if i0 < i1 { (i0, i1) } else { (i1, i0) };
-            *edge_use.entry(key).or_insert(0) += 1;
-            edge_tri.insert(key, (i0, i1));
+            let (u, v, fwd) = if i0 < i1 { (i0, i1, true) } else { (i1, i0, false) };
+            let ve = &mut table[u as usize];
+            let l = ve.len as usize;
+            let mut found = false;
+            for k in 0..l {
+                if ve.nbr[k] == v {
+                    ve.cnt[k] = ve.cnt[k].saturating_add(1);
+                    ve.dir[k] = fwd as u8;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                if l < 6 {
+                    ve.nbr[l] = v;
+                    ve.cnt[l] = 1;
+                    ve.dir[l] = fwd as u8;
+                    ve.len = (l + 1) as u8;
+                } else {
+                    let e = overflow.entry((u, v)).or_insert((0, fwd));
+                    e.0 = e.0.saturating_add(1);
+                    e.1 = fwd;
+                }
+            }
         }
     }
-    let boundary: Vec<((u32, u32), (u32, u32))> = edge_use
-        .into_iter()
-        .filter(|(_, n)| *n == 1)
-        .filter_map(|(k, _)| edge_tri.get(&k).copied().map(|w| (k, w)))
-        .collect();
+    let mut boundary: Vec<((u32, u32), (u32, u32))> = Vec::with_capacity(2048);
+    for (u_idx, ve) in table.iter().enumerate() {
+        let u = u_idx as u32;
+        for k in 0..ve.len as usize {
+            if ve.cnt[k] == 1 {
+                let v = ve.nbr[k];
+                let w = if ve.dir[k] != 0 { (u, v) } else { (v, u) };
+                boundary.push(((u, v), w));
+            }
+        }
+    }
+    for ((u, v), (cnt, fwd)) in overflow {
+        if cnt == 1 {
+            let w = if fwd { (u, v) } else { (v, u) };
+            boundary.push(((u, v), w));
+        }
+    }
     if boundary.is_empty() {
         return;
     }
-    let mut skirt_of: HashMap<u32, u32> = HashMap::new();
+    let mut skirt_of: std::collections::HashMap<u32, u32> = std::collections::HashMap::with_capacity(boundary.len());
     let mut next = positions_f64.len() as u32;
     let mut new_verts: Vec<Vertex> = Vec::new();
     let mut new_pos64: Vec<[f64; 3]> = Vec::new();
@@ -1201,6 +1252,241 @@ pub fn append_collar_edge_skirts_mesh(
     mesh.indices.extend(new_indices);
 }
 
+/// Close the gap between each finer collar ring and the next coarser ring (descent only).
+///
+/// With the non-overlapping cut the coarse ring starts at its first grid line with
+/// cheb >= inner, leaving a gap up to one coarse cell wide. Every open boundary edge of
+/// the coarse ring that faces that gap is joined to the finer ring's outer boundary loop
+/// by a triangle strip. The strip lies only inside the gap, so it never covers either
+/// ring's top surface (no coplanar overlap), and both loops keep their own heights.
+/// Midpoint angle of an edge, continuous across the +/-pi seam.
+fn seam_safe_mid(a: f64, b: f64) -> f64 {
+    let mut m = a + 0.5 * {
+        let mut d = (b - a) % std::f64::consts::TAU;
+        if d > std::f64::consts::PI {
+            d -= std::f64::consts::TAU;
+        } else if d < -std::f64::consts::PI {
+            d += std::f64::consts::TAU;
+        }
+        d
+    };
+    if m > std::f64::consts::PI {
+        m -= std::f64::consts::TAU;
+    } else if m < -std::f64::consts::PI {
+        m += std::f64::consts::TAU;
+    }
+    m
+}
+
+fn stitch_collar_ring_gaps(
+    ring_ranges: &[(usize, usize, f64, f64)],
+    ring_index_ranges: &[(usize, usize)],
+    center_lat_deg: f64,
+    center_lon_east_deg: f64,
+    uvs: &[[f32; 2]],
+    indices: &mut Vec<u32>,
+) {
+    use std::collections::HashMap;
+    let two_pi = std::f64::consts::TAU;
+    let polar = |vi: u32| -> (f64, f64) {
+        let uv = uvs[vi as usize];
+        let lon = (uv[0] as f64) * 360.0;
+        let lat = 90.0 - (uv[1] as f64) * 180.0;
+        let mut dlon = lon - center_lon_east_deg;
+        if dlon > 180.0 {
+            dlon -= 360.0;
+        } else if dlon < -180.0 {
+            dlon += 360.0;
+        }
+        let dlat = lat - center_lat_deg;
+        (dlat.abs().max(dlon.abs()), dlat.atan2(dlon))
+    };
+    let ang_diff = |a: f64, b: f64| -> f64 {
+        let mut d = (a - b) % two_pi;
+        if d > std::f64::consts::PI {
+            d -= two_pi;
+        } else if d < -std::f64::consts::PI {
+            d += two_pi;
+        }
+        d
+    };
+    // Only inspect triangles touching the boundary band around `target_cheb +/- band`,
+    // cutting HashMap work by ~40x while preserving exact boundary-edge counts.
+    let boundary_edges_band =
+        |indices: &[u32], (i0, i1): (usize, usize), lo_cheb: f64, hi_cheb: f64| -> Vec<(u32, u32)> {
+            let mut count: HashMap<(u32, u32), u32> = HashMap::new();
+            let mut cand_tris: Vec<[u32; 3]> = Vec::new();
+            for tri in indices[i0..i1].chunks_exact(3) {
+                let (a, b, c) = (tri[0], tri[1], tri[2]);
+                let ca = polar(a).0;
+                let cb = polar(b).0;
+                let cc = polar(c).0;
+                if (ca >= lo_cheb && ca <= hi_cheb)
+                    || (cb >= lo_cheb && cb <= hi_cheb)
+                    || (cc >= lo_cheb && cc <= hi_cheb)
+                {
+                    cand_tris.push([a, b, c]);
+                    for (u, v) in [(a, b), (b, c), (c, a)] {
+                        *count.entry(if u < v { (u, v) } else { (v, u) }).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            for [a, b, c] in cand_tris {
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    let key = if u < v { (u, v) } else { (v, u) };
+                    if count[&key] == 1 {
+                        out.push((u, v));
+                    }
+                }
+            }
+            out
+        };
+
+    for ri in 0..ring_ranges.len() - 1 {
+        let (_f0, _f1, boundary, f_sp) = ring_ranges[ri];
+        let (_c0, _c1, c_out, c_sp) = ring_ranges[ri + 1];
+
+        let fine_edges: Vec<(u32, u32)> = boundary_edges_band(
+            indices,
+            ring_index_ranges[ri],
+            boundary - f_sp * 2.5,
+            boundary + f_sp * 2.5,
+        )
+            .into_iter()
+            .filter(|&(a, b)| {
+                (polar(a).0 - boundary).abs() <= f_sp * 1.5
+                    && (polar(b).0 - boundary).abs() <= f_sp * 1.5
+            })
+            .collect();
+        if fine_edges.len() < 4 {
+            continue;
+        }
+        // Undirected adjacency: boundary-edge orientation follows triangle winding and is
+        // not consistent on every ring, so walk neighbours rather than directed edges.
+        let mut adj: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &(a, b) in &fine_edges {
+            adj.entry(a).or_default().push(b);
+            adj.entry(b).or_default().push(a);
+        }
+        let mut loop_v: Vec<u32> = Vec::with_capacity(fine_edges.len());
+        if adj.values().all(|v| v.len() == 2) {
+            let start = fine_edges[0].0;
+            let mut prev = u32::MAX;
+            let mut cur = start;
+            loop {
+                loop_v.push(cur);
+                let nb = &adj[&cur];
+                let next = if nb[0] != prev { nb[0] } else { nb[1] };
+                prev = cur;
+                cur = next;
+                if cur == start || loop_v.len() > fine_edges.len() {
+                    break;
+                }
+            }
+        }
+        if loop_v.len() != fine_edges.len() {
+            continue;
+        }
+        let m = loop_v.len();
+        let loop_ang: Vec<f64> = loop_v.iter().map(|&v| polar(v).1).collect();
+        let mut turn = 0.0;
+        for k in 0..m {
+            turn += ang_diff(loop_ang[(k + 1) % m], loop_ang[k]);
+        }
+        let ccw = turn >= 0.0;
+        // Loop vertex at or just before angle t along the loop direction.
+        let locate = |t: f64| -> usize {
+            for k in 0..m {
+                let a = loop_ang[k];
+                let b = loop_ang[(k + 1) % m];
+                let span = if ccw { ang_diff(b, a) } else { ang_diff(a, b) };
+                let rel = if ccw { ang_diff(t, a) } else { ang_diff(a, t) };
+                if span > 1e-12 && rel >= -1e-9 && rel <= span + 1e-9 {
+                    if rel > span - 1e-9 {
+                        return (k + 1) % m;
+                    }
+                    return k;
+                }
+            }
+            0
+        };
+
+        let coarse_edges: Vec<(u32, u32)> = boundary_edges_band(
+            indices,
+            ring_index_ranges[ri + 1],
+            boundary - c_sp * 0.5,
+            boundary + c_sp * 2.5,
+        )
+            .into_iter()
+            .filter(|&(a, b)| {
+                let ca = polar(a).0;
+                let cb = polar(b).0;
+                ca >= boundary - 1e-12
+                    && cb >= boundary - 1e-12
+                    && ca <= boundary + c_sp * 1.05
+                    && cb <= boundary + c_sp * 1.05
+                    && ca < c_out - c_sp * 0.5
+                    && cb < c_out - c_sp * 0.5
+            })
+            .collect();
+
+        let mut add: Vec<u32> = Vec::new();
+        // Stitch in angle order: consecutive coarse boundary edges then share their
+        // junction vertex on the fine loop, so the strip has no gaps or overlaps.
+        let mut coarse_edges = coarse_edges;
+        coarse_edges.sort_by(|&(p0, q0), &(p1, q1)| {
+            let m0 = seam_safe_mid(polar(p0).1, polar(q0).1);
+            let m1 = seam_safe_mid(polar(p1).1, polar(q1).1);
+            m0.total_cmp(&m1)
+        });
+        // Fine-loop vertex reached at the end of the previous coarse edge.
+        // The fine loop is counter-clockwise; coarse inner boundary edges run clockwise,
+        // so visit coarse edges in decreasing angle and walk the loop forward.
+        coarse_edges.reverse();
+        let nce = coarse_edges.len();
+        // Oriented so each edge runs p -> q with decreasing angle (opposite the ccw
+        // fine loop). Consecutive edges in this order share a junction vertex, and the
+        // chain runs from locate(p) backward along the loop to locate(q).
+        let oriented: Vec<(u32, u32)> = coarse_edges
+            .iter()
+            .map(|&(p, q)| if ang_diff(polar(q).1, polar(p).1) <= 0.0 { (p, q) } else { (q, p) })
+            .collect();
+        for (_ei, &(p, q)) in oriented.iter().enumerate() {
+            let kp = locate(polar(p).1);
+            let kq = locate(polar(q).1);
+            // Previous vertex along the loop is on the far side of p; step forward one if
+            // locate landed on the near side... locate returns the vertex at or before t,
+            // so kp is just past p when walking backward. Walk backward kp -> kq.
+            let mut chain: Vec<usize> = vec![kp];
+            let mut k = kp;
+            let mut guard = 0;
+            while k != kq && guard <= m {
+                k = (k + m - 1) % m;
+                chain.push(k);
+                guard += 1;
+            }
+            let _ = nce;
+            // Zipper polygon [p, chain vertices..., q]; fan from p.
+            let mut poly: Vec<u32> = vec![p];
+            for &kk in &chain {
+                let v = loop_v[kk];
+                if v != p && v != q && *poly.last().unwrap() != v {
+                    poly.push(v);
+                }
+            }
+            if *poly.last().unwrap() != q {
+                poly.push(q);
+            }
+            for kk in 1..poly.len() - 1 {
+                let (b, c) = (poly[kk], poly[kk + 1]);
+                add.extend_from_slice(&[poly[0], c, b]);
+            }
+        }
+        indices.extend(add);
+    }
+}
+
 /// Build an altitude-gated spherical clipmap from an explicit ring table.
 /// Hoists per-row trig, eliminates dead cross-product passes, and parallelizes
 /// vertex/normal evaluation across CPU cores via `std::thread::scope`.
@@ -1220,6 +1506,8 @@ pub fn build_sldem_clipmap_levels_f64(
     let mut inner = 0.0_f64;
     // (vert_start, vert_end, outer_half_extent_deg, spacing_deg) per ring for seam welding.
     let mut ring_ranges: Vec<(usize, usize, f64, f64)> = Vec::with_capacity(levels.len());
+    // (index_start, index_end) per ring, parallel to ring_ranges.
+    let mut ring_index_ranges: Vec<(usize, usize)> = Vec::with_capacity(levels.len());
 
     let n_threads = std::thread::available_parallelism()
         .map(|p| p.get().min(8))
@@ -1252,8 +1540,15 @@ pub fn build_sldem_clipmap_levels_f64(
                 // Overlap outer ring by half a cell (same as FAR_LEVELS) so there is
                 // NEVER a 1-cell empty gap between rings; inner-overlap verts tuck
                 // cleanly under the finer ring via post-L8-align downward skirts.
+                // Descent (seam_weld): keep only posts at cheb >= inner, so the coarse ring
+                // never lies coplanar on top of the finer ring (the half-cell overlap drew
+                // dashed z-fighting streaks). The <=1 coarse-cell gap that remains is closed
+                // by stitch_collar_ring_gaps() with a non-overlapping strip to the fine
+                // ring's outer edge. Legacy LLO FAR_LEVELS keeps the half-spacing overlap.
                 let keep = if inner <= 0.0 {
                     cheb <= outer + 1e-9
+                } else if seam_weld {
+                    cheb <= outer + 1e-9 && cheb >= inner - 1e-12
                 } else {
                     cheb <= outer + 1e-9 && cheb > inner - spacing * 0.5
                 };
@@ -1399,6 +1694,7 @@ pub fn build_sldem_clipmap_levels_f64(
             }
         }
 
+        let ring_index_start = indices.len();
         indices.reserve(live_usize * 6);
         for j in 0..n {
             let r0 = (j * posts) as usize;
@@ -1421,6 +1717,7 @@ pub fn build_sldem_clipmap_levels_f64(
             }
         }
         ring_ranges.push((base as usize, positions.len(), outer, spacing));
+        ring_index_ranges.push((ring_index_start, indices.len()));
         inner = outer;
     }
     if positions.is_empty() {
@@ -1502,6 +1799,17 @@ pub fn build_sldem_clipmap_levels_f64(
                 }
             }
         }
+    }
+
+    if seam_weld && ring_ranges.len() >= 2 {
+        stitch_collar_ring_gaps(
+            &ring_ranges,
+            &ring_index_ranges,
+            center_lat_deg,
+            center_lon_east_deg,
+            &uvs,
+            &mut indices,
+        );
     }
 
     // Note: downward edge skirts are appended AFTER align_collar_to_l8_fast in lookdev.rs

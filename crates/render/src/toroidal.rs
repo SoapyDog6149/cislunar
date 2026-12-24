@@ -1530,6 +1530,20 @@ impl ToroidalCache {
                 if self.live_slots.get(res.face_slot).copied().flatten() != Some(res.face) {
                     continue;
                 }
+                // Drop stale background tiles that left the current camera window while in flight,
+                // so they never overwrite an active modulo slot and flicker tor_residency during high-VH PDI.
+                {
+                    let (fcu, fcv) = face_uv(res.face, camera_world);
+                    let n = tiles_per_face(res.level);
+                    let ct_i = ((fcu * n as f64) as i32).clamp(0, n - 1);
+                    let ct_j = ((fcv * n as f64) as i32).clamp(0, n - 1);
+                    let oi = window_origin_ring(ct_i, n, ring);
+                    let oj = window_origin_ring(ct_j, n, ring);
+                    let span = ring.min(n);
+                    if res.ti < oi || res.ti >= oi + span || res.tj < oj || res.tj >= oj + span {
+                        continue;
+                    }
+                }
                 if !res.is_albedo {
                     if let Some(ref h_tex) = self.h_tex {
                         let x_base = (res.face_slot as u32) * h_level_w;
@@ -1574,58 +1588,56 @@ impl ToroidalCache {
             }
         }
 
-        // 2. Enqueue any missing tiles in active live slots to the background worker.
+        // 2. Enqueue missing tiles coarse-to-fine (height + albedo interleaved per level)
+        // so coarse/mid-res horizon tiles stay 100% resident ahead of fine L7/L8 tiles during high-VH PDI.
         if let Some(ref tx) = self.async_tx {
-            for slot in 0..2 {
-                let Some(face) = self.live_slots[slot] else { continue };
-                let (fcu, fcv) = face_uv(face, camera_world);
-                for level in 0..HEIGHT_LEVELS {
-                    let n = tiles_per_face(level);
+            let max_lvl = HEIGHT_LEVELS.max(ALBEDO_LEVELS);
+            for level in 0..max_lvl {
+                let n = tiles_per_face(level);
+                let span = ring.min(n);
+                for slot in 0..2 {
+                    let Some(face) = self.live_slots[slot] else { continue };
+                    let (fcu, fcv) = face_uv(face, camera_world);
                     let ct_i = ((fcu * n as f64) as i32).clamp(0, n - 1);
                     let ct_j = ((fcv * n as f64) as i32).clamp(0, n - 1);
                     let oi = window_origin_ring(ct_i, n, ring);
                     let oj = window_origin_ring(ct_j, n, ring);
-                    let span = ring.min(n);
-                    for tj in oj..oj + span {
-                        for ti in oi..oi + span {
-                            let k = (slot, level, ti.rem_euclid(ring), tj.rem_euclid(ring));
-                            if self.h_slots.get(&k) != Some(&(ti, tj)) {
-                                let fk = (false, slot, face, level, ti, tj);
-                                if self.in_flight.insert(fk) {
-                                    let _ = tx.send(AsyncTileReq {
-                                        is_albedo: false,
-                                        face_slot: slot,
-                                        face,
-                                        level,
-                                        ti,
-                                        tj,
-                                    });
+                    if level < HEIGHT_LEVELS {
+                        for tj in oj..oj + span {
+                            for ti in oi..oi + span {
+                                let k = (slot, level, ti.rem_euclid(ring), tj.rem_euclid(ring));
+                                if self.h_slots.get(&k) != Some(&(ti, tj)) {
+                                    let fk = (false, slot, face, level, ti, tj);
+                                    if self.in_flight.insert(fk) {
+                                        let _ = tx.send(AsyncTileReq {
+                                            is_albedo: false,
+                                            face_slot: slot,
+                                            face,
+                                            level,
+                                            ti,
+                                            tj,
+                                        });
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                for level in 0..ALBEDO_LEVELS {
-                    let n = tiles_per_face(level);
-                    let ct_i = ((fcu * n as f64) as i32).clamp(0, n - 1);
-                    let ct_j = ((fcv * n as f64) as i32).clamp(0, n - 1);
-                    let oi = window_origin_ring(ct_i, n, ring);
-                    let oj = window_origin_ring(ct_j, n, ring);
-                    let span = ring.min(n);
-                    for tj in oj..oj + span {
-                        for ti in oi..oi + span {
-                            let k = (slot, level, ti.rem_euclid(ring), tj.rem_euclid(ring));
-                            if self.a_slots.get(&k) != Some(&(ti, tj)) {
-                                let fk = (true, slot, face, level, ti, tj);
-                                if self.in_flight.insert(fk) {
-                                    let _ = tx.send(AsyncTileReq {
-                                        is_albedo: true,
-                                        face_slot: slot,
-                                        face,
-                                        level,
-                                        ti,
-                                        tj,
-                                    });
+                    if level < ALBEDO_LEVELS {
+                        for tj in oj..oj + span {
+                            for ti in oi..oi + span {
+                                let k = (slot, level, ti.rem_euclid(ring), tj.rem_euclid(ring));
+                                if self.a_slots.get(&k) != Some(&(ti, tj)) {
+                                    let fk = (true, slot, face, level, ti, tj);
+                                    if self.in_flight.insert(fk) {
+                                        let _ = tx.send(AsyncTileReq {
+                                            is_albedo: true,
+                                            face_slot: slot,
+                                            face,
+                                            level,
+                                            ti,
+                                            tj,
+                                        });
+                                    }
                                 }
                             }
                         }

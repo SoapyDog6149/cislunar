@@ -2329,10 +2329,42 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 alb_delta += select(0.0, (clast - 0.72) * 0.35, clast > 0.82) * silt_w;
             }
 
+            // Lateral / mid-range isotropic regolith grit (world-space, ~1.6 m and ~0.55 m cells).
+            // Band-limited by the MAJOR pixel footprint (minor let it alias into horizontal streaks at oblique views) so it survives oblique views out to a few
+            // hundred metres without sub-pixel shimmer, unlike the <70 m close-range silt.
+            let grit_w = micro_w * smoothstep(4.0, 16.0, dist_m) * (1.0 - smoothstep(320.0, 800.0, dist_m));
+            if (grit_w > 0.005) {
+                let g1_band = micro_band_weight(1.6, px_maj_pre);
+                let g2_band = micro_band_weight(0.55, px_maj_pre);
+                let gp = vec3<f32>(uv_m.x, uv_m.y, 2.71);
+                let ge = 0.18;
+                let gh0 = gnoise3(gp / 1.6) * 0.62 + gnoise3(gp / 0.55 + vec3<f32>(5.2, 1.3, -2.4)) * 0.38 * g2_band;
+                let ghx = gnoise3((gp + vec3<f32>(ge, 0.0, 0.0)) / 1.6) * 0.62 + gnoise3((gp + vec3<f32>(ge, 0.0, 0.0)) / 0.55 + vec3<f32>(5.2, 1.3, -2.4)) * 0.38 * g2_band;
+                let ghy = gnoise3((gp + vec3<f32>(0.0, ge, 0.0)) / 1.6) * 0.62 + gnoise3((gp + vec3<f32>(0.0, ge, 0.0)) / 0.55 + vec3<f32>(5.2, 1.3, -2.4)) * 0.38 * g2_band;
+                let gg = vec2<f32>(ghx - gh0, ghy - gh0) / ge;
+                let gw = grit_w * g1_band;
+                // Band-limited normal perturbation by major pixel footprint: crisp oblique grit without streaking.
+                n_ts = safe_normalize3(vec3<f32>(n_ts.xy - gg * (0.24 * gw), n_ts.z), vec3<f32>(0.0, 0.0, 1.0));
+                alb_delta += gh0 * 0.18 * gw;
+                // Sparse small round clasts / pits inside jittered ~0.9 m cells (zero square grid).
+                let c_uv = uv_m / 0.9;
+                let cell = floor(c_uv);
+                let cf = fract(c_uv);
+                let jx = 0.22 + 0.56 * hash31_micro(vec3<f32>(cell, 1.7));
+                let jy = 0.22 + 0.56 * hash31_micro(vec3<f32>(cell, 4.3));
+                let d_dot = length(cf - vec2<f32>(jx, jy));
+                let dot_w = 1.0 - smoothstep(0.06, 0.24, d_dot);
+                let ch = hash31_micro(vec3<f32>(cell, 7.9));
+                let pit = hash31_micro(vec3<f32>(cell, 3.1));
+                alb_delta += (select(0.0, 0.26, ch > 0.82) - select(0.0, 0.22, pit < 0.14)) * dot_w * gw * micro_band_weight(0.45, px_maj_pre);
+            }
+
             // Strong Toksvig-style grazing normal variance damping (powdery regolith, zero corduroy).
-            let graze_view_w = smoothstep(0.08, 0.44, max(dot(geom_n, view_dir), 0.0));
+            // Grazing views keep most micro/meso normal contrast (floor 0.62 instead of 0.18):
+            // the old floor flattened lateral terrain past the collar seam into featureless clay.
+            let graze_view_w = smoothstep(0.04, 0.40, max(dot(geom_n, view_dir), 0.0));
             let sun_graze_w = smoothstep(-0.02, 0.32, dot(lunar_n, sun));
-            let bump_att = mix(0.18, 1.0, graze_view_w) * mix(0.42, 1.0, sun_graze_w) * footprint_damp;
+            let bump_att = mix(0.62, 1.0, graze_view_w) * mix(0.55, 1.0, sun_graze_w) * footprint_damp;
             let n_ts_att = safe_normalize3(vec3<f32>(n_ts.xy * bump_att, max(n_ts.z, 0.20)), vec3<f32>(0.0, 0.0, 1.0));
             let micro_n_world = safe_normalize3(
                 du_world * n_ts_att.x + dv_world * n_ts_att.y + lunar_n * max(n_ts_att.z, 0.20),
@@ -2341,7 +2373,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let detail_blend_w = max(micro_w, macro_w * 0.72);
             lunar_n = safe_normalize3(mix(lunar_n, micro_n_world, detail_blend_w), lunar_n);
             micro_cavity_ao = mix(1.0, clamp(cav, 0.90, 1.0), 0.42 * micro_w);
-            let alb_mod = 1.0 + clamp(alb_delta * detail_blend_w, -0.10, 0.10);
+            let alb_mod = 1.0 + clamp(alb_delta * detail_blend_w, -0.13, 0.13);
             albedo = albedo * alb_mod;
 
             let march_w = (1.0 - smoothstep(85.0, 320.0, dist_m)) * micro_w;
@@ -2600,10 +2632,30 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let horiz = rel_l - up_l * along_up;
             let rh = length(horiz);
             let under_body = (1.0 - smoothstep(0.6, 3.8, rh)) * (1.0 - smoothstep(0.35, 2.8, abs(along_up)));
-            // Extra pad contact cups when footpad imprint is active.
-            let pad_s = frame.csm_vfx_flags.z;
-            let under_pad = pad_s * (1.0 - smoothstep(0.15, 0.55, rh)) * (1.0 - smoothstep(0.2, 1.2, abs(along_up)));
-            lit *= 1.0 - 0.32 * under_body - 0.22 * under_pad;
+            // Soft contact AO directly beneath each of the 6 hexagonal footpads (matched to glTF mesh, r ≈ 2.01 m).
+            var pad_ao = 0.0;
+            if (rh < 3.2 && abs(along_up) < 1.2) {
+                let te_l = safe_normalize3(cross(vec3<f32>(0.0, 1.0, 0.0), up_l), vec3<f32>(1.0, 0.0, 0.0));
+                let tn_l = cross(up_l, te_l);
+                let pe = dot(horiz, te_l);
+                let pn = dot(horiz, tn_l);
+                let vert_w = 1.0 - smoothstep(0.18, 1.15, abs(along_up));
+                var pads_ao = array<vec2<f32>, 6>(
+                    vec2<f32>( 2.0125,  0.0319),
+                    vec2<f32>( 1.0058,  1.7745),
+                    vec2<f32>(-1.0067,  1.7739),
+                    vec2<f32>(-2.0125,  0.0308),
+                    vec2<f32>(-1.0058, -1.7118),
+                    vec2<f32>( 1.0067, -1.7112),
+                );
+                var min_d2 = 99.0;
+                for (var pi = 0; pi < 6; pi++) {
+                    let dp = vec2<f32>(pe, pn) - pads_ao[pi];
+                    min_d2 = min(min_d2, dot(dp, dp));
+                }
+                pad_ao = (1.0 - smoothstep(0.16, 0.55, sqrt(min_d2))) * vert_w;
+            }
+            lit *= 1.0 - 0.30 * under_body - 0.34 * pad_ao;
         }
         // Step 9b: Dynamic ground impingement glow pool beneath active thruster (< 40 m AGL).
         // Ground impingement glow: strictly < 40 m AGL, pool radius capped
@@ -2733,7 +2785,7 @@ fn fs_rock(in: VsRockOut) -> @location(0) vec4<f32> {
     let shadow = mix(1.0, shadow_raw, smoothstep(0.02, 0.14, ndotl));
     let gain = SUN_IRRADIANCE * 0.44 * GLOBE_LIGHT_GAIN * close_regolith_lift_gain(1.0);
     // Subtle sunlit-regolith ground bounce softens pure-black shadow faces on 3D boulders.
-    let rock_amb = max(frame.ambient, 0.088 * mix(0.75, 1.0, clamp(-dot(n, up_dir) * 0.5 + 0.5, 0.0, 1.0)));
+    let rock_amb = max(frame.ambient, 0.115 * mix(0.76, 1.0, clamp(-dot(n, up_dir) * 0.5 + 0.5, 0.0, 1.0)));
     var lit = albedo * (rock_amb + (1.0 - rock_amb) * photo * shadow) * gain / PI;
     // Step 9b: Ground impingement glow pool illuminates pebbles & rocks beneath active thruster.
     if (frame.pri_glow_params.x > 0.001 && frame.pri_glow_params.w < 40.0) {
