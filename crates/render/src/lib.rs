@@ -44,7 +44,7 @@ pub use moon_globe::{
 pub use rocks::{
     collider_rocks_in_bubble, generate_world_rocks, micro_relief_altitude_weight,
     DemRockHeightSource, RockHeightSource, WorldRock, COLLIDER_BUBBLE_RADIUS_M,
-    COLLIDER_MIN_HEIGHT_M, PAD_CLEARANCE_RADIUS_M, ROCK_SCATTER_MAX_RADIUS_M,
+    COLLIDER_MIN_HEIGHT_M, ROCK_SCATTER_MAX_RADIUS_M,
 };
 pub use plume::{engine_glow_quads, nested_mesh_plume, volumetric_bounds_cone, NozzleAssumptions};
 pub use settings::{PlumeMode, RenderSettings, StreamingPreset};

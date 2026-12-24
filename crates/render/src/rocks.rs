@@ -16,9 +16,6 @@ use wgpu::util::DeviceExt;
 use crate::mesh::{CpuMesh, GpuMesh, Vertex};
 use crate::moon_globe::{GlobalLdem, GlobalSldem, MOON_RADIUS_M};
 
-/// Exclusion radius around the lander center (m) so rocks never clip legs/nozzle.
-pub const PAD_CLEARANCE_RADIUS_M: f64 = 4.5;
-
 /// Outer scatter radius (m) for global camera-streamed rock tiers.
 pub const ROCK_SCATTER_MAX_RADIUS_M: f64 = 1_600.0;
 
