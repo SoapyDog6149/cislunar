@@ -5108,8 +5108,20 @@ impl LookdevSession {
                 lookdev_site_deg()
             };
             let site = rock_center_deg;
-            // Snap ~30 m so DEM scatter is not rebuilt every frame while lander crawls.
-            let snap_deg = 0.001_f64;
+            // Snap world scatter to a coarse grid. Live 0.3-3 km previously used
+            // 0.001 deg (~30 m) and rebuilt generate_world_rocks (~28 ms) nearly every
+            // frame while the lander crawled; 1600 m scatter radius tolerates ~500 m.
+            let snap_deg = if req.live_sim_pose.is_some() {
+                if cam_alt_m > 300.0 {
+                    0.02_f64 // ~606 m
+                } else if cam_alt_m > 80.0 {
+                    0.008_f64 // ~242 m
+                } else {
+                    0.003_f64 // ~91 m near pad
+                }
+            } else {
+                0.001_f64
+            };
             let center_q = (
                 (site.0 / snap_deg).round() as i64,
                 (site.1 / snap_deg).round() as i64,
