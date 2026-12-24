@@ -16,3 +16,18 @@ settings.toml
 
 # Assembled from chunked parts (do not commit the 531 MB blob)
 /assets/lunar/global/ldem_64.img
+
+# Large binary .pak tile pyramids and split chunks (hosted on Google Drive, never Git/LFS)
+*.pak
+*.pak.part*
+*.tar
+*.tar.gz
+*.7z
+
+# Local secrets / credentials / tokens
+.env
+.env.*
+*.pem
+*.key
+*credentials*.json
+*token*.json

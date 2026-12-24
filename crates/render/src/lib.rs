@@ -11,11 +11,19 @@
 mod camera;
 mod earth;
 mod gpu;
+pub mod horizon_map;
+pub mod pri_dust;
+pub mod vfx;
 mod lander;
 mod lookdev;
+mod descent_path;
+mod telem_overlay;
 mod mesh;
 mod moon_globe;
+pub mod pak;
+pub mod terrain_parity;
 mod plume;
+pub mod rocks;
 mod settings;
 mod stars;
 mod terrain;
@@ -24,14 +32,25 @@ mod toroidal;
 pub use camera::{look_at_camera_relative, perspective_reversed_z};
 pub use gpu::{GpuContext, GpuInitError};
 pub use lander::{load_lander, DISCARDED_GROUND_NODE};
-pub use lookdev::{lookdev_includes_nac_for_band, render_lookdev_png, LookdevError, LookdevRequest, LookdevView};
+pub use lookdev::{
+    CompletedReadback, FrameStageTimings, LiveFrameResult, LiveSimLanderPose,
+    lookdev_includes_nac_for_band, render_lookdev_frame, render_lookdev_png, LookdevCameraPose,
+    LookdevError, LookdevFrame, LookdevRequest, LookdevSession, LookdevView,
+};
+pub use descent_path::{recommended_bake_frames, sample_descent, sample_descent_at, DescentSite, DescentTelemetry};
+pub use telem_overlay::{burn_pdi_telemetry, burn_telemetry, render_legacy_hud_box, render_pdi_hud_box};
 pub use moon_globe::{
     assemble_ldem64, load_moon_globe, load_moon_globe_with_lod, select_globe_lod, GlobalDemKind,
     GlobalLdem, GlobalLdem16, GlobeLod, GlobeLodBand, LocalDenseOpts, SphereMeshOptions,
     LDEM16_IMG_REL, LDEM64_MANIFEST_REL, MOON_RADIUS_M, NEAR_ALT_M, ORBITAL_ALT_M,
 };
+pub use rocks::{
+    collider_rocks_in_bubble, generate_world_rocks, micro_relief_altitude_weight,
+    DemRockHeightSource, RockHeightSource, WorldRock, COLLIDER_BUBBLE_RADIUS_M,
+    COLLIDER_MIN_HEIGHT_M, ROCK_SCATTER_MAX_RADIUS_M,
+};
 pub use plume::{engine_glow_quads, nested_mesh_plume, volumetric_bounds_cone, NozzleAssumptions};
-pub use settings::{PlumeMode, RenderSettings};
+pub use settings::{PlumeMode, RenderSettings, StreamingPreset};
 pub use terrain::{
     load_nasa_reiner_heightfield, build_nac_albedo_matched_feathered, load_nasa_reiner_heightfield_moon_centered,
     load_nasa_reiner_plane_dev_fallback, HeightGrid, HeightMeta, HeightfieldMeshOptions,
@@ -130,7 +149,7 @@ mod tests {
             .join("../../target/lookdev_orbital_test_frame.png");
         let req = LookdevRequest {
             assets_root: &assets,
-            out_png: &out,
+            out_png: Some(&out),
             width: 640,
             height: 360,
             backend: GraphicsBackend::Dx12,
@@ -138,6 +157,8 @@ mod tests {
             manual_tier: QualityTier::Low,
             terrain_stride: 4,
             view: LookdevView::Orbital,
+        camera_override: None,
+            live_sim_pose: None,
         };
         match render_lookdev_png(req) {
             Ok(_) => {
@@ -156,7 +177,7 @@ mod tests {
             .join("../../target/lookdev_test_frame.png");
         let req = LookdevRequest {
             assets_root: &assets,
-            out_png: &out,
+            out_png: Some(&out),
             width: 640,
             height: 360,
             backend: GraphicsBackend::Dx12, // resolves to Vulkan off Windows
@@ -165,6 +186,8 @@ mod tests {
             // Stride 4 => 8 m posts over the full 4 km extent (still true-scale patch).
             terrain_stride: 4,
             view: LookdevView::NearField,
+        camera_override: None,
+            live_sim_pose: None,
         };
         match render_lookdev_png(req) {
             Ok(settings) => {

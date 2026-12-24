@@ -262,14 +262,22 @@ fn fs_earth(in: VsOut) -> FsOut {
     let t_enter = max(top.y, 0.0);
     var out: FsOut;
 
+    // Hoist surface UV and screen-space derivatives to uniform control flow
+    // before the ground-hit branch (WGSL uniformity requirement).
+    let t_g = select(t_enter, ground.y, ground.x > 0.5 && ground.y > 0.0);
+    let n_g = normalize(dir * t_g - c);
+    let uv_g = sphere_uv(n_g);
+    let dx_g = dpdx(uv_g);
+    let dy_g = dpdy(uv_g);
+
     if (ground.x > 0.5 && ground.y > 0.0 && perp < RG) {
         // ---- Disk: surface + clouds + atmosphere in front.
         let t = ground.y;
         let hit = dir * t;
-        let n = normalize(hit - c);
-        var uv = sphere_uv(n);
-        var dx = dpdx(uv);
-        var dy = dpdy(uv);
+        let n = n_g;
+        var uv = uv_g;
+        var dx = dx_g;
+        var dy = dy_g;
         dx.x = dx.x - round(dx.x);
         dy.x = dy.x - round(dy.x);
         uv.x = fract(uv.x);

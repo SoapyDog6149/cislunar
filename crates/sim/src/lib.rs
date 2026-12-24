@@ -22,7 +22,10 @@ pub mod mission;
 pub mod orbit;
 pub mod pilot;
 pub mod rcs_layout;
+pub mod contact;
+pub mod pdi_sim;
 pub mod servo;
+pub mod terrain_eval;
 
 pub use actuators::{
     rcs_force_torque_body, rcs_torque_body, tvc_thrust_body, tvc_torque_body, GimbalAngles,

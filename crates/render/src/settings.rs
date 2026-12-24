@@ -4,6 +4,39 @@
 
 use crate::QualityTier;
 
+/// Configurable toroidal streaming budget per PLAN.md §4 tiers (Low / Medium / High).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamingPreset {
+    /// Toroidal ring grid size per level (e.g. 7 Low, 9 Medium, 15 High).
+    pub ring_grid_size: i32,
+    /// Maximum resident cube faces streamed concurrently (1–2 Low, 2–3 Medium, 3–6 High).
+    pub max_resident_faces: usize,
+    /// Maximum tile uploads per frame from background decode queue (6–8 Low, 12–16 Med, 32–64+ High).
+    pub max_tile_uploads_per_frame: usize,
+}
+
+impl StreamingPreset {
+    pub const fn from_tier(tier: QualityTier) -> Self {
+        match tier {
+            QualityTier::Low => Self {
+                ring_grid_size: 7,
+                max_resident_faces: 2,
+                max_tile_uploads_per_frame: 8,
+            },
+            QualityTier::Medium => Self {
+                ring_grid_size: 9,
+                max_resident_faces: 3,
+                max_tile_uploads_per_frame: 16,
+            },
+            QualityTier::High => Self {
+                ring_grid_size: 15,
+                max_resident_faces: 6,
+                max_tile_uploads_per_frame: 64,
+            },
+        }
+    }
+}
+
 /// Knobs that change with the graphics tier. All fields are render-only.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderSettings {
@@ -30,6 +63,8 @@ pub struct RenderSettings {
     pub detail_fade_end_m: f32,
     /// Site-local surround albedo edge length in pixels (1024 Low / 2048 Med+High).
     pub surround_tex_size: u32,
+    /// Step 5 toroidal streaming tier preset (ring size, resident faces, upload budget).
+    pub streaming: StreamingPreset,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,10 +90,11 @@ impl RenderSettings {
                 detail_fade_start_m: 400.0,
                 detail_fade_end_m: 1_200.0,
                 surround_tex_size: 1024,
+                streaming: StreamingPreset::from_tier(QualityTier::Low),
             },
             QualityTier::Medium => Self {
                 tier,
-                aniso_max: 8,
+                aniso_max: 16,
                 msaa_samples: 4,
                 shadow_cascades: 3,
                 clipmap_levels: 6,
@@ -69,6 +105,7 @@ impl RenderSettings {
                 detail_fade_start_m: 600.0,
                 detail_fade_end_m: 2_500.0,
                 surround_tex_size: 2048,
+                streaming: StreamingPreset::from_tier(QualityTier::Medium),
             },
             QualityTier::High => Self {
                 tier,
@@ -83,6 +120,7 @@ impl RenderSettings {
                 detail_fade_start_m: 800.0,
                 detail_fade_end_m: 3_500.0,
                 surround_tex_size: 2048,
+                streaming: StreamingPreset::from_tier(QualityTier::High),
             },
         }
     }
@@ -131,5 +169,11 @@ mod tests {
         assert_eq!(low.surround_tex_size, 1024);
         assert_eq!(med.surround_tex_size, 2048);
         assert_eq!(high.surround_tex_size, 2048);
+        assert!(low.streaming.ring_grid_size < med.streaming.ring_grid_size);
+        assert!(med.streaming.ring_grid_size < high.streaming.ring_grid_size);
+        assert!(low.streaming.max_resident_faces < med.streaming.max_resident_faces);
+        assert!(med.streaming.max_resident_faces < high.streaming.max_resident_faces);
+        assert!(low.streaming.max_tile_uploads_per_frame < med.streaming.max_tile_uploads_per_frame);
+        assert!(med.streaming.max_tile_uploads_per_frame < high.streaming.max_tile_uploads_per_frame);
     }
 }

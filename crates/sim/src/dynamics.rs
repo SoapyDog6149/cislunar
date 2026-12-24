@@ -211,8 +211,19 @@ fn forces_torques(
     state: &VehicleState,
     cmd: &ActuatorCommand,
     mp: &MassProperties,
+    burn_scale: f64,
 ) -> (Force<MoonCentered>, Torque<Body>, f64) {
-    let thrust_n = main_thrust_n(cmd.main_throttle);
+    let (thrust_n, mdot) = if state.main_prop_kg > 0.0 && burn_scale > 0.0 {
+        let raw_thrust = main_thrust_n(cmd.main_throttle) * burn_scale;
+        let raw_mdot = if raw_thrust > 0.0 {
+            raw_thrust / (VR900_ISP_S * G0_M_S2)
+        } else {
+            0.0
+        };
+        (raw_thrust, raw_mdot)
+    } else {
+        (0.0, 0.0)
+    };
     let f_body_tvc = tvc_thrust_body(thrust_n, cmd.gimbal);
     let lever = vehicle.tvc.lever_arm_from_cg(mp.cg_body);
     let tau_tvc = tvc_torque_body(lever, f_body_tvc);
@@ -224,12 +235,23 @@ fn forces_torques(
     let tau_body = tau_tvc.0 + tau_rcs.0;
 
     let f_mci = Force(state.attitude.rotate(f_body));
-    let mdot = if thrust_n > 0.0 {
-        thrust_n / (VR900_ISP_S * G0_M_S2)
-    } else {
-        0.0
-    };
     (f_mci, Torque(tau_body), mdot)
+}
+
+fn step_burn_scale(state: &VehicleState, cmd: &ActuatorCommand, dt: f64) -> (f64, bool) {
+    if state.main_prop_kg <= 0.0 {
+        return (0.0, false);
+    }
+    let raw_thrust = main_thrust_n(cmd.main_throttle);
+    if raw_thrust <= 0.0 || dt <= 0.0 {
+        return (1.0, false);
+    }
+    let raw_mdot = raw_thrust / (VR900_ISP_S * G0_M_S2);
+    if raw_mdot * dt >= state.main_prop_kg {
+        ((state.main_prop_kg / (raw_mdot * dt)).clamp(0.0, 1.0), true)
+    } else {
+        (1.0, false)
+    }
 }
 
 fn translational_deriv(
@@ -237,9 +259,10 @@ fn translational_deriv(
     state: &VehicleState,
     cmd: &ActuatorCommand,
     gravity: &GravityModel,
+    burn_scale: f64,
 ) -> (TranslationalDeriv, f64, Torque<Body>, MassProperties) {
     let mp = state.mass_properties();
-    let (f_mci, tau, mdot) = forces_torques(vehicle, state, cmd, &mp);
+    let (f_mci, tau, mdot) = forces_torques(vehicle, state, cmd, &mp, burn_scale);
     let g = gravity.acceleration(state.position_mci.0, state.t_s);
     let a = g + f_mci.0.scale(1.0 / mp.mass_kg);
     (
@@ -278,26 +301,31 @@ pub fn step(
     let dt = vehicle.dt_s;
     let s0 = state.clone();
 
+    let (burn_scale, depletes_this_step) = step_burn_scale(&s0, cmd, dt);
+
     // k1
-    let (tr1, mdot1, tau1, mp1) = translational_deriv(vehicle, state, cmd, gravity);
+    let (tr1, mdot1, tau1, mp1) = translational_deriv(vehicle, state, cmd, gravity, burn_scale);
     let at1 = attitude_deriv(state, &mp1, tau1);
 
     // k2 at midpoint with Euler half-step from k1
     let mut s2 = s0.clone();
     apply_euler(&mut s2, &tr1, &at1, mdot1, 0.5 * dt);
-    let (tr2, mdot2, tau2, mp2) = translational_deriv(vehicle, &s2, cmd, gravity);
+    let (tr2, mdot2, tau2, mp2) = translational_deriv(vehicle, &s2, cmd, gravity, burn_scale);
     let at2 = attitude_deriv(&s2, &mp2, tau2);
 
     // k3
     let mut s3 = s0.clone();
     apply_euler(&mut s3, &tr2, &at2, mdot2, 0.5 * dt);
-    let (tr3, mdot3, tau3, mp3) = translational_deriv(vehicle, &s3, cmd, gravity);
+    let (tr3, mdot3, tau3, mp3) = translational_deriv(vehicle, &s3, cmd, gravity, burn_scale);
     let at3 = attitude_deriv(&s3, &mp3, tau3);
 
     // k4
     let mut s4 = s0.clone();
     apply_euler(&mut s4, &tr3, &at3, mdot3, dt);
-    let (tr4, mdot4, tau4, mp4) = translational_deriv(vehicle, &s4, cmd, gravity);
+    if depletes_this_step {
+        s4.main_prop_kg = s4.main_prop_kg.max(1e-12);
+    }
+    let (tr4, mdot4, tau4, mp4) = translational_deriv(vehicle, &s4, cmd, gravity, burn_scale);
     let at4 = attitude_deriv(&s4, &mp4, tau4);
 
     // Combine
@@ -327,7 +355,11 @@ pub fn step(
     state.omega_body = AngularRate(w + alpha_sum.scale(dt / 6.0));
 
     let mdot = (mdot1 + 2.0 * mdot2 + 2.0 * mdot3 + mdot4) / 6.0;
-    state.main_prop_kg = (state.main_prop_kg - mdot * dt).max(0.0);
+    state.main_prop_kg = if depletes_this_step {
+        0.0
+    } else {
+        (state.main_prop_kg - mdot * dt).max(0.0)
+    };
     // Helium Isp TBD — do not invent depletion.
     let _ = (WET_MASS_KG, constants::PHYSICS_HZ);
     state.t_s += dt;
@@ -374,9 +406,10 @@ pub fn step_with_external_torque(
     let dt = vehicle.dt_s;
     let s0 = state.clone();
 
+    let (burn_scale, depletes_this_step) = step_burn_scale(&s0, cmd, dt);
     let deriv = |s: &VehicleState| {
         let mp = s.mass_properties();
-        let (f_mci, tau, mdot) = forces_torques(vehicle, s, cmd, &mp);
+        let (f_mci, tau, mdot) = forces_torques(vehicle, s, cmd, &mp, burn_scale);
         let tau = Torque(tau.0 + tau_extra_body);
         let g = gravity.acceleration(s.position_mci.0, s.t_s);
         let a = g + f_mci.0.scale(1.0 / mp.mass_kg);
@@ -397,6 +430,9 @@ pub fn step_with_external_torque(
     let (tr3, at3, mdot3) = deriv(&s3);
     let mut s4 = s0.clone();
     apply_euler(&mut s4, &tr3, &at3, mdot3, dt);
+    if depletes_this_step {
+        s4.main_prop_kg = s4.main_prop_kg.max(1e-12);
+    }
     let (tr4, at4, mdot4) = deriv(&s4);
 
     let v = s0.velocity_mci.0;
@@ -419,4 +455,47 @@ pub fn step_with_external_torque(
     let mdot = (mdot1 + 2.0 * mdot2 + 2.0 * mdot3 + mdot4) / 6.0;
     state.main_prop_kg = (state.main_prop_kg - mdot * dt).max(0.0);
     state.t_s += dt;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gravity::GravityModel;
+
+    #[test]
+    fn empty_tank_produces_zero_thrust_and_clamps_burnout() {
+        let vehicle = Vehicle::default();
+        let gravity = GravityModel::point_mass();
+        let mut cmd = ActuatorCommand::idle(vehicle.n_rcs());
+        cmd.main_throttle = 1.0;
+        let idle = ActuatorCommand::idle(vehicle.n_rcs());
+
+        // 1. Completely empty tank: velocity change equals pure gravity, prop stays 0.
+        let mut s_empty = VehicleState::wet_circular_100km();
+        s_empty.main_prop_kg = 0.0;
+        let mut s_coast = s_empty.clone();
+        step(&vehicle, &mut s_empty, &cmd, &gravity);
+        step(&vehicle, &mut s_coast, &idle, &gravity);
+        assert_eq!(s_empty.main_prop_kg, 0.0);
+        assert!(
+            (s_empty.velocity_mci.0 - s_coast.velocity_mci.0).norm() < 1e-12,
+            "empty tank must not produce thrust"
+        );
+
+        // 2. Tiny propellant sliver: impulse must not exceed Isp * g0 * avail_prop / mass.
+        let tiny_prop = 1e-4; // kg, far less than full-throttle burn in one dt
+        let mut s_tiny = VehicleState::wet_circular_100km();
+        s_tiny.main_prop_kg = tiny_prop;
+        let mass_dry = s_tiny.mass_properties().mass_kg;
+        let mut s_ref = s_tiny.clone();
+        step(&vehicle, &mut s_tiny, &cmd, &gravity);
+        step(&vehicle, &mut s_ref, &idle, &gravity);
+        assert_eq!(s_tiny.main_prop_kg, 0.0);
+        let dv_actual = (s_tiny.velocity_mci.0 - s_ref.velocity_mci.0).norm();
+        let dv_max = (VR900_ISP_S * G0_M_S2 * tiny_prop) / mass_dry;
+        assert!(
+            dv_actual > 0.0 && dv_actual <= dv_max * 1.05,
+            "clamped burnout dv {dv_actual} out of expected (0, {dv_max}]"
+        );
+    }
 }

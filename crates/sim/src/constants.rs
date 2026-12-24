@@ -27,12 +27,14 @@ pub const IZZ_WET_DRY: (f64, f64) = (800.0, 620.0);
 /// Axial CG, body z (m), wet → dry.
 pub const CG_Z_WET_DRY_M: (f64, f64) = (0.12, -0.32);
 
-/// Four landing footpads (m), body frame.
-pub const FOOTPADS_BODY_M: [[f64; 3]; 4] = [
-    [1.32, 1.32, -1.92],
-    [1.32, -1.32, -1.92],
-    [-1.32, 1.32, -1.92],
-    [-1.32, -1.32, -1.92],
+/// Six hexagonal landing footpads (m), body frame (matched to Nova-C IM-1/IM-3 glTF mesh, r ≈ 2.01 m).
+pub const FOOTPADS_BODY_M: [[f64; 3]; 6] = [
+    [ 2.0125,  0.0319, -1.92],
+    [ 1.0058,  1.7745, -1.92],
+    [-1.0067,  1.7739, -1.92],
+    [-2.0125,  0.0308, -1.92],
+    [-1.0058, -1.7118, -1.92],
+    [ 1.0067, -1.7112, -1.92],
 ];
 
 /// Fixed physics step (handoff Phase 1: 200 Hz).

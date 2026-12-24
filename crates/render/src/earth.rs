@@ -324,6 +324,18 @@ pub fn build_earth_pass(
     depth_format: wgpu::TextureFormat,
     uniforms: &EarthUniforms,
 ) -> Result<EarthPass, String> {
+    build_earth_pass_msaa(device, queue, assets_root, color_format, depth_format, uniforms, 1)
+}
+
+pub fn build_earth_pass_msaa(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    assets_root: &std::path::Path,
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+    uniforms: &EarthUniforms,
+    sample_count: u32,
+) -> Result<EarthPass, String> {
     let surface = load_mips(device, queue, assets_root, &std::env::var("NOVA_EARTH_TEX").unwrap_or_else(|_| BMNG_REL.to_string()), true)?;
     let clouds = load_mips(device, queue, assets_root, &std::env::var("NOVA_EARTH_CLOUDS").unwrap_or_else(|_| CLOUDS_REL.to_string()), false)?;
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -446,7 +458,11 @@ pub fn build_earth_pass(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
-        multisample: wgpu::MultisampleState::default(),
+        multisample: wgpu::MultisampleState {
+            count: sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
         multiview: None,
         cache: None,
     });

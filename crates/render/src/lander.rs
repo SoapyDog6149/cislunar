@@ -74,74 +74,114 @@ pub fn load_lander(asset_dir: &Path) -> Result<LanderCpu, LanderLoadError> {
     let mut meshes = Vec::new();
     let mut albedo_paths = Vec::new();
 
-    for node in document.nodes() {
+    fn visit_node(
+        node: &gltf::Node,
+        parent: glam::Mat4,
+        buffers: &[gltf::buffer::Data],
+        asset_dir: &Path,
+        meshes: &mut Vec<CpuMesh>,
+        albedo_paths: &mut Vec<(String, std::path::PathBuf)>,
+    ) -> Result<(), LanderLoadError> {
         let name = node.name().unwrap_or("");
         if name == DISCARDED_GROUND_NODE {
-            continue;
+            return Ok(());
         }
-        let Some(mesh) = node.mesh() else { continue };
-        for primitive in mesh.primitives() {
-            if primitive.mode() != Mode::Triangles {
-                return Err(LanderLoadError::Unsupported(format!(
-                    "non-triangle mode in {name}"
-                )));
-            }
-            let reader = primitive.reader(|b| Some(&buffers[b.index()]));
-            let positions: Vec<[f32; 3]> = reader
-                .read_positions()
-                .ok_or_else(|| LanderLoadError::Gltf(format!("no POSITION on {name}")))?
-                .collect();
-            let normals: Vec<[f32; 3]> = match reader.read_normals() {
-                Some(iter) => iter.collect(),
-                None => std::iter::repeat_n([0.0, 1.0, 0.0], positions.len()).collect(),
-            };
-            let uvs: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
-                Some(tc) => tc.into_f32().collect(),
-                None => std::iter::repeat_n([0.0, 0.0], positions.len()).collect(),
-            };
-            let indices: Vec<u32> = match reader.read_indices() {
-                Some(idx) => idx.into_u32().collect(),
-                None => (0..positions.len() as u32).collect(),
-            };
+        let local = glam::Mat4::from_cols_array_2d(&node.transform().matrix());
+        let world = parent * local;
+        let normal_mat = glam::Mat3::from_mat4(world).inverse().transpose();
 
-            let material_name = primitive
-                .material()
-                .name()
-                .unwrap_or("lander")
-                .to_string();
-            // Skip any material that still points at Moon_Surface maps if a node slipped through.
-            if material_name.eq_ignore_ascii_case("Moon") {
-                continue;
-            }
+        if let Some(mesh) = node.mesh() {
+            for primitive in mesh.primitives() {
+                if primitive.mode() != Mode::Triangles {
+                    return Err(LanderLoadError::Unsupported(format!(
+                        "non-triangle mode in {name}"
+                    )));
+                }
+                let reader = primitive.reader(|b| buffers.get(b.index()).map(|d| d.0.as_slice()));
+                let positions: Vec<[f32; 3]> = reader
+                    .read_positions()
+                    .ok_or_else(|| LanderLoadError::Gltf(format!("no POSITION on {name}")))?
+                    .collect();
+                let normals: Vec<[f32; 3]> = match reader.read_normals() {
+                    Some(iter) => iter.collect(),
+                    None => std::iter::repeat_n([0.0, 1.0, 0.0], positions.len()).collect(),
+                };
+                let uvs: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
+                    Some(tc) => tc.into_f32().collect(),
+                    None => std::iter::repeat_n([0.0, 0.0], positions.len()).collect(),
+                };
+                let indices: Vec<u32> = match reader.read_indices() {
+                    Some(idx) => idx.into_u32().collect(),
+                    None => (0..positions.len() as u32).collect(),
+                };
+                let vert_count = positions.len() as u32;
+                if indices.iter().any(|&ix| ix >= vert_count) {
+                    return Err(LanderLoadError::Gltf(format!(
+                        "index out of bounds in {name} (vertices={vert_count})"
+                    )));
+                }
 
-            let mut vertices = Vec::with_capacity(positions.len());
-            for i in 0..positions.len() {
-                vertices.push(Vertex {
-                    position: positions[i],
-                    normal: normals[i],
-                    uv: uvs[i],
+                let material_name = primitive
+                    .material()
+                    .name()
+                    .unwrap_or("lander")
+                    .to_string();
+                if material_name.eq_ignore_ascii_case("Moon") {
+                    continue;
+                }
+
+                let mut vertices = Vec::with_capacity(positions.len());
+                for i in 0..positions.len() {
+                    let p = world.transform_point3(glam::Vec3::from_array(positions[i]));
+                    let n_raw = normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+                    let n_t = normal_mat * glam::Vec3::from_array(n_raw);
+                    let n = if n_t.length_squared() > 1e-12 {
+                        n_t.normalize()
+                    } else {
+                        glam::Vec3::Y
+                    };
+                    let uv = uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+                    vertices.push(Vertex {
+                        position: p.to_array(),
+                        normal: n.to_array(),
+                        uv,
+                    });
+                }
+
+                let albedo_file = match material_name.as_str() {
+                    "M-1_A" => Some("textures/M-1_A_Base_color.png"),
+                    "M-1_B" => Some("textures/M-1_B_Base_color.png"),
+                    _ => None,
+                };
+                if let Some(rel) = albedo_file {
+                    let path = asset_dir.join(rel);
+                    if path.is_file()
+                        && !albedo_paths.iter().any(|(m, _)| m == &material_name)
+                    {
+                        albedo_paths.push((material_name.clone(), path));
+                    }
+                }
+
+                meshes.push(CpuMesh {
+                    vertices,
+                    indices,
+                    material: material_name,
                 });
             }
+        }
+        for child in node.children() {
+            visit_node(&child, world, buffers, asset_dir, meshes, albedo_paths)?;
+        }
+        Ok(())
+    }
 
-            let albedo_file = match material_name.as_str() {
-                "M-1_A" => Some("textures/M-1_A_Base_color.png"),
-                "M-1_B" => Some("textures/M-1_B_Base_color.png"),
-                _ => None,
-            };
-            if let Some(rel) = albedo_file {
-                let path = asset_dir.join(rel);
-                if path.is_file()
-                    && !albedo_paths.iter().any(|(m, _)| m == &material_name)
-                {
-                    albedo_paths.push((material_name.clone(), path));
-                }
-            }
-
-            meshes.push(CpuMesh {
-                vertices,
-                indices,
-                material: material_name,
-            });
+    if let Some(scene) = document.default_scene().or_else(|| document.scenes().next()) {
+        for node in scene.nodes() {
+            visit_node(&node, glam::Mat4::IDENTITY, &buffers, asset_dir, &mut meshes, &mut albedo_paths)?;
+        }
+    } else {
+        for node in document.nodes() {
+            visit_node(&node, glam::Mat4::IDENTITY, &buffers, asset_dir, &mut meshes, &mut albedo_paths)?;
         }
     }
 
@@ -157,6 +197,92 @@ pub fn load_lander(asset_dir: &Path) -> Result<LanderCpu, LanderLoadError> {
     })
 }
 
+
+/// Number of landing legs / footpads on Nova-C (IM-1 / IM-3 hexagonal 6-leg gear).
+pub const NOVA_C_FOOTPAD_COUNT: usize = 6;
+
+/// Footpad sole geometry extracted from the loaded Nova-C lander mesh in model coordinates
+/// (`+Y` = up, `X` = east, `-Z` = north).
+#[derive(Clone, Copy, Debug)]
+pub struct LanderFootpadGeometry {
+    /// Lowest Y coordinate across all lander vertices (bottommost sole vertex in model space, metres).
+    pub sole_y_m: f32,
+    /// Highest Y coordinate across all lander vertices (metres).
+    pub top_y_m: f32,
+    /// Exact 6 footpad horizontal `(east_m, north_m)` footprint centers (metres), sorted by azimuth.
+    pub pads_enu: [[f64; 2]; NOVA_C_FOOTPAD_COUNT],
+    /// Per-pad bottommost Y coordinate in model space (metres).
+    pub pad_min_y_m: [f32; NOVA_C_FOOTPAD_COUNT],
+}
+
+impl LanderCpu {
+    /// Compute exact mesh vertical bounds and all 6 hexagonal footpad footprints in body/ENU metres.
+    pub fn footpad_geometry(&self) -> LanderFootpadGeometry {
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for m in &self.meshes {
+            for v in &m.vertices {
+                min_y = min_y.min(v.position[1]);
+                max_y = max_y.max(v.position[1]);
+            }
+        }
+        // Cluster sole vertices (within 0.08 m of min_y, radius > 0.5 m) into distinct footpads.
+        let mut clusters: Vec<(f64, f64, f32, usize)> = Vec::new();
+        for m in &self.meshes {
+            for v in &m.vertices {
+                if v.position[1] <= min_y + 0.08 {
+                    let e = v.position[0] as f64;
+                    let n = -(v.position[2] as f64);
+                    if e * e + n * n < 0.25 {
+                        continue;
+                    }
+                    let mut matched = None;
+                    for (ci, c) in clusters.iter().enumerate() {
+                        let ce = c.0 / c.3 as f64;
+                        let cn = c.1 / c.3 as f64;
+                        if (e - ce).hypot(n - cn) < 0.55 {
+                            matched = Some(ci);
+                            break;
+                        }
+                    }
+                    if let Some(ci) = matched {
+                        clusters[ci].0 += e;
+                        clusters[ci].1 += n;
+                        clusters[ci].2 = clusters[ci].2.min(v.position[1]);
+                        clusters[ci].3 += 1;
+                    } else {
+                        clusters.push((e, n, v.position[1], 1));
+                    }
+                }
+            }
+        }
+        // Sort clusters by azimuth angle in [0, 2pi) for deterministic pad0..pad5 ordering.
+        clusters.sort_by(|a, b| {
+            let aa = (a.1 / a.3 as f64).atan2(a.0 / a.3 as f64).rem_euclid(std::f64::consts::TAU);
+            let bb = (b.1 / b.3 as f64).atan2(b.0 / b.3 as f64).rem_euclid(std::f64::consts::TAU);
+            aa.total_cmp(&bb)
+        });
+        // Hexagonal fallback if a synthetic test mesh has fewer than 6 pad clusters.
+        let mut pads_enu = [[0.0_f64; 2]; NOVA_C_FOOTPAD_COUNT];
+        let mut pad_min_y_m = [min_y; NOVA_C_FOOTPAD_COUNT];
+        for i in 0..NOVA_C_FOOTPAD_COUNT {
+            if let Some(&(se, sn, pmin, cnt)) = clusters.get(i) {
+                pads_enu[i] = [se / cnt as f64, sn / cnt as f64];
+                pad_min_y_m[i] = pmin;
+            } else {
+                let ang = (i as f64) * std::f64::consts::FRAC_PI_3;
+                pads_enu[i] = [1.80 * ang.cos(), 1.80 * ang.sin()];
+            }
+        }
+        LanderFootpadGeometry {
+            sole_y_m: min_y,
+            top_y_m: max_y,
+            pads_enu,
+            pad_min_y_m,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +290,20 @@ mod tests {
 
     fn asset_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/lander")
+    }
+
+    #[test]
+    fn footpad_geometry_reports_exact_sole_y_and_six_pads() {
+        let lander = load_lander(&asset_dir()).expect("lander assets present");
+        let g = lander.footpad_geometry();
+        eprintln!("LANDER_GEOM sole_y_m={:.4} top_y_m={:.4} pads_enu={:?} pad_min_y_m={:?}", g.sole_y_m, g.top_y_m, g.pads_enu, g.pad_min_y_m);
+        assert!(g.top_y_m > g.sole_y_m + 2.0);
+        assert_eq!(g.pads_enu.len(), NOVA_C_FOOTPAD_COUNT);
+        for i in 0..NOVA_C_FOOTPAD_COUNT {
+            let r = g.pads_enu[i][0].hypot(g.pads_enu[i][1]);
+            assert!((r - 2.01).abs() < 0.08, "pad {i} radius {r:.3} m");
+            assert!((g.pad_min_y_m[i] - g.sole_y_m).abs() < 0.002, "pad {i} min_y mismatch");
+        }
     }
 
     #[test]

@@ -50,7 +50,7 @@ impl ZemZevGuidance {
     /// Zero-Effort Miss / Zero-Effort Velocity terminal acceleration command.
     ///
     /// `a_cmd = 6/t_go² ZEM − 2/t_go ZEV` with ZEM/ZEV under constant gravity
-    /// coast: ZEV = v_go, ZEM = r_go − v_go t_go (signs: go = target − state,
+    /// coast: ZEV = v_go = v_target − v, ZEM = r_go − v t_go (signs: go = target − state,
     /// gravity separately added by the plant).
     pub fn command(
         &self,
@@ -65,7 +65,7 @@ impl ZemZevGuidance {
         let r_go = r_target - r;
         let v_go = v_target - v;
         // Classic ZEM/ZEV with gravity in the plant, not double-counted here:
-        let zem = r_go - v_go.scale(t_go);
+        let zem = r_go - v.scale(t_go);
         let zev = v_go;
         let a = zem.scale(6.0 / (t_go * t_go)) - zev.scale(2.0 / t_go);
         let a_mag = a.norm();
@@ -96,5 +96,50 @@ impl ZemZevGuidance {
 
     pub fn glideslope_ok(&self, cmd: &ZemZevCommand) -> bool {
         cmd.glideslope_rad >= self.gates.glideslope_min_rad
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zemzev_1d_initial_command_and_soft_landing() {
+        let g = ZemZevGuidance::new(GateConditions::default());
+        // Exact analytical check: r = 1, v = -1, r_t = 0, v_t = 0, t_go = 1 =>
+        // ZEM = (0 - 1) - (-1)*1 = 0, ZEV = 0 - (-1) = +1 => a = -2.0 along +z.
+        let cmd0 = g.command(
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::ZERO,
+            Vec3::ZERO,
+            1.0,
+            1.0,
+        );
+        let a0 = cmd0.u_mci.scale(cmd0.a_cmd_m_s2);
+        assert!(
+            (a0.z - (-2.0)).abs() < 1e-9,
+            "expected a_z = -2.0, got {}",
+            a0.z
+        );
+
+        // Closed-loop 1D soft landing from 1000 m, v = -50 m/s over T = 40 s.
+        let mut r = Vec3::new(0.0, 0.0, 1000.0);
+        let mut v = Vec3::new(0.0, 0.0, -50.0);
+        let r_target = Vec3::ZERO;
+        let v_target = Vec3::ZERO;
+        let dt = 0.05;
+        let total_t = 40.0;
+        let steps = (total_t / dt) as usize;
+        for step in 0..steps {
+            let t_go = (total_t - step as f64 * dt).max(1.0);
+            let cmd = g.command(r, v, r_target, v_target, t_go, r.z);
+            let a = cmd.u_mci.scale(cmd.a_cmd_m_s2);
+            assert!(a.norm().is_finite() && a.norm() < 100.0, "diverged: a={a:?}");
+            r = r + v.scale(dt) + a.scale(0.5 * dt * dt);
+            v = v + a.scale(dt);
+        }
+        assert!(r.z.abs() < 2.0, "1D landing missed target: r_z = {}", r.z);
+        assert!(v.z.abs() < 0.5, "1D landing residual velocity: v_z = {}", v.z);
     }
 }
