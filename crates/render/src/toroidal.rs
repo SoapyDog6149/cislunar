@@ -1204,7 +1204,11 @@ impl ToroidalCache {
     }
 
     fn ensure_live_atlases(&mut self, device: &wgpu::Device) -> bool {
-        let ring = 5_i32;
+        let ring = if device.limits().max_texture_dimension_2d >= (8 * H_APRONED * 3 * 2) as u32 {
+            8_i32
+        } else {
+            5_i32
+        };
         if self.h_tex.is_some() && self.ring == ring && self.live_slots.iter().any(|s| s.is_some()) {
             return false;
         }
@@ -1469,8 +1473,9 @@ impl ToroidalCache {
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         let face_names: Vec<&str> = self.resident_faces.iter().map(|&f| FACES[f]).collect();
         eprintln!(
-            "toroidal prewarm_live: faces=[{}] ring=5 paged_in=(h={},a={}) in {:.1} ms (before frame 0)",
+            "toroidal prewarm_live: faces=[{}] ring={} paged_in=(h={},a={}) in {:.1} ms (before frame 0)",
             face_names.join(","),
+            ring,
             h_cnt,
             a_cnt,
             ms
@@ -1649,24 +1654,27 @@ impl ToroidalCache {
         stats.page_in_ms = t0.elapsed().as_secs_f64() * 1e3;
         stats
     }
-    /// Per-(face_slot, level) 25-bit residency bitmask for the 5x5 toroidal ring.
-    /// Layout: 9 vec4<u32> entries (levels 0..8): [h_slot0, h_slot1, a_slot0, a_slot1].
-    /// Bit (sy * 5 + sx) is 1 iff slot (sx, sy) holds the exact tile (ti, tj) for camera_world.
+    /// Per-(face_slot, level) 64-bit residency bitmask (lo, hi) for 5x5 or 8x8 live toroidal rings.
+    /// Layout: two 9x vec4<u32> arrays (levels 0..8): [h_slot0, h_slot1, a_slot0, a_slot1].
+    /// Bit (sy * ring + sx) is 1 iff slot (sx, sy) holds the exact tile (ti, tj) for camera_world.
     /// In non-live (static / LLO) mode all bits are 1 so 100 km LLO stays bit-identical.
-    pub fn residency_masks(&self, camera_world: [f64; 3]) -> [[u32; 4]; 9] {
-        const ALL_RESIDENT: u32 = 0x01FF_FFFF;
-        let mut out = [[ALL_RESIDENT; 4]; 9];
+    pub fn residency_masks(&self, camera_world: [f64; 3]) -> ([[u32; 4]; 9], [[u32; 4]; 9]) {
+        const ALL_RESIDENT: u32 = 0xFFFF_FFFF;
+        let mut out_lo = [[ALL_RESIDENT; 4]; 9];
+        let mut out_hi = [[ALL_RESIDENT; 4]; 9];
         let ring = self.ring;
-        if ring != 5 || !self.live_slots.iter().any(|s| s.is_some()) {
-            return out;
+        if (ring != 5 && ring != 8) || !self.live_slots.iter().any(|s| s.is_some()) {
+            return (out_lo, out_hi);
         }
         for level in 0..HEIGHT_LEVELS {
             let n = tiles_per_face(level);
             let span = ring.min(n);
             for slot in 0..2 {
                 let Some(face) = self.live_slots[slot] else {
-                    out[level as usize][slot] = 0;
-                    out[level as usize][2 + slot] = 0;
+                    out_lo[level as usize][slot] = 0;
+                    out_hi[level as usize][slot] = 0;
+                    out_lo[level as usize][2 + slot] = 0;
+                    out_hi[level as usize][2 + slot] = 0;
                     continue;
                 };
                 let (fcu, fcv) = face_uv(face, camera_world);
@@ -1674,28 +1682,36 @@ impl ToroidalCache {
                 let ct_j = ((fcv * n as f64) as i32).clamp(0, n - 1);
                 let oi = window_origin_ring(ct_i, n, ring);
                 let oj = window_origin_ring(ct_j, n, ring);
-                let mut hm = 0_u32;
-                let mut am = 0_u32;
+                let mut hm_lo = 0_u32;
+                let mut hm_hi = 0_u32;
+                let mut am_lo = 0_u32;
+                let mut am_hi = 0_u32;
                 for tj in oj..oj + span {
                     let sy = tj.rem_euclid(ring);
                     for ti in oi..oi + span {
                         let sx = ti.rem_euclid(ring);
-                        let bit = 1_u32 << ((sy * 5 + sx) as u32);
-                        if self.h_slots.get(&(slot, level, sx, sy)) == Some(&(ti, tj)) {
-                            hm |= bit;
-                        }
-                        if level < ALBEDO_LEVELS
-                            && self.a_slots.get(&(slot, level, sx, sy)) == Some(&(ti, tj))
-                        {
-                            am |= bit;
+                        let bit_idx = (sy * ring + sx) as u32;
+                        let h_ok = self.h_slots.get(&(slot, level, sx, sy)) == Some(&(ti, tj));
+                        let a_ok = level < ALBEDO_LEVELS
+                            && self.a_slots.get(&(slot, level, sx, sy)) == Some(&(ti, tj));
+                        if bit_idx < 32 {
+                            let b = 1_u32 << bit_idx;
+                            if h_ok { hm_lo |= b; }
+                            if a_ok { am_lo |= b; }
+                        } else {
+                            let b = 1_u32 << (bit_idx - 32);
+                            if h_ok { hm_hi |= b; }
+                            if a_ok { am_hi |= b; }
                         }
                     }
                 }
-                out[level as usize][slot] = hm;
-                out[level as usize][2 + slot] = am;
+                out_lo[level as usize][slot] = hm_lo;
+                out_hi[level as usize][slot] = hm_hi;
+                out_lo[level as usize][2 + slot] = am_lo;
+                out_hi[level as usize][2 + slot] = am_hi;
             }
         }
-        out
+        (out_lo, out_hi)
     }
 }
 

@@ -49,8 +49,9 @@ struct FrameUniforms {
     lander_origin_cam: [f32; 4],
     lander_body_up: [f32; 4],
     rock_anchor_cam: [f32; 4],
-    /// Per-(level, face_slot) 25-bit toroidal slot residency masks (9 levels x [h0, h1, a0, a1]).
+    /// Per-(level, face_slot) 64-bit toroidal slot residency masks lo/hi (9 levels x [h0, h1, a0, a1]).
     tor_residency: [[u32; 4]; 9],
+    tor_residency_hi: [[u32; 4]; 9],
     /// Velocity-led toroidal cache focus point (xyz = world pos, w = 1.0 when active; else camera).
     tor_focus_world_f32: [f32; 4],
 }
@@ -1564,10 +1565,13 @@ pub struct LookdevSession {
     tex_bgl: wgpu::BindGroupLayout,
     shadow_res: u32,
     shadow_res_csm: u32,
+    shadow_res_high_alt: u32,
     _shadow_tex_single: wgpu::Texture,
     shadow_view_single: wgpu::TextureView,
     _shadow_tex_csm: wgpu::Texture,
     shadow_view_csm: wgpu::TextureView,
+    _shadow_tex_high_alt: wgpu::Texture,
+    shadow_view_high_alt: wgpu::TextureView,
     shadow_samp: wgpu::Sampler,
     shadow_dummy_view: wgpu::TextureView,
     horizon_dummy_view: wgpu::TextureView,
@@ -1609,6 +1613,10 @@ pub struct LookdevSession {
     globe_gpu_static_cache: Option<((u32, u32), GpuMesh)>,
     /// Decoupled local landing collar cache (altitude-gated + snap/hysteresis).
     local_collar_cache: Option<LocalCollarCache>,
+    /// Off-thread collar rebuild worker receiver (eliminates synchronous 11-66 ms col hitches in live descent).
+    collar_worker_rx: Option<std::sync::mpsc::Receiver<LocalCollarCache>>,
+    /// Key currently being built by the background collar worker.
+    collar_worker_in_flight_key: Option<LocalCollarKey>,
     collar_gpu_cache: Option<(LocalCollarKey, DVec3, GpuMesh)>,
     /// Lock-free decoded L8 height tile cache for fast collar alignment (bit-identical to TerrainEval).
     l8_tile_cache: std::collections::HashMap<(u8, u32, u32), Option<std::sync::Arc<Vec<u8>>>>,
@@ -1977,6 +1985,10 @@ impl LookdevSession {
             crate::QualityTier::Low => 1024,
             _ => 3072,
         };
+        let shadow_res_high_alt: u32 = match settings.tier {
+            crate::QualityTier::Low => 1024,
+            _ => 4096,
+        };
         let shadow_tex_single = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("lookdev-shadow-single"),
             size: wgpu::Extent3d { width: shadow_res, height: shadow_res, depth_or_array_layers: 1 },
@@ -1999,6 +2011,17 @@ impl LookdevSession {
             view_formats: &[],
         });
         let shadow_view_csm = shadow_tex_csm.create_view(&Default::default());
+        let shadow_tex_high_alt = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lookdev-shadow-high-alt"),
+            size: wgpu::Extent3d { width: shadow_res_high_alt, height: shadow_res_high_alt, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view_high_alt = shadow_tex_high_alt.create_view(&Default::default());
         let shadow_samp = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shadow-nearest"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -2549,10 +2572,13 @@ impl LookdevSession {
             tex_bgl,
             shadow_res,
             shadow_res_csm,
+            shadow_res_high_alt,
             _shadow_tex_single: shadow_tex_single,
             shadow_view_single,
             _shadow_tex_csm: shadow_tex_csm,
             shadow_view_csm,
+            _shadow_tex_high_alt: shadow_tex_high_alt,
+            shadow_view_high_alt,
             shadow_samp,
             shadow_dummy_view,
             horizon_dummy_view,
@@ -2591,6 +2617,8 @@ impl LookdevSession {
             globe_gpu_cache: None,
             globe_gpu_static_cache: None,
             local_collar_cache: None,
+            collar_worker_rx: None,
+            collar_worker_in_flight_key: None,
             collar_gpu_cache: None,
             l8_tile_cache: std::collections::HashMap::new(),
             collar_cache_hits: 0,
@@ -3324,7 +3352,8 @@ impl LookdevSession {
         lander_origin_cam: [0.0; 4],
         lander_body_up: [0.0, 1.0, 0.0, 0.0],
         rock_anchor_cam: [0.0; 4],
-        tor_residency: [[0x01FF_FFFF; 4]; 9],
+        tor_residency: [[0xFFFF_FFFF; 4]; 9],
+        tor_residency_hi: [[0xFFFF_FFFF; 4]; 9],
         tor_focus_world_f32: [0.0; 4],
     };
 
@@ -3343,10 +3372,28 @@ impl LookdevSession {
                 | LookdevView::FootpadCloseup
                 | LookdevView::CloseField
         );
-        let shadow_res = if use_2cascade_csm { self.shadow_res_csm } else { self.shadow_res };
+        // Live-descent high-alt macro shadow map (4096x4096 snapped) above ~350 m;
+        // static views & 100 km LLO stay strictly on shadow_view_single (0 diff px).
+        let use_high_alt_macro_shadow = !use_2cascade_csm
+            && req.live_sim_pose.is_some()
+            && matches!(
+                req.view,
+                LookdevView::NearField
+                    | LookdevView::NearFieldLowSun
+                    | LookdevView::NearFieldLowSunUpright
+            );
+        let shadow_res = if use_2cascade_csm {
+            self.shadow_res_csm
+        } else if use_high_alt_macro_shadow {
+            self.shadow_res_high_alt
+        } else {
+            self.shadow_res
+        };
         let shadow_tex_w = if use_2cascade_csm { shadow_res * 2 } else { shadow_res };
         let shadow_view = if use_2cascade_csm {
             &self.shadow_view_csm
+        } else if use_high_alt_macro_shadow {
+            &self.shadow_view_high_alt
         } else {
             &self.shadow_view_single
         };
@@ -3581,6 +3628,14 @@ impl LookdevSession {
             let active_collar_key: Option<LocalCollarKey>;
             let has_local_collar: bool;
 
+            // Poll completed off-thread collar rebuild before evaluating cache hit/miss.
+            if let Some(ref rx) = self.collar_worker_rx {
+                if let Ok(ready) = rx.try_recv() {
+                    self.local_collar_cache = Some(ready);
+                    self.collar_worker_rx = None;
+                    self.collar_worker_in_flight_key = None;
+                }
+            }
             if cam_alt_for_collar < 18_000.0 {
                 let tier = moon_globe::CollarTier::for_altitude_m(cam_alt_for_collar);
                 if tier == moon_globe::CollarTier::None {
@@ -3643,6 +3698,70 @@ impl LookdevSession {
                         if exact_hit {
                             self.collar_cache_hits += 1;
                             active_collar_key = Some(key);
+                            has_local_collar = true;
+                        } else if req.live_sim_pose.is_some()
+                            && self.local_collar_cache.is_some()
+                            && self.global_ldem.is_some()
+                        {
+                            // Off-thread collar rebuild: retain active stitched collar mesh until
+                            // replacement is ready so zero cracks or 11-66 ms CPU hitches occur.
+                            if self.collar_worker_rx.is_none()
+                                && self.collar_worker_in_flight_key != Some(key)
+                            {
+                                self.collar_cache_misses += 1;
+                                let ldem_arc = self.global_ldem.as_ref().unwrap().clone();
+                                let sldem_arc = self.global_sldem.clone();
+                                let pak_opt = if align_collar {
+                                    self.toroidal_cache.height_pak_reader()
+                                } else {
+                                    None
+                                };
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                self.collar_worker_rx = Some(rx);
+                                self.collar_worker_in_flight_key = Some(key);
+                                std::thread::spawn(move || {
+                                    if let Ok((mut collar_mesh, mut pos64)) =
+                                        moon_globe::build_sldem_clipmap_levels_f64(
+                                            &ldem_arc,
+                                            sldem_arc.as_deref(),
+                                            None,
+                                            c_lat,
+                                            c_lon,
+                                            tier.levels(),
+                                            true,
+                                        )
+                                    {
+                                        if let Some(pak_reader) = pak_opt {
+                                            let slat = c_lat.to_radians();
+                                            let slon = c_lon.to_radians();
+                                            let site_dir = DVec3::new(
+                                                slat.cos() * slon.cos(),
+                                                slat.sin(),
+                                                slat.cos() * slon.sin(),
+                                            );
+                                            let mut local_l8 = std::collections::HashMap::new();
+                                            let _ = align_collar_to_l8_fast(
+                                                &mut collar_mesh,
+                                                &mut pos64,
+                                                site_dir,
+                                                &pak_reader,
+                                                &mut local_l8,
+                                            );
+                                        }
+                                        moon_globe::append_collar_edge_skirts_mesh(
+                                            &mut collar_mesh,
+                                            &mut pos64,
+                                        );
+                                        let _ = tx.send(LocalCollarCache {
+                                            key,
+                                            center_lat_deg: c_lat,
+                                            center_lon_east_deg: c_lon,
+                                            collar: (collar_mesh, pos64),
+                                        });
+                                    }
+                                });
+                            }
+                            active_collar_key = self.local_collar_cache.as_ref().map(|c| c.key);
                             has_local_collar = true;
                         } else {
                             self.collar_cache_misses += 1;
@@ -3944,7 +4063,9 @@ impl LookdevSession {
                     let ring = self.toroidal_cache.ring();
                     let packed = crate::toroidal::pack_faces_uniform_with_ring(&faces, ring);
                     toroidal_faces_packed = Some(packed);
-                    uniforms.tor_residency = self.toroidal_cache.residency_masks(tor_focus);
+                    let (res_lo, res_hi) = self.toroidal_cache.residency_masks(tor_focus);
+                    uniforms.tor_residency = res_lo;
+                    uniforms.tor_residency_hi = res_hi;
                     if tor_lead_active {
                         uniforms.tor_focus_world_f32 = [tor_focus[0] as f32, tor_focus[1] as f32, tor_focus[2] as f32, 1.0];
                     }
@@ -4801,8 +4922,14 @@ impl LookdevSession {
                             .unwrap_or(200.0);
                         (18.0_f32).max(hat * 0.12).min(28.0)
                     },
-                    // Near/LLO: ortho must cover the visible ground; a tight box reads as a gray square.
-                    LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::NearFieldLowSunUpright => 9000.0_f32,
+                    // Near/LLO: ortho must cover the visible ground; in live descent scale to altitude for crisp macro crater shadows.
+                    LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::NearFieldLowSunUpright => {
+                        if let Some(ref sp) = req.live_sim_pose {
+                            ((sp.hat_m as f32) * 2.0).clamp(900.0, 12000.0)
+                        } else {
+                            9000.0_f32
+                        }
+                    },
                     LookdevView::LowLunarOrbit | LookdevView::LowSunLimb => 28000.0_f32,
                     LookdevView::Orbital | LookdevView::EarthLimb => 48.0_f32,
                 };
@@ -5511,11 +5638,17 @@ impl LookdevSession {
         let depth_slack = match req.view {
             LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup | LookdevView::DescentPri2m => 24.0_f32,
             LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::CloseField => 36.0_f32,
-            LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::NearFieldLowSunUpright => 420.0_f32,
+            LookdevView::NearField | LookdevView::NearFieldLowSun | LookdevView::NearFieldLowSunUpright => {
+                if let Some(ref sp) = req.live_sim_pose {
+                    ((sp.hat_m as f32) * 0.45).clamp(300.0, 1800.0)
+                } else {
+                    420.0_f32
+                }
+            },
             LookdevView::LowLunarOrbit | LookdevView::LowSunLimb => 900.0_f32,
             LookdevView::Orbital | LookdevView::EarthLimb => 80.0_f32,
         };
-        let light_vp = if use_2cascade_csm {
+        let light_vp = if use_2cascade_csm || use_high_alt_macro_shadow {
             crate::vfx::sun_ortho_light_matrix_snapped(sun_dir, center, half, depth_slack, shadow_res)
         } else {
             sun_ortho_light_matrix(sun_dir, center, half, depth_slack)
@@ -5540,8 +5673,9 @@ impl LookdevSession {
         uniforms.shadow_enabled = 1.0;
         // Constant bias kept modest; slope-scale lives in sample_shadow (WGSL).
         uniforms.shadow_bias = match (req.view, settings.tier) {
-            (LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup | LookdevView::CloseField, _) => 0.00028,
+            (LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup | LookdevView::CloseField, _) => 0.00044,
             (_, crate::QualityTier::Low) => 0.0025,
+            _ if use_high_alt_macro_shadow => 0.00095,
             _ => 0.0015,
         };
         queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));

@@ -1022,14 +1022,15 @@ impl CollarTier {
 
     /// Ring table: (spacing_deg, outer_half_extent_deg).
     pub const fn levels(self) -> &'static [(f64, f64)] {
-        const HIGH: [(f64, f64); 2] = [
-            (16.0 / 512.0, 2.00), // ~946 m over ±60.6 km (~16.6k verts)
-            (64.0 / 512.0, 4.50), // ~3.8 km over ±136 km (~4.0k verts)
+        const HIGH: [(f64, f64); 3] = [
+            (6.0 / 512.0, 0.72),  // ~355 m over ±21.8 km (~15.4k verts, crisp 3D crater silhouettes at 3-18 km)
+            (18.0 / 512.0, 2.16), // ~1.06 km over ±65.5 km (~15.4k verts)
+            (54.0 / 512.0, 4.86), // ~3.19 km over ±147 km (~8.0k verts)
         ];
         const MID: [(f64, f64); 3] = [
-            (1.25 / 512.0, 0.10), // ~74 m over ±3.0 km (~6.8k verts)
-            (5.5 / 512.0, 0.50),  // ~325 m over ±15.2 km (~7.8k verts)
-            (22.0 / 512.0, 2.00), // ~1.3 km over ±60.6 km (~8.2k verts)
+            (0.80 / 512.0, 0.10), // ~47 m over ±3.0 km (~16.4k verts)
+            (3.2 / 512.0, 0.45),  // ~189 m over ±13.6 km (~18.2k verts)
+            (14.0 / 512.0, 2.00), // ~828 m over ±60.6 km (~18.6k verts)
         ];
         const LOW: [(f64, f64); 5] = [
             (1.35 / (512.0 * 128.0), 0.0012), // ~0.62 m over ±36.4 m (~12.4k verts)

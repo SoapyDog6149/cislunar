@@ -193,7 +193,8 @@ impl GpuContext {
         let settings = RenderSettings::from_tier(tier);
 
         let mut limits = wgpu::Limits::default();
-        // Soft-require enough for 2k albedo + lander; lavapipe is fine with defaults.
+        // Allow up to 16384px 2D atlases (e.g. ring=8 dual-face live toroidal cache) when adapter supports it.
+        limits.max_texture_dimension_2d = adapter.limits().max_texture_dimension_2d.min(16384).max(limits.max_texture_dimension_2d);
         let desc = wgpu::DeviceDescriptor {
             label: Some("nova-c-im3"),
             required_features: wgpu::Features::empty(),
