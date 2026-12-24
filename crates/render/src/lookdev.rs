@@ -2670,6 +2670,7 @@ impl LookdevSession {
                 lat_deg,
                 lon_0_360,
                 moon_globe::CollarTier::Touchdown.levels(),
+                true,
             ).ok()?
         } else {
             return None;
@@ -3633,6 +3634,7 @@ impl LookdevSession {
                                         c_lat,
                                         c_lon,
                                         tier.levels(),
+                                        true,
                                     )
                                     .map_err(LookdevError::Globe)?
                                 } else {
@@ -3646,6 +3648,7 @@ impl LookdevSession {
                                         c_lat,
                                         c_lon,
                                         tier.levels(),
+                                        true,
                                     )
                                     .map_err(LookdevError::Globe)?
                                 };

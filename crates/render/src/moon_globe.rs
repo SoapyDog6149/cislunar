@@ -1121,6 +1121,7 @@ pub fn build_sldem_clipmap_ex_f64(
         center_lat_deg,
         center_lon_east_deg,
         levels,
+        false, // legacy FAR_LEVELS / LLO: bit-identical keep+no weld
     )
 }
 
@@ -1134,6 +1135,7 @@ pub fn build_sldem_clipmap_levels_f64(
     center_lat_deg: f64,
     center_lon_east_deg: f64,
     levels: &[(f64, f64)],
+    seam_weld: bool,
 ) -> Result<(CpuMesh, Vec<[f64; 3]>), MoonGlobeError> {
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut positions_f64: Vec<[f64; 3]> = Vec::new();
@@ -1168,13 +1170,15 @@ pub fn build_sldem_clipmap_levels_f64(
                 let u = (i as f64) * inv_n;
                 let dlon = -outer + u * 2.0 * outer;
                 let cheb = adlat.max(dlon.abs());
-                // Exclusive Chebyshev annulus (no half-spacing overlap).
-                // Overlap previously z-fought into a ruler-edged light-grey ribbon
-                // with sharp 90 deg corners along the square ring boundary.
+                // Descent (seam_weld): exclusive annulus kills the ruler-edged
+                // z-fight ribbon. Legacy LLO FAR_LEVELS keeps the historical
+                // half-spacing overlap for 0-pixel parity.
                 let keep = if inner <= 0.0 {
                     cheb <= outer + 1e-9
-                } else {
+                } else if seam_weld {
                     cheb <= outer + 1e-9 && cheb > inner + 1e-12
+                } else {
+                    cheb <= outer + 1e-9 && cheb > inner - spacing * 0.5
                 };
                 if keep {
                     local_index[row_off + i as usize] = base + live;
@@ -1349,7 +1353,8 @@ pub fn build_sldem_clipmap_levels_f64(
     // Weld coarse-ring verts just outside each Chebyshev boundary onto the finer
     // ring's outer-edge radius so T-junctions cannot bridge crater bowls as a
     // straight light-grey ribbon (CPU + GPU share the same welded positions).
-    if ring_ranges.len() >= 2 {
+    // Strictly off for legacy FAR_LEVELS / 100 km LLO (seam_weld=false).
+    if seam_weld && ring_ranges.len() >= 2 {
         for ri in 0..ring_ranges.len() - 1 {
             let (f0, f1, boundary, f_sp) = ring_ranges[ri];
             let (c0, c1, _c_out, c_sp) = ring_ranges[ri + 1];
