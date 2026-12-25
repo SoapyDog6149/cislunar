@@ -4067,7 +4067,9 @@ impl LookdevSession {
                     self.prev_eye_world = Some(eye_out);
                 }
                 let tor_stats = if req.live_sim_pose.is_some() {
-                    let budget_ms = if tor_lead_active { 3.5 } else { 2.5 };
+                    let is_cold = self.toroidal_cache.albedo_view().is_none()
+                        || self.toroidal_cache.height_view().is_none();
+                    let budget_ms = if is_cold { 120.0 } else if tor_lead_active { 3.5 } else { 2.5 };
                     self.toroidal_cache.update_live(
                         device,
                         queue,

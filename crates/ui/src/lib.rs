@@ -348,11 +348,18 @@ impl eframe::App for CislunarUiApp {
             self.theme_applied = true;
         }
 
-        // F11 toggles borderless fullscreen <-> windowed mode cleanly.
-        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+        // F11 or Alt+Enter toggles borderless fullscreen <-> windowed mode cleanly.
+        let toggle_fs = ctx.input(|i| {
+            i.key_pressed(egui::Key::F11)
+                || (i.modifiers.alt && i.key_pressed(egui::Key::Enter))
+        });
+        if toggle_fs {
             self.borderless_fullscreen = !self.borderless_fullscreen;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.borderless_fullscreen));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!self.borderless_fullscreen));
+            if !self.borderless_fullscreen {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 720.0)));
+            }
         }
 
         // Physical viewport pixel dimensions (native DPI, zero fixed 1280x720 upscale blur).

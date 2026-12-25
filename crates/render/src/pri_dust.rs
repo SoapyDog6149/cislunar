@@ -309,15 +309,16 @@ pub fn build_pri_instances(state: &PriDustState) -> Vec<PriInstance> {
                 let shadow_vis = lander_shadow_visibility(pos, state);
                 let lit_factor = (sun_elev.powf(0.65) * fwd_scatter * shadow_vis).clamp(0.02, 1.0);
 
-                // Organic radial ballistic dust streaks (varied aspect & pitch to avoid horizontal ripple banding).
+                // Phase 4D: broad isotropic-to-radial dust puffs (low aspect 1.15..1.85, varied lift)
+                // to eliminate horizontal scanline ripple banding while keeping radial PSI blowout crisp.
                 let h3 = hash_u32(seed + 41);
-                let half_w = (0.48 + 1.30 * radial_t) * (0.72 + 0.56 * h2);
-                let aspect = 1.65 + 1.55 * (1.0 - 0.40 * radial_t) * (0.75 + 0.50 * h3);
-                let env = (radial_t / 0.10).min(1.0) * (1.0 - radial_t).powf(1.35);
-                let opacity = (drive * env * (0.24 + 0.16 * h0)).clamp(0.0, 0.40);
+                let half_w = (0.62 + 1.55 * radial_t) * (0.70 + 0.60 * h2);
+                let aspect = 1.15 + 0.70 * (1.0 - 0.45 * radial_t) * (0.65 + 0.70 * h3);
+                let env = (radial_t / 0.14).min(1.0) * (1.0 - radial_t).powf(1.45);
+                let opacity = (drive * env * (0.20 + 0.14 * h0)).clamp(0.0, 0.34);
 
                 if opacity > 0.004 {
-                    let vy_now = launch_vy - LUNAR_G_MPS2 * flight_t + (h3 - 0.5) * 1.4;
+                    let vy_now = launch_vy - LUNAR_G_MPS2 * flight_t + (h3 - 0.35) * 2.6;
                     let vel_dir = (rad_dir * v_sheet + n * vy_now).normalize();
                     out.push(PriInstance {
                         pos_radius: [pos.x, pos.y, pos.z, half_w],

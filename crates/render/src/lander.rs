@@ -311,6 +311,26 @@ impl LanderCpu {
                 if b0 && b1 && b2 {
                     any_bell = true;
                     bell_mat = m.material.clone();
+                    // Phase 4D: remove opaque flat CAD exit-cap triangles closing the bottom of the
+                    // bell (y <= 0.235 m, downward normal |ny| > 0.65 or interior cap) so looking up
+                    // into the nozzle reveals the recessed incandescent combustion chamber cavity.
+                    let p0 = m.vertices[i0].position;
+                    let p1 = m.vertices[i1].position;
+                    let p2 = m.vertices[i2].position;
+                    let y_max = p0[1].max(p1[1]).max(p2[1]);
+                    let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                    let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                    let nx = e1[1] * e2[2] - e1[2] * e2[1];
+                    let ny = e1[2] * e2[0] - e1[0] * e2[2];
+                    let nz = e1[0] * e2[1] - e1[1] * e2[0];
+                    let nlen = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-9);
+                    let flat_y = (ny / nlen).abs() > 0.68;
+                    let r_min = ((p0[0] - cx).hypot(p0[2] - cz))
+                        .min((p1[0] - cx).hypot(p1[2] - cz))
+                        .min((p2[0] - cx).hypot(p2[2] - cz));
+                    if y_max <= 0.245 && flat_y && r_min < 0.195 {
+                        continue;
+                    }
                     for &idx in &[i0, i1, i2] {
                         let mapped = if bell_remap[idx] != u32::MAX {
                             bell_remap[idx]

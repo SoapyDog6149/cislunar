@@ -610,10 +610,30 @@ impl LiveFlightSession {
         self.active_warp = if self.paused { 0.0 } else { warp };
 
         if !self.paused {
+            // Phase 4D: route manual / RCAH inputs into REAL crates/sim 6-DOF rigid-body physics
+            // (autopilot completely disconnected when manual_override is active; zero cosmetic overrides!).
+            self.sim.set_manual_control(sim::pdi_sim::ManualControlInput {
+                active: self.control.manual_override,
+                rcah_enabled: self.control.rcah_effective(),
+                rcs_enabled: self.control.rcs_enabled,
+                precision_mode: self.control.precision_mode,
+                pitch_cmd: self.control.attitude_cmd[0] as f64,
+                yaw_cmd: self.control.attitude_cmd[1] as f64,
+                roll_cmd: self.control.attitude_cmd[2] as f64,
+                trans_body: [
+                    self.control.rcs_translate_cmd[1] as f64,
+                    self.control.rcs_translate_cmd[2] as f64,
+                    self.control.rcs_translate_cmd[0] as f64,
+                ],
+                throttle: self.control.manual_throttle.clamp(0.0, 1.0) as f64,
+            });
+
             let sim_dt = (wall_dt_s.clamp(1.0 / 120.0, 0.05) as f64) * warp;
             telem = self.sim.advance_sim_s(sim_dt);
             if telem.throttle <= 0.01 && self.cutoff_t_s.is_none() && telem.hat_m < 25.0 {
                 self.cutoff_t_s = Some(telem.t_s);
+            } else if telem.throttle > 0.05 {
+                self.cutoff_t_s = None;
             }
             if telem.throttle > 0.02 && telem.hat_m < 28.0 {
                 let rate = ((28.0 - telem.hat_m) / 28.0).clamp(0.0, 1.0) as f32
@@ -627,11 +647,7 @@ impl LiveFlightSession {
             }
 
             let dt_s = (telem.t_s - self.prev_sim_t_s).clamp(0.0, 0.25) as f32;
-            let omega = [
-                self.sim.state.omega_body.0.x,
-                self.sim.state.omega_body.0.y,
-                self.sim.state.omega_body.0.z,
-            ];
+            let omega = self.sim.state_omega_body();
             let alpha = if dt_s > 1e-4 {
                 [
                     (omega[0] - self.prev_omega_body[0]) / dt_s as f64,
@@ -645,59 +661,32 @@ impl LiveFlightSession {
             self.prev_sim_t_s = telem.t_s;
 
             let step_dt = dt_s.max(1.0 / 60.0);
-            let wall_dt = wall_dt_s.clamp(1.0 / 120.0, 0.05);
-
-            // Step interactive RCAH / RCS / throttle adapter when manual override is engaged.
-            let eff_throttle = if self.control.manual_override {
-                let scale = if self.control.precision_mode { 0.32_f32 } else { 1.0_f32 };
-                let max_rate = 0.55_f32 * scale; // rad/s
-                let rcah_on = self.control.rcah_effective();
-                for ax in 0..3 {
-                    let cmd = self.control.attitude_cmd[ax];
-                    if cmd.abs() > 0.01 {
-                        let target_rate = (cmd * max_rate) as f64;
-                        self.control.manual_omega_body[ax] +=
-                            (target_rate - self.control.manual_omega_body[ax]) * (wall_dt as f64 * 9.0).clamp(0.0, 1.0);
-                    } else if rcah_on {
-                        // Rate Command / Attitude Hold damps angular rate crisply to zero.
-                        self.control.manual_omega_body[ax] *= (-wall_dt as f64 * 7.5).exp();
-                        if self.control.manual_omega_body[ax].abs() < 1e-4 {
-                            self.control.manual_omega_body[ax] = 0.0;
-                        }
-                    }
-                    self.control.manual_euler_offset[ax] = (self.control.manual_euler_offset[ax]
-                        + (self.control.manual_omega_body[ax] as f32) * wall_dt)
-                        .clamp(-1.35, 1.35);
-                }
-                self.control.manual_throttle.clamp(0.0, 1.0)
-            } else {
-                self.control.manual_throttle = telem.throttle as f32;
-                self.control.manual_omega_body = omega;
-                telem.throttle as f32
-            };
+            let eff_throttle = telem.throttle as f32;
+            if !self.control.manual_override {
+                self.control.manual_throttle = eff_throttle;
+            }
+            self.control.manual_omega_body = omega;
+            self.control.manual_euler_offset = [0.0; 3];
 
             let (cmd_p, cmd_y) = if self.control.manual_override {
-                let scale = if self.control.precision_mode { 0.35_f32 } else { 1.0_f32 };
-                (
-                    self.control.attitude_cmd[0] * render::TVC_MAX_DEFLECTION_RAD * scale,
-                    self.control.attitude_cmd[1] * render::TVC_MAX_DEFLECTION_RAD * scale,
-                )
+                let (gp, gy) = self.sim.last_gimbal_rad();
+                (gp as f32, gy as f32)
             } else {
                 TvcState::command_from_omega(omega, alpha, eff_throttle)
             };
             self.tvc.step(cmd_p, cmd_y, eff_throttle, step_dt);
             self.bell_thermal.step(eff_throttle, step_dt);
 
-            if self.control.rcs_enabled {
-                let eff_omega = self.effective_omega_body();
-                let mut mask = self.rcs_pulse.step(
-                    eff_omega,
+            if self.control.manual_override {
+                self.rcs_pulse.active_mask = self.sim.last_rcs_mask();
+            } else if self.control.rcs_enabled {
+                let mask = self.rcs_pulse.step(
+                    omega,
                     eff_throttle,
                     telem.hat_m as f32,
-                    if self.control.manual_override { 0 } else { telem.rcs_firing },
+                    telem.rcs_firing,
                     step_dt,
                 );
-                mask |= self.control.translation_rcs_mask();
                 self.rcs_pulse.active_mask = mask;
             } else {
                 self.rcs_pulse.active_mask = 0;
@@ -708,7 +697,7 @@ impl LiveFlightSession {
             .cutoff_t_s
             .map(|ct| (telem.t_s - ct).max(0.0) as f32)
             .unwrap_or(0.0);
-        let mut live_pose = build_live_pose(
+        let live_pose = build_live_pose(
             &telem,
             self.scour_accum,
             self.footpad_imprint,
@@ -718,20 +707,6 @@ impl LiveFlightSession {
             self.rcs_pulse.active_mask,
             &self.session,
         );
-        if self.control.manual_override {
-            live_pose.throttle = self.control.manual_throttle.clamp(0.0, 1.0);
-            let [dp, dy, dr] = self.control.manual_euler_offset;
-            if dp.abs() + dy.abs() + dr.abs() > 1e-4 {
-                let e0 = DVec3::from_array(live_pose.body_east_mci);
-                let n0 = DVec3::from_array(live_pose.body_north_mci);
-                let u0 = DVec3::from_array(live_pose.body_up_mci);
-                let rot_local = glam::DMat3::from_euler(glam::EulerRot::YXZ, dy as f64, dp as f64, dr as f64);
-                let basis = glam::DMat3::from_cols(e0, u0, n0) * rot_local;
-                live_pose.body_east_mci = basis.x_axis.normalize().to_array();
-                live_pose.body_up_mci = basis.y_axis.normalize().to_array();
-                live_pose.body_north_mci = basis.z_axis.normalize().to_array();
-            }
-        }
         let cam = self.camera.build_pose(&telem, live_pose.lander_origin_mci);
         let view = select_view_for_telem(&telem);
 

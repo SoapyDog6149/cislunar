@@ -1717,7 +1717,8 @@ fn tor_albedo(p: vec3<f32>, ddx_cam_rel: vec3<f32>, ddy_cam_rel: vec3<f32>) -> v
             return vec4<f32>(c_fine, 1.0);
         }
     }
-    return vec4<f32>(0.5, 0.5, 0.5, 1.0);
+    // Phase 4D: realistic lunar mare linear albedo (~0.11) instead of 0.50 (which blew out cold frame 1 to white).
+    return vec4<f32>(0.11, 0.11, 0.11, 1.0);
 }
 
 // ---- Step 4b: < 18 km composite regolith micro-heightfield, micro-shadows & cavity AO ----

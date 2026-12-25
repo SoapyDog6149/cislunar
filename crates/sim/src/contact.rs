@@ -215,6 +215,44 @@ pub struct ContactStepStats {
 }
 
 /// Advance rigid body by one 200 Hz sim tick using 2x 400 Hz contact substeps (`dt = 2.5 ms`).
+/// Advance rigid body by one 200 Hz sim tick using 2x 400 Hz contact substeps with optional
+/// body-frame external force (N) and torque (N·m) from active main engine / RCS thrusters.
+/// Strictly enforces non-penetration against terrain and embedded boulder colliders.
+pub fn step_200hz_with_400hz_contact_external<S: LocalSurfaceQuery>(
+    state: &mut LanderContactState,
+    probes: &[ContactProbe],
+    surface: &S,
+    boulders: &[BoulderCollider],
+    params: &RegolithContactParams,
+    f_ext_body_n: [f64; 3],
+    tau_ext_body_nm: [f64; 3],
+) -> ContactStepStats {
+    let mut agg = ContactStepStats::default();
+    for _ in 0..CONTACT_SUBSTEPS_PER_200HZ_TICK {
+        let st = step_400hz_substep_ext(
+            state,
+            probes,
+            surface,
+            boulders,
+            params,
+            CONTACT_SUBSTEP_DT_S,
+            f_ext_body_n,
+            tau_ext_body_nm,
+            true,
+        );
+        agg.active_contacts = agg.active_contacts.max(st.active_contacts);
+        agg.boulder_contacts = agg.boulder_contacts.max(st.boulder_contacts);
+        agg.hull_contacts = agg.hull_contacts.max(st.hull_contacts);
+        agg.max_penetration_m = agg.max_penetration_m.max(st.max_penetration_m);
+        agg.max_normal_force_n = agg.max_normal_force_n.max(st.max_normal_force_n);
+        for i in 0..6 {
+            agg.footpad_normal_forces_n[i] = agg.footpad_normal_forces_n[i].max(st.footpad_normal_forces_n[i]);
+        }
+        agg.swept_clamps += st.swept_clamps;
+    }
+    agg
+}
+
 pub fn step_200hz_with_400hz_contact<S: LocalSurfaceQuery>(
     state: &mut LanderContactState,
     probes: &[ContactProbe],
@@ -421,6 +459,196 @@ fn step_400hz_substep<S: LocalSurfaceQuery>(
     ];
     let ql = (qn[0] * qn[0] + qn[1] * qn[1] + qn[2] * qn[2] + qn[3] * qn[3]).sqrt().max(1e-12);
     state.quat = [qn[0] / ql, qn[1] / ql, qn[2] / ql, qn[3] / ql];
+
+    stats
+}
+
+fn step_400hz_substep_ext<S: LocalSurfaceQuery>(
+    state: &mut LanderContactState,
+    probes: &[ContactProbe],
+    surface: &S,
+    boulders: &[BoulderCollider],
+    params: &RegolithContactParams,
+    dt: f64,
+    f_ext_body_n: [f64; 3],
+    tau_ext_body_nm: [f64; 3],
+    strict_non_penetration: bool,
+) -> ContactStepStats {
+    let mut stats = ContactStepStats::default();
+    let f_ext_world = quat_rotate(state.quat, f_ext_body_n);
+    let tau_ext_world = quat_rotate(state.quat, tau_ext_body_nm);
+    let mut f_total = add3([0.0, 0.0, -state.mass_kg * params.gravity_mps2], f_ext_world);
+    let mut tau_world = tau_ext_world;
+    let omega_world = quat_rotate(state.quat, state.omega_body);
+
+    let mut max_swept_lift = 0.0_f64;
+    let mut boulder_push = [0.0_f64; 3];
+    let pen_clamp = if strict_non_penetration { 0.015 } else { 0.06 };
+
+    let mut footpad_idx = 0usize;
+    for probe in probes {
+        let cur_fp = if probe.is_footpad && footpad_idx < 6 {
+            let idx = footpad_idx;
+            footpad_idx += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        let r_world = quat_rotate(state.quat, probe.pos_body_m);
+        let p_world = add3(state.pos_m, r_world);
+        let v_probe = add3(state.vel_mps, cross3(omega_world, r_world));
+
+        // 1. Terrain contact
+        let (gz, gnorm) = surface.query_enu(p_world[0], p_world[1]);
+        let dz = (p_world[2] - gz) * gnorm[2];
+        let pen = probe.radius_m - dz;
+        let p_next_z = p_world[2] + v_probe[2] * dt;
+        let next_pen = probe.radius_m - (p_next_z - gz) * gnorm[2];
+        if pen > 0.0 || next_pen > 0.04 {
+            let eff_pen = pen.max(0.0);
+            stats.active_contacts += 1;
+            if !probe.is_footpad {
+                stats.hull_contacts += 1;
+            }
+            stats.max_penetration_m = stats.max_penetration_m.max(eff_pen);
+            let vn = dot3(v_probe, gnorm);
+            let fn_mag = (params.k_normal_n_per_m * eff_pen - params.c_normal_ns_per_m * vn).max(0.0);
+            stats.max_normal_force_n = stats.max_normal_force_n.max(fn_mag);
+            if let Some(fi) = cur_fp {
+                stats.footpad_normal_forces_n[fi] = stats.footpad_normal_forces_n[fi].max(fn_mag);
+            }
+            let v_tang = sub3(v_probe, scale3(gnorm, vn));
+            let vt_speed = norm3(v_tang);
+            let f_fric = if vt_speed > 1e-9 && fn_mag > 0.0 {
+                let mu = if vt_speed < params.stick_vel_mps { params.mu_static } else { params.mu_kinetic };
+                let f_mag = ((state.mass_kg * 0.25) * (vt_speed / dt) * 0.65).min(mu * fn_mag);
+                scale3(v_tang, -f_mag / vt_speed)
+            } else {
+                [0.0, 0.0, 0.0]
+            };
+            let f_contact = add3(scale3(gnorm, fn_mag), f_fric);
+            f_total = add3(f_total, f_contact);
+            tau_world = add3(tau_world, cross3(r_world, f_contact));
+            if eff_pen > pen_clamp {
+                max_swept_lift = max_swept_lift.max(eff_pen - pen_clamp);
+                stats.swept_clamps += 1;
+            }
+        }
+
+        // 2. Embedded boulder collider contacts
+        for b in boulders {
+            let (bc, br) = b.crown_sphere();
+            let dvec = sub3(p_world, bc);
+            let dist = norm3(dvec);
+            let sum_r = probe.radius_m + br;
+            if dist < sum_r && dist > 1e-9 && p_world[2] >= b.base_enu_m[2] - 0.05 {
+                let bnorm = scale3(dvec, 1.0 / dist);
+                let bpen = sum_r - dist;
+                stats.active_contacts += 1;
+                stats.boulder_contacts += 1;
+                if !probe.is_footpad {
+                    stats.hull_contacts += 1;
+                }
+                stats.max_penetration_m = stats.max_penetration_m.max(bpen);
+                let vn = dot3(v_probe, bnorm);
+                let fn_mag = (params.k_normal_n_per_m * 1.6 * bpen - params.c_normal_ns_per_m * 1.2 * vn).max(0.0);
+                stats.max_normal_force_n = stats.max_normal_force_n.max(fn_mag);
+                if let Some(fi) = cur_fp {
+                    stats.footpad_normal_forces_n[fi] = stats.footpad_normal_forces_n[fi].max(fn_mag);
+                }
+                let v_tang = sub3(v_probe, scale3(bnorm, vn));
+                let vt_speed = norm3(v_tang);
+                let f_fric = if vt_speed > 1e-9 && fn_mag > 0.0 {
+                    let mu = if vt_speed < params.stick_vel_mps { params.mu_static } else { params.mu_kinetic };
+                    let f_mag = ((state.mass_kg * 0.25) * (vt_speed / dt) * 0.6).min(mu * fn_mag);
+                    scale3(v_tang, -f_mag / vt_speed)
+                } else {
+                    [0.0, 0.0, 0.0]
+                };
+                let f_contact = add3(scale3(bnorm, fn_mag), f_fric);
+                f_total = add3(f_total, f_contact);
+                tau_world = add3(tau_world, cross3(r_world, f_contact));
+                if bpen > pen_clamp {
+                    let push = bpen - pen_clamp;
+                    for k in 0..3 {
+                        if (bnorm[k] * push).abs() > boulder_push[k].abs() {
+                            boulder_push[k] = bnorm[k] * push;
+                        }
+                    }
+                    stats.swept_clamps += 1;
+                }
+            }
+        }
+    }
+
+    let acc = scale3(f_total, 1.0 / state.mass_kg.max(1e-6));
+    state.vel_mps = add3(state.vel_mps, scale3(acc, dt));
+    state.pos_m = add3(state.pos_m, scale3(state.vel_mps, dt));
+    if max_swept_lift > 0.0 {
+        state.pos_m[2] += max_swept_lift;
+        if state.vel_mps[2] < 0.0 {
+            state.vel_mps[2] = 0.0;
+        }
+    }
+    if norm3(boulder_push) > 0.0 {
+        state.pos_m = add3(state.pos_m, boulder_push);
+        let pn = normalize3(boulder_push);
+        let vn = dot3(state.vel_mps, pn);
+        if vn < 0.0 {
+            state.vel_mps = sub3(state.vel_mps, scale3(pn, vn));
+        }
+    }
+
+    let tau_body = quat_rotate(quat_conj(state.quat), tau_world);
+    let iw = [
+        state.inertia_body[0] * state.omega_body[0],
+        state.inertia_body[1] * state.omega_body[1],
+        state.inertia_body[2] * state.omega_body[2],
+    ];
+    let gyro = cross3(state.omega_body, iw);
+    let alpha = [
+        (tau_body[0] - gyro[0]) / state.inertia_body[0].max(1e-6),
+        (tau_body[1] - gyro[1]) / state.inertia_body[1].max(1e-6),
+        (tau_body[2] - gyro[2]) / state.inertia_body[2].max(1e-6),
+    ];
+    state.omega_body = add3(state.omega_body, scale3(alpha, dt));
+    if stats.active_contacts > 0 {
+        let damp = (-0.8 * dt).exp();
+        state.omega_body = scale3(state.omega_body, damp);
+    }
+
+    let q = state.quat;
+    let w = state.omega_body;
+    let dq = [
+        0.5 * (-q[1] * w[0] - q[2] * w[1] - q[3] * w[2]),
+        0.5 * (q[0] * w[0] + q[2] * w[2] - q[3] * w[1]),
+        0.5 * (q[0] * w[1] - q[1] * w[2] + q[3] * w[0]),
+        0.5 * (q[0] * w[2] + q[1] * w[1] - q[2] * w[0]),
+    ];
+    let qn = [q[0] + dq[0] * dt, q[1] + dq[1] * dt, q[2] + dq[2] * dt, q[3] + dq[3] * dt];
+    let ql = (qn[0] * qn[0] + qn[1] * qn[1] + qn[2] * qn[2] + qn[3] * qn[3]).sqrt().max(1e-12);
+    state.quat = [qn[0] / ql, qn[1] / ql, qn[2] / ql, qn[3] / ql];
+
+    // Post-integration strict terrain non-penetration projection so rotating/thrusting
+    // on the ground can rock or lift off, never sink a footpad or hull probe below regolith.
+    if strict_non_penetration {
+        let mut worst_sink = 0.0_f64;
+        for probe in probes {
+            let r_w = quat_rotate(state.quat, probe.pos_body_m);
+            let p_w = add3(state.pos_m, r_w);
+            let (gz, _) = surface.query_enu(p_w[0], p_w[1]);
+            let sole_z = p_w[2] - probe.radius_m;
+            if sole_z < gz {
+                worst_sink = worst_sink.max(gz - sole_z);
+            }
+        }
+        if worst_sink > 0.0 {
+            state.pos_m[2] += worst_sink;
+            if state.vel_mps[2] < 0.0 {
+                state.vel_mps[2] = 0.0;
+            }
+        }
+    }
 
     stats
 }

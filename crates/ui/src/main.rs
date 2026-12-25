@@ -36,10 +36,12 @@ fn main() -> eframe::Result<()> {
     let windowed = args.iter().any(|arg| arg == "--windowed");
     let mut vp = egui::ViewportBuilder::default()
         .with_title("Cislunar — Lunar Descent Simulator")
-        .with_inner_size([1280.0_f32, 720.0_f32])
         .with_min_inner_size([960.0_f32, 540.0_f32]);
-    if !windowed {
-        vp = vp.with_fullscreen(true).with_decorations(false);
+    if windowed {
+        vp = vp.with_inner_size([1280.0_f32, 720.0_f32]);
+    } else {
+        // Phase 4D: true DPI-aware borderless fullscreen covering 100% of the active monitor.
+        vp = vp.with_fullscreen(true);
     }
     let options = eframe::NativeOptions {
         viewport: vp,
