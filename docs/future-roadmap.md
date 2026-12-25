@@ -104,6 +104,18 @@ Unselected departments execute **contract-compliant baseline modules** meeting p
 - **Mission Payload & Science Operations:** Deployment sequences, pointing/power schedules, and data-downlink budgets.
 - **Launch-Window & Trajectory Planning:** Transfer/phasing burn design, lighting-angle optimization, and Earth-visibility scheduling.
 
+#### Fixed Reference Chassis & Block-Upgrade Integration
+
+- Core landers use **locked reference airframes** (hull, landing legs, primary tank volumes, mounting bays, and thermal envelopes) rather than blank-slate airframe construction.
+- Engineering work focuses on systems integration, block upgrades, and software/bus retrofits inside fixed mass, CG, power, and volume budgets (e.g., integrating heavier payloads, upgrading IMU/lidar/radios, adapting existing vehicles for polar shadowed craters or steeper sun angles, and patching vendor defects).
+
+#### Launch-Service Contracts & Deferred Earth/LEO Expansion
+
+- **Campaign Baseline (Launch-Service Contracts):** Earth ascent is modeled as a configurable launch provider contract (e.g., Falcon 9, Vulcan, SLS, New Glenn) supplying delivered mass-to-TLI, fairing envelope, injection dispersion error, launch window, cost, and delay schedule — preserving lunar mission continuity without requiring an atmospheric rocket simulator upfront.
+- **Deferred Late-Stage Expansion (Full Cislunar Mission Profile):**
+  - *Stage A — Vacuum Earth–Moon Transfer & TLI:* Reuses the vacuum 6-DOF solver with Earth–Moon 3-body/patched-conic propagation, `J2` oblateness, launch-window phasing, and TLI/LOI burns.
+  - *Stage B — Atmospheric Earth Ascent & Launch Sites:* Separate physical regime covering atmosphere/Mach-dependent drag and lift, `max-Q`, wind shear, aeroheating, sea-level-to-vacuum `Isp` curves, multi-stage separation, rotating-Earth launch azimuths, and launch-site terrain/weather. Explicitly deferred until the core lunar simulator is complete.
+
 ---
 
 ## Tiered Campaign Rollout
