@@ -4,25 +4,8 @@
 
 This document specifies the modular post-nominal extensions built on the existing `crates/sim` plant, the explicit `ActuatorCommand` / sensor-update boundary, and tier-scaled rendering. Physics remains **200 Hz bit-identical** (plus the Step 6 `400 Hz` sub-stepped contact solver); quality tiers **never** gate physics correctness. Hardware targets remain Surface Laptop 7, RTX 3060, and RTX 5080 on Windows x64 + ARM64.
 
----
 
-## Superseded 13 Dec Deferred Surface Notes (Active in `docs/PLAN.md`)
-
-On **13 Dec 2026**, the earlier Reiner Gamma NAC 2 m + `LDEM_64` + site-local surround look was accepted as a temporary checkpoint so other Phase 3 work could proceed. On **16 Dec 2026**, live toroidal cube-sphere clipmap streaming (`L0–L8` `R16` height / `L0–L7` `BC1` albedo) landed in `4217f81`, and on **19 Dec 2026**, [`docs/PLAN.md`](PLAN.md) §5 and §7 replaced those legacy deferred items with the active sequence:
-
-- Pre-Step-3 shader polish (`BC1` Rec.709 desaturation, multi-face frustum streaming, finite clamped explicit LOD)
-- Step 3 lunar photometry, EV exposure, filmic tonemap
-- Step 4 `< 18 km` distance-filtered fBm micro-detail and GPU-instanced 3D rocks
-- Step 5 lossless `delta-R16` + `zstd` `.pak` archives and streaming presets
-- Step 6 shared `terrain_eval`, `1–50 m` crater bowls, `400 Hz` contact solver
-- Step 7 clipmap geomorphing, `textureSampleGrad`, conditional lossless `R8` albedo
-- Step 8 sparse `L4–L7` DEM horizon self-shadow map
-- Step 9 texel-snapped 2-cascade CSM, SMAA/TAA, `be5a9ac` plume lock, dust VFX, auto-exposure starfield
-- Step 10 live `100 km → touchdown` verification on RTX 3060 / 5080 / SL7
-
----
-
-## Architecture Invariants (Unchanged)
+## Architecture Invariants
 
 - **Deterministic physics cadence:** Fixed **200 Hz** bit-identical rigid-body and GNC integration, plus the Step 6 **400 Hz** sub-stepped surface/boulder contact solver.
 - **Explicit subsystem boundary:** All flight software, manual inputs, and fault handlers interact with the plant strictly through typed `ActuatorCommand` frames and sensor update structs.
@@ -30,7 +13,7 @@ On **13 Dec 2026**, the earlier Reiner Gamma NAC 2 m + `LDEM_64` + site-local su
 - **Modular configuration over forks:** Extend vehicles, landing sites, avionics, and payloads via declarative definition modules and tiled assets rather than one-off code forks.
 - **Plume lock:** Keep the accepted **`be5a9ac`** faint vacuum methalox plume model unchanged.
 
----
+
 
 ## Operating Modes
 
