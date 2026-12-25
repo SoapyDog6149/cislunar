@@ -137,6 +137,16 @@ Grounded, realistic aerospace program progression driven by engineering constrai
 - **Act 2 — Polar Extension & Off-Nominal Recovery:** Retrofit the chassis for a heavier payload and orbital relay link, target a South Pole shadowed crater with Earth occultation, isolate vendor sensor errata, and recover from mid-flight faults.
 - **Act 3 — Crewed & Multi-Vehicle Program:** Orchestrate dual-vehicle (e.g., LM + CM) sequencing, cross-department handoffs, constrained guidance computers, and ECLSS/power/thermal loops through formal PDR/CDR/FRR boards to final flight qualification.
 
+#### Long-Form Scope, Learning Progression & Core Loop
+
+- **Target Scope:** Designed as a rigorous, long-form **50–100+ hour** engineering program serving as both a simulation campaign and a hands-on curriculum in flight-grade GNC algorithms and spacecraft systems engineering, with open-ended replay through margin optimization, department switching, historical reconstructions, and Sandbox Mode.
+- **Four Progressive Mastery Tracks** (integrated across the 3-act program arc):
+  1. *Classical Dynamics & Control:* Coordinate frames, quaternions, 6-DOF rigid-body dynamics, PID/LQR attitude control, RCS torque allocation, pulse modulation, and ΔV budgeting.
+  2. *Estimation & Optimal Guidance:* MEKF tuning (IMU, star tracker, lidar), ZEM/ZEV and convex/PVG powered-descent optimization, optical TRN, and Monte Carlo dispersion sweeps.
+  3. *Avionics, RF & Systems Engineering:* CAN/RS232/GPIO bus timing and CRC handling, power/thermal margin accounting, RF link budgets, structured FDIR and abort trees, requirements traceability, and formal PDR/CDR/FRR review gates.
+  4. *Crewed & Multi-Vehicle Operations:* Dual-vehicle rendezvous/docking (e.g., LM + CM), constrained fixed-point guidance computers, directed-graph ECLSS/resource flow, and historical anomaly forensics.
+- **Core Iteration Loop & Replayability:** Fast feedback cycle (*fail or miss gate → inspect telemetry trace & ICDs → adjust algorithm/hardware/routing → verify in HIL test harness → re-fly*), paired with optimization targets (minimum ΔV, smallest landing ellipse, lowest program cost, zero-fault certification) and randomized ECOs and vendor errata.
+
 ---
 
 ## Tiered Campaign Rollout
