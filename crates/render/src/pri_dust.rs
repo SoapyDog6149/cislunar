@@ -101,7 +101,7 @@ impl PriDustState {
         }
         let h = self.hat_m.max(0.15);
         let inv = (2.6 / (h + 1.4)).powf(1.6).clamp(0.0, 1.0);
-        (self.throttle.clamp(0.0, 1.0) * inv * 0.55).clamp(0.0, 0.55)
+        (self.throttle.clamp(0.0, 1.0) * inv * 0.12).clamp(0.0, 0.12)
     }
 
     /// Dynamic impingement scour pressure factor [0, 1].
@@ -243,21 +243,19 @@ pub fn build_pri_instances(state: &PriDustState) -> Vec<PriInstance> {
     // Strictly anchored downstream of the CAD exit lip (s >= 0.14 m, r0 = 0.184 m < 0.204 m)
     // so it NEVER clips the outer bell skirt from any angle.
     // -------------------------------------------------------------------------
-    if has_plume {
+    if has_plume && state.hat_m < 50.0 {
         let thr = state.throttle.clamp(0.0, 1.0);
         let axis = state.thrust_dir_world.normalize_or_zero();
-        // High-frequency subtle chamber flicker (~42 Hz + 73 Hz, ±6% amplitude).
-        let flicker = 1.0 + 0.055 * (t_s * 265.0).sin() * (t_s * 458.0 + 1.1).cos();
-        let max_len = (1.6 + 2.4 * thr).min((state.hat_m + 0.20).max(0.35));
-        let slices = 14usize;
+        let flicker = 1.0 + 0.045 * (t_s * 265.0).sin() * (t_s * 458.0 + 1.1).cos();
+        let max_len = (1.2 + 1.6 * thr).min((state.hat_m + 0.18).max(0.30));
+        let slices = 10usize;
         for si in 0..slices {
             let f = (si as f32 + 0.5) / slices as f32;
             let s = 0.14 + f * (max_len - 0.14).max(0.10);
-            // Rapid Prandtl-Meyer vacuum over-expansion (r_exit = 0.184 m -> wide tenuous fan).
-            let r = 0.184 + s * (0.48 + 0.22 * thr) * (0.75 + 0.55 * f);
+            let r = 0.184 + s * (0.42 + 0.18 * thr) * (0.75 + 0.50 * f);
             let pos = state.nozzle_origin_cam + axis * s;
-            let axial_fade = (-f * 3.1).exp() * (1.0 - f).powf(1.35);
-            let opacity = (0.095 * thr * axial_fade * flicker).clamp(0.0, 0.14);
+            let axial_fade = (-f * 3.8).exp() * (1.0 - f).powf(1.6);
+            let opacity = (0.022 * thr * axial_fade * flicker).clamp(0.0, 0.032);
             if opacity > 0.002 {
                 out.push(PriInstance {
                     pos_radius: [pos.x, pos.y, pos.z, r],
@@ -311,15 +309,15 @@ pub fn build_pri_instances(state: &PriDustState) -> Vec<PriInstance> {
                 let shadow_vis = lander_shadow_visibility(pos, state);
                 let lit_factor = (sun_elev.powf(0.65) * fwd_scatter * shadow_vis).clamp(0.02, 1.0);
 
-                // Long grazing ballistic streaks (high aspect ratio, low height -> sheet, not cloud).
-                let half_w = (0.38 + 1.15 * radial_t) * (0.75 + 0.5 * h2);
-                let aspect = 2.6 + 2.8 * (1.0 - 0.45 * radial_t);
-                let env = (radial_t / 0.12).min(1.0) * (1.0 - radial_t).powf(1.45);
-                let opacity = (drive * env * (0.19 + 0.14 * h0)).clamp(0.0, 0.34);
+                // Organic radial ballistic dust streaks (varied aspect & pitch to avoid horizontal ripple banding).
+                let h3 = hash_u32(seed + 41);
+                let half_w = (0.48 + 1.30 * radial_t) * (0.72 + 0.56 * h2);
+                let aspect = 1.65 + 1.55 * (1.0 - 0.40 * radial_t) * (0.75 + 0.50 * h3);
+                let env = (radial_t / 0.10).min(1.0) * (1.0 - radial_t).powf(1.35);
+                let opacity = (drive * env * (0.24 + 0.16 * h0)).clamp(0.0, 0.40);
 
                 if opacity > 0.004 {
-                    // Tilt streak velocity slightly downward as ballistic arc curves under lunar g.
-                    let vy_now = launch_vy - LUNAR_G_MPS2 * flight_t;
+                    let vy_now = launch_vy - LUNAR_G_MPS2 * flight_t + (h3 - 0.5) * 1.4;
                     let vel_dir = (rad_dir * v_sheet + n * vy_now).normalize();
                     out.push(PriInstance {
                         pos_radius: [pos.x, pos.y, pos.z, half_w],
@@ -598,6 +596,8 @@ pub struct PriDustRenderer {
     pub mesh: GpuMesh,
     ubuf: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
+    pub instance_buffer: wgpu::Buffer,
+    instance_capacity: usize,
 }
 
 impl PriDustRenderer {
@@ -636,25 +636,44 @@ impl PriDustRenderer {
                 resource: ubuf.as_entire_binding(),
             }],
         });
+        let init_cap = 512usize;
+        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pri-dust-instances-persistent"),
+            size: (init_cap * std::mem::size_of::<PriInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         Self {
             pipeline,
             _bgl: bgl,
             mesh,
             ubuf,
             bind_group,
+            instance_buffer,
+            instance_capacity: init_cap,
         }
     }
 
     pub fn prepare_frame(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         view_proj: Mat4,
         state: &PriDustState,
-    ) -> Option<(wgpu::Buffer, u32)> {
+    ) -> Option<u32> {
         let instances = build_pri_instances(state);
         if instances.is_empty() {
             return None;
+        }
+        if instances.len() > self.instance_capacity {
+            let new_cap = instances.len().next_power_of_two().max(512);
+            self.instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pri-dust-instances-persistent"),
+                size: (new_cap * std::mem::size_of::<PriInstance>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.instance_capacity = new_cap;
         }
         let u = PriUniforms {
             view_proj: view_proj.to_cols_array_2d(),
@@ -663,12 +682,8 @@ impl PriDustRenderer {
             params: [state.exposure, state.ambient, state.ground_glow_intensity(), state.hat_m],
         };
         queue.write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&u));
-        let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("pri-dust-instances-frame"),
-            contents: bytemuck::cast_slice(&instances),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        Some((instance_buffer, instances.len() as u32))
+        queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&instances));
+        Some(instances.len() as u32)
     }
 }
 
@@ -739,8 +754,8 @@ fn vs_pri(in: VsIn) -> VsOut {
         // Coarse ballistic grit / pebble streak.
         world_p = center + dir * (in.corner.x * radius * aspect) + side * (in.corner.y * radius * 0.28);
     } else {
-        // Low-angle radial ballistic vacuum dust sheet / streak.
-        world_p = center + dir * (in.corner.x * radius * aspect) + side * (in.corner.y * radius * 0.30);
+        // Low-angle radial ballistic vacuum dust sheet / streak (softer vertical profile avoids horizontal bands).
+        world_p = center + dir * (in.corner.x * radius * aspect) + side * (in.corner.y * radius * 0.46);
     }
 
     var col: vec3<f32>;
@@ -757,7 +772,7 @@ fn vs_pri(in: VsIn) -> VsOut {
         let lit_s = in.params.y;
         let base_dust = vec3<f32>(0.125, 0.122, 0.118);
         // Zero self-lit grey fog: only subtle ambient floor + strict directional sunlight.
-        let sun_lit = base_dust * (u.params.y * 0.6 + 2.15 * lit_s);
+        let sun_lit = base_dust * (u.params.y * 0.6 + 2.65 * lit_s);
         // Subtle warm bell-reflection tint only very close to the stagnation zone.
         let core_w = (1.0 - radial_t) * (1.0 - radial_t);
         let glow_inner = vec3<f32>(0.95, 0.74, 0.52) * u.params.z * core_w * 0.14;

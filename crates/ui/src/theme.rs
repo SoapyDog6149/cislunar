@@ -23,6 +23,12 @@ pub const HAIRLINE_STRONG: Color32 = Color32::from_rgba_premultiplied(64, 64, 64
 pub const ACCENT: Color32 = Color32::from_rgb(0x1E, 0x7B, 0xB8);
 /// Accent hover state (`#268CCE`).
 pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x26, 0x8C, 0xCE);
+/// Darker pressed/active fill for primary accent buttons on mouse-down.
+pub const ACCENT_PRESSED: Color32 = Color32::from_rgb(0x10, 0x52, 0x80);
+/// Darker pressed/active fill for standard dark-glass buttons on mouse-down.
+pub const BUTTON_PRESSED_BG: Color32 = Color32::from_rgb(10, 14, 21);
+/// Subtle shifted highlight border on mouse-down.
+pub const BUTTON_PRESSED_BORDER: Color32 = Color32::from_rgb(76, 168, 228);
 /// Translucent steel-blue wash for selected rows/cards.
 pub const ACCENT_SOFT: Color32 = Color32::from_rgba_premultiplied(6, 25, 38, 52);
 /// Primary off-white text (`#EAECEF`).
@@ -65,7 +71,9 @@ pub fn apply_theme(ctx: &egui::Context) {
     set_widget(&mut visuals.widgets.noninteractive, PANEL_BG_DARK, HAIRLINE, TEXT_MUTED);
     set_widget(&mut visuals.widgets.inactive, CARD_BG, HAIRLINE, TEXT_PRIMARY);
     set_widget(&mut visuals.widgets.hovered, CARD_BG_HOVER, HAIRLINE_STRONG, TEXT_PRIMARY);
-    set_widget(&mut visuals.widgets.active, ACCENT, ACCENT_HOVER, TEXT_PRIMARY);
+    set_widget(&mut visuals.widgets.active, BUTTON_PRESSED_BG, BUTTON_PRESSED_BORDER, TEXT_PRIMARY);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.25_f32, BUTTON_PRESSED_BORDER);
+    visuals.widgets.active.expansion = -0.5_f32;
     set_widget(&mut visuals.widgets.open, CARD_BG_HOVER, ACCENT, TEXT_PRIMARY);
 
     visuals.widgets.noninteractive.corner_radius = RADIUS;

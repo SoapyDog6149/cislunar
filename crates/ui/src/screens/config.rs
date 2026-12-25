@@ -343,7 +343,7 @@ struct LunarMapAsset {
     raw: Option<DecodedImage>,
     tex_2d: Option<TextureHandle>,
     tex_globe: Option<TextureHandle>,
-    globe_cache_key: Option<(i32, i32, i32, i32, u32, u32)>,
+    globe_cache_key: Option<(i32, i32, i32, i32, i32, bool, u32, u32)>,
 }
 
 impl LunarMapAsset {
@@ -457,6 +457,7 @@ impl LunarMapAsset {
     }
 
     /// Render or reuse a cached CPU ray-traced 3D Moon globe texture.
+    #[allow(clippy::too_many_arguments)]
     fn get_or_render_globe(
         &mut self,
         ctx: &egui::Context,
@@ -464,35 +465,49 @@ impl LunarMapAsset {
         view_lon_deg: f64,
         sun_lat_deg: f64,
         sun_lon_deg: f64,
+        cam_dist_rm: f64,
+        night_fill: bool,
         out_w: u32,
         out_h: u32,
     ) -> TextureHandle {
         let key = (
             (view_lat_deg * 4.0).round() as i32,
             (view_lon_deg * 4.0).round() as i32,
-            (sun_lat_deg * 4.0).round() as i32,
-            (sun_lon_deg * 4.0).round() as i32,
+            (sun_lat_deg * 2.0).round() as i32,
+            (sun_lon_deg * 2.0).round() as i32,
+            (cam_dist_rm * 100.0).round() as i32,
+            night_fill,
             out_w,
             out_h,
         );
-        if let Some(tex) = self.tex_globe.as_ref() {
-            if self.globe_cache_key == Some(key) {
+        if self.globe_cache_key == Some(key) {
+            if let Some(tex) = &self.tex_globe {
                 return tex.clone();
             }
         }
-
         let ci = render_3d_moon_globe(
             self.raw.as_ref(),
             view_lat_deg,
             view_lon_deg,
             sun_lat_deg,
             sun_lon_deg,
+            cam_dist_rm,
+            night_fill,
             out_w,
             out_h,
         );
-        let tex = ctx.load_texture("lunar_globe_3d_tex", ci, TextureOptions::LINEAR);
+        let tex = match &mut self.tex_globe {
+            Some(existing) => {
+                existing.set(ci, TextureOptions::LINEAR);
+                existing.clone()
+            }
+            None => {
+                let t = ctx.load_texture("lunar_globe_3d_tex", ci, TextureOptions::LINEAR);
+                self.tex_globe = Some(t.clone());
+                t
+            }
+        };
         self.globe_cache_key = Some(key);
-        self.tex_globe = Some(tex.clone());
         tex
     }
 }
@@ -521,6 +536,11 @@ pub struct MissionConfigState {
     pub map_mode: MapZoomMode,
     pub map_center_lat: f64,
     pub map_center_lon: f64,
+    /// Camera distance from Moon center in lunar radii (bounded 1.28..=5.5 R_moon).
+    pub globe_cam_dist: f64,
+    pub globe_cam_dist_target: f64,
+    /// Soft headlight/ambient fill lifting the Moon's dark night side for easy crater selection.
+    pub globe_night_fill: bool,
     /// Used by `--demo-tour` to visibly display the map right-click context menu.
     pub map_context_menu_demo: bool,
     map_ctx_coords: Option<(f64, f64)>,
@@ -624,6 +644,9 @@ impl MissionConfigState {
             map_mode: MapZoomMode::Wide,
             map_center_lat: 5.0,
             map_center_lon: -18.0,
+            globe_cam_dist: 2.65,
+            globe_cam_dist_target: 2.65,
+            globe_night_fill: false,
             map_context_menu_demo: false,
             map_ctx_coords: None,
             start_phase: StartPhase::Pdi15km,
@@ -2013,11 +2036,43 @@ fn draw_site_card(ui: &mut Ui, state: &mut MissionConfigState) {
             state.map_mode = MapZoomMode::Wide;
         }
 
+        // Side-edge night-side lighting toggle button on the left edge of the globe viewport.
+        let light_btn = Rect::from_min_size(
+            Pos2::new(map_rect.left() + 8.0_f32, map_rect.center().y - 13.0_f32),
+            Vec2::new(26.0_f32, 26.0_f32),
+        );
+        let light_resp = ui
+            .interact(light_btn, ui.id().with("globe_night_light_btn"), Sense::click())
+            .on_hover_text("Toggle night-side illumination fill");
+        if light_resp.clicked() {
+            state.globe_night_fill = !state.globe_night_fill;
+        }
+        let overlay_clicked = toggle_clicked || light_resp.clicked();
+
+        // Bounded smooth scroll zoom in/out for 3D Moon globe (1.28..=5.5 R_moon).
+        if state.map_mode == MapZoomMode::Wide && map_resp.hovered() {
+            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll_y.abs() > 0.1_f32 {
+                let factor = (1.0 - (scroll_y as f64) * 0.0028).clamp(0.75, 1.35);
+                state.globe_cam_dist_target = (state.globe_cam_dist_target * factor).clamp(1.28, 5.5);
+                ui.ctx().request_repaint();
+            }
+        }
+        let dt_zoom = ui.input(|i| i.stable_dt).clamp(0.001, 0.1) as f64;
+        if (state.globe_cam_dist - state.globe_cam_dist_target).abs() > 1e-4 {
+            let alpha = 1.0 - (-dt_zoom * 14.0).exp();
+            state.globe_cam_dist += (state.globe_cam_dist_target - state.globe_cam_dist) * alpha;
+            ui.ctx().request_repaint();
+        } else {
+            state.globe_cam_dist = state.globe_cam_dist_target;
+        }
+
         // Handle drag-to-pan / rotate & double-click pin placement.
-        let globe_r = (map_rect.height().min(map_rect.width() * 0.72_f32) * 0.44_f32).max(20.0_f32);
+        let base_globe_r = (map_rect.height().min(map_rect.width() * 0.72_f32) * 0.44_f32).max(20.0_f32);
+        let globe_r = (base_globe_r * (2.65_f64 / state.globe_cam_dist) as f32).max(16.0_f32);
         let globe_center = map_rect.center();
 
-        if !toggle_clicked
+        if !overlay_clicked
             && map_resp.dragged()
             && map_rect.width() > 0.0_f32
             && map_rect.height() > 0.0_f32
@@ -2040,7 +2095,7 @@ fn draw_site_card(ui: &mut Ui, state: &mut MissionConfigState) {
             }
         }
 
-        if !toggle_clicked && map_resp.double_clicked() {
+        if !overlay_clicked && map_resp.double_clicked() {
             if let Some(pos) = map_resp.interact_pointer_pos() {
                 if let Some((lat, lon)) = pointer_to_lat_lon(
                     pos,
@@ -2118,6 +2173,8 @@ fn draw_site_card(ui: &mut Ui, state: &mut MissionConfigState) {
                     state.map_center_lon,
                     sun_lat,
                     sun_lon,
+                    state.globe_cam_dist,
+                    state.globe_night_fill,
                     out_w,
                     out_h,
                 );
@@ -2140,6 +2197,37 @@ fn draw_site_card(ui: &mut Ui, state: &mut MissionConfigState) {
                     orbit_opt,
                     toggle_rect,
                 );
+                let light_bg = if light_resp.is_pointer_button_down_on() {
+                    theme::BUTTON_PRESSED_BG
+                } else if state.globe_night_fill {
+                    Color32::from_rgba_unmultiplied(30, 123, 184, 220)
+                } else if light_resp.hovered() {
+                    Color32::from_rgba_unmultiplied(28, 38, 52, 230)
+                } else {
+                    Color32::from_rgba_unmultiplied(14, 20, 28, 210)
+                };
+                let light_stroke = if light_resp.is_pointer_button_down_on() {
+                    Stroke::new(1.3_f32, theme::BUTTON_PRESSED_BORDER)
+                } else if state.globe_night_fill {
+                    Stroke::new(1.2_f32, Color32::from_rgb(138, 210, 255))
+                } else {
+                    Stroke::new(1.0_f32, HAIRLINE_STRONG)
+                };
+                mp.rect_filled(light_btn, 6.0_f32, light_bg);
+                mp.rect_stroke(light_btn, 6.0_f32, light_stroke, StrokeKind::Inside);
+                let lc = light_btn.center();
+                let icon_col = if state.globe_night_fill {
+                    Color32::from_rgb(255, 228, 130)
+                } else {
+                    TEXT_PRIMARY
+                };
+                mp.circle_filled(lc, 4.2_f32, icon_col);
+                for r_i in 0..8 {
+                    let ang = (r_i as f32) * std::f32::consts::FRAC_PI_4;
+                    let p0 = Pos2::new(lc.x + ang.cos() * 6.0_f32, lc.y + ang.sin() * 6.0_f32);
+                    let p1 = Pos2::new(lc.x + ang.cos() * 8.6_f32, lc.y + ang.sin() * 8.6_f32);
+                    mp.line_segment([p0, p1], Stroke::new(1.3_f32, icon_col));
+                }
             }
             MapZoomMode::Site => {
                 let (lon_min, lon_max, lat_min, lat_max) =
@@ -2322,12 +2410,15 @@ fn selenographic_to_cam(lat_deg: f64, lon_deg: f64, view_lat_deg: f64, view_lon_
 }
 
 /// Render a locked-zoom 3D Moon sphere with real LRO WAC sampling & directional sun shading.
+#[allow(clippy::too_many_arguments)]
 fn render_3d_moon_globe(
     raw: Option<&DecodedImage>,
     view_lat_deg: f64,
     view_lon_deg: f64,
     sun_lat_deg: f64,
     sun_lon_deg: f64,
+    cam_dist_rm: f64,
+    night_fill: bool,
     out_w: u32,
     out_h: u32,
 ) -> ColorImage {
@@ -2337,7 +2428,8 @@ fn render_3d_moon_globe(
 
     let cx = w as f64 * 0.5;
     let cy = h as f64 * 0.5;
-    let r = (h as f64).min(w as f64 * 0.72) * 0.44;
+    let base_r = (h as f64).min(w as f64 * 0.72) * 0.44;
+    let r = (base_r * (2.65 / cam_dist_rm.clamp(1.28, 5.5))).max(16.0);
     let inv_r = 1.0 / r.max(1.0);
 
     let (sx, sy, sz) = selenographic_to_vec(sun_lat_deg, sun_lon_deg);
@@ -2396,7 +2488,11 @@ fn render_3d_moon_globe(
             } else {
                 0.0
             };
-            let lit = 0.22 + 0.56 * ndl + 0.34 * ls;
+            let mut lit = 0.22 + 0.56 * ndl + 0.34 * ls;
+            if night_fill {
+                let fill = 0.44 + 0.32 * ndv;
+                lit = lit.max(fill);
+            }
             let val = (base * lit).clamp(0.0, 1.0);
             let r_c = (val * 242.0) as u8;
             let g_c = (val * 244.0) as u8;
@@ -2465,13 +2561,10 @@ fn vec_to_cam(wx: f64, wy: f64, wz: f64, view_lat_deg: f64, view_lon_deg: f64) -
     (nx, ny, nz)
 }
 
-/// Map physical orbital altitude (km) to a legible visual radius ratio (>= 1.0 outside limb).
+/// Fixed true physical orbital radius in lunar radii (R_moon), independent of camera zoom,
+/// fullscreen aspect ratio, or site selection (zero artificial ballooning).
 fn visual_orbit_radius(alt_km: f64) -> f64 {
-    if alt_km < 0.0 {
-        (1.0 + alt_km / 1737.4).clamp(0.45, 1.0)
-    } else {
-        (1.0 + 0.14 + (alt_km / 1000.0).sqrt() * 0.18).min(1.85)
-    }
+    ((1737.4 + alt_km) / 1737.4).clamp(0.45, 4.5)
 }
 
 /// Project a Keplerian orbital point at true anomaly `nu_rad` into camera-space `(cx, cy, cz)`

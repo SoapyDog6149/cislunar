@@ -387,6 +387,16 @@ impl LiveFlightSession {
         }
     }
 
+    /// Dynamically resize the offscreen 3D render target to match actual physical viewport pixels.
+    pub fn resize_if_needed(&mut self, width: u32, height: u32) {
+        let w = (width.clamp(320, 3840) / 2) * 2;
+        let h = (height.clamp(200, 2160) / 2) * 2;
+        if w != self.width || h != self.height {
+            self.width = w;
+            self.height = h;
+        }
+    }
+
     pub fn step_and_render(&mut self, wall_dt_s: f32) {
         let mut telem = self.sim.last_telem;
         let warp = self.compute_warp(telem.hat_m);

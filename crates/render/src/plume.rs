@@ -155,16 +155,27 @@ impl TvcState {
         Mat3::from_rotation_x(self.pitch_rad) * Mat3::from_rotation_z(self.yaw_rad)
     }
 
+    /// Transform a model-space point using a precomputed gimbal rotation matrix.
+    #[inline]
+    pub fn transform_point_with_rot(rot: Mat3, p: [f32; 3]) -> [f32; 3] {
+        let piv = Vec3::from_array(BELL_PIVOT_MODEL);
+        (piv + rot * (Vec3::from_array(p) - piv)).to_array()
+    }
+
+    /// Transform a model-space normal using a precomputed gimbal rotation matrix.
+    #[inline]
+    pub fn transform_normal_with_rot(rot: Mat3, n: [f32; 3]) -> [f32; 3] {
+        (rot * Vec3::from_array(n)).normalize_or_zero().to_array()
+    }
+
     /// Transform a model-space point on the engine bell around `BELL_PIVOT_MODEL`.
     pub fn transform_point(&self, p: [f32; 3]) -> [f32; 3] {
-        let piv = Vec3::from_array(BELL_PIVOT_MODEL);
-        let v = Vec3::from_array(p) - piv;
-        (piv + self.rotation_mat3() * v).to_array()
+        Self::transform_point_with_rot(self.rotation_mat3(), p)
     }
 
     /// Transform a model-space normal on the engine bell.
     pub fn transform_normal(&self, n: [f32; 3]) -> [f32; 3] {
-        (self.rotation_mat3() * Vec3::from_array(n)).normalize_or_zero().to_array()
+        Self::transform_normal_with_rot(self.rotation_mat3(), n)
     }
 
     /// Gimbaled nozzle exit plane center in model space.
@@ -452,6 +463,7 @@ fn cone_shell_local(
     vertices: &mut Vec<Vertex>,
     indices: &mut Vec<u32>,
 ) {
+    let rot = tvc.rotation_mat3();
     let base = vertices.len() as u32;
     let ring = radial_segments + 1;
     let exit_c = Vec3::from_array(BELL_EXIT_MODEL);
@@ -469,7 +481,7 @@ fn cone_shell_local(
                 exit_c.y - x,
                 exit_c.z + r * phi.sin(),
             ];
-            let p = tvc.transform_point(local_p);
+            let p = TvcState::transform_point_with_rot(rot, local_p);
             vertices.push(Vertex {
                 position: p,
                 // normal.x carries shell fraction [0..1] for fragment falloff.
@@ -556,74 +568,132 @@ pub fn volumetric_bounds_cone(n: &NozzleAssumptions) -> CpuMesh {
 /// Inner-bell / exit-lip radiative emissive glow anchored strictly inside the gimbaled bell
 /// (r <= 0.194 m < r_exit_inner 0.204 m) so it never clips the outer bell skirt.
 pub fn engine_glow_quads_gimbaled(tvc: &TvcState) -> CpuMesh {
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
+    let mut vertices = Vec::with_capacity(240);
+    let mut indices = Vec::with_capacity(640);
     let c = BELL_EXIT_MODEL;
-
-    // 1. Inner-bell exit-plane glowing disk (facing downward, visible from below/side).
-    let r_inner = BELL_RADIUS_M;
-    let y_disk = c[1] + 0.008; // 8 mm recessed inside exit lip
+    let rot = tvc.rotation_mat3();
     let segs = 24u32;
-    let center_i = vertices.len() as u32;
+
+    // 1. Deep throat / combustion chamber hot core cap (y = 0.64 m, r = 0.044 m, tag = 1.0).
+    let y_throat = c[1] + 0.43;
+    let r_throat = 0.044_f32;
+    let core_center = vertices.len() as u32;
     vertices.push(Vertex {
-        position: tvc.transform_point([c[0], y_disk + 0.14, c[2]]), // shallow concave bowl inside bell
-        normal: [1.0, 0.0, 0.0], // tag 1.0 = hot inner bell core
+        position: TvcState::transform_point_with_rot(rot, [c[0], y_throat + 0.05, c[2]]),
+        normal: [1.0, 0.0, 0.0],
         uv: [0.5, 0.5],
     });
-    let ring_i = vertices.len() as u32;
+    let core_ring = vertices.len() as u32;
     for s in 0..=segs {
         let phi = (s as f32 / segs as f32) * std::f32::consts::TAU;
         vertices.push(Vertex {
-            position: tvc.transform_point([
-                c[0] + r_inner * phi.cos(),
-                y_disk,
-                c[2] + r_inner * phi.sin(),
+            position: TvcState::transform_point_with_rot(rot, [
+                c[0] + r_throat * phi.cos(),
+                y_throat,
+                c[2] + r_throat * phi.sin(),
             ]),
             normal: [1.0, 0.0, 0.0],
             uv: [0.5 + 0.5 * phi.cos(), 0.5 + 0.5 * phi.sin()],
         });
     }
     for s in 0..segs {
-        indices.extend_from_slice(&[center_i, ring_i + s, ring_i + s + 1]);
+        indices.extend_from_slice(&[core_center, core_ring + s, core_ring + s + 1]);
     }
 
-    // 2. Subtle inner exit-lip emissive rim band (height 35 mm inside the lip, r = 0.196 m).
-    let r_lip = 0.196_f32;
-    let lip_base = vertices.len() as u32;
-    for row in 0..2u32 {
-        let y_row = if row == 0 { c[1] + 0.004 } else { c[1] + 0.045 };
-        let r_row = if row == 0 { r_lip } else { r_lip * 0.94 };
+    // 2. Tapered parabolic inner-bell incandescent thermal wall (throat -> exit lip, tag = 2.0).
+    // Strictly inside CAD inner wall (r_exit = 0.193 m < 0.204 m CAD inner lip).
+    let rings = 6u32;
+    let wall_base = vertices.len() as u32;
+    for r_idx in 0..=rings {
+        let v = r_idx as f32 / rings as f32; // 0 = hot throat, 1 = exit lip
+        let y_row = y_throat + v * ((c[1] + 0.006) - y_throat);
+        let r_row = r_throat + (0.193_f32 - r_throat) * v.powf(0.72);
         for s in 0..=segs {
             let u = s as f32 / segs as f32;
             let phi = u * std::f32::consts::TAU;
             vertices.push(Vertex {
-                position: tvc.transform_point([
+                position: TvcState::transform_point_with_rot(rot, [
                     c[0] + r_row * phi.cos(),
                     y_row,
                     c[2] + r_row * phi.sin(),
                 ]),
-                normal: [2.0, 0.0, 0.0], // tag 2.0 = warm exit-lip radiative glow
+                normal: [2.0, 0.0, 0.0],
+                uv: [u, v],
+            });
+        }
+    }
+    let stride = segs + 1;
+    for r_idx in 0..rings {
+        for s in 0..segs {
+            let a = wall_base + r_idx * stride + s;
+            let b = a + 1;
+            let d = a + stride;
+            let e = d + 1;
+            indices.extend_from_slice(&[a, d, b, b, d, e, a, b, d, b, e, d]);
+        }
+    }
+
+    // 3. Recessed exit-plane volumetric glow disk so combustion radiance reads clearly from side/below (tag = 1.0).
+    let y_disk = c[1] + 0.014;
+    let r_disk = 0.188_f32;
+    let disk_center = vertices.len() as u32;
+    vertices.push(Vertex {
+        position: TvcState::transform_point_with_rot(rot, [c[0], y_disk + 0.11, c[2]]),
+        normal: [1.0, 0.0, 0.0],
+        uv: [0.5, 0.5],
+    });
+    let disk_ring = vertices.len() as u32;
+    for s in 0..=segs {
+        let phi = (s as f32 / segs as f32) * std::f32::consts::TAU;
+        vertices.push(Vertex {
+            position: TvcState::transform_point_with_rot(rot, [
+                c[0] + r_disk * phi.cos(),
+                y_disk,
+                c[2] + r_disk * phi.sin(),
+            ]),
+            normal: [1.0, 0.0, 0.0],
+            uv: [0.5 + 0.5 * phi.cos(), 0.5 + 0.5 * phi.sin()],
+        });
+    }
+    for s in 0..segs {
+        indices.extend_from_slice(&[disk_center, disk_ring + s, disk_ring + s + 1]);
+    }
+
+    // 4. Inner exit-lip emissive rim band (cherry-orange rim glow, tag = 3.0).
+    let r_lip = 0.195_f32;
+    let lip_base = vertices.len() as u32;
+    for row in 0..2u32 {
+        let y_row = if row == 0 { c[1] + 0.003 } else { c[1] + 0.042 };
+        let rr = if row == 0 { r_lip } else { r_lip - 0.008 };
+        for s in 0..=segs {
+            let u = s as f32 / segs as f32;
+            let phi = u * std::f32::consts::TAU;
+            vertices.push(Vertex {
+                position: TvcState::transform_point_with_rot(rot, [
+                    c[0] + rr * phi.cos(),
+                    y_row,
+                    c[2] + rr * phi.sin(),
+                ]),
+                normal: [3.0, 0.0, 0.0],
                 uv: [u, row as f32],
             });
         }
     }
-    let ring = segs + 1;
     for s in 0..segs {
         let a = lip_base + s;
-        let b = a + 1;
-        let c_i = a + ring;
-        let d = c_i + 1;
-        indices.extend_from_slice(&[a, b, c_i, b, d, c_i]);
+        let b = lip_base + s + 1;
+        let d = lip_base + stride + s;
+        let e = lip_base + stride + s + 1;
+        indices.extend_from_slice(&[a, d, b, b, d, e, a, b, d, b, e, d]);
     }
 
     CpuMesh {
         vertices,
         indices,
-        material: "bell_glow".into(),
+        material: "engine_glow".into(),
     }
 }
 
-/// Backwards-compatible neutral engine glow mesh.
 pub fn engine_glow_quads() -> CpuMesh {
     engine_glow_quads_gimbaled(&TvcState::default())
 }

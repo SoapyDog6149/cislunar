@@ -58,6 +58,7 @@ pub struct CislunarUiApp {
     pub real_loader: RealScenarioLoader,
     pub live_flight: Option<Box<LiveFlightSession>>,
     viewport_tex: Option<egui::TextureHandle>,
+    pub borderless_fullscreen: bool,
     boot_finish_dwell_s: f32,
     demo_tour_active: bool,
     demo_tour_start: Option<Instant>,
@@ -103,6 +104,7 @@ impl CislunarUiApp {
             real_loader: RealScenarioLoader::default(),
             live_flight: None,
             viewport_tex: None,
+            borderless_fullscreen: true,
             boot_finish_dwell_s: 0.0_f32,
             demo_tour_active: false,
             demo_tour_start: None,
@@ -344,6 +346,22 @@ impl eframe::App for CislunarUiApp {
             self.theme_applied = true;
         }
 
+        // F11 toggles borderless fullscreen <-> windowed mode cleanly.
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            self.borderless_fullscreen = !self.borderless_fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.borderless_fullscreen));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!self.borderless_fullscreen));
+        }
+
+        // Physical viewport pixel dimensions (native DPI, zero fixed 1280x720 upscale blur).
+        let (phys_w, phys_h) = {
+            let ppp = ctx.pixels_per_point().max(0.5);
+            let sr = ctx.screen_rect();
+            let w = ((sr.width() * ppp).round() as u32).clamp(320, 3840);
+            let h = ((sr.height() * ppp).round() as u32).clamp(200, 2160);
+            ((w / 2) * 2, (h / 2) * 2)
+        };
+
         let now = Instant::now();
         let raw_dt_s = self
             .last_frame
@@ -397,7 +415,7 @@ impl eframe::App for CislunarUiApp {
                     ) {
                         MenuAction::ResumeLastMission => {
                             self.shutdown_flight();
-                            self.real_loader.start(&self.scenario, self.settings.quality_tier, 1280, 720);
+                            self.real_loader.start(&self.scenario, self.settings.quality_tier, phys_w, phys_h);
                             self.state = AppState::ScenarioLoading;
                         }
                         MenuAction::NewMission => {
@@ -422,7 +440,7 @@ impl eframe::App for CislunarUiApp {
                     ConfigAction::LaunchMission => {
                         self.sync_from_config();
                         self.shutdown_flight();
-                        self.real_loader.start(&self.scenario, self.settings.quality_tier, 1280, 720);
+                        self.real_loader.start(&self.scenario, self.settings.quality_tier, phys_w, phys_h);
                         self.state = AppState::ScenarioLoading;
                     }
                     ConfigAction::None => {}
@@ -467,6 +485,7 @@ impl eframe::App for CislunarUiApp {
                 }
                 AppState::InGame => {
                     if let Some(ref mut flight) = self.live_flight {
+                        flight.resize_if_needed(phys_w, phys_h);
                         flight.step_and_render(raw_dt_s);
                         match screens::hud::show(
                             ctx,
@@ -478,7 +497,7 @@ impl eframe::App for CislunarUiApp {
                         ) {
                             HudAction::Restart => {
                                 self.shutdown_flight();
-                                self.real_loader.start(&self.scenario, self.settings.quality_tier, 1280, 720);
+                                self.real_loader.start(&self.scenario, self.settings.quality_tier, phys_w, phys_h);
                                 self.state = AppState::ScenarioLoading;
                             }
                             HudAction::ReturnToSiteSelect => {

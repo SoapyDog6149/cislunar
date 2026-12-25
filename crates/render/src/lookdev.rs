@@ -1656,6 +1656,10 @@ pub struct LookdevSession {
     cached_lander_split: Option<(Vec<crate::mesh::CpuMesh>, Option<crate::mesh::CpuMesh>)>,
     glow_gpu_mesh: Option<GpuMesh>,
     plume_gpu_mesh: Option<GpuMesh>,
+    glow_mat_ubuf: wgpu::Buffer,
+    glow_mat_bg: wgpu::BindGroup,
+    plume_mat_ubuf: wgpu::Buffer,
+    plume_mat_bg: wgpu::BindGroup,
 }
 
 struct RockWorldCache {
@@ -2274,20 +2278,32 @@ impl LookdevSession {
         }
         let plume_albedo_view =
             upload_rgba_texture(device, queue, 1, 1, &[200, 210, 230, 255], "plume_albedo")?;
-        let plume_bg = make_material_bind_group(
-            device,
-            queue,
-            &tex_bgl,
-            &sampler,
-            &plume_albedo_view,
-            &detail_neutral,
-            &metallic_zero,
-            &roughness_half,
-            &normal_flat,
-            MaterialUniforms::plume(),
-            "vacuum_plume",
-        );
-        base_material_bgs.insert("vacuum_plume".into(), plume_bg);
+        let make_persistent_mat = |mat: MaterialUniforms, label: &str| {
+            let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::bytes_of(&mat),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &tex_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&plume_albedo_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+                    wgpu::BindGroupEntry { binding: 2, resource: ubuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&detail_neutral) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&metallic_zero) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&roughness_half) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&normal_flat) },
+                ],
+            });
+            (ubuf, bg)
+        };
+        let mut init_glow_mat = MaterialUniforms::plume();
+        init_glow_mat.lighting_mode = 4.0;
+        let (glow_mat_ubuf, glow_mat_bg) = make_persistent_mat(init_glow_mat, "engine_glow_persistent");
+        let (plume_mat_ubuf, plume_mat_bg) = make_persistent_mat(MaterialUniforms::plume(), "vacuum_plume_persistent");
+        base_material_bgs.insert("vacuum_plume".into(), plume_mat_bg.clone());
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("lookdev"),
@@ -2651,6 +2667,10 @@ impl LookdevSession {
             cached_lander_split: None,
             glow_gpu_mesh: None,
             plume_gpu_mesh: None,
+            glow_mat_ubuf,
+            glow_mat_bg,
+            plume_mat_ubuf,
+            plume_mat_bg,
         })
     }
 
@@ -3457,36 +3477,24 @@ impl LookdevSession {
         let plume_pipeline = &self.plume_pipeline;
         let shadow_pipeline = &self.shadow_pipeline;
 
-        let mut material_bgs = self.base_material_bgs.clone();
-        {
+        let bell_heat_frame = if let Some(ref sp) = req.live_sim_pose {
+            sp.bell_heat.clamp(0.0, 1.0)
+        } else if matches!(req.view, LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup) {
+            0.0
+        } else {
+            std::env::var("NOVA_PLUME_THROTTLE")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0)
+        };
+        if bell_heat_frame > 0.004 {
             let mut glow_mat = MaterialUniforms::plume();
             glow_mat.lighting_mode = 4.0;
-            glow_mat.plume_throttle = if let Some(ref sp) = req.live_sim_pose {
-                sp.bell_heat.clamp(0.0, 1.0)
-            } else if matches!(req.view, LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup) {
-                0.0
-            } else {
-                std::env::var("NOVA_PLUME_THROTTLE")
-                    .ok()
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(1.0)
-                    .clamp(0.0, 1.0)
-            };
-            let glow_bg = make_material_bind_group(
-                device,
-                queue,
-                tex_bgl,
-                sampler,
-                &self.plume_albedo_view,
-                detail_neutral,
-                metallic_zero,
-                roughness_half,
-                normal_flat,
-                glow_mat,
-                "engine_glow",
-            );
-            material_bgs.insert("engine_glow".into(), glow_bg);
+            glow_mat.plume_throttle = bell_heat_frame;
+            queue.write_buffer(&self.glow_mat_ubuf, 0, bytemuck::bytes_of(&glow_mat));
         }
+        let mut material_bgs = self.base_material_bgs.clone();
 
     let mut draws: Vec<DrawItem> = Vec::new();
     // Camera-relative shadow volume center + half-extent (metres). Orbital stays None.
@@ -4986,29 +4994,21 @@ impl LookdevSession {
             } else {
                 plume::TvcState::default()
             };
-            // Engine-bell glow (thermal-driven, anchored inside gimbaled bell), additive like the plume.
-            {
+            // Engine-bell glow (thermal-driven, anchored inside gimbaled bell) — skipped cleanly when cold.
+            if bell_heat_frame > 0.004 {
                 let cpu = plume::engine_glow_quads_gimbaled(&tvc_cur);
-                let rel: Vec<[f32; 3]> = cpu
+                let verts: Vec<Vertex> = cpu
                     .vertices
                     .iter()
-                    .map(|v| {
-                        model_to_camera_relative_pad(
+                    .map(|v| Vertex {
+                        position: model_to_camera_relative_pad(
                             v.position,
                             east,
                             north,
                             up,
                             lander_origin,
                             eye_out,
-                        )
-                    })
-                    .collect();
-                let verts: Vec<Vertex> = cpu
-                    .vertices
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| Vertex {
-                        position: rel[i],
+                        ),
                         normal: v.normal,
                         uv: v.uv,
                     })
@@ -5034,7 +5034,7 @@ impl LookdevSession {
                 };
                 draws.push(DrawItem {
                     mesh,
-                    bind_group: material_bgs["engine_glow"].clone(),
+                    bind_group: self.glow_mat_bg.clone(),
                     role: DrawRole::Plume,
                 });
             }
@@ -5098,10 +5098,11 @@ impl LookdevSession {
             }
             // Gimbaled CAD main engine bell (pivots around BELL_PIVOT_MODEL) + 2 TVC actuator struts.
             if let Some(bell_cpu) = bell_mesh_opt {
+                let bell_rot = tvc_cur.rotation_mat3();
                 let mut verts = Vec::with_capacity(bell_cpu.vertices.len());
                 for v in &bell_cpu.vertices {
-                    let gp = tvc_cur.transform_point(v.position);
-                    let gn = tvc_cur.transform_normal(v.normal);
+                    let gp = plume::TvcState::transform_point_with_rot(bell_rot, v.position);
+                    let gn = plume::TvcState::transform_normal_with_rot(bell_rot, v.normal);
                     verts.push(Vertex {
                         position: model_to_camera_relative_pad(gp, east, north, up, lander_origin, eye_out),
                         normal: model_normal_to_world(gn, east, north, up),
@@ -5171,58 +5172,10 @@ impl LookdevSession {
             // Medium/High = one raymarched volume inside the bounding cone.
             // Does not rewrite accepted surface frames under assets/lookdev/.
             {
-                let nozzle = plume::NozzleAssumptions::default();
-                let volumetric = matches!(settings.plume_mode, PlumeMode::Volumetric);
-                let cpu = if volumetric {
-                    plume::volumetric_bounds_cone_gimbaled(&nozzle, &tvc_cur)
-                } else {
-                    plume::nested_mesh_plume_gimbaled(&nozzle, &tvc_cur)
-                };
-                let rel: Vec<[f32; 3]> = cpu
-                    .vertices
-                    .iter()
-                    .map(|v| {
-                        model_to_camera_relative_pad(
-                            v.position,
-                            east,
-                            north,
-                            up,
-                            lander_origin,
-                            eye_out,
-                        )
-                    })
-                    .collect();
-                let mut verts = Vec::with_capacity(cpu.vertices.len());
-                for (i, v) in cpu.vertices.iter().enumerate() {
-                    // Keep normal.x = shell radius fraction (not a geometric normal).
-                    verts.push(Vertex {
-                        position: rel[i],
-                        normal: v.normal,
-                        uv: v.uv,
-                    });
-                }
-                let mesh = {
-                    let reused = self.plume_gpu_mesh.as_ref().and_then(|gm| {
-                        if gm.index_count == cpu.indices.len() as u32
-                            && gm.update_vertices(queue, &verts)
-                        {
-                            Some(gm.clone())
-                        } else {
-                            None
-                        }
-                    });
-                    match reused {
-                        Some(m) => m,
-                        None => {
-                            let m = GpuMesh::upload_updatable(device, &verts, &cpu.indices);
-                            self.plume_gpu_mesh = Some(m.clone());
-                            m
-                        }
-                    }
-                };
-
                 let throttle = if let Some(ref sp) = req.live_sim_pose {
                     sp.throttle.clamp(0.0, 1.0)
+                } else if matches!(req.view, LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup) {
+                    0.0
                 } else {
                     std::env::var("NOVA_PLUME_THROTTLE")
                         .ok()
@@ -5230,53 +5183,87 @@ impl LookdevSession {
                         .unwrap_or(1.0)
                         .clamp(0.0, 1.0)
                 };
-                let nozzle_model = tvc_cur.nozzle_exit_model();
-                let origin_cam = model_to_camera_relative_pad(
-                    nozzle_model, east, north, up, lander_origin, eye_out,
-                );
-                let axis = Vec3::from_array(model_normal_to_world(
-                    tvc_cur.exhaust_dir_model(), east, north, up,
-                )).normalize_or(-Vec3::Y);
-                let mut pm = MaterialUniforms::plume();
-                pm.plume_throttle = throttle;
-                pm.plume_length_m = nozzle.visible_length_m * (0.55 + 0.45 * throttle);
-                pm.plume_exit_radius_m = nozzle.exit_radius_m;
-                pm.plume_tan_theta =
-                    (plume::vacuum_boundary_angle(nozzle.exit_mach, nozzle.gamma) as f32).tan();
-                pm.plume_origin_cam = origin_cam;
-                pm.plume_volumetric = if volumetric { 1.0 } else { 0.0 };
-                pm.plume_axis_cam = axis.to_array();
-                pm._plume_pad = req.live_sim_pose.as_ref().map(|sp| sp.sim_time_s).unwrap_or(0.0);
-                let bg = make_material_bind_group(
-                    device,
-                    queue,
-                    &tex_bgl,
-                    &sampler,
-                    &self.plume_albedo_view,
-                    &detail_neutral,
-                    &metallic_zero,
-                    &roughness_half,
-                    &normal_flat,
-                    pm,
-                    "vacuum_plume",
-                );
-                draws.push(DrawItem {
-                    mesh,
-                    bind_group: bg,
-                    role: DrawRole::Plume,
-                });
-                eprintln!(
-                    "plume tier_mode={:?} path={} throttle={:.2} gamma={:.2} exit_mach={:.2} pm_half_angle_deg={:.2} exit_r={:.2}m len={:.1}m verts={}",
-                    settings.plume_mode,
-                    if volumetric { "volumetric-raymarch" } else { "nested-mesh" },
-                    throttle,
-                    nozzle.gamma,
-                    nozzle.exit_mach,
-                    plume::vacuum_boundary_angle(nozzle.exit_mach, nozzle.gamma).to_degrees(),
-                    nozzle.exit_radius_m,
-                    nozzle.visible_length_m,
-                    cpu.vertices.len()
-                );
+                if throttle > 0.005 {
+                    let nozzle = plume::NozzleAssumptions::default();
+                    let volumetric = matches!(settings.plume_mode, PlumeMode::Volumetric);
+                    let cpu = if volumetric {
+                        plume::volumetric_bounds_cone_gimbaled(&nozzle, &tvc_cur)
+                    } else {
+                        plume::nested_mesh_plume_gimbaled(&nozzle, &tvc_cur)
+                    };
+                    let verts: Vec<Vertex> = cpu
+                        .vertices
+                        .iter()
+                        .map(|v| Vertex {
+                            position: model_to_camera_relative_pad(
+                                v.position,
+                                east,
+                                north,
+                                up,
+                                lander_origin,
+                                eye_out,
+                            ),
+                            normal: v.normal,
+                            uv: v.uv,
+                        })
+                        .collect();
+                    let mesh = {
+                        let reused = self.plume_gpu_mesh.as_ref().and_then(|gm| {
+                            if gm.index_count == cpu.indices.len() as u32
+                                && gm.update_vertices(queue, &verts)
+                            {
+                                Some(gm.clone())
+                            } else {
+                                None
+                            }
+                        });
+                        match reused {
+                            Some(m) => m,
+                            None => {
+                                let m = GpuMesh::upload_updatable(device, &verts, &cpu.indices);
+                                self.plume_gpu_mesh = Some(m.clone());
+                                m
+                            }
+                        }
+                    };
+                    let nozzle_model = tvc_cur.nozzle_exit_model();
+                    let origin_cam = model_to_camera_relative_pad(
+                        nozzle_model, east, north, up, lander_origin, eye_out,
+                    );
+                    let axis = Vec3::from_array(model_normal_to_world(
+                        tvc_cur.exhaust_dir_model(), east, north, up,
+                    )).normalize_or(-Vec3::Y);
+                    let mut pm = MaterialUniforms::plume();
+                    pm.plume_throttle = throttle;
+                    pm.plume_length_m = nozzle.visible_length_m * (0.55 + 0.45 * throttle);
+                    pm.plume_exit_radius_m = nozzle.exit_radius_m;
+                    pm.plume_tan_theta =
+                        (plume::vacuum_boundary_angle(nozzle.exit_mach, nozzle.gamma) as f32).tan();
+                    pm.plume_origin_cam = origin_cam;
+                    pm.plume_volumetric = if volumetric { 1.0 } else { 0.0 };
+                    pm.plume_axis_cam = axis.to_array();
+                    pm._plume_pad = req.live_sim_pose.as_ref().map(|sp| sp.sim_time_s).unwrap_or(0.0);
+                    queue.write_buffer(&self.plume_mat_ubuf, 0, bytemuck::bytes_of(&pm));
+                    draws.push(DrawItem {
+                        mesh,
+                        bind_group: self.plume_mat_bg.clone(),
+                        role: DrawRole::Plume,
+                    });
+                    if lookdev_profile() {
+                        eprintln!(
+                            "plume tier_mode={:?} path={} throttle={:.2} gamma={:.2} exit_mach={:.2} pm_half_angle_deg={:.2} exit_r={:.2}m len={:.1}m verts={}",
+                            settings.plume_mode,
+                            if volumetric { "volumetric-raymarch" } else { "nested-mesh" },
+                            throttle,
+                            nozzle.gamma,
+                            nozzle.exit_mach,
+                            plume::vacuum_boundary_angle(nozzle.exit_mach, nozzle.gamma).to_degrees(),
+                            nozzle.exit_radius_m,
+                            nozzle.visible_length_m,
+                            cpu.vertices.len()
+                        );
+                    }
+                }
             }
         }
         LookdevView::Orbital | LookdevView::EarthLimb => {
@@ -5622,8 +5609,7 @@ impl LookdevSession {
         let pri_dust_draw = if matches!(req.view, LookdevView::Orbital | LookdevView::EarthLimb) {
             None
         } else if let Some(ref sp) = req.live_sim_pose {
-            let need_pri = (sp.throttle > 0.02)
-                || (sp.hat_m < 50.0 && sp.time_since_cutoff_s < 2.2)
+            let need_pri = (sp.hat_m < 50.0 && (sp.throttle > 0.02 || sp.time_since_cutoff_s < 2.2))
                 || sp.rcs_mask != 0;
             if need_pri {
                 let lo = DVec3::from_array(sp.lander_origin_mci);
@@ -6056,12 +6042,12 @@ impl LookdevSession {
             pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
         }
 
-        // 4b) Step 9b: Visual-only PRI dust veil, ballistic streaks & expanding vacuum plume (< 40 m AGL).
-        if let Some((ref ibuf, icount)) = pri_dust_draw {
+        // 4b) Step 9b: Visual-only PRI dust veil, ballistic streaks & RCS vacuum jets (< 50 m AGL or active RCS).
+        if let Some(icount) = pri_dust_draw {
             pass.set_pipeline(&self.pri_dust_renderer.pipeline);
             pass.set_bind_group(0, &self.pri_dust_renderer.bind_group, &[]);
             pass.set_vertex_buffer(0, self.pri_dust_renderer.mesh.vertex_buffer.slice(..));
-            pass.set_vertex_buffer(1, ibuf.slice(..));
+            pass.set_vertex_buffer(1, self.pri_dust_renderer.instance_buffer.slice(..));
             pass.set_index_buffer(self.pri_dust_renderer.mesh.index_buffer.slice(..), self.pri_dust_renderer.mesh.index_format);
             pass.draw_indexed(0..self.pri_dust_renderer.mesh.index_count, 0, 0..icount);
             pass.set_bind_group(0, active_frame_bg, &[]);

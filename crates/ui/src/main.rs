@@ -32,15 +32,19 @@ fn parse_slide_arg(args: &[String]) -> Option<usize> {
 }
 
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let windowed = args.iter().any(|arg| arg == "--windowed");
+    let mut vp = egui::ViewportBuilder::default()
+        .with_title("Cislunar — Lunar Descent Simulator")
+        .with_inner_size([1280.0_f32, 720.0_f32])
+        .with_min_inner_size([960.0_f32, 540.0_f32]);
+    if !windowed {
+        vp = vp.with_fullscreen(true).with_decorations(false);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Cislunar — Phase 4 UI Prototype")
-            .with_inner_size([1280.0_f32, 720.0_f32])
-            .with_min_inner_size([960.0_f32, 540.0_f32]),
+        viewport: vp,
         ..Default::default()
     };
-
-    let args: Vec<String> = std::env::args().collect();
     let start_demo_tour = args.iter().any(|arg| arg == "--demo-tour");
     let start_settings = args.iter().any(|arg| arg == "--settings");
     let start_main_menu = args.iter().any(|arg| arg == "--main-menu");
@@ -54,7 +58,7 @@ fn main() -> eframe::Result<()> {
         "Cislunar",
         options,
         Box::new(move |_cc| {
-            let app = if start_demo_tour {
+            let mut app = if start_demo_tour {
                 CislunarUiApp::start_demo_tour()
             } else if start_loading {
                 CislunarUiApp::start_at_scenario_loading()
@@ -73,6 +77,7 @@ fn main() -> eframe::Result<()> {
             } else {
                 CislunarUiApp::new()
             };
+            app.borderless_fullscreen = !windowed;
             Ok(Box::new(app))
         }),
     )
