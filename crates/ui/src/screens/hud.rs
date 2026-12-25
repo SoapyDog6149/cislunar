@@ -86,7 +86,7 @@ pub enum PauseSubView {
 }
 
 /// Persistent UI state for the Phase 4D SpaceX-glass cockpit HUD.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HudState {
     pub alt_mode: AltMode,
     pub vel_mode: VelMode,
@@ -104,6 +104,8 @@ pub struct HudState {
     pub pause_modal_open: bool,
     pub pause_subview: PauseSubView,
     pub settings_status: Option<String>,
+    pub windows_initialized: bool,
+    pub navball_tex: Option<TextureHandle>,
 }
 
 impl Default for HudState {
@@ -125,6 +127,8 @@ impl Default for HudState {
             pause_modal_open: false,
             pause_subview: PauseSubView::Menu,
             settings_status: None,
+            windows_initialized: false,
+            navball_tex: None,
         }
     }
 }
@@ -394,12 +398,23 @@ pub fn show(
         });
     }
 
+    if !hud.windows_initialized {
+        hud.windows_initialized = true;
+        hud.win_delta_v = live_settings.windows.get("delta_v").is_some_and(|w| w.open);
+        hud.win_autopilot = live_settings.windows.get("autopilot").is_some_and(|w| w.open);
+        hud.win_flight_loops = live_settings.windows.get("flight_loops").is_some_and(|w| w.open);
+        hud.win_craft_info = live_settings.windows.get("craft_info").is_some_and(|w| w.open);
+        hud.win_rcs = live_settings.windows.get("rcs").is_some_and(|w| w.open);
+        hud.win_gnc = live_settings.windows.get("gnc_orbital").is_some_and(|w| w.open);
+        hud.win_sim_perf = live_settings.windows.get("sim_perf").is_some_and(|w| w.open);
+    }
+
     if flight.show_hud {
         // Perimeter Element #1: Top-Left Mission Clock (MET/full UTC), Comms & Integrated Time Warp
         draw_top_left_bar(ctx, rect, scenario, flight, hud, opacity);
 
-        // Perimeter Element #2: Top-Center Minimal Rolling-Drum Altimeter (HAT/AGL/ASL + V/S only)
-        draw_rolling_altimeter(ctx, rect, flight, hud, opacity);
+        // Perimeter Element #2: Top-Center Rolling-Drum Altimeter + Flanking Orbital/Flight Callouts
+        draw_rolling_altimeter(ctx, rect, scenario, flight, hud, opacity);
 
         // Perimeter Element #3: Top-Right Right-Anchored TOOLS Dropdown (zero DPI clipping)
         draw_top_right_tools(ctx, rect, hud, opacity);
@@ -408,7 +423,8 @@ pub fn show(
         draw_navball_cluster(ctx, rect, flight, hud, opacity);
 
         // Compact SpaceX-glass Floating Utility Windows (236 px max width, clamped to screen_rect)
-        draw_floating_windows(ctx, rect, vehicle, scenario, flight, hud, opacity, &mut action);
+        draw_control_input_bars(ctx, rect, flight, opacity);
+        draw_floating_windows(ctx, rect, vehicle, scenario, flight, hud, live_settings, opacity, &mut action);
     }
 
     // Esc Pause Modal + Real Live Settings + Controls Reference Card
@@ -607,9 +623,95 @@ fn draw_top_left_bar(
 // 2. TOP-CENTER: MINIMAL MECHANICAL ROLLING-DRUM ALTIMETER (HAT/AGL/ASL + V/S)
 // ============================================================================
 
+struct OrbitalStats {
+    apolune_m: f64,
+    perilune_m: f64,
+    time_to_ap_s: f64,
+    time_to_pe_s: f64,
+    #[allow(dead_code)]
+    ecc: f64,
+    #[allow(dead_code)]
+    inc_deg: f64,
+}
+
+fn compute_orbital_stats(pos_mci: [f64; 3], vel_mci: [f64; 3]) -> OrbitalStats {
+    const MU: f64 = 4.904_869_5e12;
+    const R_MOON: f64 = 1_737_400.0;
+    let r_v = DVec3::from_array(pos_mci);
+    let v_v = DVec3::from_array(vel_mci);
+    let r = r_v.length().max(1.0);
+    let v2 = v_v.length_squared();
+    let h_v = r_v.cross(v_v);
+    let h = h_v.length();
+    let inc_deg = if h > 1e-3 {
+        (h_v.y / h).clamp(-1.0, 1.0).acos().to_degrees()
+    } else {
+        0.0
+    };
+    let energy = 0.5 * v2 - MU / r;
+    let e_vec = (v_v.cross(h_v) / MU) - (r_v / r);
+    let ecc = e_vec.length().clamp(0.0, 0.9999);
+    let (r_ap, r_pe, t_ap, t_pe) = if energy < -1.0 {
+        let a = -MU / (2.0 * energy);
+        let rp = a * (1.0 - ecc);
+        let ra = a * (1.0 + ecc);
+        let period = std::f64::consts::TAU * (a.powi(3) / MU).max(1.0).sqrt();
+        let cos_nu = if ecc > 1e-5 {
+            (e_vec.dot(r_v) / (ecc * r)).clamp(-1.0, 1.0)
+        } else {
+            1.0
+        };
+        let mut nu = cos_nu.acos();
+        if r_v.dot(v_v) < 0.0 {
+            nu = std::f64::consts::TAU - nu;
+        }
+        let cos_ea = ((ecc + nu.cos()) / (1.0 + ecc * nu.cos())).clamp(-1.0, 1.0);
+        let mut ea = cos_ea.acos();
+        if nu > std::f64::consts::PI {
+            ea = std::f64::consts::TAU - ea;
+        }
+        let ma = (ea - ecc * ea.sin()).rem_euclid(std::f64::consts::TAU);
+        let t_since_pe = (ma / std::f64::consts::TAU) * period;
+        let t_pe = (period - t_since_pe).rem_euclid(period);
+        let t_ap = (0.5 * period - t_since_pe).rem_euclid(period);
+        (ra, rp, t_ap, t_pe)
+    } else {
+        (r, r, 0.0, 0.0)
+    };
+    OrbitalStats {
+        apolune_m: r_ap - R_MOON,
+        perilune_m: r_pe - R_MOON,
+        time_to_ap_s: t_ap,
+        time_to_pe_s: t_pe,
+        ecc,
+        inc_deg,
+    }
+}
+
+fn fmt_hms_short(s: f64) -> String {
+    let sec = s.max(0.0).round() as u64;
+    let h = sec / 3600;
+    let m = (sec % 3600) / 60;
+    let ss = sec % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else {
+        format!("{m}m {ss:02}s")
+    }
+}
+
+fn fmt_alt_m(m: f64) -> String {
+    if m.abs() >= 100_000.0 {
+        format!("{:.2} km", m / 1000.0)
+    } else {
+        format!("{:.1} m", m)
+    }
+}
+
 fn draw_rolling_altimeter(
     ctx: &egui::Context,
     screen: Rect,
+    scenario: &ScenarioManifest,
     flight: &mut LiveFlightSession,
     hud: &mut HudState,
     opacity: f32,
@@ -707,6 +809,56 @@ fn draw_rolling_altimeter(
                     });
                 });
         });
+
+    // Phase 4E: Flanking frameless tabular orbital & flight callouts left and right of the altimeter.
+    let orb = compute_orbital_stats(telem.pos_mci, telem.vel_mci);
+    let dry_kg = 624.0_f64;
+    let wet_kg = dry_kg + telem.main_prop_kg.max(0.0);
+    let dv_cur = 335.0 * 9.80665 * (wet_kg / dry_kg).max(1.0).ln();
+    let dv_tot = 335.0 * 9.80665 * ((dry_kg + 1094.0) / dry_kg).ln();
+    let col_w = 196.0_f32;
+    let left_x = (pos.x - col_w - 8.0).max(screen.left() + 8.0);
+    let right_x = (pos.x + total_w + 8.0).min(screen.right() - col_w - 8.0);
+    if left_x > screen.left() + 260.0 {
+        egui::Area::new(egui::Id::new("hud_alt_callout_left"))
+            .fixed_pos(Pos2::new(left_x, screen.top() + 8.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(8, 11, 16, (opacity * 155.0) as u8))
+                    .inner_margin(Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        ui.set_width(col_w - 12.0);
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        kv_row(ui, "Apolune", &fmt_alt_m(orb.apolune_m), ACCENT_OK);
+                        kv_row(ui, "Time to Ap", &fmt_hms_short(orb.time_to_ap_s), ACCENT_OK);
+                        kv_row(ui, "Perilune", &fmt_alt_m(orb.perilune_m), ACCENT_OK);
+                        kv_row(ui, "Time to Pe", &fmt_hms_short(orb.time_to_pe_s), ACCENT_OK);
+                        ui.separator();
+                        kv_row(ui, "Delta-V", &format!("{dv_cur:.0} / {dv_tot:.0} m/s"), ACCENT_ICE);
+                    });
+            });
+    }
+    if right_x + col_w < screen.right() - 88.0 {
+        egui::Area::new(egui::Id::new("hud_alt_callout_right"))
+            .fixed_pos(Pos2::new(right_x, screen.top() + 8.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(8, 11, 16, (opacity * 155.0) as u8))
+                    .inner_margin(Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        ui.set_width(col_w - 12.0);
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        kv_row(ui, "Altitude (Terrain)", &fmt_alt_m(telem.hat_m), ACCENT_OK);
+                        kv_row(ui, "Vertical Speed", &format!("{:+.2} m/s", telem.v_vert_mps), TEXT_HI);
+                        kv_row(ui, "Horizontal Speed", &format!("{:.1} m/s", telem.v_horiz_mps), ACCENT_OK);
+                        let site_short: String = scenario.target_site.chars().take(16).collect();
+                        kv_row(ui, "Region / Site", &site_short, TEXT_MID);
+                        kv_row(ui, "Situation", telem.phase.as_str(), ACCENT_ICE);
+                    });
+            });
+    }
 }
 
 fn paint_cylindrical_drum(p: &egui::Painter, r: Rect, digit: u32, frac: f32, _is_unit: bool) {
@@ -868,14 +1020,16 @@ pub fn compute_navball_basis(
     } else {
         DVec3::Z
     };
-    let east = north.cross(up).normalize_or(DVec3::X);
+    // Match sim MCI longitude-east convention: east = up × north ([-up.z, 0, up.x]).
+    let east = up.cross(north).normalize_or(DVec3::Z);
 
     let q = quat_body_to_mci;
     let dq = glam::DQuat::from_xyzw(q[1], q[2], q[3], q[0]).normalize();
     let b_up = (dq * DVec3::Y).normalize();
     let b_fwd = (dq * DVec3::Z).normalize();
-    // Screen +X (right) = forward × up so facing North with sky on top places East on the right (+X) and West on the left (-X).
-    let b_screen_right = b_fwd.cross(b_up).normalize_or(DVec3::X);
+    // Screen +X (right) = b_up × b_fwd so facing 090° East with sky (+up) on top
+    // places 045° (NE) on the LEFT (-X) and 135° (SE) on the RIGHT (+X).
+    let b_screen_right = b_up.cross(b_fwd).normalize_or(DVec3::X);
 
     let to_nav = |v_mci: DVec3| -> Vec3 {
         Vec3::new(
@@ -934,8 +1088,8 @@ fn draw_navball_cluster(
     let telem = flight.current_telem();
     let basis = compute_navball_basis(telem.pos_mci, telem.vel_mci, telem.quat_body_to_mci);
 
-    let cluster_w = 340.0_f32;
-    let cluster_h = 256.0_f32;
+    let cluster_w = 372.0_f32;
+    let cluster_h = 266.0_f32;
     let bottom_pad = 10.0_f32;
     let pos = Pos2::new(
         screen.center().x - cluster_w * 0.5,
@@ -957,44 +1111,60 @@ fn draw_navball_cluster(
                 ui.allocate_exact_size(Vec2::new(cluster_w, cluster_h), Sense::hover());
             let p = ui.painter();
 
-            let nb_center = Pos2::new(area_rect.center().x + 18.0, area_rect.top() + 130.0);
-            let sphere_r = 76.0_f32;
-            let bezel_r = 100.0_f32;
+            let nb_center = Pos2::new(area_rect.center().x + 18.0, area_rect.top() + 134.0);
+            let sphere_r = 74.0_f32;
+            let bezel_r = 98.0_f32;
 
             // Sleek thin-ring SpaceX-glass bezel
             p.circle_filled(nb_center, bezel_r, glass_dark(opacity));
             p.circle_stroke(nb_center, bezel_r, Stroke::new(1.0_f32, glass_border_active()));
             p.circle_stroke(nb_center, sphere_r + 1.0, Stroke::new(1.0_f32, glass_border()));
 
-            // Left THROTTLE arc & Right G-FORCE arc
+            // Left THROTTLE arc (225° bottom -> 135° top) & Right G-FORCE arc (-45° bottom -> +45° top)
             draw_navball_arc_gauge(
                 p,
                 nb_center,
                 (sphere_r + bezel_r) * 0.5,
-                135.0_f32.to_radians(),
                 225.0_f32.to_radians(),
+                135.0_f32.to_radians(),
                 throttle,
                 true,
+                &format!("{:3.0}% · {:.2} kN", throttle * 100.0, thrust_n / 1000.0),
             );
             let g_frac = ((g_force + 5.0) / 20.0).clamp(0.0, 1.0);
             draw_navball_arc_gauge(
                 p,
                 nb_center,
                 (sphere_r + bezel_r) * 0.5,
-                45.0_f32.to_radians(),
                 -45.0_f32.to_radians(),
+                45.0_f32.to_radians(),
                 g_frac,
                 false,
+                &format!("{:+.2} G", g_force),
             );
 
-            // 3D NavBall sphere with pitch ladder, compass headings & orbital vectors
+            // Analytic per-pixel RGBA NavBall sphere (zero bowtie/streak bleed) + clipped pitch ladder & vectors
+            let sphere_img = render_navball_sphere_image(&basis, 152);
+            let tex = match &mut hud.navball_tex {
+                Some(t) => {
+                    t.set(sphere_img, TextureOptions::LINEAR);
+                    t.clone()
+                }
+                None => {
+                    let t = ctx.load_texture("navball_analytic_sphere", sphere_img, TextureOptions::LINEAR);
+                    hud.navball_tex = Some(t.clone());
+                    t
+                }
+            };
+            let sphere_rect = Rect::from_center_size(nb_center, Vec2::splat(sphere_r * 2.0));
+            p.image(tex.id(), sphere_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             paint_3d_navball(p, nb_center, sphere_r, &basis);
 
             // Top Speed Header pill (SRF / ORB)
             let hdr_w = 136.0_f32;
             let hdr_h = 34.0_f32;
             let hdr_rect = Rect::from_center_size(
-                Pos2::new(nb_center.x, nb_center.y - bezel_r - 10.0),
+                Pos2::new(nb_center.x, nb_center.y - bezel_r - 18.0),
                 Vec2::new(hdr_w, hdr_h),
             );
             let hdr_resp = ui.interact(hdr_rect, ui.id().with("nb_vel_mode"), Sense::click());
@@ -1029,8 +1199,8 @@ fn draw_navball_cluster(
 
             // Top-Left RCS toggle (SpaceX-glass, zero neon glow bubble)
             let rcs_rect = Rect::from_center_size(
-                Pos2::new(nb_center.x - 76.0, nb_center.y - 76.0),
-                Vec2::new(42.0, 22.0),
+                Pos2::new(nb_center.x - bezel_r - 18.0, nb_center.y - bezel_r + 12.0),
+                Vec2::new(42.0, 20.0),
             );
             let rcs_resp = ui.interact(rcs_rect, ui.id().with("nb_rcs_btn"), Sense::click());
             if rcs_resp.clicked() {
@@ -1060,8 +1230,8 @@ fn draw_navball_cluster(
 
             // Top-Right RCAH toggle (ALWAYS "RCAH" — Rate Command / Attitude Hold)
             let rcah_rect = Rect::from_center_size(
-                Pos2::new(nb_center.x + 76.0, nb_center.y - 76.0),
-                Vec2::new(48.0, 22.0),
+                Pos2::new(nb_center.x + bezel_r + 22.0, nb_center.y - bezel_r + 12.0),
+                Vec2::new(48.0, 20.0),
             );
             let rcah_resp = ui.interact(rcah_rect, ui.id().with("nb_rcah_btn"), Sense::click());
             if rcah_resp.clicked() {
@@ -1091,8 +1261,8 @@ fn draw_navball_cluster(
 
             // Bottom HDG XXX° pill (guaranteed strictly inside screen bounds!)
             let hdg_rect = Rect::from_center_size(
-                Pos2::new(nb_center.x, nb_center.y + bezel_r + 11.0),
-                Vec2::new(98.0, 20.0),
+                Pos2::new(nb_center.x, nb_center.y + bezel_r + 14.0),
+                Vec2::new(98.0, 19.0),
             );
             p.rect(
                 hdg_rect,
@@ -1157,14 +1327,15 @@ fn draw_navball_arc_gauge(
     end_rad: f32,
     frac: f32,
     is_throttle: bool,
+    numeric_label: &str,
 ) {
-    let steps = 20usize;
+    let steps = 24usize;
     let mut track = Vec::with_capacity(steps + 1);
     for i in 0..=steps {
         let a = start_rad + (end_rad - start_rad) * (i as f32 / steps as f32);
         track.push(Pos2::new(center.x + a.cos() * r, center.y - a.sin() * r));
     }
-    p.add(Shape::line(track, Stroke::new(3.0_f32, Color32::from_rgba_unmultiplied(60, 74, 92, 110))));
+    p.add(Shape::line(track, Stroke::new(3.0_f32, Color32::from_rgba_unmultiplied(60, 74, 92, 120))));
 
     let f = frac.clamp(0.0, 1.0);
     if f > 0.005 {
@@ -1179,57 +1350,131 @@ fn draw_navball_arc_gauge(
         p.add(Shape::line(pts, Stroke::new(3.2_f32, col)));
     }
 
-    let lbl_a = (start_rad + end_rad) * 0.5;
+    // Analog white triangular pointer notch riding along the arc!
+    let ptr_a = start_rad + (end_rad - start_rad) * f;
+    let rad_dir = Vec2::new(ptr_a.cos(), -ptr_a.sin());
+    let tan_dir = Vec2::new(-ptr_a.sin(), -ptr_a.cos());
+    let tip = Pos2::new(center.x + rad_dir.x * (r - 2.0), center.y + rad_dir.y * (r - 2.0));
+    let base_c = Pos2::new(center.x + rad_dir.x * (r + 7.5), center.y + rad_dir.y * (r + 7.5));
+    let b0 = base_c + tan_dir * 4.0;
+    let b1 = base_c - tan_dir * 4.0;
+    p.add(Shape::convex_polygon(vec![tip, b0, b1], Color32::WHITE, Stroke::NONE));
+
+    let lbl_pos = if is_throttle {
+        Pos2::new(center.x - r - 18.0, center.y + r * 0.88)
+    } else {
+        Pos2::new(center.x + r + 18.0, center.y + r * 0.88)
+    };
     p.text(
-        Pos2::new(center.x + lbl_a.cos() * (r + 1.0), center.y - lbl_a.sin() * (r + 1.0)),
-        Align2::CENTER_CENTER,
-        if is_throttle { "THR" } else { "G" },
+        lbl_pos,
+        if is_throttle { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER },
+        numeric_label,
         FontId::monospace(8.5),
-        TEXT_MID,
+        if is_throttle { ACCENT_WARN } else { ACCENT_OK },
     );
+}
+
+/// Pure analytic per-pixel RGBA NavBall sphere renderer.
+/// Strictly clips to `dx^2 + dy^2 <= 1.0` (front hemisphere `z >= 0` only), guaranteeing
+/// zero concave-polygon bowties, zero horizontal blue streaks across the dark hemisphere,
+/// and zero bleed outside `r_inner` at any attitude (including ±80°..±90° pitch, HDG 092°).
+pub fn render_navball_sphere_image(basis: &NavBallBasis, size: usize) -> egui::ColorImage {
+    let n = size.max(64);
+    let mut pixels = vec![Color32::TRANSPARENT; n * n];
+    let half = n as f32 * 0.5;
+    let inv_r = 1.0 / (half - 1.5).max(1.0);
+    let u = basis.enu_up;
+
+    for py in 0..n {
+        let dy = (half - (py as f32 + 0.5)) * inv_r;
+        for px in 0..n {
+            let dx = ((px as f32 + 0.5) - half) * inv_r;
+            let r2 = dx * dx + dy * dy;
+            if r2 > 1.02 {
+                continue;
+            }
+            let dist = r2.sqrt();
+            let edge_alpha = ((1.01 - dist) / 0.03).clamp(0.0, 1.0);
+            if edge_alpha <= 0.0 {
+                continue;
+            }
+            let z = (1.0 - r2.min(1.0)).sqrt();
+            let dot_up = dx * u.x + dy * u.y + z * u.z;
+            let shade = 0.72 + 0.28 * z;
+            let sky_t = ((dot_up + 0.015) / 0.03).clamp(0.0, 1.0);
+            let sr = NAV_SKY.r() as f32 * shade;
+            let sg = NAV_SKY.g() as f32 * shade;
+            let sb = NAV_SKY.b() as f32 * shade;
+            let nr = NAV_NADIR.r() as f32 * (0.80 + 0.20 * z);
+            let ng = NAV_NADIR.g() as f32 * (0.80 + 0.20 * z);
+            let nb = NAV_NADIR.b() as f32 * (0.80 + 0.20 * z);
+            let r_c = (nr + (sr - nr) * sky_t).round().clamp(0.0, 255.0) as u8;
+            let g_c = (ng + (sg - ng) * sky_t).round().clamp(0.0, 255.0) as u8;
+            let b_c = (nb + (sb - nb) * sky_t).round().clamp(0.0, 255.0) as u8;
+            let a_c = (edge_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+            pixels[py * n + px] = Color32::from_rgba_unmultiplied(r_c, g_c, b_c, a_c);
+        }
+    }
+    egui::ColorImage {
+        size: [n, n],
+        pixels,
+    }
+}
+
+fn clip_segment_front_hemisphere(v0: Vec3, v1: Vec3) -> Option<(Vec3, Vec3)> {
+    if v0.z <= 0.0 && v1.z <= 0.0 {
+        return None;
+    }
+    if v0.z >= 0.0 && v1.z >= 0.0 {
+        return Some((v0, v1));
+    }
+    let denom = v0.z - v1.z;
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let t = (v0.z / denom).clamp(0.0, 1.0);
+    let mid = (v0 + (v1 - v0) * t).normalize_or_zero();
+    if v0.z > 0.0 {
+        Some((v0, mid))
+    } else {
+        Some((mid, v1))
+    }
 }
 
 fn paint_3d_navball(p: &egui::Painter, center: Pos2, r: f32, basis: &NavBallBasis) {
     let enu_up = basis.enu_up;
     let enu_north = basis.enu_north;
     let enu_east = basis.enu_east;
-
-    p.circle_filled(center, r, NAV_NADIR);
     let proj = |v: Vec3| -> Pos2 { Pos2::new(center.x + v.x * r, center.y - v.y * r) };
 
-    // Blue sky hemisphere (lat > 0)
-    let bands = 9usize;
-    let segs = 32usize;
-    for b in 0..bands {
-        let lat0 = (b as f32 / bands as f32) * FRAC_PI_2;
-        let lat1 = ((b + 1) as f32 / bands as f32) * FRAC_PI_2;
-        for s in 0..segs {
-            let lon0 = (s as f32 / segs as f32) * TAU;
-            let lon1 = ((s + 1) as f32 / segs as f32) * TAU;
-            let dir = |lat: f32, lon: f32| -> Vec3 {
-                enu_up * lat.sin() + (enu_north * lon.cos() + enu_east * lon.sin()) * lat.cos()
-            };
-            let v00 = dir(lat0, lon0);
-            let v10 = dir(lat0, lon1);
-            let v11 = dir(lat1, lon1);
-            let v01 = dir(lat1, lon0);
-            if v00.z > -0.05 && v10.z > -0.05 && v11.z > -0.05 && v01.z > -0.05 {
-                let shade = 0.74 + 0.26 * ((v00.z + v11.z) * 0.5).clamp(0.0, 1.0);
-                let col = Color32::from_rgb(
-                    (NAV_SKY.r() as f32 * shade) as u8,
-                    (NAV_SKY.g() as f32 * shade) as u8,
-                    (NAV_SKY.b() as f32 * shade) as u8,
-                );
-                p.add(Shape::convex_polygon(
-                    vec![proj(v00), proj(v10), proj(v11), proj(v01)],
-                    col,
-                    Stroke::NONE,
-                ));
+    let mut marker_pts: Vec<Pos2> = Vec::with_capacity(8);
+    if let Some(pg) = basis.prograde {
+        if pg.z > 0.05 { marker_pts.push(proj(pg)); }
+        if (-pg).z > 0.05 { marker_pts.push(proj(-pg)); }
+    }
+    if let Some(nm) = basis.normal {
+        if nm.z > 0.05 { marker_pts.push(proj(nm)); }
+        if (-nm).z > 0.05 { marker_pts.push(proj(-nm)); }
+    }
+    if enu_up.z > 0.05 { marker_pts.push(proj(enu_up)); }
+    if (-enu_up).z > 0.05 { marker_pts.push(proj(-enu_up)); }
+
+    let mer_col = Color32::from_rgba_unmultiplied(186, 212, 236, 72);
+    for m_idx in 0..8usize {
+        let lon = (m_idx as f32 * 45.0).to_radians();
+        let horiz = enu_north * lon.cos() + enu_east * lon.sin();
+        let steps = 20usize;
+        for i in 0..steps {
+            let lat0 = (-75.0 + (i as f32 / steps as f32) * 150.0).to_radians();
+            let lat1 = (-75.0 + ((i + 1) as f32 / steps as f32) * 150.0).to_radians();
+            let v0 = enu_up * lat0.sin() + horiz * lat0.cos();
+            let v1 = enu_up * lat1.sin() + horiz * lat1.cos();
+            if let Some((c0, c1)) = clip_segment_front_hemisphere(v0, v1) {
+                p.line_segment([proj(c0), proj(c1)], Stroke::new(0.75_f32, mer_col));
             }
         }
     }
 
-    // Pitch ladder rings (±15°, ±30°, ±45°, ±60°, ±75°) + crisp degree labels
     for &deg in &[-75.0_f32, -60.0, -45.0, -30.0, -15.0, 0.0, 15.0, 30.0, 45.0, 60.0, 75.0] {
         let lat = deg.to_radians();
         let is_horizon = deg.abs() < 0.1;
@@ -1240,31 +1485,32 @@ fn paint_3d_navball(p: &egui::Painter, center: Pos2, r: f32, basis: &NavBallBasi
         } else {
             NAV_LADDER_NADIR
         };
-        let width = if is_horizon { 2.0_f32 } else { 0.9_f32 };
-        let steps = 40usize;
+        let width = if is_horizon { 2.0_f32 } else { 0.85_f32 };
+        let steps = 48usize;
         for i in 0..steps {
             let a0 = (i as f32 / steps as f32) * TAU;
             let a1 = ((i + 1) as f32 / steps as f32) * TAU;
             let v0 = enu_up * lat.sin() + (enu_north * a0.cos() + enu_east * a0.sin()) * lat.cos();
             let v1 = enu_up * lat.sin() + (enu_north * a1.cos() + enu_east * a1.sin()) * lat.cos();
-            if v0.z > 0.02 && v1.z > 0.02 {
-                p.line_segment([proj(v0), proj(v1)], Stroke::new(width, col));
+            if let Some((c0, c1)) = clip_segment_front_hemisphere(v0, v1) {
+                p.line_segment([proj(c0), proj(c1)], Stroke::new(width, col));
             }
         }
-        // Degree tick labels on the 4 cardinal meridians
         if !is_horizon {
             let lbl = format!("{:.0}", deg.abs());
             for &az in &[0.0_f32, 90.0, 180.0, 270.0] {
                 let lon = az.to_radians();
                 let v = enu_up * lat.sin() + (enu_north * lon.cos() + enu_east * lon.sin()) * lat.cos();
-                if v.z > 0.30 {
-                    p.text(proj(v), Align2::CENTER_CENTER, &lbl, FontId::monospace(7.5), col);
+                if v.z > 0.32 {
+                    let pt = proj(v);
+                    if !marker_pts.iter().any(|mp| mp.distance(pt) < 14.0) {
+                        p.text(pt, Align2::CENTER_CENTER, &lbl, FontId::monospace(7.5), col);
+                    }
                 }
             }
         }
     }
 
-    // Compass headings on the horizon
     for &(hdg_d, lbl) in &[
         (0.0_f32, "N"),
         (45.0, "45"),
@@ -1277,7 +1523,7 @@ fn paint_3d_navball(p: &egui::Painter, center: Pos2, r: f32, basis: &NavBallBasi
     ] {
         let lon = hdg_d.to_radians();
         let hv = enu_north * lon.cos() + enu_east * lon.sin();
-        if hv.z > 0.16 {
+        if hv.z > 0.18 {
             p.text(
                 proj(hv),
                 Align2::CENTER_CENTER,
@@ -1288,31 +1534,28 @@ fn paint_3d_navball(p: &egui::Painter, center: Pos2, r: f32, basis: &NavBallBasi
         }
     }
 
-    // Live projected orbital / velocity vectors:
-    // Prograde & Retrograde
     if let Some(pg) = basis.prograde {
         if pg.z > 0.05 {
             let c = proj(pg);
-            p.circle_stroke(c, 6.0, Stroke::new(1.8_f32, PROGRADE_LIME));
+            p.circle_stroke(c, 5.8, Stroke::new(1.8_f32, PROGRADE_LIME));
             p.circle_filled(c, 1.6, PROGRADE_LIME);
-            p.line_segment([Pos2::new(c.x - 9.5, c.y), Pos2::new(c.x - 6.0, c.y)], Stroke::new(1.6_f32, PROGRADE_LIME));
-            p.line_segment([Pos2::new(c.x + 6.0, c.y), Pos2::new(c.x + 9.5, c.y)], Stroke::new(1.6_f32, PROGRADE_LIME));
-            p.line_segment([Pos2::new(c.x, c.y - 9.5), Pos2::new(c.x, c.y - 6.0)], Stroke::new(1.6_f32, PROGRADE_LIME));
+            p.line_segment([Pos2::new(c.x - 9.2, c.y), Pos2::new(c.x - 5.8, c.y)], Stroke::new(1.6_f32, PROGRADE_LIME));
+            p.line_segment([Pos2::new(c.x + 5.8, c.y), Pos2::new(c.x + 9.2, c.y)], Stroke::new(1.6_f32, PROGRADE_LIME));
+            p.line_segment([Pos2::new(c.x, c.y - 9.2), Pos2::new(c.x, c.y - 5.8)], Stroke::new(1.6_f32, PROGRADE_LIME));
         }
         let rg = -pg;
         if rg.z > 0.05 {
             let c = proj(rg);
-            p.circle_stroke(c, 6.0, Stroke::new(1.8_f32, PROGRADE_LIME));
+            p.circle_stroke(c, 5.8, Stroke::new(1.8_f32, PROGRADE_LIME));
             p.line_segment([Pos2::new(c.x - 4.0, c.y - 4.0), Pos2::new(c.x + 4.0, c.y + 4.0)], Stroke::new(1.6_f32, PROGRADE_LIME));
             p.line_segment([Pos2::new(c.x - 4.0, c.y + 4.0), Pos2::new(c.x + 4.0, c.y - 4.0)], Stroke::new(1.6_f32, PROGRADE_LIME));
         }
     }
-    // Normal & Anti-Normal
     if let Some(nm) = basis.normal {
         if nm.z > 0.05 {
             let c = proj(nm);
             p.add(Shape::closed_line(
-                vec![Pos2::new(c.x, c.y - 6.5), Pos2::new(c.x + 6.0, c.y + 5.0), Pos2::new(c.x - 6.0, c.y + 5.0)],
+                vec![Pos2::new(c.x, c.y - 6.2), Pos2::new(c.x + 5.8, c.y + 4.8), Pos2::new(c.x - 5.8, c.y + 4.8)],
                 Stroke::new(1.8_f32, NORMAL_MAGENTA),
             ));
         }
@@ -1320,65 +1563,162 @@ fn paint_3d_navball(p: &egui::Painter, center: Pos2, r: f32, basis: &NavBallBasi
         if anm.z > 0.05 {
             let c = proj(anm);
             p.add(Shape::closed_line(
-                vec![Pos2::new(c.x, c.y + 6.5), Pos2::new(c.x + 6.0, c.y - 5.0), Pos2::new(c.x - 6.0, c.y - 5.0)],
+                vec![Pos2::new(c.x, c.y + 6.2), Pos2::new(c.x + 5.8, c.y - 4.8), Pos2::new(c.x - 5.8, c.y - 4.8)],
                 Stroke::new(1.8_f32, NORMAL_MAGENTA),
             ));
         }
     }
-    // Radial Out (+up / Zenith) & Radial In (-up / Nadir Target)
     if enu_up.z > 0.05 {
         let c = proj(enu_up);
-        p.circle_stroke(c, 5.2, Stroke::new(1.6_f32, RADIAL_CYAN));
+        p.circle_stroke(c, 5.0, Stroke::new(1.6_f32, RADIAL_CYAN));
         p.circle_filled(c, 1.5, RADIAL_CYAN);
     }
     let nadir = -enu_up;
     if nadir.z > 0.05 {
         let c = proj(nadir);
-        p.circle_stroke(c, 5.2, Stroke::new(1.6_f32, RADIAL_CYAN));
-        p.line_segment([Pos2::new(c.x - 3.5, c.y - 3.5), Pos2::new(c.x + 3.5, c.y + 3.5)], Stroke::new(1.5_f32, RADIAL_CYAN));
-        p.line_segment([Pos2::new(c.x - 3.5, c.y + 3.5), Pos2::new(c.x + 3.5, c.y - 3.5)], Stroke::new(1.5_f32, RADIAL_CYAN));
+        p.circle_stroke(c, 5.0, Stroke::new(1.6_f32, RADIAL_CYAN));
+        p.line_segment([Pos2::new(c.x - 3.4, c.y - 3.4), Pos2::new(c.x + 3.4, c.y + 3.4)], Stroke::new(1.5_f32, RADIAL_CYAN));
+        p.line_segment([Pos2::new(c.x - 3.4, c.y + 3.4), Pos2::new(c.x + 3.4, c.y - 3.4)], Stroke::new(1.5_f32, RADIAL_CYAN));
     }
 
-    // Center fixed spacecraft boresight reticle
-    let d_pts = vec![
-        Pos2::new(center.x, center.y - 4.0),
-        Pos2::new(center.x + 4.0, center.y),
-        Pos2::new(center.x, center.y + 4.0),
-        Pos2::new(center.x - 4.0, center.y),
-    ];
-    p.add(Shape::convex_polygon(d_pts, NAV_ORANGE, Stroke::NONE));
-    p.line_segment(
-        [Pos2::new(center.x - 24.0, center.y - 1.5), Pos2::new(center.x - 8.0, center.y - 1.5)],
-        Stroke::new(2.6_f32, NAV_ORANGE),
-    );
-    p.line_segment(
-        [Pos2::new(center.x + 8.0, center.y - 1.5), Pos2::new(center.x + 24.0, center.y - 1.5)],
-        Stroke::new(2.6_f32, NAV_ORANGE),
-    );
+    let reticle = Stroke::new(2.2_f32, NAV_ORANGE);
+    p.line_segment([Pos2::new(center.x - 20.0, center.y), Pos2::new(center.x - 7.5, center.y)], reticle);
+    p.line_segment([Pos2::new(center.x + 7.5, center.y), Pos2::new(center.x + 20.0, center.y)], reticle);
+    p.add(Shape::convex_polygon(
+        vec![
+            Pos2::new(center.x, center.y - 4.2),
+            Pos2::new(center.x + 4.2, center.y),
+            Pos2::new(center.x, center.y + 4.2),
+            Pos2::new(center.x - 4.2, center.y),
+        ],
+        NAV_ORANGE,
+        Stroke::NONE,
+    ));
 }
 
-// ============================================================================
-// 5. COMPACT SPACEX-GLASS FLOATING UTILITY WINDOWS (236 PX WIDE, DENSE)
-// ============================================================================
+fn draw_control_input_bars(
+    ctx: &egui::Context,
+    screen: Rect,
+    flight: &LiveFlightSession,
+    opacity: f32,
+) {
+    let w = 136.0_f32;
+    let h = 58.0_f32;
+    let pos = Pos2::new(screen.left() + 10.0, (screen.bottom() - h - 10.0).max(screen.top() + 80.0));
+    let cmd = flight.control.attitude_cmd;
+    let omega = flight.effective_omega_body();
+    let vals = [
+        ("PITCH", if cmd[0].abs() > 1e-3 { cmd[0] } else { (-omega[0] as f32 * 2.5).clamp(-1.0, 1.0) }),
+        ("YAW",   if cmd[1].abs() > 1e-3 { cmd[1] } else { (omega[1] as f32 * 2.5).clamp(-1.0, 1.0) }),
+        ("ROLL",  if cmd[2].abs() > 1e-3 { cmd[2] } else { (omega[2] as f32 * 2.5).clamp(-1.0, 1.0) }),
+    ];
+
+    egui::Area::new(egui::Id::new("hud_ctrl_input_bars"))
+        .fixed_pos(pos)
+        .interactable(false)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(glass_dark(opacity))
+                .stroke(Stroke::new(1.0_f32, glass_border()))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(6, 5))
+                .show(ui, |ui| {
+                    ui.set_width(w - 12.0);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    for (lbl, val) in vals {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{lbl:<5}"))
+                                    .font(FontId::monospace(8.5))
+                                    .color(TEXT_DIM),
+                            );
+                            let (bar_r, _) = ui.allocate_exact_size(Vec2::new(82.0, 10.0), Sense::hover());
+                            let p = ui.painter();
+                            p.rect_filled(bar_r, CornerRadius::same(2), Color32::from_rgba_unmultiplied(18, 24, 34, 220));
+                            let mid_x = bar_r.center().x;
+                            p.line_segment(
+                                [Pos2::new(mid_x, bar_r.top() + 1.0), Pos2::new(mid_x, bar_r.bottom() - 1.0)],
+                                Stroke::new(1.0_f32, glass_border_active()),
+                            );
+                            let v = val.clamp(-1.0, 1.0);
+                            if v.abs() > 0.01 {
+                                let x0 = mid_x.min(mid_x + v * (bar_r.width() * 0.48));
+                                let x1 = mid_x.max(mid_x + v * (bar_r.width() * 0.48));
+                                p.rect_filled(
+                                    Rect::from_min_max(Pos2::new(x0, bar_r.top() + 2.0), Pos2::new(x1, bar_r.bottom() - 2.0)),
+                                    CornerRadius::same(1),
+                                    NAV_ORANGE,
+                                );
+                            }
+                            let needle_x = mid_x + v * (bar_r.width() * 0.46);
+                            p.line_segment(
+                                [Pos2::new(needle_x, bar_r.top()), Pos2::new(needle_x, bar_r.bottom())],
+                                Stroke::new(1.6_f32, Color32::WHITE),
+                            );
+                        });
+                    }
+                });
+        });
+}
 
 fn glass_window_frame(opacity: f32) -> Frame {
     Frame::new()
         .fill(glass_bg(opacity))
         .stroke(Stroke::new(1.0_f32, glass_border_active()))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(9, 7))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(6, 5))
 }
 
 fn kv_row(ui: &mut Ui, k: &str, v: &str, col: Color32) {
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(k).font(FontId::monospace(10.0)).color(TEXT_DIM));
+        ui.set_min_height(15.0);
+        ui.label(egui::RichText::new(k).font(FontId::monospace(9.5)).color(TEXT_DIM));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(egui::RichText::new(v).font(FontId::monospace(10.5)).color(col));
+            ui.label(egui::RichText::new(v).font(FontId::monospace(9.5)).color(col));
         });
     });
 }
 
 #[allow(clippy::too_many_arguments)]
+fn persist_win(
+    live_settings: &mut LiveSimSettings,
+    key: &str,
+    open: bool,
+    rect: Option<Rect>,
+    screen: Rect,
+    dirty: &mut bool,
+) {
+    let entry = live_settings.windows.entry(key.to_owned()).or_default();
+    let new_pos = rect.map(|r| [
+        r.min.x.clamp(screen.left() + 4.0, (screen.right() - 60.0).max(screen.left() + 4.0)),
+        r.min.y.clamp(screen.top() + 4.0, (screen.bottom() - 40.0).max(screen.top() + 4.0)),
+    ]);
+    let pos_changed = match (entry.pos, new_pos) {
+        (Some(a), Some(b)) => (a[0] - b[0]).abs() > 1.5 || (a[1] - b[1]).abs() > 1.5,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if entry.open != open || pos_changed {
+        entry.open = open;
+        if let Some(p) = new_pos {
+            entry.pos = Some(p);
+        }
+        *dirty = true;
+    }
+}
+
+fn saved_win_pos(live_settings: &LiveSimSettings, key: &str, fallback: Pos2, screen: Rect) -> Pos2 {
+    if let Some(w) = live_settings.windows.get(key) {
+        if let Some([x, y]) = w.pos {
+            return Pos2::new(
+                x.clamp(screen.left() + 4.0, (screen.right() - 120.0).max(screen.left() + 4.0)),
+                y.clamp(screen.top() + 4.0, (screen.bottom() - 60.0).max(screen.top() + 4.0)),
+            );
+        }
+    }
+    fallback
+}
+
 fn draw_floating_windows(
     ctx: &egui::Context,
     screen: Rect,
@@ -1386,9 +1726,11 @@ fn draw_floating_windows(
     scenario: &ScenarioManifest,
     flight: &mut LiveFlightSession,
     hud: &mut HudState,
+    live_settings: &mut LiveSimSettings,
     opacity: f32,
     action: &mut HudAction,
 ) {
+    let mut layout_dirty = false;
     let telem = flight.current_telem();
     let dry_kg = 624.0_f64;
     let prop_kg = telem.main_prop_kg.max(0.0);
@@ -1406,27 +1748,35 @@ fn draw_floating_windows(
     let twr_lunar = 4000.0 / (wet_kg * 1.6242);
     let omega = flight.effective_omega_body();
     let throttle = flight.effective_throttle();
-    let win_w = 236.0_f32;
+    let win_w = 204.0_f32;
     let right_x = (screen.right() - win_w - 14.0).max(screen.left() + 14.0);
 
+    let mut dv_rect = None;
     if hud.win_delta_v {
-        egui::Window::new("Delta-V Stats")
+        let dp = saved_win_pos(live_settings, "delta_v", Pos2::new(screen.left() + 10.0, screen.top() + 54.0), screen);
+        if let Some(ir) = egui::Window::new("Delta-V Stats")
             .open(&mut hud.win_delta_v)
             .collapsible(true)
             .resizable(false)
-            .fixed_size(Vec2::new(win_w, 128.0))
-            .default_pos(Pos2::new(screen.left() + 14.0, screen.top() + 56.0))
+            .fixed_size(Vec2::new(win_w, 134.0))
+            .default_pos(dp)
             .constrain_to(screen)
             .frame(glass_window_frame(opacity))
             .show(ctx, |ui| {
-                ui.checkbox(&mut hud.dv_include_cosine, "Include cosine losses");
+                ui.spacing_mut().item_spacing.y = 1.5;
+                ui.checkbox(&mut hud.dv_include_cosine, "Cosine losses");
                 ui.separator();
-                kv_row(ui, "Stage dV (vac)", &format!("{dv_rem:6.1} m/s"), ACCENT_ICE);
+                kv_row(ui, "Stage dV", &format!("{dv_rem:6.1} m/s"), ACCENT_ICE);
+                kv_row(ui, "Isp (vac)", &format!("{isp_s:5.0} s"), TEXT_HI);
                 kv_row(ui, "Propellant", &format!("{prop_kg:6.1} kg"), TEXT_HI);
+                kv_row(ui, "Mass Flow", &format!("{:.2} kg/s", mdot_max * (throttle as f64)), TEXT_MID);
                 kv_row(ui, "Burn Time", &format!("{burn_time_s:6.1} s"), TEXT_HI);
                 kv_row(ui, "Lunar TWR", &format!("{twr_lunar:6.2}"), ACCENT_OK);
-            });
+            }) {
+            dv_rect = Some(ir.response.rect);
+        }
     }
+    persist_win(live_settings, "delta_v", hud.win_delta_v, dv_rect, screen, &mut layout_dirty);
 
     if hud.win_autopilot {
         egui::Window::new("Autopilot Settings")
@@ -1566,6 +1916,15 @@ fn draw_floating_windows(
                 });
             });
     }
+    persist_win(live_settings, "autopilot", hud.win_autopilot, None, screen, &mut layout_dirty);
+    persist_win(live_settings, "flight_loops", hud.win_flight_loops, None, screen, &mut layout_dirty);
+    persist_win(live_settings, "craft_info", hud.win_craft_info, None, screen, &mut layout_dirty);
+    persist_win(live_settings, "rcs", hud.win_rcs, None, screen, &mut layout_dirty);
+    persist_win(live_settings, "gnc_orbital", hud.win_gnc, None, screen, &mut layout_dirty);
+    persist_win(live_settings, "sim_perf", hud.win_sim_perf, None, screen, &mut layout_dirty);
+    if layout_dirty {
+        let _ = live_settings.save_to_disk();
+    }
 }
 
 // ============================================================================
@@ -1615,7 +1974,6 @@ fn draw_pause_modal(
                 PauseSubView::Menu => {
                     ui.vertical_centered(|ui| {
                         ui.label(egui::RichText::new("SIM PAUSED").font(FontId::monospace(15.0)).color(TEXT_HI));
-                        ui.label(egui::RichText::new("PHYSICS CLOCK FROZEN").font(FontId::monospace(9.5)).color(TEXT_DIM));
                         ui.add_space(12.0);
                         let bw = 264.0_f32;
                         let bh = 32.0_f32;
@@ -1761,9 +2119,9 @@ mod tests {
         let lon = (-58.9_f64).to_radians();
         let up = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()).normalize();
         let north = (DVec3::Y - up * up.y).normalize();
-        let east = north.cross(up).normalize();
+        let east = up.cross(north).normalize();
         let pos_mci = (up * 1_737_400.0).to_array();
-        let q = mat3_to_quat_wxyz(east, north, up);
+        let q = mat3_to_quat_wxyz(north.cross(up).normalize(), north, up);
 
         let basis = compute_navball_basis(pos_mci, [0.0; 3], q);
         assert!(
@@ -1781,7 +2139,7 @@ mod tests {
         let lon = (-58.9_f64).to_radians();
         let up = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()).normalize();
         let north = (DVec3::Y - up * up.y).normalize();
-        let east = north.cross(up).normalize();
+        let east = up.cross(north).normalize();
         let pos_mci = (up * 1_752_000.0).to_array();
         let vel_mci = (north * 1650.0).to_array();
         // Right-handed body frame: +Z = north (nose), +Y = up (dorsal), +X = Y × Z = up × north = -east (port)
@@ -1806,5 +2164,72 @@ mod tests {
     fn format_full_utc_includes_date_and_seconds() {
         let s = format_full_utc("2027-02-15T23:59:50Z", 25.0);
         assert_eq!(s, "2027-02-16 00:00:15 UTC");
+    }
+
+    #[test]
+    fn navball_compass_places_045_left_and_135_right_when_facing_east() {
+        let lat = 7.5_f64.to_radians();
+        let lon = 301.1_f64.to_radians();
+        let up = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()).normalize();
+        let north = (DVec3::Y - up * up.y).normalize();
+        let east = up.cross(north).normalize();
+        let pos_mci = (up * 1_837_400.0).to_array();
+        let vel_mci = (east * 1638.0).to_array();
+        let q = mat3_to_quat_wxyz(up.cross(east).normalize(), up, east);
+        let basis = compute_navball_basis(pos_mci, vel_mci, q);
+
+        assert!((basis.hdg_deg - 90.0).abs() < 0.5, "expected HDG ~090°, got {}", basis.hdg_deg);
+        assert!(basis.enu_up.y > 0.999, "blue sky (+up) must be on top (+Y), got {:?}", basis.enu_up);
+
+        let dir_045 = basis.enu_north * 45.0_f32.to_radians().cos() + basis.enu_east * 45.0_f32.to_radians().sin();
+        let dir_135 = basis.enu_north * 135.0_f32.to_radians().cos() + basis.enu_east * 135.0_f32.to_radians().sin();
+        assert!(dir_045.x < -0.5, "045° (NE) must be on LEFT (x < 0) when facing 090° E, got x={}", dir_045.x);
+        assert!(dir_135.x > 0.5, "135° (SE) must be on RIGHT (x > 0) when facing 090° E, got x={}", dir_135.x);
+    }
+
+    #[test]
+    fn navball_sphere_has_zero_blue_streaks_at_extreme_pitch_hdg_092() {
+        let lat = 7.5_f64.to_radians();
+        let lon = 301.1_f64.to_radians();
+        let up = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()).normalize();
+        let north = (DVec3::Y - up * up.y).normalize();
+        let east = up.cross(north).normalize();
+        let pos_mci = (up * 1_752_000.0).to_array();
+        let hdg = 92.0_f64.to_radians();
+        let horiz = (north * hdg.cos() + east * hdg.sin()).normalize();
+
+        for &pitch_deg in &[80.0_f64, -80.0_f64] {
+            let p_rad = pitch_deg.to_radians();
+            let fwd = (horiz * p_rad.cos() + up * p_rad.sin()).normalize();
+            let dorsal = (up * p_rad.cos() - horiz * p_rad.sin()).normalize();
+            let q = mat3_to_quat_wxyz(dorsal.cross(fwd).normalize(), dorsal, fwd);
+            let basis = compute_navball_basis(pos_mci, (east * 1500.0).to_array(), q);
+
+            let size = 152usize;
+            let img = render_navball_sphere_image(&basis, size);
+            let half = size as f32 * 0.5;
+            let inv_r = 1.0 / (half - 1.5);
+            for py in 0..size {
+                let dy = (half - (py as f32 + 0.5)) * inv_r;
+                for px in 0..size {
+                    let dx = ((px as f32 + 0.5) - half) * inv_r;
+                    let r2 = dx * dx + dy * dy;
+                    let c = img.pixels[py * size + px];
+                    if r2 > 1.04 {
+                        assert_eq!(c.a(), 0, "pixel outside r_inner must be transparent at ({px},{py})");
+                    } else if r2 < 0.96 {
+                        let z = (1.0 - r2).sqrt();
+                        let dot_up = dx * basis.enu_up.x + dy * basis.enu_up.y + z * basis.enu_up.z;
+                        if dot_up < -0.05 {
+                            assert!(
+                                c.b() < 35,
+                                "blue streak/bleed detected in dark nadir hemisphere at pitch={pitch_deg}° ({px},{py}): rgba={:?}",
+                                c
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

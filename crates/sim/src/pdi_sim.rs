@@ -456,9 +456,11 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                         sim.site_east[2] * cos_az + sim.site_north[2] * sin_az,
                     ]);
                     let vel_mci = Vec3::new(vel_dir[0] * v_pe, vel_dir[1] * v_pe, vel_dir[2] * v_pe);
+                    // Right-side-up orbital attitude: +z_body = -vel_dir (retrograde), +y_body = +site_dir (sky on top!).
+                    let x_orb = normalize3(cross3(sim.site_dir, [-vel_dir[0], -vel_dir[1], -vel_dir[2]]));
                     let att = attitude_from_body_z_x(
                         Vec3::new(-vel_dir[0], -vel_dir[1], -vel_dir[2]),
-                        Vec3::new(sim.site_dir[0], sim.site_dir[1], sim.site_dir[2]),
+                        Vec3::new(x_orb[0], x_orb[1], x_orb[2]),
                     );
                     (pos_mci, vel_mci, att, PdiPhase::Orbit, 0.0, 0.0, pe_alt - sim.site_ground_h_m, 0.0, v_pe, 90.0)
                 }
