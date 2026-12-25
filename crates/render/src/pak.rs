@@ -619,12 +619,38 @@ pub fn open_paks_from_spec(spec: &str) -> Vec<Arc<TilePakReader>> {
     out
 }
 
-/// Open comma-separated `.pak` files or directories from `NOVA_TILES_PAK` env var if configured.
+/// Open comma-separated `.pak` files or directories from `NOVA_TILES_PAK` env var if configured,
+/// falling back automatically to `assets/paks` relative to CWD or `current_exe()` ancestor dirs
+/// (so launching `target/release/cislunar-ui-preview.exe` from any working directory works).
 pub fn open_env_paks() -> Vec<Arc<TilePakReader>> {
-    let Ok(val) = std::env::var("NOVA_TILES_PAK") else {
-        return Vec::new();
-    };
-    open_paks_from_spec(&val)
+    if let Ok(val) = std::env::var("NOVA_TILES_PAK") {
+        let normalized = val.replace(';', ",");
+        let opened = open_paks_from_spec(&normalized);
+        if !opened.is_empty() {
+            return opened;
+        }
+    }
+    let mut candidate_dirs: Vec<PathBuf> = vec![PathBuf::from("assets/paks")];
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..4 {
+            if let Some(dir) = cur {
+                candidate_dirs.push(dir.join("assets").join("paks"));
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    for dir in candidate_dirs {
+        if dir.is_dir() {
+            let opened = open_paks_from_spec(&dir.to_string_lossy());
+            if !opened.is_empty() {
+                return opened;
+            }
+        }
+    }
+    Vec::new()
 }
 
 #[cfg(test)]

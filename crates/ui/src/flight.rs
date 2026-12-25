@@ -767,6 +767,29 @@ impl LiveFlightSession {
 enum LoadMsg {
     Stage { idx: usize, fraction: f32, caption: String },
     Done(Box<LiveFlightSession>),
+    Failed(String),
+}
+
+fn resolve_assets_root() -> PathBuf {
+    let cwd_assets = PathBuf::from("assets");
+    if cwd_assets.join("lander").is_dir() || cwd_assets.join("paks").is_dir() {
+        return cwd_assets;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..4 {
+            if let Some(dir) = cur {
+                let cand = dir.join("assets");
+                if cand.join("lander").is_dir() || cand.join("paks").is_dir() {
+                    return cand;
+                }
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    cwd_assets
 }
 
 /// Real 5-stage asynchronous scenario loader (zero fake timers, zero frozen window).
@@ -861,7 +884,7 @@ impl RealScenarioLoader {
             _ => SimStartSituation::Pdi,
         };
         let r_tier = map_quality_tier(quality_tier);
-        let assets_root = PathBuf::from("assets");
+        let assets_root = resolve_assets_root();
         let (tx, rx) = mpsc::channel();
         self.progress = make_progress(0, 0.04, "Opening .pak lunar height & albedo archives...", false);
 
@@ -888,13 +911,18 @@ impl RealScenarioLoader {
                     fraction: 0.28,
                     caption: "Setting up SLDEM2015 / LROC terrain & GPU shaders...".into(),
                 });
-                let mut sess = LookdevSession::new(
+                let mut sess = match LookdevSession::new(
                     &assets_root,
                     GraphicsBackend::default(),
                     TierSelection::Manual,
                     r_tier,
-                )
-                .expect("LookdevSession::new");
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx.send(LoadMsg::Failed(format!("Renderer init failed ({}): {e}", assets_root.display())));
+                        return;
+                    }
+                };
                 timings[1] = t1.elapsed().as_secs_f64() * 1000.0;
 
                 // Stage 3: Lander CAD rig, propulsion FX & 6-DOF sim init
@@ -904,9 +932,13 @@ impl RealScenarioLoader {
                     fraction: 0.52,
                     caption: "Initializing 6-DOF sim, lander CAD rig & Phase 4A propulsion FX...".into(),
                 });
-                let te = sess
-                    .create_pak_terrain_eval(lat, lon_east)
-                    .expect("pak terrain eval available");
+                let Some(te) = sess.create_pak_terrain_eval(lat, lon_east) else {
+                    let _ = tx.send(LoadMsg::Failed(format!(
+                        "Lunar .pak height archive not found (checked NOVA_TILES_PAK and {}/paks)",
+                        assets_root.display()
+                    )));
+                    return;
+                };
                 let boulders = load_site_boulders(lat, lon_east, &te);
                 let sim = PdiDescentSim::new_with_situation(lat, lon_east, situation, te, boulders);
                 let init_telem = sim.last_telem;
@@ -1023,6 +1055,11 @@ impl LoaderHandle for RealScenarioLoader {
                 LoadMsg::Done(flight) => {
                     self.ready = Some(flight);
                     self.progress = make_progress(STAGE_LABELS.len(), 1.0, "Frame 0 ready — entering flight", true);
+                    done = true;
+                }
+                LoadMsg::Failed(msg) => {
+                    eprintln!("scenario loader error: {msg}");
+                    self.progress = make_progress(2, 0.52, &format!("Load error: {msg}"), false);
                     done = true;
                 }
             }
