@@ -116,6 +116,27 @@ Unselected departments execute **contract-compliant baseline modules** meeting p
   - *Stage A — Vacuum Earth–Moon Transfer & TLI:* Reuses the vacuum 6-DOF solver with Earth–Moon 3-body/patched-conic propagation, `J2` oblateness, launch-window phasing, and TLI/LOI burns.
   - *Stage B — Atmospheric Earth Ascent & Launch Sites:* Separate physical regime covering atmosphere/Mach-dependent drag and lift, `max-Q`, wind shear, aeroheating, sea-level-to-vacuum `Isp` curves, multi-stage separation, rotating-Earth launch azimuths, and launch-site terrain/weather. Explicitly deferred until the core lunar simulator is complete.
 
+#### Additional Capabilities & Interfaces
+
+- **Orbital Relay Networks:** Orbiter/relay satellites maintaining communications during far-side and South Pole Earth-occultation windows.
+- **Black-Box Flight Recorders & Exportable Telemetry:** Deterministic CSV/JSON flight logs for external plotting, cross-revision diffing, frame-by-frame replay, and review submissions.
+- **Historical Mission Reconstructions:** Preset scenarios (e.g., Apollo 11/12/15/17, IM-1 Odysseus, SLIM, Hakuto-R M1) using real terrain, lighting geometry, and recorded anomaly replays.
+- **External GNC / Research Bridge:** Headless socket/gRPC API allowing external Python, C++, or MATLAB controllers to drive the 200 Hz plant for custom algorithm testing or Monte Carlo research.
+- **Multi-Seat Mission Control (Stretch):** Networked co-op consoles separating flight control from Flight Dynamics, Propulsion, or ECLSS stations.
+
+#### Workstation Environment, In-Game Computer & Program Clock
+
+- **First-Person Engineering Workstation:** Diegetic office desk and monitor environment hosting an in-game computer with unified apps: GNC/flight-software editor, bus/RF/ECLSS schematic tools, ICD/manual viewer, telemetry and forensics plotter, program email/chat client, internal issue tracker, and simulator launch bay.
+- **In-Game Program Clock & Work Scheduling:** Calendar-driven milestones, review-gate deadlines (PDR/CDR/FRR), vendor procurement lead times, hardware delivery dates, DSN pass windows, and launch-window countdowns. Time advances deterministically by discrete work blocks, test runs, and mission events rather than idle real-time waiting.
+
+#### Campaign Narrative & Multi-Hour Arc
+
+Grounded, realistic aerospace program progression driven by engineering constraints, management trade-offs, vendor errata, and mission anomalies:
+
+- **Act 1 — Qualification & First Cargo Landing:** Learn the fixed reference chassis and ICDs, close the GNC loop and HIL regression suite, adapt to a launch-slip ECO, and execute the first robotic landing.
+- **Act 2 — Polar Extension & Off-Nominal Recovery:** Retrofit the chassis for a heavier payload and orbital relay link, target a South Pole shadowed crater with Earth occultation, isolate vendor sensor errata, and recover from mid-flight faults.
+- **Act 3 — Crewed & Multi-Vehicle Program:** Orchestrate dual-vehicle (e.g., LM + CM) sequencing, cross-department handoffs, constrained guidance computers, and ECLSS/power/thermal loops through formal PDR/CDR/FRR boards to final flight qualification.
+
 ---
 
 ## Tiered Campaign Rollout
