@@ -6,6 +6,7 @@
 
 pub mod contracts;
 pub mod flight;
+pub mod live_settings;
 pub mod mock;
 pub mod screens;
 pub mod theme;
@@ -59,6 +60,7 @@ pub struct CislunarUiApp {
     pub live_flight: Option<Box<LiveFlightSession>>,
     viewport_tex: Option<egui::TextureHandle>,
     pub hud_state: screens::hud::HudState,
+    pub live_settings: live_settings::LiveSimSettings,
     pub borderless_fullscreen: bool,
     boot_finish_dwell_s: f32,
     demo_tour_active: bool,
@@ -106,6 +108,7 @@ impl CislunarUiApp {
             live_flight: None,
             viewport_tex: None,
             hud_state: screens::hud::HudState::default(),
+            live_settings: live_settings::LiveSimSettings::load_from_disk(),
             borderless_fullscreen: true,
             boot_finish_dwell_s: 0.0_f32,
             demo_tour_active: false,
@@ -494,17 +497,29 @@ impl eframe::App for CislunarUiApp {
                 }
                 AppState::InGame => {
                     if let Some(ref mut flight) = self.live_flight {
+                        flight.apply_live_settings(&self.live_settings);
                         flight.resize_if_needed(phys_w, phys_h);
                         flight.step_and_render(raw_dt_s);
-                        match screens::hud::show(
+                        let prev_fs = self.live_settings.borderless_fullscreen;
+                        let hud_act = screens::hud::show(
                             ctx,
                             ui,
                             &self.vehicle,
                             &self.scenario,
                             flight,
                             &mut self.hud_state,
+                            &mut self.live_settings,
                             &mut self.viewport_tex,
-                        ) {
+                        );
+                        if self.live_settings.borderless_fullscreen != prev_fs {
+                            self.borderless_fullscreen = self.live_settings.borderless_fullscreen;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.borderless_fullscreen));
+                            if !self.borderless_fullscreen {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 720.0)));
+                            }
+                        }
+                        match hud_act {
                             HudAction::Restart => {
                                 self.shutdown_flight();
                                 self.real_loader.start(&self.scenario, self.settings.quality_tier, phys_w, phys_h);

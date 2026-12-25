@@ -1,33 +1,34 @@
-//! Phase 4C modern dark-glass translucent cockpit HUD with:
-//! - Top-Center: Mechanical rolling-drum altimeter (HAT/AGL/ASL + V/S)
-//! - Bottom-Center: True 3D attitude indicator (NavBall) with THROTTLE & G FORCE arcs,
-//!   circular RCS + glowing green RCAH toggles, and left-rim hold-mode buttons
-//! - Top-Right: Mission clock / MET / comms status pill + TOOLS dropdown launching
-//!   7 draggable, collapsible, closable dark-glass floating utility windows
-//! - Full standard KSP keybind map (zero conflicts; RCAH everywhere, never legacy autopilot acronym).
+//! Phase 4D SpaceX Starship Glass Cockpit HUD, Fixed 3D NavBall, Esc Pause Modal & Live Settings.
+//!
+//! Layout (anchored dynamically to `ctx.screen_rect()` with safe outer padding — zero DPI clipping):
+//! - Top-Left: Mission Clock (`MET` / full `YYYY-MM-DD HH:MM:SS UTC`), comms link, & integrated Time Warp bar
+//! - Top-Center: Minimal Mechanical Rolling-Drum Altimeter (`HAT`/`AGL`/`ASL` + `V/S` only)
+//! - Top-Right: Right-anchored `TOOLS ▾` dropdown -> compact (236 px) SpaceX-glass floating utility windows
+//! - Bottom-Center: Fixed 3D NavBall (SpaceX-glass bezel, pitch ladder, orbital vectors, `RCAH`/`RCS`, `HDG`)
+//! - Centered Modal: `Esc` freezes physics & opens `SIM PAUSED` modal with real persisted `Settings` & `Controls`.
+//!
+//! Terminology lock: ALWAYS `RCAH` (Rate Command / Attitude Hold), NEVER legacy acronyms.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use egui::{
-    Align2, Color32, ColorImage, CornerRadius, FontId, Frame, Margin, Pos2, Rect, Sense, Shape,
+    Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, Sense, Shape, Slider,
     Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use glam::{DVec3, Vec3};
 
 use crate::contracts::{ScenarioManifest, VehicleManifest};
 use crate::flight::{CameraPreset, LiveFlightSession, RcahHoldMode};
-use crate::theme::{
-    self, ACCENT, BUTTON_PRESSED_BG, BUTTON_PRESSED_BORDER, HAIRLINE_STRONG, TEXT_MUTED,
-    TEXT_PRIMARY,
-};
+use crate::live_settings::LiveSimSettings;
 
+/// Action returned from the live in-game HUD back to the top-level app shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HudAction {
     None,
     Restart,
+    OpenSiteSelector,
     ReturnToSiteSelect,
     ReturnToMenu,
-    OpenSiteSelector,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,41 +59,51 @@ impl AltMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VelMode {
     Surface,
-    Orbit,
+    Orbital,
 }
 
 impl VelMode {
     pub fn label(self) -> &'static str {
         match self {
             VelMode::Surface => "SRF",
-            VelMode::Orbit => "ORB",
+            VelMode::Orbital => "ORB",
         }
     }
 
     pub fn toggle(self) -> Self {
         match self {
-            VelMode::Surface => VelMode::Orbit,
-            VelMode::Orbit => VelMode::Surface,
+            VelMode::Surface => VelMode::Orbital,
+            VelMode::Orbital => VelMode::Surface,
         }
     }
 }
 
-/// Persistent UI state for the Phase 4C cockpit HUD and floating tool windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseSubView {
+    Menu,
+    Settings,
+    Controls,
+}
+
+/// Persistent UI state for the Phase 4D SpaceX-glass cockpit HUD.
 #[derive(Debug, Clone)]
 pub struct HudState {
     pub alt_mode: AltMode,
     pub vel_mode: VelMode,
-    pub show_met: bool,
+    pub show_utc: bool,
+    pub clock_initialized: bool,
     pub tools_menu_open: bool,
-    pub dv_cosine_losses: bool,
-    pub dv_dhms: bool,
-    pub win_dv: bool,
+    pub win_delta_v: bool,
     pub win_autopilot: bool,
-    pub win_loops: bool,
-    pub win_craft: bool,
+    pub win_flight_loops: bool,
+    pub win_craft_info: bool,
     pub win_rcs: bool,
     pub win_gnc: bool,
-    pub win_perf: bool,
+    pub win_sim_perf: bool,
+    pub dv_include_cosine: bool,
+    pub pause_modal_open: bool,
+    pub pause_subview: PauseSubView,
+    pub settings_status: Option<String>,
 }
 
 impl Default for HudState {
@@ -100,35 +111,93 @@ impl Default for HudState {
         Self {
             alt_mode: AltMode::Hat,
             vel_mode: VelMode::Surface,
-            show_met: true,
+            show_utc: false,
+            clock_initialized: false,
             tools_menu_open: false,
-            dv_cosine_losses: true,
-            dv_dhms: true,
-            win_dv: false,
+            win_delta_v: false,
             win_autopilot: false,
-            win_loops: false,
-            win_craft: false,
+            win_flight_loops: false,
+            win_craft_info: false,
             win_rcs: false,
             win_gnc: false,
-            win_perf: false,
+            win_sim_perf: false,
+            dv_include_cosine: true,
+            pause_modal_open: false,
+            pause_subview: PauseSubView::Menu,
+            settings_status: None,
         }
     }
 }
 
-const GLASS_BG: Color32 = Color32::from_rgba_premultiplied(15, 19, 26, 224);
-const GLASS_DARK: Color32 = Color32::from_rgba_premultiplied(10, 13, 19, 238);
-const GLASS_BORDER: Color32 = Color32::from_rgba_premultiplied(72, 84, 102, 160);
-const AMBER_CLOCK: Color32 = Color32::from_rgb(238, 178, 52);
-const COMMS_GREEN: Color32 = Color32::from_rgb(92, 224, 118);
-const RCAH_GREEN: Color32 = Color32::from_rgb(104, 226, 140);
-const NAV_SKY: Color32 = Color32::from_rgb(72, 136, 180);
-const NAV_NADIR: Color32 = Color32::from_rgb(10, 13, 18);
-const NAV_LADDER_NADIR: Color32 = Color32::from_rgb(122, 172, 206);
-const NAV_ORANGE: Color32 = Color32::from_rgb(242, 112, 46);
-const PROGRADE_LIME: Color32 = Color32::from_rgb(184, 228, 42);
-const NORMAL_MAGENTA: Color32 = Color32::from_rgb(206, 62, 220);
-const RADIAL_CYAN: Color32 = Color32::from_rgb(56, 204, 232);
+// SpaceX Starship dark frosted-glass palette
+const TEXT_HI: Color32 = Color32::from_rgb(238, 242, 248);
+const TEXT_MID: Color32 = Color32::from_rgb(168, 178, 194);
+const TEXT_DIM: Color32 = Color32::from_rgb(112, 122, 138);
+const ACCENT_ICE: Color32 = Color32::from_rgb(164, 206, 244);
+const ACCENT_OK: Color32 = Color32::from_rgb(116, 214, 152);
+const ACCENT_WARN: Color32 = Color32::from_rgb(234, 176, 78);
+const NAV_SKY: Color32 = Color32::from_rgb(56, 114, 158);
+const NAV_NADIR: Color32 = Color32::from_rgb(12, 15, 21);
+const NAV_LADDER_NADIR: Color32 = Color32::from_rgb(112, 156, 190);
+const NAV_ORANGE: Color32 = Color32::from_rgb(242, 116, 48);
+const PROGRADE_LIME: Color32 = Color32::from_rgb(176, 224, 68);
+const NORMAL_MAGENTA: Color32 = Color32::from_rgb(206, 86, 224);
+const RADIAL_CYAN: Color32 = Color32::from_rgb(76, 204, 232);
 
+fn glass_bg(opacity: f32) -> Color32 {
+    let a = (opacity.clamp(0.45, 0.95) * 235.0).round() as u8;
+    Color32::from_rgba_unmultiplied(11, 15, 22, a)
+}
+
+fn glass_dark(opacity: f32) -> Color32 {
+    let a = ((opacity + 0.10).clamp(0.55, 0.98) * 244.0).round() as u8;
+    Color32::from_rgba_unmultiplied(8, 11, 16, a)
+}
+
+fn glass_border() -> Color32 {
+    Color32::from_rgba_unmultiplied(178, 196, 220, 56)
+}
+
+fn glass_border_active() -> Color32 {
+    Color32::from_rgba_unmultiplied(216, 230, 248, 128)
+}
+
+fn glass_btn(ui: &mut Ui, label: &str, active: bool, w: f32, h: f32, opacity: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let bg = if resp.is_pointer_button_down_on() {
+        Color32::from_rgba_unmultiplied(4, 6, 10, 245) // unmistakable darker pressed fill
+    } else if active {
+        Color32::from_rgba_unmultiplied(42, 62, 86, ((opacity + 0.12).min(0.96) * 235.0) as u8)
+    } else if resp.hovered() {
+        Color32::from_rgba_unmultiplied(26, 34, 46, ((opacity + 0.08).min(0.95) * 235.0) as u8)
+    } else {
+        glass_bg(opacity)
+    };
+    let border = if resp.is_pointer_button_down_on() {
+        ACCENT_ICE
+    } else if active {
+        glass_border_active()
+    } else {
+        glass_border()
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(4),
+        bg,
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::monospace(10.5),
+        if active { TEXT_HI } else { TEXT_MID },
+    );
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ctx: &egui::Context,
     ui: &mut Ui,
@@ -136,42 +205,46 @@ pub fn show(
     scenario: &ScenarioManifest,
     flight: &mut LiveFlightSession,
     hud: &mut HudState,
+    live_settings: &mut LiveSimSettings,
     viewport_tex: &mut Option<TextureHandle>,
 ) -> HudAction {
-    let rect = ui.max_rect();
+    if !hud.clock_initialized {
+        hud.show_utc = live_settings.clock_default_utc;
+        hud.clock_initialized = true;
+    }
+
     let mut action = HudAction::None;
+    let rect = ctx.screen_rect();
+    let opacity = live_settings.glass_opacity;
 
-    // 1. Update single persistent TextureHandle in-place (zero per-frame allocations) and draw 1:1.
-    let img = ColorImage::from_rgba_unmultiplied(
-        [
-            flight.latest_frame.width as usize,
-            flight.latest_frame.height as usize,
-        ],
-        &flight.latest_frame.rgba,
+    // 1. Upload & display native-resolution 3D frame (zero stretching).
+    let frame = &flight.latest_frame;
+    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+        [frame.width as usize, frame.height as usize],
+        &frame.rgba,
     );
-    let tex = match viewport_tex {
-        Some(existing) => {
-            existing.set(img, TextureOptions::LINEAR);
-            existing.clone()
-        }
+    match viewport_tex {
+        Some(handle) => handle.set(color_img, TextureOptions::LINEAR),
         None => {
-            let t = ctx.load_texture("live_flight_viewport", img, TextureOptions::LINEAR);
-            *viewport_tex = Some(t.clone());
-            t
+            *viewport_tex = Some(ctx.load_texture(
+                "live_descent_viewport",
+                color_img,
+                TextureOptions::LINEAR,
+            ));
         }
-    };
+    }
+    if let Some(handle) = viewport_tex.as_ref() {
+        ui.painter().image(
+            handle.id(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
 
-    let vp_resp = ui.allocate_rect(rect, Sense::click_and_drag());
-    ui.painter().image(
-        tex.id(),
-        rect,
-        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-        Color32::WHITE,
-    );
-
-    // 2. Interactive camera mouse controls (immediate yield to user input).
-    let pointer_over_ui = ctx.is_pointer_over_area();
-    if !pointer_over_ui {
+    // 2. Viewport mouse camera controls (disabled while pause modal is open).
+    let vp_resp = ui.interact(rect, ui.id().with("live_vp"), Sense::click_and_drag());
+    if !hud.pause_modal_open && !ctx.is_pointer_over_area() {
         if vp_resp.dragged_by(egui::PointerButton::Primary) {
             let d = vp_resp.drag_delta();
             flight.camera.orbit(d.x, d.y);
@@ -182,20 +255,34 @@ pub fn show(
             let d = vp_resp.drag_delta();
             flight.camera.pan(d.x, d.y);
         }
-        let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
-        if scroll_y.abs() > 0.01 {
-            flight.camera.zoom(scroll_y);
+        let scroll = ctx.input(|i| i.raw_scroll_delta.y);
+        if scroll.abs() > 0.1 {
+            flight.camera.zoom(scroll);
         }
     }
 
-    // 3. Standard KSP Keybinds (zero conflicts; RCAH everywhere).
-    let telem = flight.current_telem();
-    let hat_m = telem.hat_m;
-    let dt_s = ctx.input(|i| i.stable_dt).clamp(1.0 / 120.0, 0.05);
+    // 3. Esc toggles SIM PAUSED modal (freezes physics clock; NEVER exits or jumps to Site Selector!).
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if hud.pause_modal_open {
+            if hud.pause_subview != PauseSubView::Menu {
+                hud.pause_subview = PauseSubView::Menu;
+            } else {
+                hud.pause_modal_open = false;
+                flight.paused = false;
+            }
+        } else {
+            hud.pause_modal_open = true;
+            hud.pause_subview = PauseSubView::Menu;
+            hud.tools_menu_open = false;
+            flight.paused = true;
+        }
+    }
 
-    if !ctx.wants_keyboard_input() {
+    // 4. Standard KSP keybinds (active only when pause modal is closed and no text widget owns keyboard).
+    if !hud.pause_modal_open && !ctx.wants_keyboard_input() {
+        let hat_m = flight.current_telem().hat_m;
+        let dt_s = ctx.input(|i| i.unstable_dt.clamp(1.0 / 120.0, 0.05));
         ctx.input(|i| {
-            // UI / Sim controls
             if i.key_pressed(egui::Key::F2) {
                 flight.show_hud = !flight.show_hud;
             }
@@ -204,9 +291,6 @@ pub fn show(
             }
             if i.key_pressed(egui::Key::F5) {
                 action = HudAction::Restart;
-            }
-            if i.key_pressed(egui::Key::Escape) {
-                action = HudAction::ReturnToSiteSelect;
             }
             if i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::P) {
                 flight.paused = !flight.paused;
@@ -224,7 +308,7 @@ pub fn show(
                 flight.control.lights_on = !flight.control.lights_on;
             }
 
-            // Camera controls (V cycle, 1-5 direct, Backtick reset, Arrow keys orbit)
+            // Camera controls
             if i.key_pressed(egui::Key::V) {
                 flight.camera.cycle_preset(hat_m);
             }
@@ -284,6 +368,9 @@ pub fn show(
                 (i.key_down(egui::Key::L) as i32 - i.key_down(egui::Key::J) as i32) as f32;
             let r_up = (i.key_down(egui::Key::K) as i32 - i.key_down(egui::Key::I) as i32) as f32;
             flight.control.rcs_translate_cmd = [r_fwd, r_right, r_up];
+            if r_fwd.abs() + r_right.abs() + r_up.abs() > 0.01 {
+                flight.control.manual_override = true;
+            }
 
             // Throttle: Shift increase, Ctrl decrease, Z full (100%), X cut (0%)
             if i.key_pressed(egui::Key::Z) {
@@ -307,524 +394,492 @@ pub fn show(
         });
     }
 
-    if !flight.show_hud {
-        return action;
+    if flight.show_hud {
+        // Perimeter Element #1: Top-Left Mission Clock (MET/full UTC), Comms & Integrated Time Warp
+        draw_top_left_bar(ctx, rect, scenario, flight, hud, opacity);
+
+        // Perimeter Element #2: Top-Center Minimal Rolling-Drum Altimeter (HAT/AGL/ASL + V/S only)
+        draw_rolling_altimeter(ctx, rect, flight, hud, opacity);
+
+        // Perimeter Element #3: Top-Right Right-Anchored TOOLS Dropdown (zero DPI clipping)
+        draw_top_right_tools(ctx, rect, hud, opacity);
+
+        // Perimeter Element #4: Bottom-Center Fixed 3D NavBall (SpaceX-glass bezel, safe bottom pad)
+        draw_navball_cluster(ctx, rect, flight, hud, opacity);
+
+        // Compact SpaceX-glass Floating Utility Windows (236 px max width, clamped to screen_rect)
+        draw_floating_windows(ctx, rect, vehicle, scenario, flight, hud, opacity, &mut action);
     }
 
-    // 4. Anchored Element #1: Top-Center Mechanical Rolling-Drum Altimeter
-    draw_rolling_altimeter(ctx, rect, flight, hud);
-
-    // 5. Anchored Element #2: Top-Right Mission Clock / Comms Pill + TOOLS Dropdown
-    draw_top_right_strip(ctx, rect, flight, hud);
-
-    // 6. Anchored Element #3: Bottom-Center Modern 3D Attitude Indicator (NavBall)
-    draw_navball_cluster(ctx, rect, flight, hud);
-
-    // 7. Draggable, Collapsible, Closable Floating Utility Windows (from TOOLS dropdown)
-    draw_floating_windows(ctx, vehicle, scenario, flight, hud, &mut action);
+    // Esc Pause Modal + Real Live Settings + Controls Reference Card
+    if hud.pause_modal_open {
+        draw_pause_modal(ctx, rect, flight, hud, live_settings, &mut action);
+    }
 
     action
 }
 
 // ============================================================================
-// 1. TOP-CENTER MECHANICAL ROLLING-DRUM ALTIMETER
+// 1. TOP-LEFT: MISSION CLOCK (MET / FULL UTC), COMMS & INTEGRATED TIME WARP
+// ============================================================================
+
+fn format_met(t_s: f64) -> String {
+    let total = t_s.max(0.0).floor() as u64;
+    let years = total / (365 * 86400);
+    let rem_y = total % (365 * 86400);
+    let days = rem_y / 86400;
+    let rem_d = rem_y % 86400;
+    let h = rem_d / 3600;
+    let m = (rem_d % 3600) / 60;
+    let s = rem_d % 60;
+    format!("T+ {years}y, {days}d, {h:02}:{m:02}:{s:02}")
+}
+
+/// Format full UTC date + time + seconds (`YYYY-MM-DD HH:MM:SS UTC`) advancing with `t_s`.
+fn format_full_utc(epoch_utc: &str, t_s: f64) -> String {
+    // Parse YYYY-MM-DDTHH:MM:SSZ or YYYY-MM-DD HH:MM:SS (fallback 2027-02-15 14:22:00)
+    let nums: Vec<u64> = epoch_utc
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect();
+    let (mut y, mut mo, mut d, h0, m0, s0) = if nums.len() >= 6 {
+        (nums[0], nums[1].clamp(1, 12), nums[2].clamp(1, 31), nums[3] % 24, nums[4] % 60, nums[5] % 60)
+    } else {
+        (2027, 2, 15, 14, 22, 0)
+    };
+    let mut total_s = h0 * 3600 + m0 * 60 + s0 + t_s.max(0.0).floor() as u64;
+    let extra_days = total_s / 86400;
+    total_s %= 86400;
+    let h = total_s / 3600;
+    let m = (total_s % 3600) / 60;
+    let s = total_s % 60;
+    let mdays = |yr: u64, mn: u64| -> u64 {
+        match mn {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => {
+                if (yr % 4 == 0 && yr % 100 != 0) || yr % 400 == 0 {
+                    29
+                } else {
+                    28
+                }
+            }
+            _ => 30,
+        }
+    };
+    for _ in 0..extra_days {
+        d += 1;
+        if d > mdays(y, mo) {
+            d = 1;
+            mo += 1;
+            if mo > 12 {
+                mo = 1;
+                y += 1;
+            }
+        }
+    }
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02} UTC")
+}
+
+fn draw_top_left_bar(
+    ctx: &egui::Context,
+    screen: Rect,
+    scenario: &ScenarioManifest,
+    flight: &mut LiveFlightSession,
+    hud: &mut HudState,
+    opacity: f32,
+) {
+    let telem = flight.current_telem();
+    let pad = 12.0_f32;
+    let pos = Pos2::new(screen.left() + pad, screen.top() + 10.0);
+
+    egui::Area::new(egui::Id::new("hud_top_left_bar"))
+        .fixed_pos(pos)
+        .interactable(true)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(glass_bg(opacity))
+                .stroke(Stroke::new(1.0_f32, glass_border()))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        // Clock mode toggle pill (MET / UTC)
+                        let mode_lbl = if hud.show_utc { "UTC" } else { "MET" };
+                        if glass_btn(ui, mode_lbl, hud.show_utc, 34.0, 20.0, opacity)
+                            .on_hover_text("Toggle MET / Full UTC Date+Time")
+                            .clicked()
+                        {
+                            hud.show_utc = !hud.show_utc;
+                        }
+
+                        // Clock readout (full YYYY-MM-DD HH:MM:SS UTC or T+ 0y, 0d, HH:MM:SS)
+                        let clock_str = if hud.show_utc {
+                            format_full_utc(&scenario.epoch_utc, telem.t_s)
+                        } else {
+                            format_met(telem.t_s)
+                        };
+                        ui.label(
+                            egui::RichText::new(clock_str)
+                                .font(FontId::monospace(11.5))
+                                .color(if hud.show_utc { TEXT_HI } else { ACCENT_WARN }),
+                        );
+
+                        // Subtle divider
+                        let (sep_r, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [Pos2::new(sep_r.center().x, sep_r.top()), Pos2::new(sep_r.center().x, sep_r.bottom())],
+                            Stroke::new(1.0_f32, glass_border()),
+                        );
+
+                        // Comms signal bars + DSN link status
+                        let comms = flight.control.comms;
+                        let (sig_r, _) = ui.allocate_exact_size(Vec2::new(22.0, 16.0), Sense::hover());
+                        let p = ui.painter();
+                        for b in 0..4u8 {
+                            let bh = 3.5 + (b as f32) * 3.0;
+                            let bx = sig_r.left() + (b as f32) * 5.0;
+                            let br = Rect::from_min_size(
+                                Pos2::new(bx, sig_r.bottom() - bh - 1.0),
+                                Vec2::new(3.2, bh),
+                            );
+                            let col = if b < comms.signal_bars { ACCENT_OK } else { TEXT_DIM };
+                            p.rect_filled(br, CornerRadius::same(1), col);
+                        }
+                        let link_col = if comms.dsn_direct { ACCENT_OK } else { ACCENT_WARN };
+                        ui.label(
+                            egui::RichText::new(if comms.dsn_direct { "DSN" } else { "RLY" })
+                                .font(FontId::monospace(9.5))
+                                .color(link_col),
+                        );
+
+                        // Subtle divider
+                        let (sep2, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [Pos2::new(sep2.center().x, sep2.top()), Pos2::new(sep2.center().x, sep2.bottom())],
+                            Stroke::new(1.0_f32, glass_border()),
+                        );
+
+                        // Integrated Time Warp controls: ||, <, readout, >, AUTO
+                        if glass_btn(ui, if flight.paused { ">" } else { "||" }, flight.paused, 22.0, 20.0, opacity)
+                            .on_hover_text("Pause / Resume (Space / P)")
+                            .clicked()
+                        {
+                            flight.paused = !flight.paused;
+                        }
+                        if glass_btn(ui, "<", false, 18.0, 20.0, opacity)
+                            .on_hover_text("Decrease Time Warp (,)")
+                            .clicked()
+                        {
+                            flight.decrease_warp();
+                        }
+                        let warp_lbl = if flight.paused {
+                            "0x".to_string()
+                        } else {
+                            format!("{:.0}x", flight.active_warp.max(1.0))
+                        };
+                        ui.label(
+                            egui::RichText::new(warp_lbl)
+                                .font(FontId::monospace(11.0))
+                                .color(if flight.paused { ACCENT_WARN } else { TEXT_HI }),
+                        );
+                        if glass_btn(ui, ">", false, 18.0, 20.0, opacity)
+                            .on_hover_text("Increase Time Warp (.)")
+                            .clicked()
+                        {
+                            flight.increase_warp();
+                        }
+                        if glass_btn(ui, "AUTO", flight.adaptive_warp, 38.0, 20.0, opacity)
+                            .on_hover_text("Toggle Adaptive Time Warp")
+                            .clicked()
+                        {
+                            flight.adaptive_warp = !flight.adaptive_warp;
+                        }
+                    });
+                });
+        });
+}
+
+// ============================================================================
+// 2. TOP-CENTER: MINIMAL MECHANICAL ROLLING-DRUM ALTIMETER (HAT/AGL/ASL + V/S)
 // ============================================================================
 
 fn draw_rolling_altimeter(
     ctx: &egui::Context,
     screen: Rect,
-    flight: &LiveFlightSession,
+    flight: &mut LiveFlightSession,
     hud: &mut HudState,
+    opacity: f32,
 ) {
     let telem = flight.current_telem();
     let alt_m = match hud.alt_mode {
-        AltMode::Hat => telem.hat_m.max(0.0),
-        AltMode::Agl => (telem.hat_m + 0.4).max(0.0),
-        AltMode::Asl => (DVec3::from_array(telem.pos_mci).length() - sim::constants::MOON_RADIUS_M).max(0.0),
+        AltMode::Hat => telem.hat_m,
+        AltMode::Agl => telem.alt_agl_m,
+        AltMode::Asl => (DVec3::from_array(telem.pos_mci).length() - 1_737_400.0).max(0.0),
     };
     let use_km = alt_m >= 100_000.0;
     let display_val = if use_km { alt_m / 1000.0 } else { alt_m };
     let unit_str = if use_km { "KM" } else { "M" };
 
-    let r_hat = DVec3::from_array(telem.pos_mci).normalize_or_zero();
-    let vs_mps = DVec3::from_array(telem.vel_mci).dot(r_hat);
-
-    let drum_w = 24.0_f32;
-    let drum_h = 34.0_f32;
-    let unit_w = 34.0_f32;
-    let gap = 2.0_f32;
-    let total_w = 7.0 * drum_w + 6.0 * gap + gap + unit_w + 12.0;
-    let panel_h = drum_h + 28.0;
-    let top_pos = Pos2::new(screen.center().x - total_w * 0.5, screen.top() + 8.0);
+    let total_w = 228.0_f32;
+    let pos = Pos2::new(screen.center().x - total_w * 0.5, screen.top() + 10.0);
 
     egui::Area::new(egui::Id::new("hud_altimeter_drum"))
-        .fixed_pos(top_pos)
-        .interactable(true)
-        .show(ctx, |ui| {
-            let (area_rect, _) =
-                ui.allocate_exact_size(Vec2::new(total_w, panel_h), Sense::hover());
-            let p = ui.painter();
-
-            let drums_outer = Rect::from_min_size(
-                Pos2::new(area_rect.left() + 4.0, area_rect.top()),
-                Vec2::new(total_w - 8.0, drum_h + 6.0),
-            );
-            p.rect_filled(drums_outer, CornerRadius::same(5), Color32::from_rgb(7, 9, 13));
-            p.rect_stroke(
-                drums_outer,
-                CornerRadius::same(5),
-                Stroke::new(1.0, GLASS_BORDER),
-                StrokeKind::Inside,
-            );
-
-            let val_clamped = display_val.clamp(0.0, 9_999_999.99);
-            let frac_ones = val_clamped.fract() as f32;
-            let int_val = val_clamped.floor() as u64;
-
-            for d_idx in 0..7usize {
-                let pow10 = 10u64.pow((6 - d_idx) as u32);
-                let cur_digit = ((int_val / pow10) % 10) as u8;
-                let next_digit = (cur_digit + 1) % 10;
-                let roll_frac = if d_idx == 6 {
-                    frac_ones
-                } else {
-                    let rem = int_val % pow10;
-                    if rem == pow10 - 1 && frac_ones > 0.15 {
-                        ((frac_ones - 0.15) / 0.85).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    }
-                };
-
-                let x = drums_outer.left() + 3.0 + (d_idx as f32) * (drum_w + gap);
-                let dr = Rect::from_min_size(
-                    Pos2::new(x, drums_outer.top() + 3.0),
-                    Vec2::new(drum_w, drum_h),
-                );
-                paint_cylindrical_drum(
-                    &ui.painter_at(dr),
-                    dr,
-                    &cur_digit.to_string(),
-                    &next_digit.to_string(),
-                    roll_frac,
-                    false,
-                );
-            }
-
-            let ux = drums_outer.left() + 3.0 + 7.0 * (drum_w + gap);
-            let ur = Rect::from_min_size(
-                Pos2::new(ux, drums_outer.top() + 3.0),
-                Vec2::new(unit_w, drum_h),
-            );
-            paint_cylindrical_drum(
-                &ui.painter_at(ur),
-                ur,
-                unit_str,
-                if use_km { "M" } else { "KM" },
-                0.0,
-                true,
-            );
-
-            let sub_y = drums_outer.bottom() + 3.0;
-            let pill_rect = Rect::from_min_size(
-                Pos2::new(drums_outer.left() + 2.0, sub_y),
-                Vec2::new(42.0, 18.0),
-            );
-            let pill_resp = ui
-                .interact(pill_rect, ui.id().with("alt_mode_pill"), Sense::click())
-                .on_hover_text("Cycle altitude reference: HAT / AGL / ASL");
-            if pill_resp.clicked() {
-                hud.alt_mode = hud.alt_mode.next();
-            }
-            let pill_bg = if pill_resp.is_pointer_button_down_on() {
-                BUTTON_PRESSED_BG
-            } else if pill_resp.hovered() {
-                Color32::from_rgba_premultiplied(36, 48, 66, 236)
-            } else {
-                GLASS_BG
-            };
-            let pill_stroke = if pill_resp.is_pointer_button_down_on() {
-                Stroke::new(1.2, BUTTON_PRESSED_BORDER)
-            } else {
-                Stroke::new(1.0, GLASS_BORDER)
-            };
-            p.rect_filled(pill_rect, CornerRadius::same(4), pill_bg);
-            p.rect_stroke(pill_rect, CornerRadius::same(4), pill_stroke, StrokeKind::Inside);
-            p.text(
-                pill_rect.center(),
-                Align2::CENTER_CENTER,
-                hud.alt_mode.label(),
-                FontId::monospace(10.0),
-                Color32::from_rgb(138, 212, 255),
-            );
-
-            let vs_rect = Rect::from_min_size(
-                Pos2::new(pill_rect.right() + 6.0, sub_y),
-                Vec2::new(drums_outer.width() - 50.0, 18.0),
-            );
-            p.rect_filled(vs_rect, CornerRadius::same(4), GLASS_BG);
-            p.rect_stroke(
-                vs_rect,
-                CornerRadius::same(4),
-                Stroke::new(1.0, GLASS_BORDER),
-                StrokeKind::Inside,
-            );
-            let vs_col = if vs_mps < -20.0 {
-                Color32::from_rgb(245, 194, 88)
-            } else {
-                TEXT_PRIMARY
-            };
-            p.text(
-                Pos2::new(vs_rect.left() + 8.0, vs_rect.center().y),
-                Align2::LEFT_CENTER,
-                format!("V/S {:+7.2} m/s", vs_mps),
-                FontId::monospace(10.5),
-                vs_col,
-            );
-            let phase_txt = if flight.paused {
-                "PAUSED".to_string()
-            } else if flight.active_warp > 1.05 {
-                format!("{:.0}x", flight.active_warp)
-            } else {
-                "1x".to_string()
-            };
-            p.text(
-                Pos2::new(vs_rect.right() - 7.0, vs_rect.center().y),
-                Align2::RIGHT_CENTER,
-                phase_txt,
-                FontId::monospace(10.0),
-                if flight.paused { AMBER_CLOCK } else { TEXT_MUTED },
-            );
-        });
-}
-
-fn paint_cylindrical_drum(
-    p: &egui::Painter,
-    rect: Rect,
-    cur: &str,
-    next: &str,
-    roll_frac: f32,
-    metallic: bool,
-) {
-    let mid_y = rect.center().y;
-    let top_rect = Rect::from_min_max(rect.left_top(), Pos2::new(rect.right(), mid_y));
-    let bot_rect = Rect::from_min_max(Pos2::new(rect.left(), mid_y), rect.right_bottom());
-    if metallic {
-        theme::add_vertical_gradient(
-            p,
-            top_rect,
-            Color32::from_rgb(122, 128, 136),
-            Color32::from_rgb(244, 246, 250),
-        );
-        theme::add_vertical_gradient(
-            p,
-            bot_rect,
-            Color32::from_rgb(244, 246, 250),
-            Color32::from_rgb(112, 118, 126),
-        );
-    } else {
-        theme::add_vertical_gradient(
-            p,
-            top_rect,
-            Color32::from_rgb(8, 10, 14),
-            Color32::from_rgb(44, 50, 60),
-        );
-        theme::add_vertical_gradient(
-            p,
-            bot_rect,
-            Color32::from_rgb(44, 50, 60),
-            Color32::from_rgb(8, 10, 14),
-        );
-    }
-
-    let h = rect.height();
-    let dy = roll_frac * h * 0.85;
-    let fg = if metallic {
-        Color32::from_rgb(22, 26, 32)
-    } else {
-        Color32::from_rgb(234, 238, 244)
-    };
-    let font = FontId::monospace(if metallic { 16.0 } else { 21.0 });
-
-    p.text(
-        Pos2::new(rect.center().x, rect.center().y + dy),
-        Align2::CENTER_CENTER,
-        cur,
-        font.clone(),
-        fg,
-    );
-    if roll_frac > 0.01 {
-        p.text(
-            Pos2::new(rect.center().x, rect.center().y + dy - h * 0.85),
-            Align2::CENTER_CENTER,
-            next,
-            font,
-            fg,
-        );
-    }
-    p.rect_stroke(
-        rect,
-        CornerRadius::same(2),
-        Stroke::new(0.8, Color32::from_rgba_premultiplied(0, 0, 0, 180)),
-        StrokeKind::Inside,
-    );
-}
-
-// ============================================================================
-// 2. TOP-RIGHT MISSION CLOCK / COMMS STATUS PILL + TOOLS DROPDOWN
-// ============================================================================
-
-fn format_met(t_s: f64) -> String {
-    let total = t_s.max(0.0).floor() as u64;
-    let yrs = total / (365 * 86400);
-    let days = (total % (365 * 86400)) / 86400;
-    let hrs = (total % 86400) / 3600;
-    let mins = (total % 3600) / 60;
-    let secs = total % 60;
-    format!("T+ {yrs}y, {days}d, {hrs:02}:{mins:02}:{secs:02}")
-}
-
-fn draw_top_right_strip(
-    ctx: &egui::Context,
-    screen: Rect,
-    flight: &LiveFlightSession,
-    hud: &mut HudState,
-) {
-    let pill_w = 342.0_f32;
-    let tools_w = 78.0_f32;
-    let strip_h = 34.0_f32;
-    let total_w = pill_w + 8.0 + tools_w;
-    let pos = Pos2::new(screen.right() - total_w - 10.0, screen.top() + 8.0);
-
-    let mut tools_btn_rect = Rect::NOTHING;
-
-    egui::Area::new(egui::Id::new("hud_top_right_status"))
         .fixed_pos(pos)
         .interactable(true)
         .show(ctx, |ui| {
-            let (row_rect, _) =
-                ui.allocate_exact_size(Vec2::new(total_w, strip_h), Sense::hover());
-            let p = ui.painter();
+            Frame::new()
+                .fill(glass_bg(opacity))
+                .stroke(Stroke::new(1.0_f32, glass_border()))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        let drum_h = 30.0_f32;
+                        let digit_w = 22.0_f32;
+                        let unit_w = 34.0_f32;
+                        let gap = 2.0_f32;
+                        let housing_w = 7.0 * digit_w + 6.0 * gap + unit_w + 10.0;
+                        let (housing_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(housing_w, drum_h + 4.0), Sense::hover());
+                        let p = ui.painter();
 
-            let pill = Rect::from_min_size(row_rect.min, Vec2::new(pill_w, strip_h));
-            p.rect_filled(pill, CornerRadius::same(9), GLASS_BG);
-            p.rect_stroke(
-                pill,
-                CornerRadius::same(9),
-                Stroke::new(1.0, GLASS_BORDER),
-                StrokeKind::Inside,
-            );
+                        p.rect(
+                            housing_rect,
+                            CornerRadius::same(4),
+                            glass_dark(opacity),
+                            Stroke::new(1.0_f32, glass_border()),
+                            StrokeKind::Inside,
+                        );
 
-            let cc = Pos2::new(pill.left() + 18.0, pill.center().y);
-            p.circle_stroke(cc, 7.0, Stroke::new(1.4, TEXT_PRIMARY));
-            p.line_segment([cc, Pos2::new(cc.x, cc.y - 4.2)], Stroke::new(1.3, TEXT_PRIMARY));
-            p.line_segment([cc, Pos2::new(cc.x + 3.2, cc.y + 1.5)], Stroke::new(1.3, TEXT_PRIMARY));
+                        let v_clamped = display_val.clamp(0.0, 9_999_999.99);
+                        let frac_low = (v_clamped.fract() as f32).clamp(0.0, 0.999);
+                        let int_val = v_clamped.floor() as u64;
 
-            let clk_rect = Rect::from_min_size(
-                Pos2::new(pill.left() + 33.0, pill.top() + 4.0),
-                Vec2::new(146.0, strip_h - 8.0),
-            );
-            p.rect_filled(clk_rect, CornerRadius::same(5), GLASS_DARK);
-            let time_str = if hud.show_met {
-                format_met(flight.current_telem().t_s)
-            } else {
-                format!(
-                    "UTC 13:{:02}:{:02}",
-                    (flight.current_telem().t_s as u64 / 60) % 60,
-                    (flight.current_telem().t_s as u64) % 60
-                )
-            };
-            p.text(
-                clk_rect.center(),
-                Align2::CENTER_CENTER,
-                time_str,
-                FontId::monospace(11.5),
-                AMBER_CLOCK,
-            );
+                        let mut x = housing_rect.left() + 4.0;
+                        let y = housing_rect.top() + 2.0;
 
-            let met_rect = Rect::from_min_size(
-                Pos2::new(clk_rect.right() + 5.0, pill.top() + 5.0),
-                Vec2::new(36.0, strip_h - 10.0),
-            );
-            let met_resp = ui
-                .interact(met_rect, ui.id().with("hud_met_toggle"), Sense::click())
-                .on_hover_text("Toggle MET / UTC clock");
-            if met_resp.clicked() {
-                hud.show_met = !hud.show_met;
-            }
-            let met_bg = if met_resp.is_pointer_button_down_on() {
-                BUTTON_PRESSED_BG
-            } else if met_resp.hovered() {
-                Color32::from_rgb(44, 52, 64)
-            } else {
-                Color32::from_rgb(30, 36, 46)
-            };
-            p.rect_filled(met_rect, CornerRadius::same(4), met_bg);
-            p.rect_stroke(
-                met_rect,
-                CornerRadius::same(4),
-                Stroke::new(
-                    1.0,
-                    if met_resp.is_pointer_button_down_on() {
-                        BUTTON_PRESSED_BORDER
-                    } else {
-                        HAIRLINE_STRONG
-                    },
-                ),
-                StrokeKind::Inside,
-            );
-            p.text(
-                met_rect.center(),
-                Align2::CENTER_CENTER,
-                if hud.show_met { "MET" } else { "UTC" },
-                FontId::proportional(10.5),
-                TEXT_PRIMARY,
-            );
+                        for idx in 0..7usize {
+                            let pow10 = 10u64.pow((6 - idx) as u32);
+                            let digit = ((int_val / pow10) % 10) as u32;
+                            let roll_frac = if idx == 6 {
+                                frac_low
+                            } else {
+                                let lower = int_val % pow10;
+                                if lower == pow10 - 1 { frac_low } else { 0.0 }
+                            };
+                            let d_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(digit_w, drum_h));
+                            paint_cylindrical_drum(p, d_rect, digit, roll_frac, false);
+                            x += digit_w + gap;
+                        }
 
-            let comms = &flight.control.comms;
-            let mut cx = met_rect.right() + 14.0;
-            let cy = pill.center().y;
-            let ant_col = if comms.dsn_direct { COMMS_GREEN } else { TEXT_MUTED };
-            p.line_segment([Pos2::new(cx, cy + 6.0), Pos2::new(cx, cy - 3.0)], Stroke::new(1.5, ant_col));
-            p.line_segment([Pos2::new(cx - 5.0, cy - 5.0), Pos2::new(cx, cy - 1.0)], Stroke::new(1.4, ant_col));
-            p.line_segment([Pos2::new(cx + 5.0, cy - 5.0), Pos2::new(cx, cy - 1.0)], Stroke::new(1.4, ant_col));
-            cx += 13.0;
-            for b in 0..4u8 {
-                let bh = 4.0 + (b as f32) * 3.2;
-                let br = Rect::from_min_size(
-                    Pos2::new(cx + (b as f32) * 4.5, cy + 7.0 - bh),
-                    Vec2::new(2.8, bh),
-                );
-                let col = if b < comms.signal_bars { COMMS_GREEN } else { Color32::from_rgb(50, 58, 68) };
-                p.rect_filled(br, CornerRadius::same(1), col);
-            }
-            cx += 28.0;
-            let gc = Pos2::new(cx, cy);
-            p.circle_stroke(gc, 7.2, Stroke::new(1.3, Color32::from_rgb(206, 214, 224)));
-            p.line_segment([Pos2::new(gc.x - 6.8, gc.y), Pos2::new(gc.x + 6.8, gc.y)], Stroke::new(0.9, TEXT_MUTED));
-            p.line_segment([Pos2::new(gc.x, gc.y - 6.8), Pos2::new(gc.x, gc.y + 6.8)], Stroke::new(0.9, TEXT_MUTED));
-            cx += 21.0;
-            let n0 = Pos2::new(cx - 5.0, cy + 5.0);
-            let n1 = Pos2::new(cx - 5.0, cy - 5.0);
-            let n2 = Pos2::new(cx + 6.0, cy - 5.0);
-            let relay_col = if comms.relay_active { COMMS_GREEN } else { TEXT_MUTED };
-            p.line_segment([n0, n1], Stroke::new(1.4, relay_col));
-            p.line_segment([n1, n2], Stroke::new(1.4, relay_col));
-            p.circle_filled(n0, 2.2, TEXT_PRIMARY);
-            p.circle_filled(n1, 2.4, TEXT_PRIMARY);
-            p.circle_filled(n2, 2.4, TEXT_PRIMARY);
+                        // Brushed-metallic unit drum (M / KM)
+                        let u_rect = Rect::from_min_size(Pos2::new(x + 2.0, y), Vec2::new(unit_w, drum_h));
+                        paint_unit_drum(p, u_rect, unit_str);
 
-            tools_btn_rect = Rect::from_min_size(
-                Pos2::new(pill.right() + 8.0, row_rect.top()),
-                Vec2::new(tools_w, strip_h),
-            );
-            let t_resp = ui
-                .interact(tools_btn_rect, ui.id().with("hud_tools_dropdown_btn"), Sense::click())
-                .on_hover_text("Open floating telemetry & GNC tool windows");
-            if t_resp.clicked() {
+                        ui.add_space(4.0);
+                        // ONLY HAT/AGL/ASL toggle + V/S underneath (zero warp badge here!)
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if glass_btn(ui, hud.alt_mode.label(), false, 40.0, 18.0, opacity)
+                                .on_hover_text("Cycle Altitude Reference (HAT / AGL / ASL)")
+                                .clicked()
+                            {
+                                hud.alt_mode = hud.alt_mode.next();
+                            }
+                            let vs = telem.v_vert_mps;
+                            let vs_col = if vs < -25.0 {
+                                ACCENT_WARN
+                            } else if vs.abs() < 3.0 {
+                                ACCENT_OK
+                            } else {
+                                TEXT_HI
+                            };
+                            ui.label(
+                                egui::RichText::new(format!("V/S {:+6.1} m/s", vs))
+                                    .font(FontId::monospace(10.5))
+                                    .color(vs_col),
+                            );
+                        });
+                    });
+                });
+        });
+}
+
+fn paint_cylindrical_drum(p: &egui::Painter, r: Rect, digit: u32, frac: f32, _is_unit: bool) {
+    let strips = 6usize;
+    let sh = r.height() / strips as f32;
+    for s in 0..strips {
+        let t = (s as f32 + 0.5) / strips as f32;
+        let curve = (t * std::f32::consts::PI).sin();
+        let lum = (10.0 + curve * 24.0) as u8;
+        let sr = Rect::from_min_size(
+            Pos2::new(r.left(), r.top() + s as f32 * sh),
+            Vec2::new(r.width(), sh + 0.5),
+        );
+        p.rect_filled(sr, CornerRadius::ZERO, Color32::from_rgb(lum, lum + 3, lum + 7));
+    }
+    p.rect_stroke(r, CornerRadius::same(2), Stroke::new(0.8_f32, glass_border()), StrokeKind::Inside);
+
+    let cp = p.with_clip_rect(r);
+    let cy = r.center().y;
+    let step = r.height() * 0.88;
+    let next_d = (digit + 1) % 10;
+    let prev_d = (digit + 9) % 10;
+
+    cp.text(
+        Pos2::new(r.center().x, cy - step * (1.0 + frac)),
+        Align2::CENTER_CENTER,
+        format!("{prev_d}"),
+        FontId::monospace(15.0),
+        TEXT_DIM,
+    );
+    cp.text(
+        Pos2::new(r.center().x, cy - step * frac),
+        Align2::CENTER_CENTER,
+        format!("{digit}"),
+        FontId::monospace(16.5),
+        TEXT_HI,
+    );
+    if frac > 0.01 {
+        cp.text(
+            Pos2::new(r.center().x, cy + step * (1.0 - frac)),
+            Align2::CENTER_CENTER,
+            format!("{next_d}"),
+            FontId::monospace(16.5),
+            TEXT_HI,
+        );
+    }
+}
+
+fn paint_unit_drum(p: &egui::Painter, r: Rect, unit_str: &str) {
+    let strips = 6usize;
+    let sh = r.height() / strips as f32;
+    for s in 0..strips {
+        let t = (s as f32 + 0.5) / strips as f32;
+        let curve = (t * std::f32::consts::PI).sin();
+        let lum = (28.0 + curve * 36.0) as u8;
+        let sr = Rect::from_min_size(
+            Pos2::new(r.left(), r.top() + s as f32 * sh),
+            Vec2::new(r.width(), sh + 0.5),
+        );
+        p.rect_filled(sr, CornerRadius::ZERO, Color32::from_rgb(lum, lum + 5, lum + 12));
+    }
+    p.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0_f32, glass_border_active()), StrokeKind::Inside);
+    p.text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        unit_str,
+        FontId::monospace(12.5),
+        TEXT_HI,
+    );
+}
+
+// ============================================================================
+// 3. TOP-RIGHT: RIGHT-ANCHORED TOOLS DROPDOWN (ZERO DPI CLIPPING)
+// ============================================================================
+
+fn draw_top_right_tools(ctx: &egui::Context, screen: Rect, hud: &mut HudState, opacity: f32) {
+    let btn_w = 88.0_f32;
+    let pad = 12.0_f32;
+    let pos = Pos2::new((screen.right() - btn_w - pad).max(screen.left() + pad), screen.top() + 10.0);
+
+    egui::Area::new(egui::Id::new("hud_top_right_tools"))
+        .fixed_pos(pos)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let lbl = if hud.tools_menu_open { "TOOLS ^" } else { "TOOLS v" };
+            if glass_btn(ui, lbl, hud.tools_menu_open, btn_w, 28.0, opacity).clicked() {
                 hud.tools_menu_open = !hud.tools_menu_open;
             }
-            let t_bg = if t_resp.is_pointer_button_down_on() {
-                BUTTON_PRESSED_BG
-            } else if hud.tools_menu_open {
-                Color32::from_rgba_premultiplied(24, 72, 108, 236)
-            } else if t_resp.hovered() {
-                Color32::from_rgba_premultiplied(28, 38, 52, 236)
-            } else {
-                GLASS_BG
-            };
-            let t_stroke = if t_resp.is_pointer_button_down_on() {
-                Stroke::new(1.3, BUTTON_PRESSED_BORDER)
-            } else if hud.tools_menu_open {
-                Stroke::new(1.2, ACCENT)
-            } else {
-                Stroke::new(1.0, GLASS_BORDER)
-            };
-            p.rect_filled(tools_btn_rect, CornerRadius::same(9), t_bg);
-            p.rect_stroke(tools_btn_rect, CornerRadius::same(9), t_stroke, StrokeKind::Inside);
-            p.text(
-                tools_btn_rect.center(),
-                Align2::CENTER_CENTER,
-                if hud.tools_menu_open { "TOOLS ▲" } else { "TOOLS ▼" },
-                FontId::proportional(11.5),
-                TEXT_PRIMARY,
-            );
         });
 
     if hud.tools_menu_open {
-        let drop_pos = Pos2::new(tools_btn_rect.right() - 210.0, tools_btn_rect.bottom() + 6.0);
-        egui::Area::new(egui::Id::new("hud_tools_popover"))
-            .fixed_pos(drop_pos)
-            .order(egui::Order::Foreground)
+        let menu_w = 196.0_f32;
+        let menu_pos = Pos2::new((screen.right() - menu_w - pad).max(screen.left() + pad), screen.top() + 44.0);
+        egui::Area::new(egui::Id::new("hud_tools_dropdown_panel"))
+            .fixed_pos(menu_pos)
+            .interactable(true)
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(GLASS_DARK)
-                    .stroke(Stroke::new(1.0, GLASS_BORDER))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(10))
+                    .fill(glass_dark(opacity))
+                    .stroke(Stroke::new(1.0_f32, glass_border_active()))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
-                        ui.set_min_width(190.0);
+                        ui.set_min_width(menu_w - 20.0);
+                        ui.set_max_width(menu_w - 20.0);
                         ui.label(
-                            egui::RichText::new("FLIGHT TOOLS")
-                                .size(10.0)
-                                .color(TEXT_MUTED)
-                                .strong(),
+                            egui::RichText::new("TELEMETRY WINDOWS")
+                                .font(FontId::monospace(9.5))
+                                .color(TEXT_DIM),
                         );
-                        ui.separator();
-                        ui.checkbox(&mut hud.win_dv, "Delta-V Stats");
+                        ui.add_space(4.0);
+                        ui.checkbox(&mut hud.win_delta_v, "Delta-V Stats");
                         ui.checkbox(&mut hud.win_autopilot, "Autopilot Settings");
-                        ui.checkbox(&mut hud.win_loops, "Flight Computer Loops");
-                        ui.checkbox(&mut hud.win_craft, "Craft Info");
+                        ui.checkbox(&mut hud.win_flight_loops, "Flight Computer Loops");
+                        ui.checkbox(&mut hud.win_craft_info, "Craft Info");
                         ui.checkbox(&mut hud.win_rcs, "RCS Info / Set");
                         ui.checkbox(&mut hud.win_gnc, "GNC Stats");
-                        ui.checkbox(&mut hud.win_perf, "Sim & Perf");
+                        ui.checkbox(&mut hud.win_sim_perf, "Sim & Perf");
                     });
             });
     }
 }
 
 // ============================================================================
-// 3. BOTTOM-CENTER MODERN 3D ATTITUDE INDICATOR (NAVBALL)
+// 4. BOTTOM-CENTER: FIXED 3D NAVBALL (SPACEX GLASS + PITCH LADDER + VECTORS)
 // ============================================================================
 
-fn draw_navball_cluster(
-    ctx: &egui::Context,
-    screen: Rect,
-    flight: &mut LiveFlightSession,
-    hud: &mut HudState,
-) {
-    let telem = flight.current_telem();
-    let cluster_w = 340.0_f32;
-    let cluster_h = 248.0_f32;
-    let pos = Pos2::new(
-        screen.center().x - cluster_w * 0.5,
-        screen.bottom() - cluster_h - 6.0,
-    );
+/// Local ENU + orbital vectors projected into spacecraft NavBall coordinates
+/// (+X = right/starboard, +Y = top/dorsal, +Z = forward/nose out of screen).
+#[derive(Debug, Clone, Copy)]
+pub struct NavBallBasis {
+    pub enu_up: Vec3,
+    pub enu_north: Vec3,
+    pub enu_east: Vec3,
+    pub prograde: Option<Vec3>,
+    pub normal: Option<Vec3>,
+    pub hdg_deg: f64,
+}
 
-    let up = DVec3::from_array(telem.pos_mci).normalize_or(DVec3::Y);
-    let east = DVec3::new(-up.z, 0.0, up.x).normalize_or(DVec3::X);
-    let north = up.cross(east).normalize_or(DVec3::Z);
+/// Compute NavBall basis vectors from MCI position, velocity, and `quat_body_to_mci` `[w, x, y, z]`.
+///
+/// Guarantees:
+/// - Standing upright (`+body_z` aligned with local lunar radial `+up`, `+body_x` = east, `+body_y` = north)
+///   places zenith (`enu_up`) dead-center at `(0, 0, +1)` in the blue sky hemisphere!
+/// - Level horizontal flight (`+body_z` = north, `+body_x` = east, `+body_y` = `+up`)
+///   places `enu_up` at `(0, +1, 0)` (blue sky hemisphere on top, black nadir on bottom, dead-level horizon!).
+pub fn compute_navball_basis(
+    pos_mci: [f64; 3],
+    vel_mci: [f64; 3],
+    quat_body_to_mci: [f64; 4],
+) -> NavBallBasis {
+    let up = DVec3::from_array(pos_mci).normalize_or(DVec3::Y);
+    // In Y-up MCI where +Y is Lunar North Pole:
+    // north_proj = Y - up*(up.Y) points strictly toward Lunar North Pole;
+    // east = north × up forms a strictly right-handed ENU triad (east × north = up).
+    let north_raw = DVec3::Y - up * up.y;
+    let north = if north_raw.length_squared() > 1e-10 {
+        north_raw.normalize()
+    } else {
+        DVec3::Z
+    };
+    let east = north.cross(up).normalize_or(DVec3::X);
 
-    let q = telem.quat_body_to_mci;
+    let q = quat_body_to_mci;
     let dq = glam::DQuat::from_xyzw(q[1], q[2], q[3], q[0]).normalize();
-    let mut b_right = (dq * DVec3::X).normalize();
-    let mut b_up = (dq * DVec3::Y).normalize();
-    let mut b_fwd = (dq * DVec3::Z).normalize();
-
-    if flight.control.manual_override {
-        let [dp, dy, dr] = flight.control.manual_euler_offset;
-        if dp.abs() + dy.abs() + dr.abs() > 1e-4 {
-            let rot = glam::DMat3::from_euler(glam::EulerRot::YXZ, dy as f64, dp as f64, dr as f64);
-            let basis = glam::DMat3::from_cols(b_right, b_up, b_fwd) * rot;
-            b_right = basis.x_axis.normalize();
-            b_up = basis.y_axis.normalize();
-            b_fwd = basis.z_axis.normalize();
-        }
-    }
+    let b_up = (dq * DVec3::Y).normalize();
+    let b_fwd = (dq * DVec3::Z).normalize();
+    // Screen +X (right) = forward × up so facing North with sky on top places East on the right (+X) and West on the left (-X).
+    let b_screen_right = b_fwd.cross(b_up).normalize_or(DVec3::X);
 
     let to_nav = |v_mci: DVec3| -> Vec3 {
         Vec3::new(
-            v_mci.dot(b_right) as f32,
+            v_mci.dot(b_screen_right) as f32,
             v_mci.dot(b_up) as f32,
             v_mci.dot(b_fwd) as f32,
         )
@@ -835,26 +890,62 @@ fn draw_navball_cluster(
     let enu_north = to_nav(north);
     let enu_east = to_nav(east);
 
+    // Compass heading of spacecraft nose projected onto local horizontal plane
     let nose_n = b_fwd.dot(north);
     let nose_e = b_fwd.dot(east);
-    let hdg_deg = nose_e.atan2(nose_n).to_degrees().rem_euclid(360.0);
+    let hdg_deg = if nose_n.hypot(nose_e) > 1e-4 {
+        nose_e.atan2(nose_n).to_degrees().rem_euclid(360.0)
+    } else {
+        // Vertical upright: report dorsal (+body_y) azimuth
+        b_up.dot(east).atan2(b_up.dot(north)).to_degrees().rem_euclid(360.0)
+    };
 
-    let vel_mci = DVec3::from_array(telem.vel_mci);
-    let speed_mps = vel_mci.length();
-    let prograde_nav = if speed_mps > 0.2 {
-        Some(to_nav(vel_mci.normalize()))
+    let vel = DVec3::from_array(vel_mci);
+    let speed = vel.length();
+    let prograde = if speed > 0.15 {
+        Some(to_nav(vel.normalize()))
     } else {
         None
     };
-    let normal_mci = up.cross(vel_mci);
-    let normal_nav = if normal_mci.length() > 1e-3 {
+    let normal_mci = up.cross(vel);
+    let normal = if normal_mci.length() > 1e-3 {
         Some(to_nav(normal_mci.normalize()))
     } else {
         None
     };
 
+    NavBallBasis {
+        enu_up,
+        enu_north,
+        enu_east,
+        prograde,
+        normal,
+        hdg_deg,
+    }
+}
+
+fn draw_navball_cluster(
+    ctx: &egui::Context,
+    screen: Rect,
+    flight: &mut LiveFlightSession,
+    hud: &mut HudState,
+    opacity: f32,
+) {
+    let telem = flight.current_telem();
+    let basis = compute_navball_basis(telem.pos_mci, telem.vel_mci, telem.quat_body_to_mci);
+
+    let cluster_w = 340.0_f32;
+    let cluster_h = 256.0_f32;
+    let bottom_pad = 10.0_f32;
+    let pos = Pos2::new(
+        screen.center().x - cluster_w * 0.5,
+        (screen.bottom() - cluster_h - bottom_pad).max(screen.top() + 60.0),
+    );
+
+    let vel_mci = DVec3::from_array(telem.vel_mci);
+    let speed_mps = vel_mci.length();
     let throttle = flight.effective_throttle();
-    let mass_kg = (624.0 + telem.main_prop_kg).max(100.0) as f32;
+    let mass_kg = flight.sim.state_mass_kg().max(100.0) as f32;
     let thrust_n = 4000.0 * throttle;
     let g_force = ((thrust_n / mass_kg) / 9.80665).clamp(-5.0, 15.0);
 
@@ -866,19 +957,22 @@ fn draw_navball_cluster(
                 ui.allocate_exact_size(Vec2::new(cluster_w, cluster_h), Sense::hover());
             let p = ui.painter();
 
-            let nb_center = Pos2::new(area_rect.center().x + 14.0, area_rect.top() + 132.0);
-            let sphere_r = 78.0_f32;
-            let bezel_r = 104.0_f32;
+            let nb_center = Pos2::new(area_rect.center().x + 18.0, area_rect.top() + 130.0);
+            let sphere_r = 76.0_f32;
+            let bezel_r = 100.0_f32;
 
-            p.circle_filled(nb_center, bezel_r, Color32::from_rgba_premultiplied(18, 22, 30, 240));
-            p.circle_stroke(nb_center, bezel_r, Stroke::new(1.5, GLASS_BORDER));
+            // Sleek thin-ring SpaceX-glass bezel
+            p.circle_filled(nb_center, bezel_r, glass_dark(opacity));
+            p.circle_stroke(nb_center, bezel_r, Stroke::new(1.0_f32, glass_border_active()));
+            p.circle_stroke(nb_center, sphere_r + 1.0, Stroke::new(1.0_f32, glass_border()));
 
+            // Left THROTTLE arc & Right G-FORCE arc
             draw_navball_arc_gauge(
                 p,
                 nb_center,
                 (sphere_r + bezel_r) * 0.5,
-                132.0_f32.to_radians(),
-                228.0_f32.to_radians(),
+                135.0_f32.to_radians(),
+                225.0_f32.to_radians(),
                 throttle,
                 true,
             );
@@ -887,229 +981,169 @@ fn draw_navball_cluster(
                 p,
                 nb_center,
                 (sphere_r + bezel_r) * 0.5,
-                48.0_f32.to_radians(),
-                -48.0_f32.to_radians(),
+                45.0_f32.to_radians(),
+                -45.0_f32.to_radians(),
                 g_frac,
                 false,
             );
 
-            paint_3d_navball(
-                p,
-                nb_center,
-                sphere_r,
-                enu_up,
-                enu_north,
-                enu_east,
-                prograde_nav,
-                normal_nav,
-            );
-            p.circle_stroke(nb_center, sphere_r, Stroke::new(1.4, Color32::from_rgb(38, 46, 58)));
+            // 3D NavBall sphere with pitch ladder, compass headings & orbital vectors
+            paint_3d_navball(p, nb_center, sphere_r, &basis);
 
-            let vel_bar = Rect::from_center_size(
-                Pos2::new(nb_center.x, nb_center.y - bezel_r + 14.0),
-                Vec2::new(146.0, 36.0),
+            // Top Speed Header pill (SRF / ORB)
+            let hdr_w = 136.0_f32;
+            let hdr_h = 34.0_f32;
+            let hdr_rect = Rect::from_center_size(
+                Pos2::new(nb_center.x, nb_center.y - bezel_r - 10.0),
+                Vec2::new(hdr_w, hdr_h),
             );
-            p.rect_filled(vel_bar, CornerRadius::same(7), GLASS_DARK);
-            p.rect_stroke(
-                vel_bar,
-                CornerRadius::same(7),
-                Stroke::new(1.2, GLASS_BORDER),
-                StrokeKind::Inside,
-            );
-            let vel_resp = ui
-                .interact(vel_bar, ui.id().with("navball_vel_mode"), Sense::click())
-                .on_hover_text("Toggle Surface (SRF) / Orbit (ORB) velocity reference");
-            if vel_resp.clicked() {
+            let hdr_resp = ui.interact(hdr_rect, ui.id().with("nb_vel_mode"), Sense::click());
+            if hdr_resp.clicked() {
                 hud.vel_mode = hud.vel_mode.toggle();
             }
-            p.text(
-                Pos2::new(vel_bar.center().x, vel_bar.top() + 10.0),
-                Align2::CENTER_CENTER,
-                format!("{}  ·  {}", hud.vel_mode.label(), telem.phase.label()),
-                FontId::proportional(9.5),
-                TEXT_MUTED,
-            );
-            p.text(
-                Pos2::new(vel_bar.center().x, vel_bar.bottom() - 11.0),
-                Align2::CENTER_CENTER,
-                format!("{:.1} m/s", speed_mps),
-                FontId::monospace(14.0),
-                TEXT_PRIMARY,
-            );
-
-            let hdg_bar = Rect::from_center_size(
-                Pos2::new(nb_center.x, nb_center.y + bezel_r - 12.0),
-                Vec2::new(96.0, 22.0),
-            );
-            p.rect_filled(hdg_bar, CornerRadius::same(5), GLASS_DARK);
-            p.rect_stroke(
-                hdg_bar,
+            p.rect(
+                hdr_rect,
                 CornerRadius::same(5),
-                Stroke::new(1.0, GLASS_BORDER),
+                if hdr_resp.is_pointer_button_down_on() {
+                    Color32::from_rgba_unmultiplied(4, 6, 10, 248)
+                } else {
+                    glass_dark(opacity)
+                },
+                Stroke::new(1.0_f32, glass_border_active()),
                 StrokeKind::Inside,
             );
-            let hdg_badge = Rect::from_min_size(
-                Pos2::new(hdg_bar.left() + 3.0, hdg_bar.top() + 3.0),
-                Vec2::new(34.0, 16.0),
-            );
-            p.rect_filled(hdg_badge, CornerRadius::same(3), Color32::from_rgb(76, 84, 96));
             p.text(
-                hdg_badge.center(),
+                Pos2::new(hdr_rect.center().x, hdr_rect.top() + 9.0),
                 Align2::CENTER_CENTER,
-                "HDG",
-                FontId::proportional(9.5),
-                Color32::from_rgb(16, 20, 26),
+                format!("{} · {}", hud.vel_mode.label(), telem.phase.label()),
+                FontId::monospace(9.0),
+                TEXT_MID,
             );
             p.text(
-                Pos2::new(hdg_badge.right() + 6.0, hdg_bar.center().y),
-                Align2::LEFT_CENTER,
-                format!("{:03.0}°", hdg_deg),
-                FontId::monospace(12.0),
-                TEXT_PRIMARY,
+                Pos2::new(hdr_rect.center().x, hdr_rect.bottom() - 10.5),
+                Align2::CENTER_CENTER,
+                format!("{speed_mps:6.1} m/s"),
+                FontId::monospace(12.5),
+                TEXT_HI,
             );
 
-            // Top-left circular RCS toggle button
-            let rcs_center = Pos2::new(vel_bar.left() - 14.0, vel_bar.center().y + 4.0);
-            let rcs_r = 20.0_f32;
-            let rcs_rect = Rect::from_center_size(rcs_center, Vec2::splat(rcs_r * 2.0));
-            let rcs_resp = ui
-                .interact(rcs_rect, ui.id().with("navball_rcs_btn"), Sense::click())
-                .on_hover_text("Toggle RCS thrusters (R)");
+            // Top-Left RCS toggle (SpaceX-glass, zero neon glow bubble)
+            let rcs_rect = Rect::from_center_size(
+                Pos2::new(nb_center.x - 76.0, nb_center.y - 76.0),
+                Vec2::new(42.0, 22.0),
+            );
+            let rcs_resp = ui.interact(rcs_rect, ui.id().with("nb_rcs_btn"), Sense::click());
             if rcs_resp.clicked() {
                 flight.control.rcs_enabled = !flight.control.rcs_enabled;
             }
             let rcs_on = flight.control.rcs_enabled;
-            if rcs_on {
-                p.circle_filled(rcs_center, rcs_r + 2.5, Color32::from_rgba_unmultiplied(56, 204, 232, 45));
-            }
-            p.circle_filled(
-                rcs_center,
-                rcs_r,
+            p.rect(
+                rcs_rect,
+                CornerRadius::same(4),
                 if rcs_resp.is_pointer_button_down_on() {
-                    BUTTON_PRESSED_BG
+                    Color32::from_rgba_unmultiplied(4, 6, 10, 248)
                 } else if rcs_on {
-                    Color32::from_rgb(28, 86, 108)
+                    Color32::from_rgba_unmultiplied(36, 62, 88, 228)
                 } else {
-                    Color32::from_rgb(24, 28, 36)
+                    glass_dark(opacity)
                 },
-            );
-            p.circle_stroke(
-                rcs_center,
-                rcs_r,
-                Stroke::new(
-                    1.6,
-                    if rcs_resp.is_pointer_button_down_on() {
-                        BUTTON_PRESSED_BORDER
-                    } else if rcs_on {
-                        RADIAL_CYAN
-                    } else {
-                        GLASS_BORDER
-                    },
-                ),
+                Stroke::new(1.0_f32, if rcs_on { ACCENT_ICE } else { glass_border() }),
+                StrokeKind::Inside,
             );
             p.text(
-                rcs_center,
+                rcs_rect.center(),
                 Align2::CENTER_CENTER,
                 "RCS",
-                FontId::proportional(11.0),
-                if rcs_on { Color32::from_rgb(210, 248, 255) } else { TEXT_MUTED },
+                FontId::monospace(10.0),
+                if rcs_on { TEXT_HI } else { TEXT_DIM },
             );
 
-            // Top-right glowing emerald-green circular RCAH toggle button
-            let rcah_center = Pos2::new(vel_bar.right() + 14.0, vel_bar.center().y + 4.0);
-            let rcah_r = 21.0_f32;
-            let rcah_rect = Rect::from_center_size(rcah_center, Vec2::splat(rcah_r * 2.0));
-            let rcah_resp = ui
-                .interact(rcah_rect, ui.id().with("navball_rcah_btn"), Sense::click())
-                .on_hover_text("Toggle RCAH — Rate Command / Attitude Hold (T, hold F to invert)");
+            // Top-Right RCAH toggle (ALWAYS "RCAH" — Rate Command / Attitude Hold)
+            let rcah_rect = Rect::from_center_size(
+                Pos2::new(nb_center.x + 76.0, nb_center.y - 76.0),
+                Vec2::new(48.0, 22.0),
+            );
+            let rcah_resp = ui.interact(rcah_rect, ui.id().with("nb_rcah_btn"), Sense::click());
             if rcah_resp.clicked() {
                 flight.control.rcah_enabled = !flight.control.rcah_enabled;
             }
             let rcah_on = flight.control.rcah_effective();
-            if rcah_on {
-                p.circle_filled(rcah_center, rcah_r + 5.0, Color32::from_rgba_unmultiplied(104, 226, 140, 48));
-                p.circle_filled(rcah_center, rcah_r + 2.0, Color32::from_rgba_unmultiplied(104, 226, 140, 90));
-            }
-            p.circle_filled(
-                rcah_center,
-                rcah_r,
+            p.rect(
+                rcah_rect,
+                CornerRadius::same(4),
                 if rcah_resp.is_pointer_button_down_on() {
-                    BUTTON_PRESSED_BG
+                    Color32::from_rgba_unmultiplied(4, 6, 10, 248)
                 } else if rcah_on {
-                    RCAH_GREEN
+                    Color32::from_rgba_unmultiplied(28, 70, 52, 228)
                 } else {
-                    Color32::from_rgb(24, 28, 36)
+                    glass_dark(opacity)
                 },
-            );
-            p.circle_stroke(
-                rcah_center,
-                rcah_r,
-                Stroke::new(
-                    1.6,
-                    if rcah_resp.is_pointer_button_down_on() {
-                        BUTTON_PRESSED_BORDER
-                    } else if rcah_on {
-                        Color32::from_rgb(212, 255, 224)
-                    } else {
-                        GLASS_BORDER
-                    },
-                ),
+                Stroke::new(1.0_f32, if rcah_on { ACCENT_OK } else { glass_border() }),
+                StrokeKind::Inside,
             );
             p.text(
-                rcah_center,
+                rcah_rect.center(),
                 Align2::CENTER_CENTER,
                 "RCAH",
-                FontId::proportional(10.5),
-                if rcah_on { Color32::from_rgb(10, 32, 18) } else { TEXT_MUTED },
+                FontId::monospace(10.0),
+                if rcah_on { TEXT_HI } else { TEXT_DIM },
             );
 
-            // Compact vertical stack of circular mode-hold buttons along the left rim
-            for (idx, mode) in RcahHoldMode::ALL.iter().enumerate() {
-                let row = idx % 4;
-                let col = idx / 4;
-                let mx = nb_center.x - bezel_r - 22.0 - (col as f32) * 26.0;
-                let my = nb_center.y - 42.0 + (row as f32) * 27.0;
-                let mc = Pos2::new(mx, my);
-                let mr = 11.5_f32;
-                let mrect = Rect::from_center_size(mc, Vec2::splat(mr * 2.0));
-                let mresp = ui
-                    .interact(mrect, ui.id().with(("rcah_mode", idx)), Sense::click())
-                    .on_hover_text(format!("RCAH Mode: {}", mode.name()));
-                if mresp.clicked() {
-                    flight.control.rcah_mode = *mode;
+            // Bottom HDG XXX° pill (guaranteed strictly inside screen bounds!)
+            let hdg_rect = Rect::from_center_size(
+                Pos2::new(nb_center.x, nb_center.y + bezel_r + 11.0),
+                Vec2::new(98.0, 20.0),
+            );
+            p.rect(
+                hdg_rect,
+                CornerRadius::same(4),
+                glass_dark(opacity),
+                Stroke::new(1.0_f32, glass_border_active()),
+                StrokeKind::Inside,
+            );
+            p.text(
+                hdg_rect.center(),
+                Align2::CENTER_CENTER,
+                format!("HDG {:03.0}°", basis.hdg_deg),
+                FontId::monospace(10.5),
+                TEXT_HI,
+            );
+
+            // Compact vertical 2x4 RCAH Hold-Mode strip to the left of the bezel (zero overlap)
+            let strip_x = nb_center.x - bezel_r - 68.0;
+            let strip_y = nb_center.y - 44.0;
+            for (idx, &mode) in RcahHoldMode::ALL.iter().enumerate() {
+                let col = (idx % 2) as f32;
+                let row = (idx / 2) as f32;
+                let r = Rect::from_min_size(
+                    Pos2::new(strip_x + col * 31.0, strip_y + row * 23.0),
+                    Vec2::new(28.0, 20.0),
+                );
+                let resp = ui.interact(r, ui.id().with(("rcah_m", idx)), Sense::click());
+                if resp.clicked() {
+                    flight.control.rcah_mode = mode;
                     flight.control.rcah_enabled = true;
                 }
-                let active = flight.control.rcah_mode == *mode && rcah_on;
-                let mbg = if mresp.is_pointer_button_down_on() {
-                    BUTTON_PRESSED_BG
-                } else if active {
-                    Color32::from_rgb(24, 84, 58)
-                } else if mresp.hovered() {
-                    Color32::from_rgb(36, 44, 56)
-                } else {
-                    GLASS_DARK
-                };
-                p.circle_filled(mc, mr, mbg);
-                p.circle_stroke(
-                    mc,
-                    mr,
-                    Stroke::new(
-                        1.1,
-                        if active {
-                            RCAH_GREEN
-                        } else if mresp.is_pointer_button_down_on() {
-                            BUTTON_PRESSED_BORDER
-                        } else {
-                            GLASS_BORDER
-                        },
-                    ),
+                let active = flight.control.rcah_mode == mode && rcah_on;
+                p.rect(
+                    r,
+                    CornerRadius::same(3),
+                    if resp.is_pointer_button_down_on() {
+                        Color32::from_rgba_unmultiplied(4, 6, 10, 248)
+                    } else if active {
+                        Color32::from_rgba_unmultiplied(36, 62, 86, 224)
+                    } else {
+                        glass_dark(opacity)
+                    },
+                    Stroke::new(1.0_f32, if active { ACCENT_ICE } else { glass_border() }),
+                    StrokeKind::Inside,
                 );
                 p.text(
-                    mc,
+                    r.center(),
                     Align2::CENTER_CENTER,
                     mode.short_label(),
-                    FontId::monospace(7.5),
-                    if active { RCAH_GREEN } else { TEXT_PRIMARY },
+                    FontId::monospace(8.5),
+                    if active { TEXT_HI } else { TEXT_DIM },
                 );
             }
         });
@@ -1122,61 +1156,50 @@ fn draw_navball_arc_gauge(
     start_rad: f32,
     end_rad: f32,
     frac: f32,
-    is_left: bool,
+    is_throttle: bool,
 ) {
     let steps = 20usize;
+    let mut track = Vec::with_capacity(steps + 1);
     for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        let a = start_rad + (end_rad - start_rad) * t;
-        let len = if i % 5 == 0 { 6.5 } else { 3.2 };
-        let p0 = Pos2::new(center.x + a.cos() * (r - len * 0.5), center.y + a.sin() * (r - len * 0.5));
-        let p1 = Pos2::new(center.x + a.cos() * (r + len * 0.5), center.y + a.sin() * (r + len * 0.5));
-        let col = if t > 0.80 {
-            Color32::from_rgb(218, 66, 82)
-        } else if !is_left && t > 0.18 && t < 0.34 {
-            COMMS_GREEN
-        } else {
-            Color32::from_rgb(176, 186, 198)
-        };
-        p.line_segment([p0, p1], Stroke::new(if i % 5 == 0 { 1.4 } else { 0.9 }, col));
+        let a = start_rad + (end_rad - start_rad) * (i as f32 / steps as f32);
+        track.push(Pos2::new(center.x + a.cos() * r, center.y - a.sin() * r));
+    }
+    p.add(Shape::line(track, Stroke::new(3.0_f32, Color32::from_rgba_unmultiplied(60, 74, 92, 110))));
+
+    let f = frac.clamp(0.0, 1.0);
+    if f > 0.005 {
+        let fill_steps = ((steps as f32) * f).ceil().max(1.0) as usize;
+        let mut pts = Vec::with_capacity(fill_steps + 1);
+        for i in 0..=fill_steps {
+            let t = (i as f32 / fill_steps as f32) * f;
+            let a = start_rad + (end_rad - start_rad) * t;
+            pts.push(Pos2::new(center.x + a.cos() * r, center.y - a.sin() * r));
+        }
+        let col = if is_throttle { ACCENT_WARN } else { ACCENT_OK };
+        p.add(Shape::line(pts, Stroke::new(3.2_f32, col)));
     }
 
-    let mid_a = (start_rad + end_rad) * 0.5;
+    let lbl_a = (start_rad + end_rad) * 0.5;
     p.text(
-        Pos2::new(center.x + mid_a.cos() * (r + 1.0), center.y + mid_a.sin() * (r + 1.0)),
+        Pos2::new(center.x + lbl_a.cos() * (r + 1.0), center.y - lbl_a.sin() * (r + 1.0)),
         Align2::CENTER_CENTER,
-        if is_left { "THR" } else { "G" },
+        if is_throttle { "THR" } else { "G" },
         FontId::monospace(8.5),
-        TEXT_MUTED,
+        TEXT_MID,
     );
-
-    let pa = start_rad + (end_rad - start_rad) * frac.clamp(0.0, 1.0);
-    let tip = Pos2::new(center.x + pa.cos() * (r - 6.0), center.y + pa.sin() * (r - 6.0));
-    let base_c = Pos2::new(center.x + pa.cos() * (r + 5.5), center.y + pa.sin() * (r + 5.5));
-    let tang = Vec2::new(-pa.sin(), pa.cos()) * 4.5;
-    p.add(Shape::convex_polygon(
-        vec![tip, base_c + tang, base_c - tang],
-        Color32::WHITE,
-        Stroke::new(0.8, Color32::from_rgb(20, 24, 30)),
-    ));
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_3d_navball(
-    p: &egui::Painter,
-    center: Pos2,
-    r: f32,
-    enu_up: Vec3,
-    enu_north: Vec3,
-    enu_east: Vec3,
-    prograde: Option<Vec3>,
-    normal: Option<Vec3>,
-) {
-    p.circle_filled(center, r, NAV_NADIR);
+fn paint_3d_navball(p: &egui::Painter, center: Pos2, r: f32, basis: &NavBallBasis) {
+    let enu_up = basis.enu_up;
+    let enu_north = basis.enu_north;
+    let enu_east = basis.enu_east;
 
+    p.circle_filled(center, r, NAV_NADIR);
     let proj = |v: Vec3| -> Pos2 { Pos2::new(center.x + v.x * r, center.y - v.y * r) };
-    let bands = 10usize;
-    let segs = 36usize;
+
+    // Blue sky hemisphere (lat > 0)
+    let bands = 9usize;
+    let segs = 32usize;
     for b in 0..bands {
         let lat0 = (b as f32 / bands as f32) * FRAC_PI_2;
         let lat1 = ((b + 1) as f32 / bands as f32) * FRAC_PI_2;
@@ -1191,7 +1214,7 @@ fn paint_3d_navball(
             let v11 = dir(lat1, lon1);
             let v01 = dir(lat1, lon0);
             if v00.z > -0.05 && v10.z > -0.05 && v11.z > -0.05 && v01.z > -0.05 {
-                let shade = 0.78 + 0.22 * ((v00.z + v11.z) * 0.5).clamp(0.0, 1.0);
+                let shade = 0.74 + 0.26 * ((v00.z + v11.z) * 0.5).clamp(0.0, 1.0);
                 let col = Color32::from_rgb(
                     (NAV_SKY.r() as f32 * shade) as u8,
                     (NAV_SKY.g() as f32 * shade) as u8,
@@ -1206,18 +1229,19 @@ fn paint_3d_navball(
         }
     }
 
-    for &deg in &[-60.0_f32, -45.0, -30.0, -15.0, 0.0, 15.0, 30.0, 45.0, 60.0] {
+    // Pitch ladder rings (±15°, ±30°, ±45°, ±60°, ±75°) + crisp degree labels
+    for &deg in &[-75.0_f32, -60.0, -45.0, -30.0, -15.0, 0.0, 15.0, 30.0, 45.0, 60.0, 75.0] {
         let lat = deg.to_radians();
         let is_horizon = deg.abs() < 0.1;
         let col = if is_horizon {
             Color32::WHITE
         } else if deg > 0.0 {
-            Color32::from_rgba_unmultiplied(238, 244, 250, 210)
+            Color32::from_rgba_unmultiplied(232, 240, 248, 195)
         } else {
             NAV_LADDER_NADIR
         };
-        let width = if is_horizon { 2.2 } else { 1.0 };
-        let steps = 48usize;
+        let width = if is_horizon { 2.0_f32 } else { 0.9_f32 };
+        let steps = 40usize;
         for i in 0..steps {
             let a0 = (i as f32 / steps as f32) * TAU;
             let a1 = ((i + 1) as f32 / steps as f32) * TAU;
@@ -1227,8 +1251,20 @@ fn paint_3d_navball(
                 p.line_segment([proj(v0), proj(v1)], Stroke::new(width, col));
             }
         }
+        // Degree tick labels on the 4 cardinal meridians
+        if !is_horizon {
+            let lbl = format!("{:.0}", deg.abs());
+            for &az in &[0.0_f32, 90.0, 180.0, 270.0] {
+                let lon = az.to_radians();
+                let v = enu_up * lat.sin() + (enu_north * lon.cos() + enu_east * lon.sin()) * lat.cos();
+                if v.z > 0.30 {
+                    p.text(proj(v), Align2::CENTER_CENTER, &lbl, FontId::monospace(7.5), col);
+                }
+            }
+        }
     }
 
+    // Compass headings on the horizon
     for &(hdg_d, lbl) in &[
         (0.0_f32, "N"),
         (45.0, "45"),
@@ -1241,143 +1277,154 @@ fn paint_3d_navball(
     ] {
         let lon = hdg_d.to_radians();
         let hv = enu_north * lon.cos() + enu_east * lon.sin();
-        if hv.z > 0.18 {
+        if hv.z > 0.16 {
             p.text(
                 proj(hv),
                 Align2::CENTER_CENTER,
                 lbl,
-                FontId::monospace(if lbl.len() == 1 { 11.5 } else { 9.0 }),
+                FontId::monospace(if lbl.len() == 1 { 10.5 } else { 8.5 }),
                 Color32::WHITE,
             );
         }
     }
 
-    if let Some(pg) = prograde {
+    // Live projected orbital / velocity vectors:
+    // Prograde & Retrograde
+    if let Some(pg) = basis.prograde {
         if pg.z > 0.05 {
             let c = proj(pg);
-            p.circle_stroke(c, 6.5, Stroke::new(2.0, PROGRADE_LIME));
-            p.circle_filled(c, 1.8, PROGRADE_LIME);
-            p.line_segment([Pos2::new(c.x - 10.0, c.y), Pos2::new(c.x - 6.5, c.y)], Stroke::new(1.8, PROGRADE_LIME));
-            p.line_segment([Pos2::new(c.x + 6.5, c.y), Pos2::new(c.x + 10.0, c.y)], Stroke::new(1.8, PROGRADE_LIME));
-            p.line_segment([Pos2::new(c.x, c.y - 10.0), Pos2::new(c.x, c.y - 6.5)], Stroke::new(1.8, PROGRADE_LIME));
+            p.circle_stroke(c, 6.0, Stroke::new(1.8_f32, PROGRADE_LIME));
+            p.circle_filled(c, 1.6, PROGRADE_LIME);
+            p.line_segment([Pos2::new(c.x - 9.5, c.y), Pos2::new(c.x - 6.0, c.y)], Stroke::new(1.6_f32, PROGRADE_LIME));
+            p.line_segment([Pos2::new(c.x + 6.0, c.y), Pos2::new(c.x + 9.5, c.y)], Stroke::new(1.6_f32, PROGRADE_LIME));
+            p.line_segment([Pos2::new(c.x, c.y - 9.5), Pos2::new(c.x, c.y - 6.0)], Stroke::new(1.6_f32, PROGRADE_LIME));
         }
         let rg = -pg;
         if rg.z > 0.05 {
             let c = proj(rg);
-            p.circle_stroke(c, 6.5, Stroke::new(2.0, PROGRADE_LIME));
-            p.line_segment([Pos2::new(c.x - 4.5, c.y - 4.5), Pos2::new(c.x + 4.5, c.y + 4.5)], Stroke::new(1.8, PROGRADE_LIME));
-            p.line_segment([Pos2::new(c.x - 4.5, c.y + 4.5), Pos2::new(c.x + 4.5, c.y - 4.5)], Stroke::new(1.8, PROGRADE_LIME));
+            p.circle_stroke(c, 6.0, Stroke::new(1.8_f32, PROGRADE_LIME));
+            p.line_segment([Pos2::new(c.x - 4.0, c.y - 4.0), Pos2::new(c.x + 4.0, c.y + 4.0)], Stroke::new(1.6_f32, PROGRADE_LIME));
+            p.line_segment([Pos2::new(c.x - 4.0, c.y + 4.0), Pos2::new(c.x + 4.0, c.y - 4.0)], Stroke::new(1.6_f32, PROGRADE_LIME));
         }
     }
-    if let Some(nm) = normal {
+    // Normal & Anti-Normal
+    if let Some(nm) = basis.normal {
         if nm.z > 0.05 {
             let c = proj(nm);
-            let pts = vec![
-                Pos2::new(c.x, c.y - 7.5),
-                Pos2::new(c.x + 7.0, c.y + 5.5),
-                Pos2::new(c.x - 7.0, c.y + 5.5),
-            ];
-            p.add(Shape::closed_line(pts, Stroke::new(2.0, NORMAL_MAGENTA)));
+            p.add(Shape::closed_line(
+                vec![Pos2::new(c.x, c.y - 6.5), Pos2::new(c.x + 6.0, c.y + 5.0), Pos2::new(c.x - 6.0, c.y + 5.0)],
+                Stroke::new(1.8_f32, NORMAL_MAGENTA),
+            ));
         }
         let anm = -nm;
         if anm.z > 0.05 {
             let c = proj(anm);
-            let pts = vec![
-                Pos2::new(c.x, c.y + 7.5),
-                Pos2::new(c.x + 7.0, c.y - 5.5),
-                Pos2::new(c.x - 7.0, c.y - 5.5),
-            ];
-            p.add(Shape::closed_line(pts, Stroke::new(2.0, NORMAL_MAGENTA)));
+            p.add(Shape::closed_line(
+                vec![Pos2::new(c.x, c.y + 6.5), Pos2::new(c.x + 6.0, c.y - 5.0), Pos2::new(c.x - 6.0, c.y - 5.0)],
+                Stroke::new(1.8_f32, NORMAL_MAGENTA),
+            ));
         }
     }
+    // Radial Out (+up / Zenith) & Radial In (-up / Nadir Target)
     if enu_up.z > 0.05 {
         let c = proj(enu_up);
-        p.circle_stroke(c, 5.5, Stroke::new(1.6, RADIAL_CYAN));
+        p.circle_stroke(c, 5.2, Stroke::new(1.6_f32, RADIAL_CYAN));
         p.circle_filled(c, 1.5, RADIAL_CYAN);
     }
+    let nadir = -enu_up;
+    if nadir.z > 0.05 {
+        let c = proj(nadir);
+        p.circle_stroke(c, 5.2, Stroke::new(1.6_f32, RADIAL_CYAN));
+        p.line_segment([Pos2::new(c.x - 3.5, c.y - 3.5), Pos2::new(c.x + 3.5, c.y + 3.5)], Stroke::new(1.5_f32, RADIAL_CYAN));
+        p.line_segment([Pos2::new(c.x - 3.5, c.y + 3.5), Pos2::new(c.x + 3.5, c.y - 3.5)], Stroke::new(1.5_f32, RADIAL_CYAN));
+    }
 
+    // Center fixed spacecraft boresight reticle
     let d_pts = vec![
-        Pos2::new(center.x, center.y - 4.5),
-        Pos2::new(center.x + 4.5, center.y),
-        Pos2::new(center.x, center.y + 4.5),
-        Pos2::new(center.x - 4.5, center.y),
+        Pos2::new(center.x, center.y - 4.0),
+        Pos2::new(center.x + 4.0, center.y),
+        Pos2::new(center.x, center.y + 4.0),
+        Pos2::new(center.x - 4.0, center.y),
     ];
     p.add(Shape::convex_polygon(d_pts, NAV_ORANGE, Stroke::NONE));
     p.line_segment(
-        [Pos2::new(center.x - 26.0, center.y - 2.0), Pos2::new(center.x - 8.5, center.y - 2.0)],
-        Stroke::new(3.0, NAV_ORANGE),
+        [Pos2::new(center.x - 24.0, center.y - 1.5), Pos2::new(center.x - 8.0, center.y - 1.5)],
+        Stroke::new(2.6_f32, NAV_ORANGE),
     );
     p.line_segment(
-        [Pos2::new(center.x + 8.5, center.y - 2.0), Pos2::new(center.x + 26.0, center.y - 2.0)],
-        Stroke::new(3.0, NAV_ORANGE),
+        [Pos2::new(center.x + 8.0, center.y - 1.5), Pos2::new(center.x + 24.0, center.y - 1.5)],
+        Stroke::new(2.6_f32, NAV_ORANGE),
     );
 }
 
 // ============================================================================
-// 4. FLOATING DARK-GLASS UTILITY WINDOWS (FROM TOOLS DROPDOWN)
+// 5. COMPACT SPACEX-GLASS FLOATING UTILITY WINDOWS (236 PX WIDE, DENSE)
 // ============================================================================
 
-fn dark_window_frame() -> Frame {
+fn glass_window_frame(opacity: f32) -> Frame {
     Frame::new()
-        .fill(GLASS_BG)
-        .stroke(Stroke::new(1.0, GLASS_BORDER))
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::same(10))
+        .fill(glass_bg(opacity))
+        .stroke(Stroke::new(1.0_f32, glass_border_active()))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(9, 7))
 }
 
 fn kv_row(ui: &mut Ui, k: &str, v: &str, col: Color32) {
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(k).size(11.0).color(TEXT_MUTED));
+        ui.label(egui::RichText::new(k).font(FontId::monospace(10.0)).color(TEXT_DIM));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(egui::RichText::new(v).size(11.0).monospace().color(col));
+            ui.label(egui::RichText::new(v).font(FontId::monospace(10.5)).color(col));
         });
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_floating_windows(
     ctx: &egui::Context,
+    screen: Rect,
     vehicle: &VehicleManifest,
     scenario: &ScenarioManifest,
     flight: &mut LiveFlightSession,
     hud: &mut HudState,
+    opacity: f32,
     action: &mut HudAction,
 ) {
     let telem = flight.current_telem();
-    let eff_thr = flight.effective_throttle();
-    let omega = flight.effective_omega_body();
-    let wet_mass = (vehicle.dry_mass_kg + telem.main_prop_kg).max(1.0);
-    let dry_mass = vehicle.dry_mass_kg.max(1.0).min(wet_mass);
-    let prop_kg = (wet_mass - dry_mass).max(0.0);
-    let isp_s = vehicle.nozzle_isp_s.max(250.0);
-    let cos_factor = if hud.dv_cosine_losses {
-        (flight.tvc.pitch_rad.hypot(flight.tvc.yaw_rad)).cos() as f64
+    let dry_kg = 624.0_f64;
+    let prop_kg = telem.main_prop_kg.max(0.0);
+    let wet_kg = dry_kg + prop_kg;
+    let isp_s = 335.0_f64;
+    let g0 = 9.80665_f64;
+    let cos_loss = if hud.dv_include_cosine {
+        telem.tilt_deg.to_radians().cos().abs().max(0.35)
     } else {
         1.0
     };
-    let dv_rem = (isp_s * 9.80665 * (wet_mass / dry_mass).ln() * cos_factor).max(0.0);
-    let mdot = 4000.0 / (isp_s * 9.80665);
-    let burn_s = if mdot > 1e-4 { prop_kg / mdot } else { 0.0 };
-    let twr_lunar = (4000.0 * eff_thr as f64) / (wet_mass * 1.6242);
+    let dv_rem = isp_s * g0 * (wet_kg / dry_kg).max(1.0).ln() * cos_loss;
+    let mdot_max = 4000.0 / (isp_s * g0);
+    let burn_time_s = prop_kg / mdot_max;
+    let twr_lunar = 4000.0 / (wet_kg * 1.6242);
+    let omega = flight.effective_omega_body();
+    let throttle = flight.effective_throttle();
+    let win_w = 236.0_f32;
+    let right_x = (screen.right() - win_w - 14.0).max(screen.left() + 14.0);
 
-    if hud.win_dv {
+    if hud.win_delta_v {
         egui::Window::new("Delta-V Stats")
-            .open(&mut hud.win_dv)
+            .open(&mut hud.win_delta_v)
             .collapsible(true)
             .resizable(false)
-            .default_pos([18.0, 62.0])
-            .default_width(250.0)
-            .frame(dark_window_frame())
+            .fixed_size(Vec2::new(win_w, 128.0))
+            .default_pos(Pos2::new(screen.left() + 14.0, screen.top() + 56.0))
+            .constrain_to(screen)
+            .frame(glass_window_frame(opacity))
             .show(ctx, |ui| {
-                ui.checkbox(&mut hud.dv_cosine_losses, "ΔV include cosine losses");
+                ui.checkbox(&mut hud.dv_include_cosine, "Include cosine losses");
                 ui.separator();
-                kv_row(ui, "Stage ΔV (vac)", &format!("{dv_rem:.1} m/s"), TEXT_PRIMARY);
-                kv_row(ui, "Propellant", &format!("{prop_kg:.1} kg"), TEXT_PRIMARY);
-                kv_row(ui, "Burn Time (100%)", &format!("{burn_s:.1} s"), TEXT_PRIMARY);
-                kv_row(ui, "Lunar TWR (live)", &format!("{twr_lunar:.2}"), AMBER_CLOCK);
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut hud.dv_dhms, true, "dhms");
-                    ui.selectable_value(&mut hud.dv_dhms, false, "sec");
-                });
+                kv_row(ui, "Stage dV (vac)", &format!("{dv_rem:6.1} m/s"), ACCENT_ICE);
+                kv_row(ui, "Propellant", &format!("{prop_kg:6.1} kg"), TEXT_HI);
+                kv_row(ui, "Burn Time", &format!("{burn_time_s:6.1} s"), TEXT_HI);
+                kv_row(ui, "Lunar TWR", &format!("{twr_lunar:6.2}"), ACCENT_OK);
             });
     }
 
@@ -1386,102 +1433,67 @@ fn draw_floating_windows(
             .open(&mut hud.win_autopilot)
             .collapsible(true)
             .resizable(false)
-            .default_pos([18.0, 232.0])
-            .default_width(258.0)
-            .frame(dark_window_frame())
+            .fixed_size(Vec2::new(win_w, 152.0))
+            .default_pos(Pos2::new(screen.left() + 14.0, screen.top() + 206.0))
+            .constrain_to(screen)
+            .frame(glass_window_frame(opacity))
             .show(ctx, |ui| {
-                kv_row(ui, "PDI Phase", telem.phase.label(), TEXT_PRIMARY);
+                kv_row(ui, "Phase", telem.phase.as_str(), ACCENT_ICE);
+                kv_row(ui, "Site", &scenario.target_site, TEXT_HI);
                 kv_row(
                     ui,
-                    "Target Site",
-                    &format!("{:.2}°N, {:.2}°E", scenario.latitude_deg, scenario.longitude_deg),
-                    TEXT_PRIMARY,
+                    "Authority",
+                    if flight.control.manual_override { "MANUAL / RCAH" } else { "AUTOPILOT" },
+                    if flight.control.manual_override { ACCENT_WARN } else { ACCENT_OK },
                 );
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(!flight.control.manual_override, "Autopilot")
-                        .clicked()
-                    {
+                    if glass_btn(ui, "Autopilot", !flight.control.manual_override, 98.0, 22.0, opacity).clicked() {
                         flight.control.reset_manual(telem.throttle as f32);
+                        flight.sim.disengage_manual_control();
                     }
-                    if ui
-                        .selectable_label(flight.control.manual_override, "RCAH Manual")
-                        .clicked()
-                    {
+                    if glass_btn(ui, "Manual RCAH", flight.control.manual_override, 108.0, 22.0, opacity).clicked() {
                         flight.control.manual_override = true;
+                        flight.control.rcah_enabled = true;
                     }
                 });
-                ui.checkbox(&mut flight.control.rcah_enabled, "RCAH Active (T)");
-                ui.checkbox(&mut flight.control.precision_mode, "Precision Control");
-                ui.checkbox(&mut flight.control.gear_deployed, "Landing Gear Deployed (G)");
-                ui.checkbox(&mut flight.control.lights_on, "Exterior Lights / Fill (U)");
             });
     }
 
-    if hud.win_loops {
+    if hud.win_flight_loops {
         egui::Window::new("Flight Computer Loops")
-            .open(&mut hud.win_loops)
+            .open(&mut hud.win_flight_loops)
             .collapsible(true)
             .resizable(false)
-            .default_pos([286.0, 62.0])
-            .default_width(255.0)
-            .frame(dark_window_frame())
+            .fixed_size(Vec2::new(win_w, 140.0))
+            .default_pos(Pos2::new(screen.left() + 14.0, screen.top() + 382.0))
+            .constrain_to(screen)
+            .frame(glass_window_frame(opacity))
             .show(ctx, |ui| {
-                kv_row(ui, "Physics Tick", "200 Hz (5.0 ms)", COMMS_GREEN);
-                kv_row(ui, "Active Phase", telem.phase.label(), TEXT_PRIMARY);
-                kv_row(ui, "Cmd Throttle", &format!("{:.1}%", eff_thr * 100.0), TEXT_PRIMARY);
-                kv_row(
-                    ui,
-                    "Guidance Mode",
-                    if flight.control.manual_override {
-                        flight.control.rcah_mode.name()
-                    } else {
-                        "PVG-3D Closed Loop"
-                    },
-                    Color32::from_rgb(138, 212, 255),
-                );
-                kv_row(
-                    ui,
-                    "Rate Err |ω|",
-                    &format!("{:.4} rad/s", (omega[0] * omega[0] + omega[1] * omega[1] + omega[2] * omega[2]).sqrt()),
-                    TEXT_PRIMARY,
-                );
-                kv_row(ui, "Render Tick", &format!("{:.2} ms", flight.last_render_ms), TEXT_PRIMARY);
+                kv_row(ui, "Physics / Contact", "200 / 400 Hz", TEXT_HI);
+                kv_row(ui, "Guidance Phase", telem.phase.label(), ACCENT_ICE);
+                kv_row(ui, "Throttle Cmd", &format!("{:5.1}%", throttle * 100.0), ACCENT_WARN);
+                kv_row(ui, "Tilt Error", &format!("{:5.2} deg", telem.tilt_deg), TEXT_HI);
+                kv_row(ui, "Range to Site", &format!("{:6.1} m", telem.range_to_site_m), TEXT_HI);
             });
     }
 
-    if hud.win_craft {
+    if hud.win_craft_info {
         egui::Window::new("Craft Info")
-            .open(&mut hud.win_craft)
+            .open(&mut hud.win_craft_info)
             .collapsible(true)
             .resizable(false)
-            .default_pos([286.0, 232.0])
-            .default_width(245.0)
-            .frame(dark_window_frame())
+            .fixed_size(Vec2::new(win_w, 152.0))
+            .default_pos(Pos2::new(right_x, screen.top() + 56.0))
+            .constrain_to(screen)
+            .frame(glass_window_frame(opacity))
             .show(ctx, |ui| {
-                kv_row(ui, "Vehicle", &vehicle.display_name, TEXT_PRIMARY);
-                kv_row(ui, "Wet Mass", &format!("{wet_mass:.1} kg"), TEXT_PRIMARY);
-                kv_row(ui, "Dry Mass", &format!("{dry_mass:.1} kg"), TEXT_PRIMARY);
-                kv_row(ui, "Propellant", &format!("{prop_kg:.1} kg"), TEXT_PRIMARY);
-                kv_row(
-                    ui,
-                    "Contact Legs",
-                    &format!("{} / 6", telem.footpad_contacts),
-                    if telem.footpad_contacts > 0 { COMMS_GREEN } else { TEXT_PRIMARY },
-                );
-                kv_row(
-                    ui,
-                    "Bell Thermal",
-                    &format!("{:.0}% ({:.0} K)", flight.bell_thermal.heat * 100.0, 290.0 + flight.bell_thermal.heat * 1850.0),
-                    AMBER_CLOCK,
-                );
-                kv_row(
-                    ui,
-                    "Main Engine",
-                    if eff_thr > 0.01 { "FIRING" } else { "CUTOFF" },
-                    if eff_thr > 0.01 { COMMS_GREEN } else { TEXT_MUTED },
-                );
+                kv_row(ui, "Vehicle", &vehicle.display_name, ACCENT_ICE);
+                kv_row(ui, "Wet / Dry", &format!("{wet_kg:.0} / {dry_kg:.0} kg"), TEXT_HI);
+                kv_row(ui, "Main / He", &format!("{prop_kg:.1} / {:.2} kg", flight.sim.state_rcs_prop_kg()), TEXT_HI);
+                kv_row(ui, "Contact Legs", &format!("{} / 6", telem.footpad_contacts), ACCENT_OK);
+                kv_row(ui, "Bell Temp", &format!("{:.0} K", 290.0 + flight.bell_thermal.heat * 1560.0), ACCENT_WARN);
+                kv_row(ui, "Gear / Lights", &format!("{} / {}", if flight.control.gear_deployed { "DN" } else { "UP" }, if flight.control.lights_on { "ON" } else { "OFF" }), TEXT_MID);
             });
     }
 
@@ -1490,27 +1502,17 @@ fn draw_floating_windows(
             .open(&mut hud.win_rcs)
             .collapsible(true)
             .resizable(false)
-            .default_pos([556.0, 62.0])
-            .default_width(250.0)
-            .frame(dark_window_frame())
+            .fixed_size(Vec2::new(win_w, 156.0))
+            .default_pos(Pos2::new(right_x, screen.top() + 230.0))
+            .constrain_to(screen)
+            .frame(glass_window_frame(opacity))
             .show(ctx, |ui| {
-                ui.checkbox(&mut flight.control.rcs_enabled, "RCS Enabled (R)");
                 let mask = flight.rcs_pulse.active_mask;
-                kv_row(ui, "Active Jets", &format!("{} / 16", mask.count_ones()), RADIAL_CYAN);
-                ui.separator();
-                for q in 0..4u32 {
-                    let qbits = (mask >> (q * 4)) & 0xF;
-                    let fmt_bit = |b: u32| if (qbits & (1 << b)) != 0 { "●" } else { "○" };
-                    kv_row(
-                        ui,
-                        &format!("Quad Q{q}"),
-                        &format!("+X{} -X{} +Y{} -Y{}", fmt_bit(0), fmt_bit(1), fmt_bit(2), fmt_bit(3)),
-                        if qbits != 0 { RADIAL_CYAN } else { TEXT_MUTED },
-                    );
-                }
-                ui.separator();
-                ui.add(egui::Slider::new(&mut flight.control.rcs_deadband_rad_s, 0.001..=0.05).text("Deadband"));
-                ui.add(egui::Slider::new(&mut flight.control.rcs_mib_s, 0.015..=0.12).text("MIB (s)"));
+                kv_row(ui, "Active Quads", &format!("{} / 16", mask.count_ones()), ACCENT_ICE);
+                kv_row(ui, "He Prop", &format!("{:.2} kg", flight.sim.state_rcs_prop_kg()), TEXT_HI);
+                ui.checkbox(&mut flight.control.rcs_enabled, "RCS Enabled (R)");
+                ui.checkbox(&mut flight.control.precision_mode, "Precision Mode");
+                ui.add(Slider::new(&mut flight.control.rcs_deadband_rad_s, 0.002..=0.05).text("Deadband"));
             });
     }
 
@@ -1519,89 +1521,290 @@ fn draw_floating_windows(
             .open(&mut hud.win_gnc)
             .collapsible(true)
             .resizable(false)
-            .default_pos([556.0, 260.0])
-            .default_width(255.0)
-            .frame(dark_window_frame())
+            .fixed_size(Vec2::new(win_w, 166.0))
+            .default_pos(Pos2::new(right_x, screen.top() + 408.0))
+            .constrain_to(screen)
+            .frame(glass_window_frame(opacity))
             .show(ctx, |ui| {
-                kv_row(
-                    ui,
-                    "TVC Pitch / Yaw",
-                    &format!(
-                        "{:+.2}° / {:+.2}°",
-                        flight.tvc.pitch_rad.to_degrees(),
-                        flight.tvc.yaw_rad.to_degrees()
-                    ),
-                    TEXT_PRIMARY,
-                );
-                kv_row(
-                    ui,
-                    "ω_body (rad/s)",
-                    &format!("{:+.3} {:+.3} {:+.3}", omega[0], omega[1], omega[2]),
-                    TEXT_PRIMARY,
-                );
-                kv_row(
-                    ui,
-                    "RCAH",
-                    &format!(
-                        "{} ({})",
-                        if flight.control.rcah_effective() { "ON" } else { "OFF" },
-                        flight.control.rcah_mode.short_label()
-                    ),
-                    if flight.control.rcah_effective() { RCAH_GREEN } else { TEXT_MUTED },
-                );
-                kv_row(ui, "HAT", &format!("{:.2} m", telem.hat_m), TEXT_PRIMARY);
-                kv_row(ui, "Tilt", &format!("{:.2}°", telem.tilt_deg), TEXT_PRIMARY);
-                kv_row(ui, "Site Offset", &format!("{:.1} m", telem.range_to_site_m), TEXT_PRIMARY);
+                kv_row(ui, "TVC P / Y", &format!("{:+.2} / {:+.2}°", flight.tvc.pitch_rad.to_degrees(), flight.tvc.yaw_rad.to_degrees()), TEXT_HI);
+                kv_row(ui, "ω_body", &format!("{:+.2} {:+.2} {:+.2}", omega[0], omega[1], omega[2]), TEXT_HI);
+                kv_row(ui, "RCAH", &format!("{} ({})", if flight.control.rcah_effective() { "ON" } else { "OFF" }, flight.control.rcah_mode.short_label()), ACCENT_OK);
+                kv_row(ui, "HAT / AGL", &format!("{:.1} / {:.1} m", telem.hat_m, telem.alt_agl_m), ACCENT_ICE);
+                kv_row(ui, "Tilt / Range", &format!("{:.1}° / {:.0} m", telem.tilt_deg, telem.range_to_site_m), TEXT_HI);
             });
     }
 
-    if hud.win_perf {
+    if hud.win_sim_perf {
         let (p50, p95) = flight.perf_p50_p95_ms();
         egui::Window::new("Sim & Perf")
-            .open(&mut hud.win_perf)
+            .open(&mut hud.win_sim_perf)
             .collapsible(true)
             .resizable(false)
-            .default_pos([826.0, 62.0])
-            .default_width(252.0)
-            .frame(dark_window_frame())
+            .fixed_size(Vec2::new(win_w, 210.0))
+            .default_pos(Pos2::new(right_x, screen.top() + 56.0))
+            .constrain_to(screen)
+            .frame(glass_window_frame(opacity))
             .show(ctx, |ui| {
-                kv_row(ui, "Render p50 / p95", &format!("{p50:.1} / {p95:.1} ms"), COMMS_GREEN);
-                kv_row(ui, "Viewport", &format!("{}×{} px", flight.width, flight.height), TEXT_PRIMARY);
-                kv_row(ui, "Warp", &format!("{:.0}x", flight.active_warp), AMBER_CLOCK);
+                kv_row(ui, "Render p50/p95", &format!("{p50:.1} / {p95:.1} ms"), ACCENT_OK);
+                kv_row(ui, "Viewport", &format!("{}x{} px", flight.width, flight.height), TEXT_HI);
+                kv_row(ui, "Warp", &format!("{:.0}x", flight.active_warp), TEXT_HI);
                 ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button(if flight.paused { "Resume" } else { "Pause" }).clicked() {
-                        flight.paused = !flight.paused;
-                    }
-                    if ui.button("-").clicked() {
-                        flight.decrease_warp();
-                    }
-                    if ui.button("+").clicked() {
-                        flight.increase_warp();
-                    }
-                    if ui.selectable_label(flight.adaptive_warp, "Auto").clicked() {
-                        flight.adaptive_warp = !flight.adaptive_warp;
-                    }
-                });
-                ui.separator();
-                ui.label(egui::RichText::new("Camera Presets (V / 1-5 / backtick)").size(10.0).color(TEXT_MUTED));
-                for (idx, preset) in CameraPreset::ALL.iter().enumerate() {
-                    if ui
-                        .selectable_label(flight.camera.preset == *preset, format!("{}  {}", idx + 1, preset.label()))
-                        .clicked()
-                    {
-                        flight.camera.set_preset(*preset, telem.hat_m);
+                ui.label(egui::RichText::new("CAMERA PRESETS (1-5)").font(FontId::monospace(9.5)).color(TEXT_DIM));
+                for (i, &preset) in CameraPreset::ALL.iter().enumerate() {
+                    if ui.selectable_label(flight.camera.preset == preset, format!("{} {}", i + 1, preset.label())).clicked() {
+                        flight.camera.set_preset(preset, telem.hat_m);
                     }
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Restart (F5)").clicked() {
+                    if glass_btn(ui, "Restart (F5)", false, 98.0, 22.0, opacity).clicked() {
                         *action = HudAction::Restart;
                     }
-                    if ui.button("Site Map (M)").clicked() {
+                    if glass_btn(ui, "Site Map (M)", false, 98.0, 22.0, opacity).clicked() {
                         *action = HudAction::OpenSiteSelector;
                     }
                 });
             });
+    }
+}
+
+// ============================================================================
+// 6. ESC PAUSE MODAL (SIM PAUSED) + REAL LIVE PERSISTED SETTINGS & CONTROLS
+// ============================================================================
+
+fn draw_pause_modal(
+    ctx: &egui::Context,
+    screen: Rect,
+    flight: &mut LiveFlightSession,
+    hud: &mut HudState,
+    live_settings: &mut LiveSimSettings,
+    action: &mut HudAction,
+) {
+    // Full-screen dim scrim
+    egui::Area::new(egui::Id::new("hud_pause_scrim"))
+        .fixed_pos(screen.min)
+        .order(egui::Order::Middle)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(4, 7, 12, 168));
+        });
+
+    let modal_w = match hud.pause_subview {
+        PauseSubView::Menu => 320.0_f32,
+        PauseSubView::Settings => 460.0_f32,
+        PauseSubView::Controls => 460.0_f32,
+    };
+
+    egui::Window::new("SIM PAUSED")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(modal_w, 340.0))
+        .order(egui::Order::Foreground)
+        .frame(
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(10, 14, 21, 244))
+                .stroke(Stroke::new(1.0_f32, glass_border_active()))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(18)),
+        )
+        .show(ctx, |ui| {
+            match hud.pause_subview {
+                PauseSubView::Menu => {
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new("SIM PAUSED").font(FontId::monospace(15.0)).color(TEXT_HI));
+                        ui.label(egui::RichText::new("PHYSICS CLOCK FROZEN").font(FontId::monospace(9.5)).color(TEXT_DIM));
+                        ui.add_space(12.0);
+                        let bw = 264.0_f32;
+                        let bh = 32.0_f32;
+                        if glass_btn(ui, "Resume Flight", true, bw, bh, 0.90).clicked() {
+                            hud.pause_modal_open = false;
+                            flight.paused = false;
+                        }
+                        ui.add_space(6.0);
+                        if glass_btn(ui, "Restart Descent", false, bw, bh, 0.85).clicked() {
+                            hud.pause_modal_open = false;
+                            *action = HudAction::Restart;
+                        }
+                        ui.add_space(6.0);
+                        if glass_btn(ui, "Mission Config / Site Select", false, bw, bh, 0.85).clicked() {
+                            hud.pause_modal_open = false;
+                            *action = HudAction::OpenSiteSelector;
+                        }
+                        ui.add_space(6.0);
+                        if glass_btn(ui, "Settings", false, bw, bh, 0.85).clicked() {
+                            hud.pause_subview = PauseSubView::Settings;
+                            hud.settings_status = None;
+                        }
+                        ui.add_space(6.0);
+                        if glass_btn(ui, "Controls", false, bw, bh, 0.85).clicked() {
+                            hud.pause_subview = PauseSubView::Controls;
+                        }
+                        ui.add_space(6.0);
+                        if glass_btn(ui, "Quit to Title", false, bw, bh, 0.85).clicked() {
+                            hud.pause_modal_open = false;
+                            *action = HudAction::ReturnToMenu;
+                        }
+                    });
+                }
+                PauseSubView::Settings => {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("LIVE SETTINGS").font(FontId::monospace(14.0)).color(TEXT_HI));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if glass_btn(ui, "< Back", false, 64.0, 22.0, 0.85).clicked() {
+                                hud.pause_subview = PauseSubView::Menu;
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    ui.horizontal(|ui| {
+                        ui.label("Display Mode:");
+                        if glass_btn(ui, "Borderless Fullscreen", live_settings.borderless_fullscreen, 152.0, 22.0, 0.85).clicked() {
+                            live_settings.borderless_fullscreen = true;
+                        }
+                        if glass_btn(ui, "Windowed", !live_settings.borderless_fullscreen, 88.0, 22.0, 0.85).clicked() {
+                            live_settings.borderless_fullscreen = false;
+                        }
+                    });
+                    ui.add(Slider::new(&mut live_settings.render_scale, 0.50..=1.25).text("Render Scale"));
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut live_settings.vsync, "VSync");
+                        ui.label("FPS Cap:");
+                        for cap in [30u32, 60, 120, 0] {
+                            let lbl = if cap == 0 { "Unl".to_string() } else { format!("{cap}") };
+                            if glass_btn(ui, &lbl, live_settings.fps_cap == cap, 38.0, 20.0, 0.85).clicked() {
+                                live_settings.fps_cap = cap;
+                            }
+                        }
+                    });
+                    ui.add(Slider::new(&mut live_settings.hud_scale, 0.80..=1.25).text("HUD Scale"));
+                    ui.add(Slider::new(&mut live_settings.glass_opacity, 0.45..=0.95).text("Glass Opacity"));
+                    ui.add(Slider::new(&mut live_settings.camera_fov_deg, 30.0..=75.0).text("Camera FOV (°)"));
+                    ui.add(Slider::new(&mut live_settings.mouse_sensitivity, 0.30..=2.50).text("Mouse Sensitivity"));
+                    ui.checkbox(&mut live_settings.invert_y, "Invert Camera Y");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut live_settings.fx_psi_dust, "PSI Dust");
+                        ui.checkbox(&mut live_settings.fx_shadows, "Shadows");
+                        ui.checkbox(&mut live_settings.fx_bloom, "Bloom");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Clock Default:");
+                        if glass_btn(ui, "MET", !live_settings.clock_default_utc, 54.0, 22.0, 0.85).clicked() {
+                            live_settings.clock_default_utc = false;
+                            hud.show_utc = false;
+                        }
+                        if glass_btn(ui, "UTC", live_settings.clock_default_utc, 54.0, 22.0, 0.85).clicked() {
+                            live_settings.clock_default_utc = true;
+                            hud.show_utc = true;
+                        }
+                    });
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if glass_btn(ui, "Apply & Save", true, 120.0, 26.0, 0.90).clicked() {
+                            *live_settings = live_settings.clamped();
+                            match live_settings.save_to_disk() {
+                                Ok(p) => hud.settings_status = Some(format!("Saved {}", p.file_name().unwrap_or_default().to_string_lossy())),
+                                Err(e) => hud.settings_status = Some(format!("Save error: {e}")),
+                            }
+                        }
+                        if glass_btn(ui, "Reset Defaults", false, 120.0, 26.0, 0.85).clicked() {
+                            *live_settings = LiveSimSettings::default();
+                            hud.show_utc = live_settings.clock_default_utc;
+                            hud.settings_status = Some("Defaults restored".into());
+                        }
+                    });
+                    if let Some(ref st) = hud.settings_status {
+                        ui.label(egui::RichText::new(st).font(FontId::monospace(10.0)).color(ACCENT_OK));
+                    }
+                }
+                PauseSubView::Controls => {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("FLIGHT CONTROLS (KSP MAP)").font(FontId::monospace(14.0)).color(TEXT_HI));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if glass_btn(ui, "< Back", false, 64.0, 22.0, 0.85).clicked() {
+                                hud.pause_subview = PauseSubView::Menu;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    kv_row(ui, "Attitude (RCAH)", "W/S Pitch · A/D Yaw · Q/E Roll", TEXT_HI);
+                    kv_row(ui, "Throttle", "Shift Up · Ctrl Dn · Z 100% · X Cut", TEXT_HI);
+                    kv_row(ui, "Systems", "T RCAH · F Hold Inv · R RCS", ACCENT_OK);
+                    kv_row(ui, "RCS Translate", "H/N Fwd/Bk · I/K Dn/Up · J/L L/R", TEXT_HI);
+                    kv_row(ui, "Camera", "V Cycle · 1-5 Presets · ` Reset · Arrows", TEXT_HI);
+                    kv_row(ui, "UI / Sim", "F2 HUD · M Site · ,/. Warp · F11/Alt+Ent FS", ACCENT_ICE);
+                    kv_row(ui, "Pause / Restart", "Esc Pause Modal · Space/P Pause · F5 Reset", TEXT_MID);
+                }
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mat3_to_quat_wxyz(c0: DVec3, c1: DVec3, c2: DVec3) -> [f64; 4] {
+        let m = glam::DMat3::from_cols(c0, c1, c2);
+        let q = glam::DQuat::from_mat3(&m).normalize();
+        [q.w, q.x, q.y, q.z]
+    }
+
+    #[test]
+    fn upright_navball_places_zenith_in_center_of_blue_hemisphere() {
+        // Lander standing upright on lunar surface at (7.5 N, -58.9 E):
+        // body +Z (nose) == local +up, body +X == local east, body +Y == local north.
+        let lat = 7.5_f64.to_radians();
+        let lon = (-58.9_f64).to_radians();
+        let up = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()).normalize();
+        let north = (DVec3::Y - up * up.y).normalize();
+        let east = north.cross(up).normalize();
+        let pos_mci = (up * 1_737_400.0).to_array();
+        let q = mat3_to_quat_wxyz(east, north, up);
+
+        let basis = compute_navball_basis(pos_mci, [0.0; 3], q);
+        assert!(
+            basis.enu_up.z > 0.999 && basis.enu_up.x.abs() < 1e-4 && basis.enu_up.y.abs() < 1e-4,
+            "upright lander must place zenith dead-center in blue hemisphere, got {:?}",
+            basis.enu_up
+        );
+    }
+
+    #[test]
+    fn horizontal_navball_places_blue_sky_on_top_with_level_horizon() {
+        // Spacecraft flying level toward North:
+        // body +Z (nose) == north, body +X == east, body +Y (dorsal) == +up.
+        let lat = 7.5_f64.to_radians();
+        let lon = (-58.9_f64).to_radians();
+        let up = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()).normalize();
+        let north = (DVec3::Y - up * up.y).normalize();
+        let east = north.cross(up).normalize();
+        let pos_mci = (up * 1_752_000.0).to_array();
+        let vel_mci = (north * 1650.0).to_array();
+        // Right-handed body frame: +Z = north (nose), +Y = up (dorsal), +X = Y × Z = up × north = -east (port)
+        let q = mat3_to_quat_wxyz(up.cross(north).normalize(), up, north);
+
+        let basis = compute_navball_basis(pos_mci, vel_mci, q);
+        assert!(
+            basis.enu_up.y > 0.999 && basis.enu_up.x.abs() < 1e-4 && basis.enu_up.z.abs() < 1e-4,
+            "level horizontal flight must place blue sky on top (+Y) with dead-level horizon, got {:?}",
+            basis.enu_up
+        );
+        assert!(
+            basis.hdg_deg < 0.5 || basis.hdg_deg > 359.5,
+            "heading north must read ~0 deg, got {}",
+            basis.hdg_deg
+        );
+        let pg = basis.prograde.expect("prograde present");
+        assert!(pg.z > 0.999, "prograde must align with nose, got {:?}", pg);
+    }
+
+    #[test]
+    fn format_full_utc_includes_date_and_seconds() {
+        let s = format_full_utc("2027-02-15T23:59:50Z", 25.0);
+        assert_eq!(s, "2027-02-16 00:00:15 UTC");
     }
 }

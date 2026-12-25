@@ -88,6 +88,9 @@ pub struct FlightCamera {
     pub pitch_deg: f64,
     pub distance_m: f64,
     pub pan_enu: [f64; 3],
+    pub fovy_deg: f32,
+    pub mouse_sensitivity: f32,
+    pub invert_y: bool,
 }
 
 impl Default for FlightCamera {
@@ -100,6 +103,9 @@ impl Default for FlightCamera {
             pitch_deg: pitch,
             distance_m: dist,
             pan_enu: [0.0; 3],
+            fovy_deg: 44.0,
+            mouse_sensitivity: 1.0,
+            invert_y: false,
         }
     }
 }
@@ -130,8 +136,10 @@ impl FlightCamera {
 
     pub fn orbit(&mut self, dx_px: f32, dy_px: f32) {
         self.user_override = true;
-        self.yaw_deg = (self.yaw_deg - dx_px as f64 * 0.35).rem_euclid(360.0);
-        self.pitch_deg = (self.pitch_deg + dy_px as f64 * 0.30).clamp(-35.0, 86.0);
+        let sens = self.mouse_sensitivity.clamp(0.3, 2.5) as f64;
+        let y_sign = if self.invert_y { -1.0 } else { 1.0 };
+        self.yaw_deg = (self.yaw_deg - dx_px as f64 * 0.35 * sens).rem_euclid(360.0);
+        self.pitch_deg = (self.pitch_deg + dy_px as f64 * 0.30 * sens * y_sign).clamp(-35.0, 86.0);
     }
 
     pub fn pan(&mut self, dx_px: f32, dy_px: f32) {
@@ -186,7 +194,7 @@ impl FlightCamera {
             target,
             up: Some(up),
             z_near,
-            fovy_deg: if self.preset == CameraPreset::EngineBellTvc { 34.0 } else { 44.0 },
+            fovy_deg: if self.preset == CameraPreset::EngineBellTvc { (self.fovy_deg * 0.78).clamp(24.0, 60.0) } else { self.fovy_deg.clamp(30.0, 75.0) },
             sun_dir: Some(sun_dir),
             ambient: Some(0.0083),
             exposure: Some(render::vfx::unified_surface_exposure(elev as f32)),
@@ -595,6 +603,12 @@ impl LiveFlightSession {
     }
 
     /// Dynamically resize the offscreen 3D render target to match actual physical viewport pixels.
+    pub fn apply_live_settings(&mut self, s: &crate::live_settings::LiveSimSettings) {
+        self.camera.fovy_deg = s.camera_fov_deg;
+        self.camera.mouse_sensitivity = s.mouse_sensitivity;
+        self.camera.invert_y = s.invert_y;
+    }
+
     pub fn resize_if_needed(&mut self, width: u32, height: u32) {
         let w = (width.clamp(320, 3840) / 2) * 2;
         let h = (height.clamp(200, 2160) / 2) * 2;
