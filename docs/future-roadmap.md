@@ -68,6 +68,42 @@ Structured multi-mission engineering program in which the user acts as GNC, avio
   - RF link-budget attenuation curves and antenna gain patterns
   - ECLSS process-flow and pressure-relief schematics
 
+#### Program Communications & Optional LLM Layer (Hybrid Architecture)
+
+- **Deterministic Core:** All mission requirements, tolerances, budgets, deadlines, ICD tables, and telemetry evaluations remain strictly structured data (`TOML` / `JSON`).
+- **Optional BYO-API-Key LLM Adapter:** Strictly grounded in active mission data, ICD excerpts, and actual run telemetry to drive coworker emails, team chat threads, review-board Q&A, and debugging pushback — **never** inventing or overriding numeric specs.
+- **Offline Scripted Fallback:** Full deterministic message templates operate when no API key is configured.
+
+#### Program Lifecycle & Engineering Tooling
+
+- **Telemetry-Grounded Review Boards & Anomaly Reports:** PDR/CDR/FRR review boards and post-run anomaly reports citing exact simulation trace events and threshold violations.
+- **Engineering Change Orders (ECOs) & Mid-Program Shifts:** Formal requirement changes mid-campaign (e.g., payload mass growth, launch-window slip altering solar elevation, vendor IMU errata) forcing live engineering re-trades.
+- **Procurement & Vendor Part Catalog:** Hardware selection across sensors, valves, radios, batteries, and flight computers trading cost, mass, power, noise, reliability, and lead time.
+- **Post-Flight Forensics & Run Diffing:** ΔV waterfall breakdowns, phase portraits, and power/thermal margin timelines overlaid against prior runs or formal acceptance envelopes.
+- **Internal Issue Tracker & Vendor Bulletins:** Diegetic issue logs tracking errata, valve/silicon bugs, and updated calibration curves evolving across the program timeline.
+
+#### Department Ownership & Role Switching
+
+Modular subsystem ownership lets the user choose which department(s) to own per mission or swap roles between phases or mid-program:
+
+- **GNC & Flight Software** — guidance laws, filters, control allocation, abort modes.
+- **Propulsion & Fluid Systems** — valve sequencing, tank ullage/pressurization, ignition, slosh margins.
+- **Avionics & Data Buses** — CAN/RS232/GPIO wiring, timing, watchdogs, redundancy voting.
+- **RF & Communications** — link budgets, antenna pointing, occultation scheduling, ranging/Doppler.
+- **Power & Thermal** — battery/array sizing, bus-bar switching, heater/radiator loops.
+- **ECLSS & Resource Flow** — for crewed programs: O₂/N₂/CO₂/water/coolant directed-graph routing and leak isolation.
+- **Mission Control / Flight Dynamics** — trajectory/launch-window design, go/no-go polls, anomaly response.
+
+Unselected departments execute **contract-compliant baseline modules** meeting published ICD interfaces (occasionally shipping realistic defects or errata in harder campaigns), so every department integrates cleanly across shared simulator interfaces without forcing one user to micromanage every subsystem simultaneously.
+
+#### Additional Buildable Artifacts & Features
+
+- **Hardware-in-the-Loop (HIL) & Unit Test Harnesses:** Automated regression scripts authored against sensor/actuator stubs prior to flight certification.
+- **Abort & Contingency Logic Trees:** Powered-ascent aborts, divert-to-backup-site rules, and safe-mode transitions.
+- **Ground-Station / Telemetry Dashboards & Command Macros:** Custom operator displays, alarm thresholds, and scheduled pass scripts.
+- **Mission Payload & Science Operations:** Deployment sequences, pointing/power schedules, and data-downlink budgets.
+- **Launch-Window & Trajectory Planning:** Transfer/phasing burn design, lighting-angle optimization, and Earth-visibility scheduling.
+
 ---
 
 ## Tiered Campaign Rollout
