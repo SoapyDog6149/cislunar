@@ -281,17 +281,10 @@ pub fn show(ui: &mut Ui, state: &mut BootSplashState, progress: &LoaderProgress)
         );
     }
 
-    // Clean, chrome-free skip hotkeys: Escape, Space, or clicking the splash.
-    let skip_key = ui.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::Space));
-    let clicked = ui
-        .interact(rect, ui.id().with("boot_splash_click"), egui::Sense::click())
-        .clicked();
-
-    if skip_key || clicked {
-        BootAction::ContinueToMenu
-    } else {
-        BootAction::None
-    }
+    // Phase 4E: ignore raw mouse clicks / double-clicks on boot/splash viewport so
+    // double-clicking during startup cannot skip boot or loading.
+    let _ = progress;
+    BootAction::None
 }
 
 /// Per-photo cover-fit framing bias so key orbital subjects stay balanced

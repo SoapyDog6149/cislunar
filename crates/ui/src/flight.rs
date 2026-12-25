@@ -17,7 +17,7 @@ use render::{
 };
 use sim::constants::MOON_RADIUS_M;
 use sim::contact::BoulderCollider;
-use sim::pdi_sim::{PdiDescentSim, PdiTelemetry};
+use sim::pdi_sim::{PdiDescentSim, PdiTelemetry, SimStartSituation};
 use sim::terrain_eval::TerrainEval;
 
 use crate::contracts::{LoaderHandle, LoaderProgress, LoaderStage, QualityTier, ScenarioManifest};
@@ -447,6 +447,17 @@ impl Default for InteractiveFlightControl {
 }
 
 impl InteractiveFlightControl {
+    /// Phase 4E interactive flight spawn default: autopilot OFF (manual/RCAH idle, 0% throttle).
+    pub fn default_interactive() -> Self {
+        Self {
+            manual_override: true,
+            rcah_enabled: true,
+            rcs_enabled: true,
+            manual_throttle: 0.0,
+            ..Self::default()
+        }
+    }
+
     pub fn rcah_effective(&self) -> bool {
         self.rcah_enabled ^ self.rcah_temp_invert
     }
@@ -822,6 +833,33 @@ impl RealScenarioLoader {
         self.cancel();
         let lat = scenario.latitude_deg;
         let lon = scenario.longitude_deg;
+        let lon_east = lon.rem_euclid(360.0);
+        let situation = match scenario.start_phase_id.as_str() {
+            "orbit" | "poi" => {
+                let pe_km = if scenario.perilune_alt_km > 1.0 {
+                    scenario.perilune_alt_km
+                } else if scenario.starting_altitude_km > 20.0 {
+                    scenario.starting_altitude_km
+                } else {
+                    100.0
+                };
+                let ap_km = scenario.apolune_alt_km.max(pe_km);
+                SimStartSituation::Orbit {
+                    apolune_alt_m: ap_km * 1_000.0,
+                    perilune_alt_m: pe_km * 1_000.0,
+                    inclination_deg: if scenario.inclination_deg.abs() > 1e-3 {
+                        scenario.inclination_deg
+                    } else {
+                        28.5
+                    },
+                }
+            }
+            "hg" => SimStartSituation::HighGate,
+            "lg" => SimStartSituation::LowGate,
+            "hover" => SimStartSituation::TerminalHover,
+            "landed" => SimStartSituation::Landed,
+            _ => SimStartSituation::Pdi,
+        };
         let r_tier = map_quality_tier(quality_tier);
         let assets_root = PathBuf::from("assets");
         let (tx, rx) = mpsc::channel();
@@ -867,10 +905,10 @@ impl RealScenarioLoader {
                     caption: "Initializing 6-DOF sim, lander CAD rig & Phase 4A propulsion FX...".into(),
                 });
                 let te = sess
-                    .create_pak_terrain_eval(lat, lon)
+                    .create_pak_terrain_eval(lat, lon_east)
                     .expect("pak terrain eval available");
-                let boulders = load_site_boulders(lat, lon, &te);
-                let sim = PdiDescentSim::new(lat, lon, te, boulders);
+                let boulders = load_site_boulders(lat, lon_east, &te);
+                let sim = PdiDescentSim::new_with_situation(lat, lon_east, situation, te, boulders);
                 let init_telem = sim.last_telem;
                 let tvc = TvcState::default();
                 let bell_thermal = BellThermalState::default();
@@ -934,12 +972,12 @@ impl RealScenarioLoader {
                     footpad_imprint: 0.0,
                     cutoff_t_s: None,
                     paused: false,
-                    adaptive_warp: true,
+                    adaptive_warp: false,
                     manual_warp: 1.0,
-                    active_warp: 16.0,
+                    active_warp: 1.0,
                     show_hud: true,
                     show_prop_panel: false,
-                    control: InteractiveFlightControl::default(),
+                    control: InteractiveFlightControl::default_interactive(),
                     frame_times_ms: VecDeque::with_capacity(120),
                     latest_frame: frame0,
                     stage_timings_ms: timings,
@@ -1036,5 +1074,13 @@ mod tests {
         let sites = crate::mock::catalog_sites();
         assert!(sites.iter().any(|s| (s.latitude_deg - 7.5).abs() < 1e-6 && (s.longitude_deg - (-58.9)).abs() < 1e-6));
         assert!(sites.iter().any(|s| (s.latitude_deg - 8.2).abs() < 1e-6 && (s.longitude_deg - (-58.9)).abs() < 1e-6));
+    }
+
+    #[test]
+    fn interactive_spawn_defaults_to_1x_and_autopilot_off() {
+        let ctrl = InteractiveFlightControl::default_interactive();
+        assert!(ctrl.manual_override, "interactive spawn must start with autopilot OFF");
+        assert!(ctrl.rcah_enabled, "RCAH attitude hold should be armed on manual spawn");
+        assert_eq!(ctrl.manual_throttle, 0.0, "interactive spawn must start with 0% throttle");
     }
 }

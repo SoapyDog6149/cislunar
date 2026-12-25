@@ -133,6 +133,14 @@ pub struct ScenarioManifest {
     pub epoch_utc: String,
     pub starting_altitude_km: f64,
     pub lighting_summary: String,
+    #[serde(default)]
+    pub start_phase_id: String,
+    #[serde(default)]
+    pub apolune_alt_km: f64,
+    #[serde(default)]
+    pub perilune_alt_km: f64,
+    #[serde(default)]
+    pub inclination_deg: f64,
 }
 
 /// Individual step inside a boot or scenario load sequence.

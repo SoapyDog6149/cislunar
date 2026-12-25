@@ -675,6 +675,10 @@ pub fn default_scenario() -> ScenarioManifest {
         epoch_utc: "2026-03-14 04:12 UTC".to_owned(),
         starting_altitude_km: 15.0,
         lighting_summary: "Low Sun · 8.4° Grazing".to_owned(),
+        start_phase_id: "pdi".to_owned(),
+        apolune_alt_km: 120.0,
+        perilune_alt_km: 100.0,
+        inclination_deg: 28.5,
     }
 }
 

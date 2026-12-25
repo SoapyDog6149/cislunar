@@ -328,7 +328,8 @@ impl LanderCpu {
                     let r_min = ((p0[0] - cx).hypot(p0[2] - cz))
                         .min((p1[0] - cx).hypot(p1[2] - cz))
                         .min((p2[0] - cx).hypot(p2[2] - cz));
-                    if y_max <= 0.245 && flat_y && r_min < 0.195 {
+                    // Phase 4E: strip flat CAD exit-cap / closed-mouth triangles (measured y=0.211..0.240, r<=0.228).
+                    if y_max <= 0.245 && flat_y && r_min < 0.228 {
                         continue;
                     }
                     for &idx in &[i0, i1, i2] {

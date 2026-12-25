@@ -1226,10 +1226,10 @@ pub fn append_collar_edge_skirts_mesh(
             }
             let p = positions_f64[vi as usize];
             let r = (p[0].hypot(p[2])).hypot(p[1]).max(1.0);
-            let depth = (6.0_f64)
-                .max(edge_len * 0.45)
-                .min(800.0)
-                .min(r * 0.0025);
+            let depth = (24.0_f64)
+                .max(edge_len * 0.65)
+                .min(1200.0)
+                .min(r * 0.0035);
             let scale = ((r - depth) / r).max(0.985);
             let p64 = [p[0] * scale, p[1] * scale, p[2] * scale];
             let sid = next;
@@ -1426,8 +1426,8 @@ fn stitch_collar_ring_gaps(
                 let cb = polar(b).0;
                 ca >= boundary - 1e-12
                     && cb >= boundary - 1e-12
-                    && ca <= boundary + c_sp * 1.05
-                    && cb <= boundary + c_sp * 1.05
+                    && ca <= boundary + c_sp * 1.18
+                    && cb <= boundary + c_sp * 1.18
                     && ca < c_out - c_sp * 0.5
                     && cb < c_out - c_sp * 0.5
             })
@@ -1464,7 +1464,7 @@ fn stitch_collar_ring_gaps(
             let mut k = kp;
             let mut guard = 0;
             while k != kq && guard <= m {
-                k = (k + m - 1) % m;
+                k = if ccw { (k + m - 1) % m } else { (k + 1) % m };
                 chain.push(k);
                 guard += 1;
             }
@@ -2443,4 +2443,59 @@ mod tests {
         );
     }
 
+
+
+    #[test]
+    fn collar_ring_stitch_and_skirts_have_zero_interior_gaps() {
+        let root = assets_root();
+        let Ok(dem) = GlobalLdem::load_preferred(&root) else {
+            return;
+        };
+        for tier in [CollarTier::High, CollarTier::Mid, CollarTier::Low] {
+            let (mut mesh, mut pos64) = build_sldem_clipmap_levels_f64(
+                &dem,
+                None,
+                None,
+                7.5,
+                301.1,
+                tier.levels(),
+                true,
+            )
+            .expect("build collar");
+            let max_outer = tier.levels().last().unwrap().1;
+            // Count open boundary edges strictly inside the outermost ring (ring seams).
+            let mut edge_cnt: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
+            for tri in mesh.indices.chunks_exact(3) {
+                for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                    let k = if a < b { (a, b) } else { (b, a) };
+                    *edge_cnt.entry(k).or_insert(0) += 1;
+                }
+            }
+            let mut interior_open = 0usize;
+            for (&(a, b), &cnt) in &edge_cnt {
+                if cnt == 1 {
+                    let cheb = |v: u32| -> f64 {
+                        let p = pos64[v as usize];
+                        let r = (p[0].hypot(p[2])).hypot(p[1]).max(1.0);
+                        let lat = (p[1] / r).clamp(-1.0, 1.0).asin().to_degrees();
+                        let lon = p[2].atan2(p[0]).to_degrees().rem_euclid(360.0);
+                        let mut dlon = lon - 301.1;
+                        if dlon > 180.0 { dlon -= 360.0; } else if dlon < -180.0 { dlon += 360.0; }
+                        (lat - 7.5).abs().max(dlon.abs())
+                    };
+                    if cheb(a) < max_outer * 0.90 && cheb(b) < max_outer * 0.90 {
+                        interior_open += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                interior_open, 0,
+                "CollarTier::{:?} has {} unstitched interior ring-seam edges (causes horizontal terrain tears)",
+                tier, interior_open
+            );
+            let before = mesh.indices.len();
+            append_collar_edge_skirts_mesh(&mut mesh, &mut pos64);
+            assert!(mesh.indices.len() > before, "outer skirts must be appended");
+        }
+    }
 }

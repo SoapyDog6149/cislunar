@@ -606,8 +606,8 @@ pub fn engine_glow_quads_gimbaled(tvc: &TvcState) -> CpuMesh {
     let wall_base = vertices.len() as u32;
     for r_idx in 0..=rings {
         let v = r_idx as f32 / rings as f32; // 0 = hot throat, 1 = exit lip
-        let y_row = y_throat + v * ((c[1] + 0.006) - y_throat);
-        let r_row = r_throat + (0.193_f32 - r_throat) * v.powf(0.72);
+        let y_row = y_throat + v * ((c[1] + 0.002) - y_throat);
+        let r_row = r_throat + (0.200_f32 - r_throat) * v.powf(0.72);
         for s in 0..=segs {
             let u = s as f32 / segs as f32;
             let phi = u * std::f32::consts::TAU;

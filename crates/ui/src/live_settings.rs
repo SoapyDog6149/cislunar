@@ -1,7 +1,16 @@
-//! Real, live-applied and disk-persisted simulator settings (`cislunar_settings.toml`).
+//! Real, live-applied and OS-persisted simulator settings & floating HUD layout.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct FloatingWindowState {
+    pub open: bool,
+    pub collapsed: bool,
+    pub pos: Option<[f32; 2]>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -19,6 +28,7 @@ pub struct LiveSimSettings {
     pub fx_shadows: bool,
     pub fx_bloom: bool,
     pub clock_default_utc: bool,
+    pub windows: BTreeMap<String, FloatingWindowState>,
 }
 
 impl Default for LiveSimSettings {
@@ -37,23 +47,48 @@ impl Default for LiveSimSettings {
             fx_shadows: true,
             fx_bloom: true,
             clock_default_utc: false,
+            windows: BTreeMap::new(),
         }
     }
 }
 
 impl LiveSimSettings {
+    /// Stable per-user OS config path:
+    /// - Windows: `%APPDATA%\Cislunar\config.toml`
+    /// - Linux / Unix: `$XDG_CONFIG_HOME/cislunar/config.toml` or `$HOME/.config/cislunar/config.toml`
     pub fn config_path() -> PathBuf {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                return dir.join("cislunar_settings.toml");
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                return PathBuf::from(appdata).join("Cislunar").join("config.toml");
+            }
+            if let Some(home) = std::env::var_os("USERPROFILE") {
+                return PathBuf::from(home)
+                    .join("AppData")
+                    .join("Roaming")
+                    .join("Cislunar")
+                    .join("config.toml");
             }
         }
-        PathBuf::from("cislunar_settings.toml")
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+                if !xdg.is_empty() {
+                    return PathBuf::from(xdg).join("cislunar").join("config.toml");
+                }
+            }
+            if let Some(home) = std::env::var_os("HOME") {
+                return PathBuf::from(home)
+                    .join(".config")
+                    .join("cislunar")
+                    .join("config.toml");
+            }
+        }
+        PathBuf::from("cislunar_config.toml")
     }
 
-    pub fn load_from_disk() -> Self {
-        let path = Self::config_path();
-        if let Ok(raw) = std::fs::read_to_string(&path) {
+    pub fn load_from_path(path: &Path) -> Self {
+        if let Ok(raw) = std::fs::read_to_string(path) {
             if let Ok(parsed) = toml::from_str::<Self>(&raw) {
                 return parsed.clamped();
             }
@@ -61,11 +96,29 @@ impl LiveSimSettings {
         Self::default()
     }
 
-    pub fn save_to_disk(&self) -> Result<PathBuf, String> {
-        let path = Self::config_path();
+    pub fn load_from_disk() -> Self {
+        Self::load_from_path(&Self::config_path())
+    }
+
+    /// Atomic save (write sibling `.tmp` + rename) so config survives crashes and restarts.
+    pub fn save_to_path(&self, path: &Path) -> Result<PathBuf, String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
         let text = toml::to_string_pretty(&self.clamped()).map_err(|e| e.to_string())?;
-        std::fs::write(&path, text).map_err(|e| e.to_string())?;
-        Ok(path)
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).or_else(|_| {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path)
+        }).map_err(|e| e.to_string())?;
+        Ok(path.to_path_buf())
+    }
+
+    pub fn save_to_disk(&self) -> Result<PathBuf, String> {
+        self.save_to_path(&Self::config_path())
     }
 
     pub fn clamped(&self) -> Self {
@@ -84,14 +137,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn live_settings_roundtrip_toml() {
+    fn live_settings_and_window_layout_os_roundtrip() {
         let mut s = LiveSimSettings::default();
         s.camera_fov_deg = 52.0;
         s.glass_opacity = 0.68;
         s.clock_default_utc = true;
         s.invert_y = true;
-        let encoded = toml::to_string_pretty(&s).expect("encode toml");
-        let decoded: LiveSimSettings = toml::from_str(&encoded).expect("decode toml");
+        s.windows.insert(
+            "delta_v".into(),
+            FloatingWindowState {
+                open: true,
+                collapsed: false,
+                pos: Some([124.5, 210.0]),
+            },
+        );
+        s.windows.insert(
+            "gnc_orbital".into(),
+            FloatingWindowState {
+                open: true,
+                collapsed: true,
+                pos: Some([980.0, 145.25]),
+            },
+        );
+        let tmp_dir = std::env::temp_dir().join(format!("cislunar_cfg_test_{}", std::process::id()));
+        let cfg_path = tmp_dir.join("config.toml");
+        s.save_to_path(&cfg_path).expect("atomic save");
+        let decoded = LiveSimSettings::load_from_path(&cfg_path);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         assert_eq!(s, decoded);
+        let path_str = LiveSimSettings::config_path().to_string_lossy().to_lowercase();
+        assert!(path_str.contains("cislunar") && path_str.ends_with("config.toml"));
     }
 }

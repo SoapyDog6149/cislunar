@@ -945,6 +945,10 @@ impl MissionConfigState {
             epoch_utc: self.epoch_utc_string(),
             starting_altitude_km: start_alt_km,
             lighting_summary: self.lighting_summary(),
+            start_phase_id: phase_id.to_owned(),
+            apolune_alt_km: self.orbital.apolune_alt_km,
+            perilune_alt_km: self.orbital.perilune_alt_km,
+            inclination_deg: self.orbital.inclination_deg,
         }
     }
 
@@ -2165,8 +2169,10 @@ fn draw_site_card(ui: &mut Ui, state: &mut MissionConfigState) {
         match state.map_mode {
             MapZoomMode::Wide => {
                 let (sun_lat, sun_lon) = state.globe_sun_lat_lon();
-                let out_w = (map_w.round() as u32).clamp(240, 420);
-                let out_h = (map_h.round() as u32).clamp(140, 240);
+                // Phase 4E: enforce strict 1:1 isotropic lunar globe aspect ratio matching map_rect.
+                let out_h = 260_u32;
+                let aspect = (map_w / map_h.max(1.0_f32)).clamp(0.5_f32, 3.5_f32);
+                let out_w = ((out_h as f32) * aspect).round().clamp(160.0_f32, 760.0_f32) as u32;
                 let globe_tex = state.lunar_map.get_or_render_globe(
                     ui.ctx(),
                     state.map_center_lat,
@@ -2743,13 +2749,7 @@ fn paint_lunar_globe_3d(
             }
         }
 
-        painter.text(
-            Pos2::new(rect.left() + 8.0_f32, rect.bottom() - 6.0_f32),
-            Align2::LEFT_BOTTOM,
-            "orbit alt scaled",
-            FontId::monospace(8.0_f32),
-            Color32::from_rgba_unmultiplied(170, 182, 196, 155),
-        );
+        // Phase 4E: true unscaled 3D Keplerian orbit (removed "orbit alt scaled" label).
     }
 
     // Active pin marker projected onto the visible hemisphere.
@@ -3539,5 +3539,45 @@ mod tests {
                 assert!(tl1 > tl0 && tl1 <= 360.0);
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod phase4e_selector_tests {
+    use super::*;
+
+    #[test]
+    fn lunar_globe_disk_is_isotropic_one_to_one() {
+        let out_h = 260_u32;
+        let out_w = ((out_h as f32) * (650.0_f32 / 280.0_f32)).round() as u32;
+        let img = render_3d_moon_globe(None, 7.5, -58.9, 10.0, -58.9, 2.65, true, out_w, out_h);
+        let bg = Color32::from_rgb(7, 10, 15);
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (usize::MAX, 0usize, usize::MAX, 0usize);
+        for y in 0..img.size[1] {
+            for x in 0..img.size[0] {
+                if img.pixels[y * img.size[0] + x] != bg {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        let disk_w = (max_x - min_x + 1) as i32;
+        let disk_h = (max_y - min_y + 1) as i32;
+        assert!(disk_w > 100 && disk_h > 100, "disk too small: {disk_w}x{disk_h}");
+        assert!(
+            (disk_w - disk_h).abs() <= 1,
+            "lunar globe disk must be 1:1 circular, got {disk_w}x{disk_h}"
+        );
+    }
+
+    #[test]
+    fn keplerian_orbit_100x120_is_true_unscaled_radius() {
+        let rp = visual_orbit_radius(100.0);
+        let ra = visual_orbit_radius(120.0);
+        assert!((rp - 1.057557).abs() < 0.001, "expected 1.0576 R_moon, got {rp}");
+        assert!((ra - 1.069069).abs() < 0.001, "expected 1.0691 R_moon, got {ra}");
     }
 }

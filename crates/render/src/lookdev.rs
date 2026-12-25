@@ -1781,10 +1781,10 @@ fn align_collar_to_l8_fast(
                 })
                 .clone();
         }
-        let h_dem = match last_tile.as_deref() {
-            Some(tile) => sample_tile_bicubic_f32(tile, local) as f64,
-            None => 0.0,
+        let Some(tile) = last_tile.as_deref() else {
+            continue;
         };
+        let h_dem = sample_tile_bicubic_f32(tile, local) as f64;
         let r_new = r_old + (MOON_RADIUS_M + h_dem - r_old) * w;
         *p64 = [u.x * r_new, u.y * r_new, u.z * r_new];
         vtx.position = [p64[0] as f32, p64[1] as f32, p64[2] as f32];

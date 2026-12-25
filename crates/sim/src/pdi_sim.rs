@@ -30,6 +30,7 @@ use crate::terrain_eval::{TerrainEval, TileHeightProvider};
 /// Flight phase of the closed-loop 6-DOF PDI -> Touchdown simulation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PdiPhase {
+    Orbit,
     PdiBraking,
     Approach,
     TerminalDescent,
@@ -37,9 +38,31 @@ pub enum PdiPhase {
     LandedRest,
 }
 
+/// Interactive starting flight situation for arbitrary lunar landing sites.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SimStartSituation {
+    /// True Keplerian lunar orbit passing over the target site at perilune.
+    Orbit {
+        apolune_alt_m: f64,
+        perilune_alt_m: f64,
+        inclination_deg: f64,
+    },
+    /// Powered Descent Initiation (~15.25 km periapsis uprange of site).
+    Pdi,
+    /// High Gate approach (~2.5 km AGL uprange of site).
+    HighGate,
+    /// Low Gate terminal approach (~500 m AGL uprange of site).
+    LowGate,
+    /// Terminal hover (~80 m AGL directly over site).
+    TerminalHover,
+    /// Landed at rest on the local terrain surface at site.
+    Landed,
+}
+
 impl PdiPhase {
     pub fn as_str(self) -> &'static str {
         match self {
+            PdiPhase::Orbit => "ORBIT",
             PdiPhase::PdiBraking => "PDI_BRAKING",
             PdiPhase::Approach => "APPROACH",
             PdiPhase::TerminalDescent => "TERMINAL_DESCENT",
@@ -52,6 +75,7 @@ impl PdiPhase {
 impl PdiPhase {
     pub fn label(self) -> &'static str {
         match self {
+            PdiPhase::Orbit => "orbit",
             PdiPhase::PdiBraking => "pdi_braking",
             PdiPhase::Approach => "approach",
             PdiPhase::TerminalDescent => "terminal",
@@ -392,12 +416,183 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
         }
     }
 
+    /// Initialize Nova-C at an arbitrary lunar coordinate and starting situation
+    /// (true Keplerian Orbit, PDI, High Gate, Low Gate, Terminal Hover, or Landed).
+    /// Keeps `PdiDescentSim::new()` bit-identical for headless autopilot benchmarks.
+    pub fn new_with_situation(
+        site_lat_deg: f64,
+        site_lon_east_deg: f64,
+        situation: SimStartSituation,
+        terrain_eval: TerrainEval<P>,
+        boulders: Vec<BoulderCollider>,
+    ) -> Self {
+        let mut sim = Self::new(site_lat_deg, site_lon_east_deg, terrain_eval, boulders);
+        let (pos_mci, vel_mci, att, phase, throttle, range_m, alt_agl_m, v_vert, v_horiz, tilt_deg) =
+            match situation {
+                SimStartSituation::Pdi => return sim,
+                SimStartSituation::Orbit {
+                    apolune_alt_m,
+                    perilune_alt_m,
+                    inclination_deg,
+                } => {
+                    let pe_alt = perilune_alt_m.min(apolune_alt_m).max(5_000.0);
+                    let ap_alt = apolune_alt_m.max(perilune_alt_m).max(pe_alt);
+                    let r_pe = MOON_RADIUS_M + pe_alt;
+                    let r_ap = MOON_RADIUS_M + ap_alt;
+                    let v_pe = (MOON_MU_M3_S2 * (2.0 / r_pe - 2.0 / (r_ap + r_pe))).sqrt();
+                    let pos_mci = Vec3::new(
+                        sim.site_dir[0] * r_pe,
+                        sim.site_dir[1] * r_pe,
+                        sim.site_dir[2] * r_pe,
+                    );
+                    let lat_rad = site_lat_deg.to_radians();
+                    let inc_rad = inclination_deg.clamp(0.0, 180.0).to_radians();
+                    let cos_lat = lat_rad.cos().abs().max(1e-4);
+                    let cos_az = (inc_rad.cos() / cos_lat).clamp(-1.0, 1.0);
+                    let sin_az = (1.0 - cos_az * cos_az).max(0.0).sqrt();
+                    let vel_dir = normalize3([
+                        sim.site_east[0] * cos_az + sim.site_north[0] * sin_az,
+                        sim.site_east[1] * cos_az + sim.site_north[1] * sin_az,
+                        sim.site_east[2] * cos_az + sim.site_north[2] * sin_az,
+                    ]);
+                    let vel_mci = Vec3::new(vel_dir[0] * v_pe, vel_dir[1] * v_pe, vel_dir[2] * v_pe);
+                    let att = attitude_from_body_z_x(
+                        Vec3::new(-vel_dir[0], -vel_dir[1], -vel_dir[2]),
+                        Vec3::new(sim.site_dir[0], sim.site_dir[1], sim.site_dir[2]),
+                    );
+                    (pos_mci, vel_mci, att, PdiPhase::Orbit, 0.0, 0.0, pe_alt - sim.site_ground_h_m, 0.0, v_pe, 90.0)
+                }
+                SimStartSituation::HighGate => {
+                    let alt_m = 2_500.0;
+                    let uprange_m = 6_500.0;
+                    let r = MOON_RADIUS_M + sim.site_ground_h_m + alt_m;
+                    let theta = uprange_m / r;
+                    let pos_dir = normalize3([
+                        sim.site_dir[0] * theta.cos() - sim.site_east[0] * theta.sin(),
+                        sim.site_dir[1] * theta.cos() - sim.site_east[1] * theta.sin(),
+                        sim.site_dir[2] * theta.cos() - sim.site_east[2] * theta.sin(),
+                    ]);
+                    let east_dir = normalize3([
+                        sim.site_east[0] * theta.cos() + sim.site_dir[0] * theta.sin(),
+                        sim.site_east[1] * theta.cos() + sim.site_dir[1] * theta.sin(),
+                        sim.site_east[2] * theta.cos() + sim.site_dir[2] * theta.sin(),
+                    ]);
+                    let v_h = 145.0;
+                    let v_v = -22.0;
+                    let pos_mci = Vec3::new(pos_dir[0] * r, pos_dir[1] * r, pos_dir[2] * r);
+                    let vel_mci = Vec3::new(
+                        east_dir[0] * v_h + pos_dir[0] * v_v,
+                        east_dir[1] * v_h + pos_dir[1] * v_v,
+                        east_dir[2] * v_h + pos_dir[2] * v_v,
+                    );
+                    let z_b = normalize3([
+                        pos_dir[0] * 0.72 - east_dir[0] * 0.69,
+                        pos_dir[1] * 0.72 - east_dir[1] * 0.69,
+                        pos_dir[2] * 0.72 - east_dir[2] * 0.69,
+                    ]);
+                    let att = attitude_from_body_z_x(
+                        Vec3::new(z_b[0], z_b[1], z_b[2]),
+                        Vec3::new(sim.site_north[0], sim.site_north[1], sim.site_north[2]),
+                    );
+                    (pos_mci, vel_mci, att, PdiPhase::Approach, 0.0, uprange_m, alt_m, v_v, v_h, 44.0)
+                }
+                SimStartSituation::LowGate => {
+                    let alt_m = 500.0;
+                    let uprange_m = 1_200.0;
+                    let r = MOON_RADIUS_M + sim.site_ground_h_m + alt_m;
+                    let theta = uprange_m / r;
+                    let pos_dir = normalize3([
+                        sim.site_dir[0] * theta.cos() - sim.site_east[0] * theta.sin(),
+                        sim.site_dir[1] * theta.cos() - sim.site_east[1] * theta.sin(),
+                        sim.site_dir[2] * theta.cos() - sim.site_east[2] * theta.sin(),
+                    ]);
+                    let east_dir = normalize3([
+                        sim.site_east[0] * theta.cos() + sim.site_dir[0] * theta.sin(),
+                        sim.site_east[1] * theta.cos() + sim.site_dir[1] * theta.sin(),
+                        sim.site_east[2] * theta.cos() + sim.site_dir[2] * theta.sin(),
+                    ]);
+                    let v_h = 38.0;
+                    let v_v = -14.0;
+                    let pos_mci = Vec3::new(pos_dir[0] * r, pos_dir[1] * r, pos_dir[2] * r);
+                    let vel_mci = Vec3::new(
+                        east_dir[0] * v_h + pos_dir[0] * v_v,
+                        east_dir[1] * v_h + pos_dir[1] * v_v,
+                        east_dir[2] * v_h + pos_dir[2] * v_v,
+                    );
+                    let z_b = normalize3([
+                        pos_dir[0] * 0.90 - east_dir[0] * 0.43,
+                        pos_dir[1] * 0.90 - east_dir[1] * 0.43,
+                        pos_dir[2] * 0.90 - east_dir[2] * 0.43,
+                    ]);
+                    let att = attitude_from_body_z_x(
+                        Vec3::new(z_b[0], z_b[1], z_b[2]),
+                        Vec3::new(sim.site_north[0], sim.site_north[1], sim.site_north[2]),
+                    );
+                    (pos_mci, vel_mci, att, PdiPhase::TerminalDescent, 0.0, uprange_m, alt_m, v_v, v_h, 25.0)
+                }
+                SimStartSituation::TerminalHover => {
+                    let alt_m = 80.0;
+                    let r = MOON_RADIUS_M + sim.site_ground_h_m + alt_m;
+                    let pos_mci = Vec3::new(sim.site_dir[0] * r, sim.site_dir[1] * r, sim.site_dir[2] * r);
+                    let v_v = -2.5;
+                    let vel_mci = Vec3::new(sim.site_dir[0] * v_v, sim.site_dir[1] * v_v, sim.site_dir[2] * v_v);
+                    let att = attitude_from_body_z_x(
+                        Vec3::new(sim.site_dir[0], sim.site_dir[1], sim.site_dir[2]),
+                        Vec3::new(sim.site_east[0], sim.site_east[1], sim.site_east[2]),
+                    );
+                    (pos_mci, vel_mci, att, PdiPhase::TerminalDescent, 0.0, 0.0, alt_m, v_v, 0.0, 0.0)
+                }
+                SimStartSituation::Landed => {
+                    let pad_clearance_m = 0.05;
+                    let r = MOON_RADIUS_M + sim.site_ground_h_m + pad_clearance_m;
+                    let pos_mci = Vec3::new(sim.site_dir[0] * r, sim.site_dir[1] * r, sim.site_dir[2] * r);
+                    let att = attitude_from_body_z_x(
+                        Vec3::new(sim.site_dir[0], sim.site_dir[1], sim.site_dir[2]),
+                        Vec3::new(sim.site_east[0], sim.site_east[1], sim.site_east[2]),
+                    );
+                    (pos_mci, Vec3::ZERO, att, PdiPhase::LandedRest, 0.0, 0.0, pad_clearance_m, 0.0, 0.0, 0.0)
+                }
+            };
+
+        sim.state.position_mci = Position(pos_mci);
+        sim.state.velocity_mci = Velocity(vel_mci);
+        sim.state.attitude = att;
+        sim.state.omega_body = AngularRate(Vec3::ZERO);
+        sim.phase = phase;
+        let hat_m = match situation {
+            SimStartSituation::Orbit { perilune_alt_m, apolune_alt_m, .. } => {
+                perilune_alt_m.min(apolune_alt_m).max(5_000.0) - sim.site_ground_h_m
+            }
+            _ => alt_agl_m,
+        };
+        sim.last_telem = PdiTelemetry {
+            t_s: 0.0,
+            phase,
+            alt_agl_m,
+            hat_m: hat_m.max(0.0),
+            v_vert_mps: v_vert,
+            v_horiz_mps: v_horiz,
+            range_to_site_m: range_m,
+            throttle,
+            main_prop_kg: sim.state.main_prop_kg,
+            tilt_deg,
+            pos_mci: [pos_mci.x, pos_mci.y, pos_mci.z],
+            vel_mci: [vel_mci.x, vel_mci.y, vel_mci.z],
+            quat_body_to_mci: [att.w, att.x, att.y, att.z],
+            rcs_firing: 0,
+            max_leg_load_n: 0.0,
+            footpad_contacts: if phase == PdiPhase::LandedRest { 6 } else { 0 },
+        };
+        sim
+    }
+
     /// Advance the closed-loop 6-DOF physics by one 200 Hz tick (`dt = 5 ms`).
     pub fn step_200hz(&mut self) -> PdiTelemetry {
         match self.phase {
-            PdiPhase::PdiBraking | PdiPhase::Approach | PdiPhase::TerminalDescent => {
-                self.step_flight_200hz()
-            }
+            PdiPhase::Orbit
+            | PdiPhase::PdiBraking
+            | PdiPhase::Approach
+            | PdiPhase::TerminalDescent => self.step_flight_200hz(),
             PdiPhase::TouchdownSettle | PdiPhase::LandedRest => self.step_contact_200hz(),
         }
     }
@@ -654,6 +849,10 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
 
         // Closed-loop guidance acceleration command (MCI)
         let a_thrust_cmd: Vec3<MoonCentered> = match self.phase {
+            PdiPhase::Orbit => {
+                // Free Keplerian orbital coast: zero main-engine thrust, never auto-relabel as PDI/Terminal.
+                Vec3::ZERO
+            }
             PdiPhase::PdiBraking => {
                 // Spherical-Moon centrifugal-compensated braking guidance:
                 // Kills orbital horizontal speed along great-circle arc toward target site while
@@ -1358,3 +1557,101 @@ mod tests {
         }
     }
 }
+
+    #[test]
+    fn spawn_in_orbit_100x120_initializes_true_keplerian_state() {
+        let mut sim = PdiDescentSim::new_with_situation(
+            7.5,
+            301.1,
+            SimStartSituation::Orbit {
+                apolune_alt_m: 120_000.0,
+                perilune_alt_m: 100_000.0,
+                inclination_deg: 28.5,
+            },
+            TerrainEval::new(crate::terrain_eval::AnalyticHeightProvider { base_height_m: 0.0 }, 7.5, 301.1, 8),
+            vec![],
+        );
+        let t0 = sim.last_telem;
+        assert_eq!(t0.phase, PdiPhase::Orbit);
+        assert!(
+            (99_500.0..=120_500.0).contains(&t0.hat_m),
+            "expected 100-120 km orbit altitude, got {} m",
+            t0.hat_m
+        );
+        assert!(
+            (1_620.0..=1_640.0).contains(&t0.v_horiz_mps),
+            "expected 1620-1640 m/s Keplerian perilune speed, got {} m/s",
+            t0.v_horiz_mps
+        );
+        assert!(
+            t0.v_vert_mps.abs() < 10.0,
+            "expected |V/S| < 10 m/s at perilune, got {} m/s",
+            t0.v_vert_mps
+        );
+        assert_eq!(t0.throttle, 0.0);
+        sim.set_manual_control(ManualControlInput {
+            active: true,
+            rcah_enabled: true,
+            rcs_enabled: true,
+            throttle: 0.0,
+            ..Default::default()
+        });
+        let t1 = sim.advance_sim_s(5.0);
+        assert_eq!(t1.phase, PdiPhase::Orbit);
+        assert!(t1.v_vert_mps.abs() < 10.0);
+        assert!((99_500.0..=120_500.0).contains(&t1.hat_m));
+    }
+
+    #[test]
+    fn non_default_site_and_situations_change_spawn_state() {
+        let lat = 23.7;
+        let lon_east = 312.6;
+        let sim_orb = PdiDescentSim::new_with_situation(
+            lat,
+            lon_east,
+            SimStartSituation::Orbit {
+                apolune_alt_m: 120_000.0,
+                perilune_alt_m: 100_000.0,
+                inclination_deg: 25.0,
+            },
+            TerrainEval::new(crate::terrain_eval::AnalyticHeightProvider { base_height_m: 0.0 }, 7.5, 301.1, 8),
+            vec![],
+        );
+        let p = sim_orb.last_telem.pos_mci;
+        let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        let spawn_lat = (p[1] / r).asin().to_degrees();
+        let spawn_lon = p[2].atan2(p[0]).to_degrees().rem_euclid(360.0);
+        assert!((spawn_lat - lat).abs() < 0.05, "spawn_lat={spawn_lat} != {lat}");
+        assert!((spawn_lon - lon_east).abs() < 0.05, "spawn_lon={spawn_lon} != {lon_east}");
+        assert_eq!(sim_orb.phase, PdiPhase::Orbit);
+
+        let sim_hg = PdiDescentSim::new_with_situation(
+            lat,
+            lon_east,
+            SimStartSituation::HighGate,
+            TerrainEval::new(crate::terrain_eval::AnalyticHeightProvider { base_height_m: 0.0 }, 7.5, 301.1, 8),
+            vec![],
+        );
+        assert_eq!(sim_hg.phase, PdiPhase::Approach);
+        assert!((sim_hg.last_telem.hat_m - 2_500.0).abs() < 25.0);
+
+        let sim_hover = PdiDescentSim::new_with_situation(
+            lat,
+            lon_east,
+            SimStartSituation::TerminalHover,
+            TerrainEval::new(crate::terrain_eval::AnalyticHeightProvider { base_height_m: 0.0 }, 7.5, 301.1, 8),
+            vec![],
+        );
+        assert_eq!(sim_hover.phase, PdiPhase::TerminalDescent);
+        assert!((sim_hover.last_telem.hat_m - 80.0).abs() < 5.0);
+
+        let sim_landed = PdiDescentSim::new_with_situation(
+            lat,
+            lon_east,
+            SimStartSituation::Landed,
+            TerrainEval::new(crate::terrain_eval::AnalyticHeightProvider { base_height_m: 0.0 }, 7.5, 301.1, 8),
+            vec![],
+        );
+        assert_eq!(sim_landed.phase, PdiPhase::LandedRest);
+        assert!(sim_landed.last_telem.hat_m < 1.0);
+    }
