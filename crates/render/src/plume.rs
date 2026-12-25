@@ -574,9 +574,9 @@ pub fn engine_glow_quads_gimbaled(tvc: &TvcState) -> CpuMesh {
     let rot = tvc.rotation_mat3();
     let segs = 24u32;
 
-    // 1. Deep throat / combustion chamber hot core cap (y = 0.64 m, r = 0.044 m, tag = 1.0).
-    let y_throat = c[1] + 0.43;
-    let r_throat = 0.044_f32;
+    // 1. Deep throat / combustion chamber hot core cap (y = 0.734 m, r = 0.068 m, tag = 1.0).
+    let y_throat = c[1] + 0.52;
+    let r_throat = 0.068_f32;
     let core_center = vertices.len() as u32;
     vertices.push(Vertex {
         position: TvcState::transform_point_with_rot(rot, [c[0], y_throat + 0.05, c[2]]),

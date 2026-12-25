@@ -97,6 +97,101 @@ impl SimEpoch {
     pub fn jd_utc(&self, sim_time_s: f64) -> f64 {
         self.epoch_jd_utc + sim_time_s / 86_400.0
     }
+
+    /// Parse `"YYYY-MM-DD HH:MM UTC"` or `"YYYY-MM-DDTHH:MM:SSZ"` into a `SimEpoch`.
+    pub fn parse_utc_iso(raw: &str) -> Option<Self> {
+        let s = raw.trim().trim_end_matches("UTC").trim_end_matches('Z').trim();
+        let (date_s, time_s) = s.split_once('T').or_else(|| s.split_once(' '))?;
+        let mut dp = date_s.split('-');
+        let year: i32 = dp.next()?.parse().ok()?;
+        let month: u32 = dp.next()?.parse().ok()?;
+        let day: u32 = dp.next()?.parse().ok()?;
+        let mut tp = time_s.split(':');
+        let hour: u32 = tp.next()?.parse().ok()?;
+        let min: u32 = tp.next()?.parse().ok()?;
+        let sec: f64 = tp.next().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 {
+            return None;
+        }
+        Some(Self {
+            epoch_jd_utc: julian_day_utc(year, month, day, hour, min, sec),
+        })
+    }
+}
+
+/// Mean lunar radius (m) for spherical umbra/penumbra eclipse geometry.
+pub const LUNAR_OCCULT_RADIUS_M: f64 = 1_737_400.0;
+/// Solar angular half-radius as seen from 1 AU (rad, ~0.266 deg).
+pub const SOLAR_HALF_ANGLE_RAD: f64 = 0.00465;
+
+/// Analytical spherical lunar umbra/penumbra solar visibility in [0.0, 1.0].
+/// Returns 1.0 when the spacecraft is on the sunlit side or clear of the lunar limb,
+/// 0.0 inside deep lunar umbra, and smoothly interpolates across the solar disc penumbra.
+pub fn lunar_solar_visibility(pos_mci: V3, sun_dir_mci: V3) -> f64 {
+    let sun = unit(sun_dir_mci);
+    let b = dot(pos_mci, sun);
+    if b >= 0.0 {
+        return 1.0;
+    }
+    let t_ca = -b;
+    let r2 = dot(pos_mci, pos_mci);
+    let d_perp = (r2 - b * b).max(0.0).sqrt();
+    let theta_limb = (d_perp - LUNAR_OCCULT_RADIUS_M) / t_ca.max(1.0);
+    let t = ((theta_limb + SOLAR_HALF_ANGLE_RAD) / (2.0 * SOLAR_HALF_ANGLE_RAD)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Find the nearest Julian date (within one synodic month of `base_jd`) where the Sun
+/// rises to `target_elev_deg` above the local horizon at `(site_lat_deg, site_lon_east_deg)`.
+pub fn find_epoch_for_site_sun_elev_deg(
+    base_jd: f64,
+    site_lat_deg: f64,
+    site_lon_east_deg: f64,
+    target_elev_deg: f64,
+) -> f64 {
+    let lat = site_lat_deg * DEG;
+    let lon = site_lon_east_deg * DEG;
+    let site_up = [lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()];
+    let target_sin = (target_elev_deg * DEG).sin();
+    let eval_sin = |jd: f64| -> f64 { dot(lunar_sky(jd).sun_dir, site_up) };
+
+    // Polar sites may never reach high elevation; pick the maximum-elevation epoch near base_jd.
+    let step_d = 0.25_f64;
+    let steps = (30.0 / step_d) as i32;
+    let mut best_rise: Option<f64> = None;
+    let mut best_jd = base_jd;
+    let mut best_sin = -2.0_f64;
+    let mut prev_jd = base_jd;
+    let mut prev_val = eval_sin(prev_jd);
+    if prev_val > best_sin {
+        best_sin = prev_val;
+        best_jd = prev_jd;
+    }
+    for k in 1..=steps {
+        let jd = base_jd + (k as f64) * step_d;
+        let val = eval_sin(jd);
+        if val > best_sin {
+            best_sin = val;
+            best_jd = jd;
+        }
+        if prev_val <= target_sin && val >= target_sin {
+            let mut lo = prev_jd;
+            let mut hi = jd;
+            for _ in 0..24 {
+                let mid = 0.5 * (lo + hi);
+                if eval_sin(mid) < target_sin {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            best_rise = Some(0.5 * (lo + hi));
+            break;
+        }
+        prev_jd = jd;
+        prev_val = val;
+    }
+    best_rise.unwrap_or(best_jd)
 }
 
 // ---------------------------------------------------------------- Moon position
@@ -660,6 +755,97 @@ mod tests {
         for i in 0..3 {
             assert!((a[i] - b[i]).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn low_inclination_llo_full_orbit_day_night_eclipse_cycle() {
+        // Propagate a low-inclination (i = 5 deg) 100x120 km LLO for one full ~118.7 min period
+        // against lunar gravity and Meeus/IAU-2009 ephemeris, proving passage through:
+        //   dayside (dot > 0.5, vis == 1.0) -> night (dot < -0.5) -> umbra eclipse (vis < 0.01) -> dayside.
+        const MU_MOON: f64 = 4.9048695e12;
+        let rp = LUNAR_OCCULT_RADIUS_M + 100_000.0;
+        let ra = LUNAR_OCCULT_RADIUS_M + 120_000.0;
+        let a = 0.5 * (rp + ra);
+        let period_s = 2.0 * core::f64::consts::PI * (a * a * a / MU_MOON).sqrt();
+        assert!((period_s / 60.0 - 118.7).abs() < 0.5, "period min = {}", period_s / 60.0);
+
+        let epoch = SimEpoch::parse_utc_iso("2026-03-14 04:12 UTC").expect("parse epoch");
+        let s0 = lunar_sky(epoch.jd_utc(0.0)).sun_dir;
+        // Build an orbital plane tilted 5 deg to the lunar equator, passing over sub-solar longitude.
+        let inc = 5.0_f64 * DEG;
+        let sun_lon = s0[2].atan2(s0[0]);
+        let r0_dir = [
+            inc.cos() * sun_lon.cos(),
+            inc.sin(),
+            inc.cos() * sun_lon.sin(),
+        ];
+        // Normal to orbit plane tilted 5 deg so line of nodes aligns near the Sun.
+        let orbit_n = unit([
+            -inc.sin() * sun_lon.cos(),
+            inc.cos(),
+            -inc.sin() * sun_lon.sin(),
+        ]);
+        let v_dir = unit(cross(orbit_n, r0_dir));
+        let vp = (MU_MOON * (2.0 / rp - 1.0 / a)).sqrt();
+
+        let mut pos = scale(r0_dir, rp);
+        let mut vel = scale(v_dir, vp);
+        let dt = 10.0_f64;
+        let steps = (period_s / dt).ceil() as usize;
+
+        let mut saw_day = false;
+        let mut saw_night = false;
+        let mut saw_eclipse = false;
+        let mut returned_day = false;
+        let mut max_dot = -2.0_f64;
+        let mut min_dot = 2.0_f64;
+        let mut min_vis = 2.0_f64;
+
+        let accel = |p: V3| -> V3 {
+            let r2 = dot(p, p);
+            let r = r2.sqrt();
+            scale(p, -MU_MOON / (r2 * r))
+        };
+
+        for k in 0..=steps {
+            let t_s = (k as f64) * dt;
+            let sun = lunar_sky(epoch.jd_utc(t_s)).sun_dir;
+            let d = dot(unit(pos), sun);
+            let vis = lunar_solar_visibility(pos, sun);
+            max_dot = max_dot.max(d);
+            min_dot = min_dot.min(d);
+            min_vis = min_vis.min(vis);
+            if k < steps / 4 && d > 0.5 && (vis - 1.0).abs() < 1e-12 {
+                saw_day = true;
+            }
+            if d < -0.5 {
+                saw_night = true;
+            }
+            if vis < 0.01 {
+                saw_eclipse = true;
+            }
+            if k > (steps * 3) / 4 && saw_night && d > 0.5 && (vis - 1.0).abs() < 1e-12 {
+                returned_day = true;
+            }
+            // Velocity-Verlet step
+            let a0 = accel(pos);
+            let p_next = [
+                pos[0] + vel[0] * dt + 0.5 * a0[0] * dt * dt,
+                pos[1] + vel[1] * dt + 0.5 * a0[1] * dt * dt,
+                pos[2] + vel[2] * dt + 0.5 * a0[2] * dt * dt,
+            ];
+            let a1 = accel(p_next);
+            vel = [
+                vel[0] + 0.5 * (a0[0] + a1[0]) * dt,
+                vel[1] + 0.5 * (a0[1] + a1[1]) * dt,
+                vel[2] + 0.5 * (a0[2] + a1[2]) * dt,
+            ];
+            pos = p_next;
+        }
+        assert!(
+            saw_day && saw_night && saw_eclipse && returned_day,
+            "LLO cycle incomplete: day={saw_day} night={saw_night} eclipse={saw_eclipse} ret={returned_day} dot=[{min_dot:.3}, {max_dot:.3}] min_vis={min_vis:.4}"
+        );
     }
 
 }

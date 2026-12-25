@@ -91,6 +91,7 @@ pub struct FlightCamera {
     pub fovy_deg: f32,
     pub mouse_sensitivity: f32,
     pub invert_y: bool,
+    pub sim_epoch: sim::ephemeris::SimEpoch,
 }
 
 impl Default for FlightCamera {
@@ -106,6 +107,7 @@ impl Default for FlightCamera {
             fovy_deg: 44.0,
             mouse_sensitivity: 1.0,
             invert_y: false,
+            sim_epoch: sim::ephemeris::SimEpoch::default(),
         }
     }
 }
@@ -179,9 +181,15 @@ impl FlightCamera {
         let target = lo + east * self.pan_enu[0] + north * self.pan_enu[1] + up * (tgt_u + self.pan_enu[2]);
         let eye = target + off_dir * self.distance_m;
 
-        let elev = 15.0_f64.to_radians();
-        let sun_side = (-east * 0.4472 + north * 0.8944).normalize();
-        let sun_dir = (up * elev.sin() + sun_side * elev.cos()).as_vec3();
+        // True inertial/Moon-fixed ephemeris Sun direction (never locked to spacecraft position).
+        let sky = sim::ephemeris::lunar_sky(self.sim_epoch.jd_utc(telem.t_s));
+        let sun_dir = glam::Vec3::new(
+            sky.sun_dir[0] as f32,
+            sky.sun_dir[1] as f32,
+            sky.sun_dir[2] as f32,
+        )
+        .normalize();
+        let local_elev = (sun_dir.dot(up.as_vec3()).clamp(-1.0, 1.0)).asin();
         let z_near = if self.distance_m < 8.0 {
             0.10
         } else if telem.hat_m > 3_500.0 {
@@ -197,7 +205,7 @@ impl FlightCamera {
             fovy_deg: if self.preset == CameraPreset::EngineBellTvc { (self.fovy_deg * 0.78).clamp(24.0, 60.0) } else { self.fovy_deg.clamp(30.0, 75.0) },
             sun_dir: Some(sun_dir),
             ambient: Some(0.0083),
-            exposure: Some(render::vfx::unified_surface_exposure(elev as f32)),
+            exposure: Some(render::vfx::unified_surface_exposure(local_elev.max(0.08))),
         }
     }
 }
@@ -883,6 +891,8 @@ impl RealScenarioLoader {
             "landed" => SimStartSituation::Landed,
             _ => SimStartSituation::Pdi,
         };
+        let epoch_utc = scenario.epoch_utc.clone();
+        let is_orbit_start = matches!(scenario.start_phase_id.as_str(), "orbit" | "poi");
         let r_tier = map_quality_tier(quality_tier);
         let assets_root = resolve_assets_root();
         let (tx, rx) = mpsc::channel();
@@ -946,6 +956,31 @@ impl RealScenarioLoader {
                 let bell_thermal = BellThermalState::default();
                 let rcs_pulse = RcsPulseState::default();
                 let mut camera = FlightCamera::default();
+                let base_epoch = sim::ephemeris::SimEpoch::parse_utc_iso(&epoch_utc).unwrap_or_default();
+                let chosen_jd = if is_orbit_start {
+                    base_epoch.epoch_jd_utc
+                } else {
+                    let sky0 = sim::ephemeris::lunar_sky(base_epoch.epoch_jd_utc);
+                    let lr = lat.to_radians();
+                    let lnr = lon_east.to_radians();
+                    let site_up = [lr.cos() * lnr.cos(), lr.sin(), lr.cos() * lnr.sin()];
+                    let dot0 = sky0.sun_dir[0] * site_up[0]
+                        + sky0.sun_dir[1] * site_up[1]
+                        + sky0.sun_dir[2] * site_up[2];
+                    if dot0 < 0.08 {
+                        sim::ephemeris::find_epoch_for_site_sun_elev_deg(
+                            base_epoch.epoch_jd_utc,
+                            lat,
+                            lon_east,
+                            15.0,
+                        )
+                    } else {
+                        base_epoch.epoch_jd_utc
+                    }
+                };
+                camera.sim_epoch = sim::ephemeris::SimEpoch {
+                    epoch_jd_utc: chosen_jd,
+                };
                 let init_pose = build_live_pose(&init_telem, 0.0, 0.0, 0.0, &tvc, 0.0, 0, &sess);
                 let init_cam = camera.build_pose(&init_telem, init_pose.lander_origin_mci);
                 timings[2] = t2.elapsed().as_secs_f64() * 1000.0;

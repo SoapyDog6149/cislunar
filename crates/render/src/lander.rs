@@ -305,39 +305,70 @@ impl LanderCpu {
 
             for tri in m.indices.chunks_exact(3) {
                 let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-                let b0 = is_bell_vert(m.vertices[i0].position);
-                let b1 = is_bell_vert(m.vertices[i1].position);
-                let b2 = is_bell_vert(m.vertices[i2].position);
+                let p0 = m.vertices[i0].position;
+                let p1 = m.vertices[i1].position;
+                let p2 = m.vertices[i2].position;
+                let y_min = p0[1].min(p1[1]).min(p2[1]);
+                let y_max = p0[1].max(p1[1]).max(p2[1]);
+                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let nx = e1[1] * e2[2] - e1[2] * e2[1];
+                let ny = e1[2] * e2[0] - e1[0] * e2[2];
+                let nz = e1[0] * e2[1] - e1[1] * e2[0];
+                let nlen = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-9);
+                let ny_unit = ny / nlen;
+                let flat_y = ny_unit.abs() > 0.68;
+                let r0 = (p0[0] - cx).hypot(p0[2] - cz);
+                let r1 = (p1[0] - cx).hypot(p1[2] - cz);
+                let r2 = (p2[0] - cx).hypot(p2[2] - cz);
+                let r_min = r0.min(r1).min(r2);
+                let r_max = r0.max(r1).max(r2);
+
+                // Phase 4F: strip secondary flat downward chamber/injector cap above the throat
+                // (Node 1 M-1_A cap at y=0.92 m, r<=0.40 m, fn_y=-1.0) inside the nozzle cylinder.
+                if m.material == "M-1_A"
+                    && y_min >= 0.70
+                    && y_max <= 0.94
+                    && ny_unit < -0.55
+                    && r_min < 0.21
+                {
+                    continue;
+                }
+
+                let b0 = is_bell_vert(p0);
+                let b1 = is_bell_vert(p1);
+                let b2 = is_bell_vert(p2);
                 if b0 && b1 && b2 {
                     any_bell = true;
                     bell_mat = m.material.clone();
-                    // Phase 4D: remove opaque flat CAD exit-cap triangles closing the bottom of the
-                    // bell (y <= 0.235 m, downward normal |ny| > 0.65 or interior cap) so looking up
-                    // into the nozzle reveals the recessed incandescent combustion chamber cavity.
-                    let p0 = m.vertices[i0].position;
-                    let p1 = m.vertices[i1].position;
-                    let p2 = m.vertices[i2].position;
-                    let y_max = p0[1].max(p1[1]).max(p2[1]);
-                    let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-                    let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-                    let nx = e1[1] * e2[2] - e1[2] * e2[1];
-                    let ny = e1[2] * e2[0] - e1[0] * e2[2];
-                    let nz = e1[0] * e2[1] - e1[1] * e2[0];
-                    let nlen = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-9);
-                    let flat_y = (ny / nlen).abs() > 0.68;
-                    let r_min = ((p0[0] - cx).hypot(p0[2] - cz))
-                        .min((p1[0] - cx).hypot(p1[2] - cz))
-                        .min((p2[0] - cx).hypot(p2[2] - cz));
-                    // Phase 4E: strip flat CAD exit-cap / closed-mouth triangles (measured y=0.211..0.240, r<=0.228).
-                    if y_max <= 0.245 && flat_y && r_min < 0.228 {
+                    // Strip flat CAD exit-cap / closed-mouth triangles (y=0.211..0.245, r_min<0.228)
+                    // and any closed upper throat apex plug triangles (y=0.72..0.85, r_max<0.048).
+                    if y_max <= 0.248 && flat_y && r_min < 0.228 {
                         continue;
                     }
+                    if y_min >= 0.72 && y_max <= 0.85 && r_max < 0.048 {
+                        continue;
+                    }
+                    let mid_x = (p0[0] + p1[0] + p2[0]) / 3.0 - cx;
+                    let mid_z = (p0[2] + p1[2] + p2[2]) / 3.0 - cz;
+                    let mid_r = mid_x.hypot(mid_z).max(1e-6);
+                    let mid_y = (p0[1] + p1[1] + p2[1]) / 3.0;
+                    let fn_rad = ((nx * mid_x + nz * mid_z) / (nlen * mid_r)).clamp(-1.0, 1.0);
+                    let is_inner_liner = mid_y >= 0.21 && mid_y <= 0.78 && mid_r < 0.208 && fn_rad < -0.25;
                     for &idx in &[i0, i1, i2] {
                         let mapped = if bell_remap[idx] != u32::MAX {
                             bell_remap[idx]
                         } else {
                             let ni = bell_verts.len() as u32;
-                            bell_verts.push(m.vertices[idx]);
+                            let mut v = m.vertices[idx];
+                            if is_inner_liner {
+                                let vx = v.position[0] - cx;
+                                let vz = v.position[2] - cz;
+                                if v.normal[0] * vx + v.normal[2] * vz > 0.0 {
+                                    v.normal = [-v.normal[0], -v.normal[1], -v.normal[2]];
+                                }
+                            }
+                            bell_verts.push(v);
                             bell_remap[idx] = ni;
                             ni
                         };
@@ -420,5 +451,51 @@ mod tests {
                 .iter()
                 .all(|(_, p)| !p.to_string_lossy().contains("Moon_Surface"))
         );
+    }
+
+    #[test]
+    fn nozzle_bore_has_no_blocking_interior_cap() {
+        let lander = load_lander(&asset_dir()).expect("lander assets present");
+        let (body, bell_opt) = lander.split_main_engine_bell();
+        let bell = bell_opt.expect("bell mesh split");
+        let [cx, cz] = crate::plume::BELL_AXIS_XZ;
+
+        let mut exit_caps = 0usize;
+        let mut upper_caps = 0usize;
+        let mut apex_plugs = 0usize;
+        for m in body.iter().chain(std::iter::once(&bell)) {
+            for tri in m.indices.chunks_exact(3) {
+                let p0 = m.vertices[tri[0] as usize].position;
+                let p1 = m.vertices[tri[1] as usize].position;
+                let p2 = m.vertices[tri[2] as usize].position;
+                let y_min = p0[1].min(p1[1]).min(p2[1]);
+                let y_max = p0[1].max(p1[1]).max(p2[1]);
+                let r0 = (p0[0] - cx).hypot(p0[2] - cz);
+                let r1 = (p1[0] - cx).hypot(p1[2] - cz);
+                let r2 = (p2[0] - cx).hypot(p2[2] - cz);
+                let r_min = r0.min(r1).min(r2);
+                let r_max = r0.max(r1).max(r2);
+                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let nx = e1[1] * e2[2] - e1[2] * e2[1];
+                let ny = e1[2] * e2[0] - e1[0] * e2[2];
+                let nz = e1[0] * e2[1] - e1[1] * e2[0];
+                let nlen = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-9);
+                let ny_unit = ny / nlen;
+                if y_min >= 0.185 && y_max <= 0.248 && ny_unit.abs() > 0.68 && r_min < 0.228 {
+                    exit_caps += 1;
+                }
+                if m.material == "M-1_A" && y_min >= 0.70 && y_max <= 0.94 && ny_unit < -0.55 && r_min < 0.21 {
+                    upper_caps += 1;
+                }
+                if y_min >= 0.72 && y_max <= 0.85 && r_max < 0.048 {
+                    apex_plugs += 1;
+                }
+            }
+        }
+        assert_eq!(exit_caps, 0, "remaining flat exit cap tris={exit_caps}");
+        assert_eq!(upper_caps, 0, "remaining upper throat cap tris={upper_caps}");
+        assert_eq!(apex_plugs, 0, "remaining apex throat plug tris={apex_plugs}");
+        assert!(bell.indices.len() >= 300, "expected intact bell shell");
     }
 }

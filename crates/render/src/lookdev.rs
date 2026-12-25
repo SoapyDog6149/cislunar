@@ -871,6 +871,105 @@ fn upload_rgba_texture_linear_mipmapped(
     Ok(tex.create_view(&wgpu::TextureViewDescriptor::default()))
 }
 
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let s = v as f32 / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb_u8(l: f32) -> u8 {
+    let c = l.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn upload_rgba_texture_srgb_mipmapped(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    w: u32,
+    h: u32,
+    pixels: &[u8],
+    label: &str,
+) -> Result<wgpu::TextureView, LookdevError> {
+    let mip_levels = (w.max(h) as f32).log2().floor() as u32 + 1;
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: mip_levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut cur_w = w;
+    let mut cur_h = h;
+    let mut cur_px = pixels.to_vec();
+    for mip in 0..mip_levels {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: mip,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &cur_px,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(cur_w * 4),
+                rows_per_image: Some(cur_h),
+            },
+            wgpu::Extent3d {
+                width: cur_w,
+                height: cur_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        if mip + 1 == mip_levels {
+            break;
+        }
+        let next_w = (cur_w / 2).max(1);
+        let next_h = (cur_h / 2).max(1);
+        let mut next_px = vec![0u8; (next_w * next_h * 4) as usize];
+        for y in 0..next_h {
+            for x in 0..next_w {
+                let x0 = (x * 2).min(cur_w - 1);
+                let x1 = (x * 2 + 1).min(cur_w - 1);
+                let y0 = (y * 2).min(cur_h - 1);
+                let y1 = (y * 2 + 1).min(cur_h - 1);
+                let idxs = [
+                    ((y0 * cur_w + x0) * 4) as usize,
+                    ((y0 * cur_w + x1) * 4) as usize,
+                    ((y1 * cur_w + x0) * 4) as usize,
+                    ((y1 * cur_w + x1) * 4) as usize,
+                ];
+                let dst = ((y * next_w + x) * 4) as usize;
+                for c in 0..3 {
+                    let sum: f32 = idxs.iter().map(|&i| srgb_u8_to_linear(cur_px[i + c])).sum();
+                    next_px[dst + c] = linear_to_srgb_u8(sum * 0.25);
+                }
+                let a_sum: u32 = idxs.iter().map(|&i| cur_px[i + 3] as u32).sum();
+                next_px[dst + 3] = ((a_sum + 2) / 4) as u8;
+            }
+        }
+        cur_w = next_w;
+        cur_h = next_h;
+        cur_px = next_px;
+    }
+    Ok(tex.create_view(&wgpu::TextureViewDescriptor::default()))
+}
+
 fn make_solid_detail_view(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -984,15 +1083,16 @@ fn load_globe_normal_view(
         // SLDEM2015 slopes ±60°; LDEM at poles. Baseline 2 SLDEM posts.
         moon_globe::build_sldem_world_normal_map(&dem, sldem_global.as_ref(), 5760, 2880, 2.0)
     } else {
-        moon_globe::build_ldem_world_normal_map(&dem, 5760, 2880, 1.0)
+        // Match 2-post baseline to the 16-ppd output grid to eliminate sub-texel orbital aliasing.
+        moon_globe::build_ldem_world_normal_map(&dem, 5760, 2880, 2.0)
     };
     eprintln!(
-        "globe DEM normal map {w}x{h} sldem_global={} ldem={:?} in {:.2}s",
+        "globe DEM normal map {w}x{h} sldem_global={} ldem={:?} (mipmapped) in {:.2}s",
         sldem_global.is_some(),
         dem.kind,
         t0.elapsed().as_secs_f64()
     );
-    upload_rgba_texture_linear(device, queue, w, h, &px, "ldem_world_normal").ok()
+    upload_rgba_texture_linear_mipmapped(device, queue, w, h, &px, true, "ldem_world_normal").ok()
 }
 
 /// Render one look-dev PNG. Soft-fails with `is_no_adapter` when no Vulkan/DX12 device exists.
@@ -1628,8 +1728,8 @@ pub struct LookdevSession {
     /// Key currently being built by the background collar worker.
     collar_worker_in_flight_key: Option<LocalCollarKey>,
     collar_gpu_cache: Option<(LocalCollarKey, DVec3, GpuMesh)>,
-    /// Lock-free decoded L8 height tile cache for fast collar alignment (bit-identical to TerrainEval).
-    l8_tile_cache: std::collections::HashMap<(u8, u32, u32), Option<std::sync::Arc<Vec<u8>>>>,
+    /// Lock-free decoded `.pak` pyramid (`L8..L4`) height tile cache for fast collar alignment.
+    l8_tile_cache: std::collections::HashMap<(u8, u8, u32, u32), Option<std::sync::Arc<Vec<u8>>>>,
     collar_cache_hits: u64,
     collar_cache_misses: u64,
     collar_cache_skipped: u64,
@@ -1660,6 +1760,10 @@ pub struct LookdevSession {
     glow_mat_bg: wgpu::BindGroup,
     plume_mat_ubuf: wgpu::Buffer,
     plume_mat_bg: wgpu::BindGroup,
+    bell_mat_ubuf: wgpu::Buffer,
+    bell_mat_bg: wgpu::BindGroup,
+    active_collar_tier: Option<moon_globe::CollarTier>,
+    active_globe_band: Option<GlobeLodBand>,
 }
 
 struct RockWorldCache {
@@ -1689,46 +1793,62 @@ struct LocalCollarKey {
     aligned: bool,
 }
 
-/// Lock-free, hoisted-tile L8 .pak DEM height alignment for collar vertices.
-/// Mathematically bit-identical to `sim::terrain_eval::TerrainEval::eval_dem_height_m`,
-/// but avoids per-vertex Mutex locks and LRU scans by hoisting the active tile across
-/// contiguous rows (99.9% of near-ring vertices share 1-4 L8 tiles).
-fn align_collar_to_l8_fast(
+/// Lock-free, hoisted-tile `.pak` pyramid (`L8..L4`) DEM height alignment across the ENTIRE
+/// collar mesh (not just 4..6 km around `site_dir`). Near the collar center (`<= 16 km`) it
+/// samples `L8` identically to `TerrainEval::eval_dem_height_m`; further out it steps cleanly
+/// to `L7..L4`, and across the outermost 15% of `max_outer_deg` (beyond the horizon) it fades
+/// smoothly back onto the base global DEM radius so zero seam step ever appears.
+fn align_collar_to_pyramid_fast(
     collar: &mut crate::mesh::CpuMesh,
     pos64: &mut [[f64; 3]],
-    site_dir: DVec3,
+    center_dir: DVec3,
+    max_outer_deg: f64,
     pak_reader: &crate::pak::TilePakReader,
-    tile_cache: &mut std::collections::HashMap<(u8, u32, u32), Option<std::sync::Arc<Vec<u8>>>>,
+    tile_cache: &mut std::collections::HashMap<(u8, u8, u32, u32), Option<std::sync::Arc<Vec<u8>>>>,
 ) -> usize {
     use sim::terrain_eval::{
         sample_tile_bicubic_f32, DEFAULT_L8_LEVEL, HEIGHT_TILE_RAW_BYTES, TILE_DIM,
     };
-    let level = DEFAULT_L8_LEVEL;
-    let n = 1u32 << level.min(16);
-    let face_px = (n * (TILE_DIM as u32)) as f64;
     let tile_dim_f = TILE_DIM as f64;
-    let cos_fade_end = (COLLAR_ALIGN_FADE_END_M / MOON_RADIUS_M).cos();
+    let fade_start_deg = (max_outer_deg * 0.85).max(0.05);
+    let fade_span_deg = (max_outer_deg - fade_start_deg).max(0.02);
 
     let mut aligned = 0usize;
-    let mut last_key: (u8, u32, u32) = (255, u32::MAX, u32::MAX);
+    let mut last_key: (u8, u8, u32, u32) = (255, 255, u32::MAX, u32::MAX);
     let mut last_tile: Option<std::sync::Arc<Vec<u8>>> = None;
 
     for (vtx, p64) in collar.vertices.iter_mut().zip(pos64.iter_mut()) {
         let v = DVec3::from_array(*p64);
         let r_old = v.length();
         let u = v / r_old.max(1.0);
-        let c = u.dot(site_dir);
-        if c <= cos_fade_end {
-            continue;
-        }
-        let d_m = c.clamp(-1.0, 1.0).acos() * MOON_RADIUS_M;
-        let w = if d_m <= COLLAR_ALIGN_FULL_M {
+        let ang_rad = u.dot(center_dir).clamp(-1.0, 1.0).acos();
+        let ang_deg = ang_rad.to_degrees();
+        let d_m = ang_rad * MOON_RADIUS_M;
+
+        let w = if ang_deg <= fade_start_deg {
             1.0
+        } else if ang_deg >= max_outer_deg {
+            continue;
         } else {
-            let t = (d_m - COLLAR_ALIGN_FULL_M)
-                / (COLLAR_ALIGN_FADE_END_M - COLLAR_ALIGN_FULL_M);
+            let t = ((ang_deg - fade_start_deg) / fade_span_deg).clamp(0.0, 1.0);
             1.0 - t * t * (3.0 - 2.0 * t)
         };
+
+        // Pick pyramid level matching local collar post density so PDI aligns cleanly across ±364 km
+        // while keeping decode count low (~15-35 tiles total).
+        let level: u8 = if d_m <= 16_000.0 {
+            DEFAULT_L8_LEVEL
+        } else if d_m <= 40_000.0 {
+            7
+        } else if d_m <= 90_000.0 {
+            6
+        } else if d_m <= 180_000.0 {
+            5
+        } else {
+            4
+        };
+        let n = 1u32 << level.min(16);
+        let face_px = (n * (TILE_DIM as u32)) as f64;
 
         let (ax, ay, az) = (u.x.abs(), u.y.abs(), u.z.abs());
         let face: u8 = if ax >= ay && ax >= az {
@@ -1759,7 +1879,7 @@ fn align_collar_to_l8_fast(
             (px_y - (tj as f64) * tile_dim_f) as f32,
         ];
 
-        let tkey = (face, ti, tj);
+        let tkey = (level, face, ti, tj);
         if tkey != last_key {
             last_key = tkey;
             last_tile = tile_cache
@@ -2219,6 +2339,7 @@ impl LookdevSession {
 
         let mut base_material_bgs: std::collections::HashMap<String, wgpu::BindGroup> =
             std::collections::HashMap::new();
+        let mut bell_tex_views: Option<(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, wgpu::TextureView)> = None;
         let lander_tex_dir = assets_root.join("lander/textures");
         for (mat, path) in &lander.albedo_paths {
             let stem = mat.as_str();
@@ -2243,12 +2364,16 @@ impl LookdevSession {
             } else {
                 make_solid_rgba_view(device, queue, [128, 128, 255, 255], &format!("{stem}_normal_missing"))?
             };
-            let bg = make_albedo_bind_group(
+            let albedo_view = {
+                let (w, h, px) = load_rgba8(path)?;
+                upload_rgba_texture(device, queue, w, h, &px, mat)?
+            };
+            let bg = make_material_bind_group(
                 device,
                 queue,
                 &tex_bgl,
                 &sampler,
-                path,
+                &albedo_view,
                 &detail_neutral,
                 &metallic_view,
                 &roughness_view,
@@ -2256,6 +2381,14 @@ impl LookdevSession {
                 MaterialUniforms::lander(),
                 mat,
             )?;
+            if mat == "M-1_A" || bell_tex_views.is_none() {
+                bell_tex_views = Some((
+                    albedo_view.clone(),
+                    metallic_view.clone(),
+                    roughness_view.clone(),
+                    normal_view.clone(),
+                ));
+            }
             base_material_bgs.insert(mat.clone(), bg);
         }
         if !base_material_bgs.contains_key("fallback") {
@@ -2299,6 +2432,36 @@ impl LookdevSession {
             });
             (ubuf, bg)
         };
+        let (bell_mat_ubuf, bell_mat_bg) = {
+            let mat = MaterialUniforms::lander();
+            let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("engine_bell_persistent"),
+                contents: bytemuck::bytes_of(&mat),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+            let (ba, bm, br, bn) = bell_tex_views.unwrap_or_else(|| {
+                (
+                    plume_albedo_view.clone(),
+                    metallic_zero.clone(),
+                    roughness_half.clone(),
+                    normal_flat.clone(),
+                )
+            });
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("engine_bell_persistent"),
+                layout: &tex_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&ba) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+                    wgpu::BindGroupEntry { binding: 2, resource: ubuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&detail_neutral) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&bm) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&br) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&bn) },
+                ],
+            });
+            (ubuf, bg)
+        };
         let mut init_glow_mat = MaterialUniforms::plume();
         init_glow_mat.lighting_mode = 4.0;
         let (glow_mat_ubuf, glow_mat_bg) = make_persistent_mat(init_glow_mat, "engine_glow_persistent");
@@ -2330,19 +2493,8 @@ impl LookdevSession {
         } else {
             1
         };
-        let depth_format = wgpu::TextureFormat::Depth24PlusStencil8;
-        let stencil_replace = wgpu::StencilFaceState {
-            compare: wgpu::CompareFunction::Always,
-            fail_op: wgpu::StencilOperation::Keep,
-            depth_fail_op: wgpu::StencilOperation::Keep,
-            pass_op: wgpu::StencilOperation::Replace,
-        };
-        let stencil_hide_marked = wgpu::StencilFaceState {
-            compare: wgpu::CompareFunction::NotEqual,
-            fail_op: wgpu::StencilOperation::Keep,
-            depth_fail_op: wgpu::StencilOperation::Keep,
-            pass_op: wgpu::StencilOperation::Keep,
-        };
+        // True reversed-Z floating-point depth eliminates far-zoom Z-fighting at 1,000-5,000 km.
+        let depth_format = wgpu::TextureFormat::Depth32Float;
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("lookdev-pipeline"),
@@ -2409,7 +2561,7 @@ impl LookdevSession {
                 format: depth_format,
                 depth_write_enabled: false,
                 depth_compare: wgpu::CompareFunction::Always,
-                stencil: wgpu::StencilState { front: stencil_replace, back: stencil_replace, read_mask: 0xff, write_mask: 0xff },
+                stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
             multisample: wgpu::MultisampleState { count: sample_count, mask: !0, alpha_to_coverage_enabled: false },
@@ -2445,7 +2597,7 @@ impl LookdevSession {
                 format: depth_format,
                 depth_write_enabled: true,
                 depth_compare: wgpu::CompareFunction::GreaterEqual,
-                stencil: wgpu::StencilState { front: stencil_hide_marked, back: stencil_hide_marked, read_mask: 0xff, write_mask: 0x00 },
+                stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
             multisample: wgpu::MultisampleState { count: sample_count, mask: !0, alpha_to_coverage_enabled: false },
@@ -2468,7 +2620,8 @@ impl LookdevSession {
                     format: color_format,
                     blend: Some(wgpu::BlendState {
                         color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::SrcAlpha,
+                            // Mode 3/4 output pre-multiplied emissive RGB with alpha=0.0; One+One preserves full emission.
+                            src_factor: wgpu::BlendFactor::One,
                             dst_factor: wgpu::BlendFactor::One,
                             operation: wgpu::BlendOperation::Add,
                         },
@@ -2671,6 +2824,10 @@ impl LookdevSession {
             glow_mat_bg,
             plume_mat_ubuf,
             plume_mat_bg,
+            bell_mat_ubuf,
+            bell_mat_bg,
+            active_collar_tier: None,
+            active_globe_band: None,
         })
     }
 

@@ -13,18 +13,18 @@ use wgpu::util::DeviceExt;
 
 use crate::QualityTier;
 
-/// Horizon map texels per toroidal tile (64x64 covers 256x256 height tile at 4x4 spacing).
-pub const HORIZON_TILE_DIM: u32 = 96;
+/// Horizon map texels per toroidal tile (128x128 covers 256x256 height tile at 2x2 spacing).
+pub const HORIZON_TILE_DIM: u32 = 128;
 /// Inclusive toroidal levels covered by the horizon pyramid: L4, L5, L6, L7 (4 levels, 2x2 grid).
 pub const HORIZON_MIN_LEVEL: i32 = 4;
 pub const HORIZON_MAX_LEVEL: i32 = 7;
 
-/// Tier-scaled radial march step count per texel (Low 8, Medium 12, High 16).
+/// Tier-scaled radial march step count per texel (Low 12, Medium 24, High 28).
 pub const fn horizon_steps_for_tier(tier: QualityTier) -> u32 {
     match tier {
-        QualityTier::Low => 8,
-        QualityTier::Medium => 12,
-        QualityTier::High => 16,
+        QualityTier::Low => 12,
+        QualityTier::Medium => 24,
+        QualityTier::High => 28,
     }
 }
 
@@ -692,7 +692,7 @@ fn cs_horizon(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let ring = u.ring_i32;
-    let tile_dim = 96;
+    let tile_dim = 128;
     let level_px = ring * tile_dim;
     let face_w = 2 * level_px;
 
@@ -732,7 +732,7 @@ fn cs_horizon(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let local_px = (vec2<f32>(f32(tx), f32(ty)) + vec2<f32>(0.5)) * (256.0 / 96.0);
+    let local_px = (vec2<f32>(f32(tx), f32(ty)) + vec2<f32>(0.5)) * (256.0 / 128.0);
     let n_face = f32(n * 256);
     let uv = (vec2<f32>(f32(tile_x), f32(tile_y)) * 256.0 + local_px) / n_face;
     let p_dir = tor_uv_to_dir(face, uv);
@@ -747,10 +747,10 @@ fn cs_horizon(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let sun_tang = sun_proj / sun_proj_len;
 
-    let steps = u32(clamp(u.sun_dir_world.w, 8.0, 16.0));
+    let steps = u32(clamp(u.sun_dir_world.w, 8.0, 32.0));
     let texel_m = HALF_PI_R / n_face;
-    let d_min = texel_m * 0.75;
-    let d_max = texel_m * 110.0;
+    let d_min = max(texel_m * 0.65, 35.0);
+    let d_max = max(texel_m * 160.0, 95000.0);
     let ratio = d_max / d_min;
 
     var max_elev = -1.5;
@@ -772,10 +772,8 @@ fn cs_horizon(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // Distance-proportional penumbra half-angle (rad):
-    // 0.00465 rad (0.53 deg solar disc half-angle) + modest distance-proportional softness for km-scale ridges
-    // so far mountain/crater-rim shadows soften over d_occl * tan(0.53 deg) while local shadows stay crisp.
-    let penumbra_rad = 0.00465 + 0.011 * smoothstep(250.0, 5000.0, best_d_m);
+    // Crisp physical solar-disc penumbra (0.00465 rad = 0.266 deg solar half-angle + tight AA floor).
+    let penumbra_rad = 0.00465 + 0.0012 * smoothstep(250.0, 5000.0, best_d_m);
     textureStore(horizon_out, vec2<i32>(gx, gy), vec4<f32>(max_elev, penumbra_rad, best_d_m, 0.0));
 }
 "#;
@@ -786,9 +784,9 @@ mod tests {
 
     #[test]
     fn tier_scales_horizon_march_steps() {
-        assert_eq!(horizon_steps_for_tier(QualityTier::Low), 8);
-        assert_eq!(horizon_steps_for_tier(QualityTier::Medium), 12);
-        assert_eq!(horizon_steps_for_tier(QualityTier::High), 16);
+        assert_eq!(horizon_steps_for_tier(QualityTier::Low), 12);
+        assert_eq!(horizon_steps_for_tier(QualityTier::Medium), 24);
+        assert_eq!(horizon_steps_for_tier(QualityTier::High), 28);
     }
 
     #[test]

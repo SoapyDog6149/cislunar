@@ -445,6 +445,16 @@ pub fn catalog_sites() -> Vec<LandingSiteEntry> {
             short_coords: "89.67°S 0.00°E",
         },
         LandingSiteEntry {
+            id: "NC-01",
+            name: "Nobile Crater Rim",
+            region: "South Pole Highland",
+            latitude_deg: -85.20,
+            longitude_deg: 53.50,
+            terrain_class: "High-Relief Rim",
+            backdrop_photo_path: "assets/splash/AS16-120-19242.jpg",
+            short_coords: "85.20°S 53.50°E",
+        },
+        LandingSiteEntry {
             id: "MT-01",
             name: "Mare Tranquillitatis",
             region: "Equatorial Mare",

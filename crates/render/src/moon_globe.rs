@@ -1021,31 +1021,61 @@ impl CollarTier {
     }
 
     /// Ring table: (spacing_deg, outer_half_extent_deg).
+    /// Every descent tier uses strict 2:1 dyadic ring ratios where `N = 2 * outer / spacing`
+    /// is a constant multiple of 4 across all rings, so `inner = outer_{k-1}` lands exactly on
+    /// integer grid lines `N/4` and `3*N/4` of ring `k` with exact vertex sharing and conforming
+    /// T-junction fans extending past the local lunar horizon.
     pub const fn levels(self) -> &'static [(f64, f64)] {
-        const HIGH: [(f64, f64); 3] = [
-            (6.0 / 512.0, 0.72),  // ~355 m over ±21.8 km (~15.4k verts, crisp 3D crater silhouettes at 3-18 km)
-            (18.0 / 512.0, 2.16), // ~1.06 km over ±65.5 km (~15.4k verts)
-            (54.0 / 512.0, 4.86), // ~3.19 km over ±147 km (~8.0k verts)
+        // HIGH (3..40 km, N=96): ~237 m inner over ±11.4 km -> ±363.9 km (past 220..312 km horizon).
+        const HIGH: [(f64, f64); 6] = [
+            (4.0 / 512.0, 0.375),
+            (8.0 / 512.0, 0.75),
+            (16.0 / 512.0, 1.5),
+            (32.0 / 512.0, 3.0),
+            (64.0 / 512.0, 6.0),
+            (128.0 / 512.0, 12.0),
         ];
-        const MID: [(f64, f64); 3] = [
-            (0.80 / 512.0, 0.10), // ~47 m over ±3.0 km (~16.4k verts)
-            (3.2 / 512.0, 0.45),  // ~189 m over ±13.6 km (~18.2k verts)
-            (14.0 / 512.0, 2.00), // ~828 m over ±60.6 km (~18.6k verts)
+        // MID (400..3000 m, N=80): ~29.6 m inner over ±1.18 km -> ±151.6 km (past 102 km horizon).
+        const MID: [(f64, f64); 8] = [
+            (0.5 / 512.0, 20.0 / 512.0),
+            (1.0 / 512.0, 40.0 / 512.0),
+            (2.0 / 512.0, 80.0 / 512.0),
+            (4.0 / 512.0, 160.0 / 512.0),
+            (8.0 / 512.0, 320.0 / 512.0),
+            (16.0 / 512.0, 640.0 / 512.0),
+            (32.0 / 512.0, 1280.0 / 512.0),
+            (64.0 / 512.0, 2560.0 / 512.0),
         ];
-        const LOW: [(f64, f64); 5] = [
-            (1.35 / (512.0 * 128.0), 0.0012), // ~0.62 m over ±36.4 m (~12.4k verts)
-            (1.20 / (512.0 * 10.0), 0.012),   // ~7.1 m over ±364 m (~10.4k verts)
-            (1.25 / 512.0, 0.10),
-            (5.5 / 512.0, 0.50),
-            (22.0 / 512.0, 2.00),
+        // LOW (80..400 m, N=64): ~0.93 m inner over ±15.2 m -> ±60.6 km (past 37 km horizon).
+        const LOW: [(f64, f64); 12] = [
+            (1.0 / (512.0 * 64.0), 32.0 / (512.0 * 64.0)),
+            (2.0 / (512.0 * 64.0), 64.0 / (512.0 * 64.0)),
+            (4.0 / (512.0 * 64.0), 128.0 / (512.0 * 64.0)),
+            (8.0 / (512.0 * 64.0), 256.0 / (512.0 * 64.0)),
+            (16.0 / (512.0 * 64.0), 512.0 / (512.0 * 64.0)),
+            (32.0 / (512.0 * 64.0), 1024.0 / (512.0 * 64.0)),
+            (64.0 / (512.0 * 64.0), 2048.0 / (512.0 * 64.0)),
+            (128.0 / (512.0 * 64.0), 4096.0 / (512.0 * 64.0)),
+            (256.0 / (512.0 * 64.0), 8192.0 / (512.0 * 64.0)),
+            (512.0 / (512.0 * 64.0), 16384.0 / (512.0 * 64.0)),
+            (1024.0 / (512.0 * 64.0), 32768.0 / (512.0 * 64.0)),
+            (2048.0 / (512.0 * 64.0), 65536.0 / (512.0 * 64.0)),
         ];
-        const TOUCHDOWN: [(f64, f64); 6] = [
-            (1.0 / (512.0 * 256.0), 0.00036), // ~0.23 m over ±10.9 m (~9.2k verts, exact pad parity)
-            (1.35 / (512.0 * 128.0), 0.0012), // ~0.62 m over ±36.4 m (~12.4k verts)
-            (1.20 / (512.0 * 10.0), 0.012),   // ~7.1 m over ±364 m (~10.4k verts)
-            (1.25 / 512.0, 0.10),
-            (5.5 / 512.0, 0.50),
-            (22.0 / 512.0, 2.00),
+        // TOUCHDOWN (< 80 m, N=72): ~0.23 m inner over ±8.33 m -> ±34.1 km (2x past 16.7 km horizon).
+        const TOUCHDOWN: [(f64, f64); 13] = [
+            (1.0 / (512.0 * 256.0), 36.0 / (512.0 * 256.0)),
+            (2.0 / (512.0 * 256.0), 72.0 / (512.0 * 256.0)),
+            (4.0 / (512.0 * 256.0), 144.0 / (512.0 * 256.0)),
+            (8.0 / (512.0 * 256.0), 288.0 / (512.0 * 256.0)),
+            (16.0 / (512.0 * 256.0), 576.0 / (512.0 * 256.0)),
+            (32.0 / (512.0 * 256.0), 1152.0 / (512.0 * 256.0)),
+            (64.0 / (512.0 * 256.0), 2304.0 / (512.0 * 256.0)),
+            (128.0 / (512.0 * 256.0), 4608.0 / (512.0 * 256.0)),
+            (256.0 / (512.0 * 256.0), 9216.0 / (512.0 * 256.0)),
+            (512.0 / (512.0 * 256.0), 18432.0 / (512.0 * 256.0)),
+            (1024.0 / (512.0 * 256.0), 36864.0 / (512.0 * 256.0)),
+            (2048.0 / (512.0 * 256.0), 73728.0 / (512.0 * 256.0)),
+            (4096.0 / (512.0 * 256.0), 147456.0 / (512.0 * 256.0)),
         ];
         match self {
             Self::None => &[],
@@ -1057,14 +1087,14 @@ impl CollarTier {
     }
 
     /// (snap_quantum_deg, hysteresis_deg) proportional to altitude.
-    /// Touchdown keeps the lander within ±5.5 m of the ±10.9 m 0.23 m pad ring.
+    /// Touchdown keeps the lander within ±3.6 m of the ±8.33 m 0.23 m pad ring.
     pub const fn snap_and_hysteresis_deg(self) -> (f64, f64) {
         match self {
             Self::None => (0.02, 0.0),
-            Self::High => (0.25, 0.18),            // ~7.6 km snap, ~5.5 km hysteresis
-            Self::Mid => (0.01, 0.007),            // ~303 m snap, ~212 m hysteresis
-            Self::Low => (0.0005, 0.00035),        // ~15.2 m snap, ~10.6 m hysteresis
-            Self::Touchdown => (0.00025, 0.00018), // ~7.6 m snap, ~5.5 m hysteresis
+            Self::High => (0.25, 0.18),              // ~7.6 km snap, ~5.5 km hysteresis
+            Self::Mid => (0.01, 0.007),              // ~303 m snap, ~212 m hysteresis
+            Self::Low => (0.00025, 0.00018),         // ~7.6 m snap, ~5.5 m hysteresis
+            Self::Touchdown => (0.00012, 0.000085),  // ~3.6 m snap, ~2.6 m hysteresis
         }
     }
 }
@@ -1489,9 +1519,300 @@ fn stitch_collar_ring_gaps(
     }
 }
 
+/// Returns true iff `levels` forms a strict 2:1 dyadic hierarchy with a constant
+/// grid count `N >= 8` divisible by 4 across every ring.
+pub fn is_strict_dyadic_levels(levels: &[(f64, f64)]) -> bool {
+    if levels.is_empty() {
+        return false;
+    }
+    let n0_f = 2.0 * levels[0].1 / levels[0].0;
+    let n0 = n0_f.round();
+    if (n0_f - n0).abs() > 1e-5 || n0 < 8.0 || (n0 as u32) % 4 != 0 {
+        return false;
+    }
+    for k in 1..levels.len() {
+        let (sp_prev, out_prev) = levels[k - 1];
+        let (sp, out) = levels[k];
+        let nk_f = 2.0 * out / sp;
+        if (nk_f - n0).abs() > 1e-5 {
+            return false;
+        }
+        if (sp - 2.0 * sp_prev).abs() > 1e-12 * sp.max(1.0)
+            || (out - 2.0 * out_prev).abs() > 1e-12 * out.max(1.0)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Snap every odd 2:1 T-junction boundary vertex `(mid, e0, e1)` to the exact linear
+/// midpoint position and normalized average normal of its two adjacent coarse vertices.
+pub fn resnap_collar_t_junctions(
+    mesh: &mut CpuMesh,
+    pos64: &mut [[f64; 3]],
+    t_junctions: &[(u32, u32, u32)],
+) {
+    for &(mid, e0, e1) in t_junctions {
+        let (mi, i0, i1) = (mid as usize, e0 as usize, e1 as usize);
+        if mi >= pos64.len() || i0 >= pos64.len() || i1 >= pos64.len() {
+            continue;
+        }
+        let p0 = pos64[i0];
+        let p1 = pos64[i1];
+        let pm = [
+            0.5 * (p0[0] + p1[0]),
+            0.5 * (p0[1] + p1[1]),
+            0.5 * (p0[2] + p1[2]),
+        ];
+        pos64[mi] = pm;
+        mesh.vertices[mi].position = [pm[0] as f32, pm[1] as f32, pm[2] as f32];
+
+        let n0 = mesh.vertices[i0].normal;
+        let n1 = mesh.vertices[i1].normal;
+        let nx = n0[0] + n1[0];
+        let ny = n0[1] + n1[1];
+        let nz = n0[2] + n1[2];
+        let nl = (nx * nx + ny * ny + nz * nz).sqrt();
+        if nl > 1e-6 {
+            mesh.vertices[mi].normal = [nx / nl, ny / nl, nz / nl];
+        }
+    }
+}
+
+/// Recompute smooth area-weighted surface normals in f64 from current `pos64` (MUST be
+/// called BEFORE `append_collar_edge_skirts_mesh`) and re-snap all 2:1 T-junction midpoints
+/// and normals so seam height error is 0.0 m and seam normals are continuous.
+pub fn recompute_collar_normals_and_resnap(
+    mesh: &mut CpuMesh,
+    pos64: &mut [[f64; 3]],
+    t_junctions: &[(u32, u32, u32)],
+) {
+    // Snap midpoint positions before accumulating face normals so zero-area sliver drift stays 0.
+    for &(mid, e0, e1) in t_junctions {
+        let (mi, i0, i1) = (mid as usize, e0 as usize, e1 as usize);
+        if mi >= pos64.len() || i0 >= pos64.len() || i1 >= pos64.len() {
+            continue;
+        }
+        let p0 = pos64[i0];
+        let p1 = pos64[i1];
+        let pm = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]), 0.5 * (p0[2] + p1[2])];
+        pos64[mi] = pm;
+        mesh.vertices[mi].position = [pm[0] as f32, pm[1] as f32, pm[2] as f32];
+    }
+    let nv = pos64.len();
+    let mut acc = vec![[0.0_f64; 3]; nv];
+    for tri in mesh.indices.chunks_exact(3) {
+        let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if a >= nv || b >= nv || c >= nv {
+            continue;
+        }
+        let p0 = pos64[a];
+        let p1 = pos64[b];
+        let p2 = pos64[c];
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let fn_v = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        for idx in [a, b, c] {
+            acc[idx][0] += fn_v[0];
+            acc[idx][1] += fn_v[1];
+            acc[idx][2] += fn_v[2];
+        }
+    }
+    for (i, n_sum) in acc.iter().enumerate() {
+        let len = (n_sum[0] * n_sum[0] + n_sum[1] * n_sum[1] + n_sum[2] * n_sum[2]).sqrt();
+        if len > 1e-12 {
+            mesh.vertices[i].normal = [
+                (n_sum[0] / len) as f32,
+                (n_sum[1] / len) as f32,
+                (n_sum[2] / len) as f32,
+            ];
+        } else {
+            let p = pos64[i];
+            let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1.0);
+            mesh.vertices[i].normal = [(p[0] / r) as f32, (p[1] / r) as f32, (p[2] / r) as f32];
+        }
+    }
+    resnap_collar_t_junctions(mesh, pos64, t_junctions);
+}
+
+/// Build a strict 2:1 dyadic spherical collar with exact shared boundary vertices,
+/// conforming 3-triangle T-junction fans (0 open interior edges, 0 duplicate seam vertices,
+/// 0.0 m step across every ring transition), and singularity-free tangent-plane projection
+/// for polar latitudes (`|center_lat_deg| > 60 deg`).
+pub fn build_dyadic_collar_with_tjunctions(
+    dem: &GlobalLdem,
+    sldem_global: Option<&GlobalSldem>,
+    sldem: Option<&RegionalSldem>,
+    center_lat_deg: f64,
+    center_lon_east_deg: f64,
+    levels: &[(f64, f64)],
+) -> Result<(CpuMesh, Vec<[f64; 3]>, Vec<(u32, u32, u32)>), MoonGlobeError> {
+    let n = (2.0 * levels[0].1 / levels[0].0).round() as usize;
+    let posts = n + 1;
+    let lo = n / 4;
+    let hi = (3 * n) / 4;
+
+    let use_tangent = center_lat_deg.abs() > 60.0;
+    let up = latlon_to_unit(center_lat_deg, center_lon_east_deg);
+    let east_raw = [-up[2], 0.0, up[0]];
+    let east_len = (east_raw[0] * east_raw[0] + east_raw[2] * east_raw[2]).sqrt();
+    let east = if east_len > 1e-6 {
+        [east_raw[0] / east_len, 0.0, east_raw[2] / east_len]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let north = [
+        up[1] * east[2] - up[2] * east[1],
+        up[2] * east[0] - up[0] * east[2],
+        up[0] * east[1] - up[1] * east[0],
+    ];
+
+    let dir_and_latlon = |dlat_deg: f64, dlon_deg: f64| -> ([f64; 3], f64, f64) {
+        if use_tangent {
+            let ex = dlon_deg.to_radians();
+            let ny = dlat_deg.to_radians();
+            let vx = up[0] + east[0] * ex + north[0] * ny;
+            let vy = up[1] + east[1] * ex + north[1] * ny;
+            let vz = up[2] + east[2] * ex + north[2] * ny;
+            let len = (vx * vx + vy * vy + vz * vz).sqrt().max(1e-12);
+            let d = [vx / len, vy / len, vz / len];
+            let lat = d[1].clamp(-1.0, 1.0).asin().to_degrees();
+            let lon = d[2].atan2(d[0]).to_degrees().rem_euclid(360.0);
+            (d, lat, lon)
+        } else {
+            let lat = (center_lat_deg + dlat_deg).clamp(-89.9, 89.9);
+            let lon = (center_lon_east_deg + dlon_deg).rem_euclid(360.0);
+            let (slat, clat) = lat.to_radians().sin_cos();
+            let (slon, clon) = lon.to_radians().sin_cos();
+            ([clat * clon, slat, clat * slon], lat, lon)
+        }
+    };
+
+    let mut positions_f64: Vec<[f64; 3]> = Vec::new();
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut t_junctions: Vec<(u32, u32, u32)> = Vec::new();
+    let mut prev_grid: Option<Vec<u32>> = None;
+
+    for (ri, &(_spacing, outer)) in levels.iter().enumerate() {
+        let mut cur_grid = vec![u32::MAX; posts * posts];
+        let step_d = (2.0 * outer) / (n as f64);
+
+        // Reuse exact even outer-perimeter vertex indices from ring ri - 1 on ring ri's inner hole edge.
+        if let Some(ref pg) = prev_grid {
+            // Top inner edge (j = lo, i = lo..=hi) -> fine top (j = 0, i = 2*(i-lo))
+            for i in lo..=hi {
+                let fi = 2 * (i - lo);
+                cur_grid[lo * posts + i] = pg[fi];
+                cur_grid[hi * posts + i] = pg[n * posts + fi];
+            }
+            // Left & right inner edges (i = lo / hi, j = lo..=hi) -> fine left/right
+            for j in lo..=hi {
+                let fj = 2 * (j - lo);
+                cur_grid[j * posts + lo] = pg[fj * posts];
+                cur_grid[j * posts + hi] = pg[fj * posts + n];
+            }
+            // Collect all odd T-junction triplets (mid, e0, e1) along ring ri - 1's outer perimeter.
+            for i in lo..hi {
+                let fi = 2 * (i - lo);
+                t_junctions.push((pg[fi + 1], pg[fi], pg[fi + 2]));
+                let bot = n * posts;
+                t_junctions.push((pg[bot + fi + 1], pg[bot + fi], pg[bot + fi + 2]));
+            }
+            for j in lo..hi {
+                let fj = 2 * (j - lo);
+                t_junctions.push((pg[(fj + 1) * posts], pg[fj * posts], pg[(fj + 2) * posts]));
+                t_junctions.push((
+                    pg[(fj + 1) * posts + n],
+                    pg[fj * posts + n],
+                    pg[(fj + 2) * posts + n],
+                ));
+            }
+        }
+
+        // Allocate new vertices strictly outside the inner hole (and not already shared from prev_grid).
+        for j in 0..posts {
+            let dlat = outer - (j as f64) * step_d;
+            for i in 0..posts {
+                let in_hole = ri > 0 && i > lo && i < hi && j > lo && j < hi;
+                if in_hole {
+                    continue;
+                }
+                let cell = j * posts + i;
+                if cur_grid[cell] != u32::MAX {
+                    continue;
+                }
+                let dlon = -outer + (i as f64) * step_d;
+                let (d, lat, lon) = dir_and_latlon(dlat, dlon);
+                let h = height_m_sldem_global_or_regional(lon, lat, sldem_global, sldem, dem);
+                let r = MOON_RADIUS_M + h as f64;
+                let p64 = [d[0] * r, d[1] * r, d[2] * r];
+                let id = positions_f64.len() as u32;
+                positions_f64.push(p64);
+                vertices.push(Vertex {
+                    position: [p64[0] as f32, p64[1] as f32, p64[2] as f32],
+                    normal: [d[0] as f32, d[1] as f32, d[2] as f32],
+                    uv: [(lon / 360.0) as f32, ((90.0 - lat) / 180.0) as f32],
+                });
+                cur_grid[cell] = id;
+            }
+        }
+
+        // Emit outward CCW triangles; use conforming 3-triangle 2:1 fans on the 4 strips touching the hole.
+        for j in 0..n {
+            for i in 0..n {
+                if ri > 0 && i >= lo && i < hi && j >= lo && j < hi {
+                    continue;
+                }
+                let i00 = cur_grid[j * posts + i];
+                let i10 = cur_grid[j * posts + i + 1];
+                let i01 = cur_grid[(j + 1) * posts + i];
+                let i11 = cur_grid[(j + 1) * posts + i + 1];
+                if let Some(ref pg) = prev_grid {
+                    if j + 1 == lo && i >= lo && i < hi {
+                        let m = pg[2 * (i - lo) + 1];
+                        indices.extend_from_slice(&[i00, i01, m, i00, m, i10, i10, m, i11]);
+                        continue;
+                    }
+                    if j == hi && i >= lo && i < hi {
+                        let m = pg[n * posts + 2 * (i - lo) + 1];
+                        indices.extend_from_slice(&[i00, i01, m, m, i01, i11, m, i11, i10]);
+                        continue;
+                    }
+                    if i + 1 == lo && j >= lo && j < hi {
+                        let m = pg[(2 * (j - lo) + 1) * posts];
+                        indices.extend_from_slice(&[i00, i01, m, i00, m, i10, m, i01, i11]);
+                        continue;
+                    }
+                    if i == hi && j >= lo && j < hi {
+                        let m = pg[(2 * (j - lo) + 1) * posts + n];
+                        indices.extend_from_slice(&[i00, m, i10, m, i11, i10, m, i01, i11]);
+                        continue;
+                    }
+                }
+                indices.extend_from_slice(&[i00, i01, i10, i10, i01, i11]);
+            }
+        }
+        prev_grid = Some(cur_grid);
+    }
+
+    let mut mesh = CpuMesh {
+        vertices,
+        indices,
+        material: "nasa_lunar_global".into(),
+    };
+    recompute_collar_normals_and_resnap(&mut mesh, &mut positions_f64, &t_junctions);
+    Ok((mesh, positions_f64, t_junctions))
+}
+
 /// Build an altitude-gated spherical clipmap from an explicit ring table.
-/// Hoists per-row trig, eliminates dead cross-product passes, and parallelizes
-/// vertex/normal evaluation across CPU cores via `std::thread::scope`.
+/// Uses exact 2:1 dyadic vertex sharing + conforming T-junction fans whenever `seam_weld`
+/// is true and `levels` is strictly dyadic; falls back to legacy stitching otherwise.
 pub fn build_sldem_clipmap_levels_f64(
     dem: &GlobalLdem,
     sldem_global: Option<&GlobalSldem>,
@@ -1501,6 +1822,17 @@ pub fn build_sldem_clipmap_levels_f64(
     levels: &[(f64, f64)],
     seam_weld: bool,
 ) -> Result<(CpuMesh, Vec<[f64; 3]>), MoonGlobeError> {
+    if seam_weld && is_strict_dyadic_levels(levels) {
+        let (mesh, pos64, _tj) = build_dyadic_collar_with_tjunctions(
+            dem,
+            sldem_global,
+            sldem,
+            center_lat_deg,
+            center_lon_east_deg,
+            levels,
+        )?;
+        return Ok((mesh, pos64));
+    }
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut positions_f64: Vec<[f64; 3]> = Vec::new();
     let mut uvs: Vec<[f32; 2]> = Vec::new();
@@ -2496,6 +2828,89 @@ mod tests {
             let before = mesh.indices.len();
             append_collar_edge_skirts_mesh(&mut mesh, &mut pos64);
             assert!(mesh.indices.len() > before, "outer skirts must be appended");
+        }
+    }
+
+    #[test]
+    fn dyadic_collar_tjunction_height_and_normal_continuity() {
+        let root = assets_root();
+        let Ok(dem) = GlobalLdem::load_preferred(&root) else {
+            return;
+        };
+        let sites = [
+            ("PDI_13_87km", 7.5, 316.6),      // ~472 km east of Reiner Gamma (HDG 268°)
+            ("Nobile_SouthPole", -85.2, 53.5), // South Pole high-relief crater rim
+        ];
+        for (name, lat, lon) in sites {
+            for tier in [
+                CollarTier::High,
+                CollarTier::Mid,
+                CollarTier::Low,
+                CollarTier::Touchdown,
+            ] {
+                let levels = tier.levels();
+                assert!(
+                    is_strict_dyadic_levels(levels),
+                    "{name} CollarTier::{tier:?} is not strictly 2:1 dyadic"
+                );
+                for k in 1..levels.len() {
+                    let ratio = levels[k].0 / levels[k - 1].0;
+                    assert!(
+                        ratio <= 2.0001,
+                        "{name} CollarTier::{tier:?} ring ratio {ratio} > 2.0"
+                    );
+                }
+                let (mesh, pos64, tj) =
+                    build_dyadic_collar_with_tjunctions(&dem, None, None, lat, lon, levels)
+                        .expect("build dyadic collar");
+                assert!(!tj.is_empty(), "{name} {tier:?} must have T-junction triplets");
+                let mut worst_h_err_m = 0.0_f64;
+                let mut min_n_dot = 1.0_f32;
+                for &(mid, e0, e1) in &tj {
+                    let pm = pos64[mid as usize];
+                    let p0 = pos64[e0 as usize];
+                    let p1 = pos64[e1 as usize];
+                    let mx = 0.5 * (p0[0] + p1[0]);
+                    let my = 0.5 * (p0[1] + p1[1]);
+                    let mz = 0.5 * (p0[2] + p1[2]);
+                    let err = ((pm[0] - mx).powi(2) + (pm[1] - my).powi(2) + (pm[2] - mz).powi(2)).sqrt();
+                    worst_h_err_m = worst_h_err_m.max(err);
+                    let n0 = mesh.vertices[e0 as usize].normal;
+                    let n1 = mesh.vertices[e1 as usize].normal;
+                    let nx = n0[0] + n1[0];
+                    let ny = n0[1] + n1[1];
+                    let nz = n0[2] + n1[2];
+                    let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+                    let nm = mesh.vertices[mid as usize].normal;
+                    let d = (nm[0] * nx + nm[1] * ny + nm[2] * nz) / nl;
+                    min_n_dot = min_n_dot.min(d);
+                }
+                assert!(
+                    worst_h_err_m < 1e-3,
+                    "{name} {tier:?} T-junction height error {worst_h_err_m} m >= 1e-3 m"
+                );
+                assert!(
+                    min_n_dot > 0.9999,
+                    "{name} {tier:?} T-junction normal dot {min_n_dot} <= 0.9999"
+                );
+
+                // Verify zero open interior edges (strict manifoldness across every 2:1 boundary).
+                let mut edge_cnt: std::collections::HashMap<(u32, u32), u32> =
+                    std::collections::HashMap::new();
+                for tri in mesh.indices.chunks_exact(3) {
+                    for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                        let k = if a < b { (a, b) } else { (b, a) };
+                        *edge_cnt.entry(k).or_insert(0) += 1;
+                    }
+                }
+                let n = (2.0 * levels[0].1 / levels[0].0).round() as usize;
+                let outer_ring_verts = 4 * n;
+                let open_edges = edge_cnt.values().filter(|&&c| c == 1).count();
+                assert_eq!(
+                    open_edges, outer_ring_verts,
+                    "{name} {tier:?} open_edges={open_edges} != outer perimeter {outer_ring_verts}"
+                );
+            }
         }
     }
 }
