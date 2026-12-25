@@ -334,7 +334,7 @@ fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding { category: "Flight", action: "Roll Left / Right", key: "A".to_owned() },
         KeyBinding { category: "Flight", action: "RCS Translate Fwd/Back", key: "I".to_owned() },
         KeyBinding { category: "Flight", action: "RCS Translate Lat/Vert", key: "J".to_owned() },
-        KeyBinding { category: "GNC / Mode", action: "SAS Attitude Hold", key: "T".to_owned() },
+        KeyBinding { category: "GNC / Mode", action: "RCAH Attitude Hold", key: "T".to_owned() },
         KeyBinding { category: "GNC / Mode", action: "Hold Prograde", key: "K".to_owned() },
         KeyBinding { category: "GNC / Mode", action: "Hold Retrograde", key: "L".to_owned() },
         KeyBinding { category: "GNC / Mode", action: "Stage / Abort", key: "Space".to_owned() },

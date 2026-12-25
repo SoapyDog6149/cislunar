@@ -58,6 +58,7 @@ pub struct CislunarUiApp {
     pub real_loader: RealScenarioLoader,
     pub live_flight: Option<Box<LiveFlightSession>>,
     viewport_tex: Option<egui::TextureHandle>,
+    pub hud_state: screens::hud::HudState,
     pub borderless_fullscreen: bool,
     boot_finish_dwell_s: f32,
     demo_tour_active: bool,
@@ -104,6 +105,7 @@ impl CislunarUiApp {
             real_loader: RealScenarioLoader::default(),
             live_flight: None,
             viewport_tex: None,
+            hud_state: screens::hud::HudState::default(),
             borderless_fullscreen: true,
             boot_finish_dwell_s: 0.0_f32,
             demo_tour_active: false,
@@ -493,6 +495,7 @@ impl eframe::App for CislunarUiApp {
                             &self.vehicle,
                             &self.scenario,
                             flight,
+                            &mut self.hud_state,
                             &mut self.viewport_tex,
                         ) {
                             HudAction::Restart => {
@@ -500,7 +503,7 @@ impl eframe::App for CislunarUiApp {
                                 self.real_loader.start(&self.scenario, self.settings.quality_tier, phys_w, phys_h);
                                 self.state = AppState::ScenarioLoading;
                             }
-                            HudAction::ReturnToSiteSelect => {
+                            HudAction::OpenSiteSelector | HudAction::ReturnToSiteSelect => {
                                 self.shutdown_flight();
                                 self.state = AppState::MissionConfig;
                             }

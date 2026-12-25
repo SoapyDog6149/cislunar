@@ -1,6 +1,7 @@
 //! Phase 4B real async 5-stage scenario loader, interactive flight camera,
 //! and live 6-DOF + Phase 4A propulsion flight session.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
@@ -112,6 +113,15 @@ impl FlightCamera {
         self.pitch_deg = pitch;
         self.distance_m = dist;
         self.pan_enu = [0.0; 3];
+    }
+
+    pub fn cycle_preset(&mut self, hat_m: f64) {
+        let idx = CameraPreset::ALL
+            .iter()
+            .position(|&p| p == self.preset)
+            .unwrap_or(0);
+        let next = CameraPreset::ALL[(idx + 1) % CameraPreset::ALL.len()];
+        self.set_preset(next, hat_m);
     }
 
     pub fn reset(&mut self, hat_m: f64) {
@@ -307,6 +317,170 @@ fn build_live_pose(
     }
 }
 
+/// RCAH (Rate Command / Attitude Hold) guidance hold modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RcahHoldMode {
+    Hold,
+    Prograde,
+    Retrograde,
+    Normal,
+    AntiNormal,
+    RadialIn,
+    RadialOut,
+    Target,
+}
+
+impl RcahHoldMode {
+    pub const ALL: [RcahHoldMode; 8] = [
+        RcahHoldMode::Hold,
+        RcahHoldMode::Prograde,
+        RcahHoldMode::Retrograde,
+        RcahHoldMode::Normal,
+        RcahHoldMode::AntiNormal,
+        RcahHoldMode::RadialIn,
+        RcahHoldMode::RadialOut,
+        RcahHoldMode::Target,
+    ];
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            RcahHoldMode::Hold => "HLD",
+            RcahHoldMode::Prograde => "PRO",
+            RcahHoldMode::Retrograde => "RET",
+            RcahHoldMode::Normal => "NRM",
+            RcahHoldMode::AntiNormal => "ANM",
+            RcahHoldMode::RadialIn => "RD-",
+            RcahHoldMode::RadialOut => "RD+",
+            RcahHoldMode::Target => "TGT",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            RcahHoldMode::Hold => "Attitude Hold",
+            RcahHoldMode::Prograde => "Prograde",
+            RcahHoldMode::Retrograde => "Retrograde",
+            RcahHoldMode::Normal => "Normal",
+            RcahHoldMode::AntiNormal => "Anti-Normal",
+            RcahHoldMode::RadialIn => "Radial In",
+            RcahHoldMode::RadialOut => "Radial Out",
+            RcahHoldMode::Target => "Target Site",
+        }
+    }
+}
+
+/// Comms / telemetry relay status backing the top-right status pill.
+#[derive(Debug, Clone, Copy)]
+pub struct CommsLinkStatus {
+    pub signal_bars: u8,
+    pub dsn_direct: bool,
+    pub relay_active: bool,
+    pub latency_s: f32,
+}
+
+impl Default for CommsLinkStatus {
+    fn default() -> Self {
+        Self {
+            signal_bars: 4,
+            dsn_direct: true,
+            relay_active: true,
+            latency_s: 1.28,
+        }
+    }
+}
+
+/// Interactive RCAH / RCS / throttle flight-control adapter layered cleanly above the
+/// deterministic headless 6-DOF sim (keeping `crates/sim/**` bit-identical for benchmarks).
+#[derive(Debug, Clone)]
+pub struct InteractiveFlightControl {
+    pub rcah_enabled: bool,
+    pub rcah_temp_invert: bool,
+    pub rcah_mode: RcahHoldMode,
+    pub rcs_enabled: bool,
+    pub precision_mode: bool,
+    pub manual_override: bool,
+    pub manual_throttle: f32,
+    /// Instantaneous pilot attitude input [pitch(W/S), yaw(A/D), roll(Q/E)] in [-1, 1].
+    pub attitude_cmd: [f32; 3],
+    /// Instantaneous pilot RCS translation input [fwd(H/N), right(L/J), up(K/I)] in [-1, 1].
+    pub rcs_translate_cmd: [f32; 3],
+    /// Integrated manual attitude offset (rad) [pitch, yaw, roll] applied to visual pose & NavBall.
+    pub manual_euler_offset: [f32; 3],
+    /// Effective body angular rate (rad/s) for TVC/RCS/GNC display under manual RCAH.
+    pub manual_omega_body: [f64; 3],
+    pub gear_deployed: bool,
+    pub lights_on: bool,
+    pub rcs_deadband_rad_s: f32,
+    pub rcs_mib_s: f32,
+    pub comms: CommsLinkStatus,
+}
+
+impl Default for InteractiveFlightControl {
+    fn default() -> Self {
+        Self {
+            rcah_enabled: true,
+            rcah_temp_invert: false,
+            rcah_mode: RcahHoldMode::Hold,
+            rcs_enabled: true,
+            precision_mode: false,
+            manual_override: false,
+            manual_throttle: 0.0,
+            attitude_cmd: [0.0; 3],
+            rcs_translate_cmd: [0.0; 3],
+            manual_euler_offset: [0.0; 3],
+            manual_omega_body: [0.0; 3],
+            gear_deployed: true,
+            lights_on: false,
+            rcs_deadband_rad_s: RcsPulseState::DEADBAND_RAD_S,
+            rcs_mib_s: RcsPulseState::MIB_S,
+            comms: CommsLinkStatus::default(),
+        }
+    }
+}
+
+impl InteractiveFlightControl {
+    pub fn rcah_effective(&self) -> bool {
+        self.rcah_enabled ^ self.rcah_temp_invert
+    }
+
+    pub fn reset_manual(&mut self, sim_throttle: f32) {
+        self.manual_override = false;
+        self.manual_throttle = sim_throttle;
+        self.attitude_cmd = [0.0; 3];
+        self.rcs_translate_cmd = [0.0; 3];
+        self.manual_euler_offset = [0.0; 3];
+        self.manual_omega_body = [0.0; 3];
+    }
+
+    /// Compute 16-bit RCS translation thruster firing mask from H/N/I/K/J/L commands.
+    pub fn translation_rcs_mask(&self) -> u16 {
+        if !self.rcs_enabled {
+            return 0;
+        }
+        let mut mask = 0u16;
+        // 4 quads (Q0..Q3), each has [PX(0), MX(1), PY(2), MY(3)]
+        if self.rcs_translate_cmd[1] > 0.1 {
+            // Right (+X)
+            for q in 0..4 { mask |= 1u16 << (q * 4); }
+        } else if self.rcs_translate_cmd[1] < -0.1 {
+            // Left (-X)
+            for q in 0..4 { mask |= 1u16 << (q * 4 + 1); }
+        }
+        if self.rcs_translate_cmd[0] > 0.1 {
+            // Forward (+Y)
+            for q in 0..4 { mask |= 1u16 << (q * 4 + 2); }
+        } else if self.rcs_translate_cmd[0] < -0.1 {
+            // Back (-Y)
+            for q in 0..4 { mask |= 1u16 << (q * 4 + 3); }
+        }
+        if self.rcs_translate_cmd[2].abs() > 0.1 {
+            // Up/Down visual pulse across alternating quads
+            mask |= (1u16 << 0) | (1u16 << 5) | (1u16 << 10) | (1u16 << 15);
+        }
+        mask
+    }
+}
+
 /// Active live 6-DOF + Phase 4A propulsion flight session owned by `AppState::InGame`.
 pub struct LiveFlightSession {
     pub site_lat_deg: f64,
@@ -332,6 +506,8 @@ pub struct LiveFlightSession {
     pub active_warp: f64,
     pub show_hud: bool,
     pub show_prop_panel: bool,
+    pub control: InteractiveFlightControl,
+    pub frame_times_ms: VecDeque<f32>,
     pub latest_frame: LookdevFrame,
     pub stage_timings_ms: [f64; 5],
     pub last_render_ms: f64,
@@ -368,6 +544,37 @@ impl LiveFlightSession {
 
     pub fn current_telem(&self) -> PdiTelemetry {
         self.sim.last_telem
+    }
+
+    pub fn effective_throttle(&self) -> f32 {
+        if self.control.manual_override {
+            self.control.manual_throttle.clamp(0.0, 1.0)
+        } else {
+            self.sim.last_telem.throttle as f32
+        }
+    }
+
+    pub fn effective_omega_body(&self) -> [f64; 3] {
+        if self.control.manual_override {
+            self.control.manual_omega_body
+        } else {
+            [
+                self.sim.state.omega_body.0.x,
+                self.sim.state.omega_body.0.y,
+                self.sim.state.omega_body.0.z,
+            ]
+        }
+    }
+
+    pub fn perf_p50_p95_ms(&self) -> (f32, f32) {
+        if self.frame_times_ms.is_empty() {
+            return (self.last_render_ms as f32, self.last_render_ms as f32);
+        }
+        let mut sorted: Vec<f32> = self.frame_times_ms.iter().copied().collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let p50 = sorted[sorted.len() / 2];
+        let p95 = sorted[((sorted.len() as f32 * 0.95) as usize).min(sorted.len() - 1)];
+        (p50, p95)
     }
 
     fn compute_warp(&self, hat_m: f64) -> f64 {
@@ -438,23 +645,70 @@ impl LiveFlightSession {
             self.prev_sim_t_s = telem.t_s;
 
             let step_dt = dt_s.max(1.0 / 60.0);
-            let (cmd_p, cmd_y) = TvcState::command_from_omega(omega, alpha, telem.throttle as f32);
-            self.tvc.step(cmd_p, cmd_y, telem.throttle as f32, step_dt);
-            self.bell_thermal.step(telem.throttle as f32, step_dt);
-            self.rcs_pulse.step(
-                omega,
-                telem.throttle as f32,
-                telem.hat_m as f32,
-                telem.rcs_firing,
-                step_dt,
-            );
+            let wall_dt = wall_dt_s.clamp(1.0 / 120.0, 0.05);
+
+            // Step interactive RCAH / RCS / throttle adapter when manual override is engaged.
+            let eff_throttle = if self.control.manual_override {
+                let scale = if self.control.precision_mode { 0.32_f32 } else { 1.0_f32 };
+                let max_rate = 0.55_f32 * scale; // rad/s
+                let rcah_on = self.control.rcah_effective();
+                for ax in 0..3 {
+                    let cmd = self.control.attitude_cmd[ax];
+                    if cmd.abs() > 0.01 {
+                        let target_rate = (cmd * max_rate) as f64;
+                        self.control.manual_omega_body[ax] +=
+                            (target_rate - self.control.manual_omega_body[ax]) * (wall_dt as f64 * 9.0).clamp(0.0, 1.0);
+                    } else if rcah_on {
+                        // Rate Command / Attitude Hold damps angular rate crisply to zero.
+                        self.control.manual_omega_body[ax] *= (-wall_dt as f64 * 7.5).exp();
+                        if self.control.manual_omega_body[ax].abs() < 1e-4 {
+                            self.control.manual_omega_body[ax] = 0.0;
+                        }
+                    }
+                    self.control.manual_euler_offset[ax] = (self.control.manual_euler_offset[ax]
+                        + (self.control.manual_omega_body[ax] as f32) * wall_dt)
+                        .clamp(-1.35, 1.35);
+                }
+                self.control.manual_throttle.clamp(0.0, 1.0)
+            } else {
+                self.control.manual_throttle = telem.throttle as f32;
+                self.control.manual_omega_body = omega;
+                telem.throttle as f32
+            };
+
+            let (cmd_p, cmd_y) = if self.control.manual_override {
+                let scale = if self.control.precision_mode { 0.35_f32 } else { 1.0_f32 };
+                (
+                    self.control.attitude_cmd[0] * render::TVC_MAX_DEFLECTION_RAD * scale,
+                    self.control.attitude_cmd[1] * render::TVC_MAX_DEFLECTION_RAD * scale,
+                )
+            } else {
+                TvcState::command_from_omega(omega, alpha, eff_throttle)
+            };
+            self.tvc.step(cmd_p, cmd_y, eff_throttle, step_dt);
+            self.bell_thermal.step(eff_throttle, step_dt);
+
+            if self.control.rcs_enabled {
+                let eff_omega = self.effective_omega_body();
+                let mut mask = self.rcs_pulse.step(
+                    eff_omega,
+                    eff_throttle,
+                    telem.hat_m as f32,
+                    if self.control.manual_override { 0 } else { telem.rcs_firing },
+                    step_dt,
+                );
+                mask |= self.control.translation_rcs_mask();
+                self.rcs_pulse.active_mask = mask;
+            } else {
+                self.rcs_pulse.active_mask = 0;
+            }
         }
 
         let since_cutoff = self
             .cutoff_t_s
             .map(|ct| (telem.t_s - ct).max(0.0) as f32)
             .unwrap_or(0.0);
-        let live_pose = build_live_pose(
+        let mut live_pose = build_live_pose(
             &telem,
             self.scour_accum,
             self.footpad_imprint,
@@ -464,6 +718,20 @@ impl LiveFlightSession {
             self.rcs_pulse.active_mask,
             &self.session,
         );
+        if self.control.manual_override {
+            live_pose.throttle = self.control.manual_throttle.clamp(0.0, 1.0);
+            let [dp, dy, dr] = self.control.manual_euler_offset;
+            if dp.abs() + dy.abs() + dr.abs() > 1e-4 {
+                let e0 = DVec3::from_array(live_pose.body_east_mci);
+                let n0 = DVec3::from_array(live_pose.body_north_mci);
+                let u0 = DVec3::from_array(live_pose.body_up_mci);
+                let rot_local = glam::DMat3::from_euler(glam::EulerRot::YXZ, dy as f64, dp as f64, dr as f64);
+                let basis = glam::DMat3::from_cols(e0, u0, n0) * rot_local;
+                live_pose.body_east_mci = basis.x_axis.normalize().to_array();
+                live_pose.body_up_mci = basis.y_axis.normalize().to_array();
+                live_pose.body_north_mci = basis.z_axis.normalize().to_array();
+            }
+        }
         let cam = self.camera.build_pose(&telem, live_pose.lander_origin_mci);
         let view = select_view_for_telem(&telem);
 
@@ -485,6 +753,10 @@ impl LiveFlightSession {
             self.frame_count += 1;
         }
         self.last_render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if self.frame_times_ms.len() >= 120 {
+            self.frame_times_ms.pop_front();
+        }
+        self.frame_times_ms.push_back(self.last_render_ms as f32);
     }
 
     pub fn shutdown(self) {
@@ -677,7 +949,9 @@ impl RealScenarioLoader {
                     manual_warp: 1.0,
                     active_warp: 16.0,
                     show_hud: true,
-                    show_prop_panel: true,
+                    show_prop_panel: false,
+                    control: InteractiveFlightControl::default(),
+                    frame_times_ms: VecDeque::with_capacity(120),
                     latest_frame: frame0,
                     stage_timings_ms: timings,
                     last_render_ms: timings[4],
