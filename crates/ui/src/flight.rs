@@ -119,9 +119,9 @@ pub struct FlightCamera {
 
 impl Default for FlightCamera {
     fn default() -> Self {
-        let (yaw, pitch, dist, _) = CameraPreset::CrossLightHero.defaults(15_000.0);
+        let (yaw, pitch, dist, _) = CameraPreset::ChaseDownrange.defaults(15_000.0);
         Self {
-            preset: CameraPreset::CrossLightHero,
+            preset: CameraPreset::ChaseDownrange,
             user_override: false,
             orient: enu_camera_quat(yaw, pitch),
             yaw_deg: yaw,
@@ -130,7 +130,7 @@ impl Default for FlightCamera {
             pan_enu: [0.0; 3],
             fovy_deg: 44.0,
             mouse_sensitivity: 1.0,
-            invert_y: false,
+            invert_y: true,
             sim_epoch: sim::ephemeris::SimEpoch::default(),
         }
     }
@@ -1227,7 +1227,7 @@ mod tests {
     #[test]
     fn default_camera_is_cross_light_and_yields_on_user_input() {
         let mut cam = FlightCamera::default();
-        assert_eq!(cam.preset, CameraPreset::CrossLightHero);
+        assert_eq!(cam.preset, CameraPreset::ChaseDownrange);
         assert!(!cam.user_override);
 
         cam.orbit(20.0, -10.0);
@@ -1252,6 +1252,7 @@ mod tests {
     fn free_camera_unclamped_zenith_nadir_and_double_mmb_reset() {
         let mut cam = FlightCamera::default();
         // Drag mouse downward (+dy) past -60 deg to orbit cleanly underneath engine bell.
+        cam.invert_y = false;
         for _ in 0..35 {
             cam.orbit(0.0, 10.0);
         }

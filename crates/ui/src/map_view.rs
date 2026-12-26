@@ -108,7 +108,7 @@ impl MapViewState {
     pub fn orbit(&mut self, dx_px: f32, dy_px: f32, sensitivity: f32, invert_y: bool) {
         let sens = sensitivity.clamp(0.3, 2.5) as f64;
         let y_sign = if invert_y { -1.0 } else { 1.0 };
-        self.yaw_deg = (self.yaw_deg - dx_px as f64 * 0.28 * sens).rem_euclid(360.0);
+        self.yaw_deg = (self.yaw_deg + dx_px as f64 * 0.28 * sens).rem_euclid(360.0);
         self.pitch_deg = (self.pitch_deg + dy_px as f64 * 0.24 * sens * y_sign).clamp(-82.0, 82.0);
     }
 

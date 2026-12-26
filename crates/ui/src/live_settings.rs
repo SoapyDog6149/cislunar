@@ -53,7 +53,7 @@ impl Default for LiveSimSettings {
             glass_opacity: 0.90,
             camera_fov_deg: 44.0,
             mouse_sensitivity: 1.0,
-            invert_y: false,
+            invert_y: true,
             fx_psi_dust: true,
             fx_shadows: true,
             fx_bloom: true,
