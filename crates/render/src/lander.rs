@@ -302,6 +302,7 @@ impl LanderCpu {
             let mut body_remap = vec![u32::MAX; m.vertices.len()];
             let mut bell_remap = vec![u32::MAX; m.vertices.len()];
             let mut any_bell = false;
+            let mut stripped_any = false;
 
             for tri in m.indices.chunks_exact(3) {
                 let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
@@ -325,13 +326,16 @@ impl LanderCpu {
                 let r_max = r0.max(r1).max(r2);
 
                 // Phase 4F: strip secondary flat downward chamber/injector cap above the throat
-                // (Node 1 M-1_A cap at y=0.92 m, r<=0.40 m, fn_y=-1.0) inside the nozzle cylinder.
-                if m.material == "M-1_A"
+                // (Node 1 M-1_A cap at y=0.92 m, r<=0.40 m, fn_y=-1.0) and any closed upper
+                // throat apex plug triangles (y=0.72..0.85, r_max<0.048) inside the nozzle bore.
+                if (m.material == "M-1_A"
                     && y_min >= 0.70
                     && y_max <= 0.94
                     && ny_unit < -0.55
-                    && r_min < 0.21
+                    && r_min < 0.21)
+                    || (y_min >= 0.72 && y_max <= 0.85 && r_max < 0.048)
                 {
+                    stripped_any = true;
                     continue;
                 }
 
@@ -341,12 +345,9 @@ impl LanderCpu {
                 if b0 && b1 && b2 {
                     any_bell = true;
                     bell_mat = m.material.clone();
-                    // Strip flat CAD exit-cap / closed-mouth triangles (y=0.211..0.245, r_min<0.228)
-                    // and any closed upper throat apex plug triangles (y=0.72..0.85, r_max<0.048).
+                    // Strip flat CAD exit-cap / closed-mouth triangles (y=0.211..0.245, r_min<0.228).
                     if y_max <= 0.248 && flat_y && r_min < 0.228 {
-                        continue;
-                    }
-                    if y_min >= 0.72 && y_max <= 0.85 && r_max < 0.048 {
+                        stripped_any = true;
                         continue;
                     }
                     let mid_x = (p0[0] + p1[0] + p2[0]) / 3.0 - cx;
@@ -364,7 +365,9 @@ impl LanderCpu {
                             if is_inner_liner {
                                 let vx = v.position[0] - cx;
                                 let vz = v.position[2] - cz;
-                                if v.normal[0] * vx + v.normal[2] * vz > 0.0 {
+                                let vr = vx.hypot(vz).max(1e-6);
+                                let rad_dot = (v.normal[0] * vx + v.normal[2] * vz) / vr;
+                                if rad_dot > 0.15 {
                                     v.normal = [-v.normal[0], -v.normal[1], -v.normal[2]];
                                 }
                             }
@@ -388,7 +391,7 @@ impl LanderCpu {
                     }
                 }
             }
-            if !any_bell {
+            if !any_bell && !stripped_any {
                 body_meshes.push(m.clone());
             } else if !body_i.is_empty() {
                 body_meshes.push(CpuMesh {

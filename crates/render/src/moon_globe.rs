@@ -1612,11 +1612,14 @@ pub fn recompute_collar_normals_and_resnap(
         let p2 = pos64[c];
         let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
         let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-        let fn_v = [
+        let mut fn_v = [
             e1[1] * e2[2] - e1[2] * e2[1],
             e1[2] * e2[0] - e1[0] * e2[2],
             e1[0] * e2[1] - e1[1] * e2[0],
         ];
+        if fn_v[0] * p0[0] + fn_v[1] * p0[1] + fn_v[2] * p0[2] < 0.0 {
+            fn_v = [-fn_v[0], -fn_v[1], -fn_v[2]];
+        }
         for idx in [a, b, c] {
             acc[idx][0] += fn_v[0];
             acc[idx][1] += fn_v[1];

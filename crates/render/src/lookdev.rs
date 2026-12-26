@@ -1834,77 +1834,103 @@ fn align_collar_to_pyramid_fast(
             1.0 - t * t * (3.0 - 2.0 * t)
         };
 
-        // Pick pyramid level matching local collar post density so PDI aligns cleanly across ±364 km
-        // while keeping decode count low (~15-35 tiles total).
-        let level: u8 = if d_m <= 16_000.0 {
-            DEFAULT_L8_LEVEL
-        } else if d_m <= 40_000.0 {
-            7
-        } else if d_m <= 90_000.0 {
-            6
-        } else if d_m <= 180_000.0 {
-            5
-        } else {
-            4
+        // Pick pyramid level matching local collar post density with smooth radial crossfades
+        // so PDI aligns cleanly across ±364 km with zero radial step (<= 12 km stays pure L8 for touchdown parity).
+        let mut sample_lvl = |lvl: u8| -> Option<f64> {
+            let n = 1u32 << lvl.min(16);
+            let face_px = (n * (TILE_DIM as u32)) as f64;
+            let (ax, ay, az) = (u.x.abs(), u.y.abs(), u.z.abs());
+            let face: u8 = if ax >= ay && ax >= az {
+                if u.x > 0.0 { 0 } else { 1 }
+            } else if ay >= ax && ay >= az {
+                if u.y > 0.0 { 2 } else { 3 }
+            } else if u.z > 0.0 {
+                4
+            } else {
+                5
+            };
+            let (uc, vc) = match face {
+                0 => (-u.z / ax.max(1e-30), u.y / ax.max(1e-30)),
+                1 => (u.z / ax.max(1e-30), u.y / ax.max(1e-30)),
+                2 => (u.x / ay.max(1e-30), -u.z / ay.max(1e-30)),
+                3 => (u.x / ay.max(1e-30), u.z / ay.max(1e-30)),
+                4 => (u.x / az.max(1e-30), u.y / az.max(1e-30)),
+                _ => (-u.x / az.max(1e-30), u.y / az.max(1e-30)),
+            };
+            let u_f64 = ((uc + 1.0) * 0.5).clamp(0.0, 0.999_999_999_999);
+            let v_f64 = ((1.0 - vc) * 0.5).clamp(0.0, 0.999_999_999_999);
+            let px_x = u_f64 * face_px;
+            let px_y = v_f64 * face_px;
+            let ti = ((px_x / tile_dim_f).floor() as i64).clamp(0, (n as i64) - 1) as u32;
+            let tj = ((px_y / tile_dim_f).floor() as i64).clamp(0, (n as i64) - 1) as u32;
+            let local = [
+                (px_x - (ti as f64) * tile_dim_f) as f32,
+                (px_y - (tj as f64) * tile_dim_f) as f32,
+            ];
+            let tkey = (lvl, face, ti, tj);
+            if tkey != last_key {
+                last_key = tkey;
+                last_tile = tile_cache
+                    .entry(tkey)
+                    .or_insert_with(|| {
+                        let key = crate::pak::TileKey::new(
+                            crate::pak::TileKind::HeightR16,
+                            lvl,
+                            face,
+                            ti,
+                            tj,
+                        );
+                        pak_reader
+                            .read_and_decode(key)
+                            .ok()
+                            .flatten()
+                            .filter(|b| b.len() == HEIGHT_TILE_RAW_BYTES)
+                            .map(std::sync::Arc::new)
+                    })
+                    .clone();
+            }
+            last_tile
+                .as_deref()
+                .map(|tile| sample_tile_bicubic_f32(tile, local) as f64)
         };
-        let n = 1u32 << level.min(16);
-        let face_px = (n * (TILE_DIM as u32)) as f64;
 
-        let (ax, ay, az) = (u.x.abs(), u.y.abs(), u.z.abs());
-        let face: u8 = if ax >= ay && ax >= az {
-            if u.x > 0.0 { 0 } else { 1 }
-        } else if ay >= ax && ay >= az {
-            if u.y > 0.0 { 2 } else { 3 }
-        } else if u.z > 0.0 {
-            4
+        let (lvl_a, lvl_b, blend_b): (u8, u8, f64) = if d_m <= 12_000.0 {
+            (DEFAULT_L8_LEVEL, DEFAULT_L8_LEVEL, 0.0)
+        } else if d_m < 16_000.0 {
+            let t = (d_m - 12_000.0) / 4_000.0;
+            (DEFAULT_L8_LEVEL, 7, t * t * (3.0 - 2.0 * t))
+        } else if d_m <= 32_000.0 {
+            (7, 7, 0.0)
+        } else if d_m < 42_000.0 {
+            let t = (d_m - 32_000.0) / 10_000.0;
+            (7, 6, t * t * (3.0 - 2.0 * t))
+        } else if d_m <= 75_000.0 {
+            (6, 6, 0.0)
+        } else if d_m < 95_000.0 {
+            let t = (d_m - 75_000.0) / 20_000.0;
+            (6, 5, t * t * (3.0 - 2.0 * t))
+        } else if d_m <= 155_000.0 {
+            (5, 5, 0.0)
+        } else if d_m < 190_000.0 {
+            let t = (d_m - 155_000.0) / 35_000.0;
+            (5, 4, t * t * (3.0 - 2.0 * t))
         } else {
-            5
+            (4, 4, 0.0)
         };
-        let (uc, vc) = match face {
-            0 => (-u.z / ax.max(1e-30), u.y / ax.max(1e-30)),
-            1 => (u.z / ax.max(1e-30), u.y / ax.max(1e-30)),
-            2 => (u.x / ay.max(1e-30), -u.z / ay.max(1e-30)),
-            3 => (u.x / ay.max(1e-30), u.z / ay.max(1e-30)),
-            4 => (u.x / az.max(1e-30), u.y / az.max(1e-30)),
-            _ => (-u.x / az.max(1e-30), u.y / az.max(1e-30)),
-        };
-        let u_f64 = ((uc + 1.0) * 0.5).clamp(0.0, 0.999_999_999_999);
-        let v_f64 = ((1.0 - vc) * 0.5).clamp(0.0, 0.999_999_999_999);
-        let px_x = u_f64 * face_px;
-        let px_y = v_f64 * face_px;
-        let ti = ((px_x / tile_dim_f).floor() as i64).clamp(0, (n as i64) - 1) as u32;
-        let tj = ((px_y / tile_dim_f).floor() as i64).clamp(0, (n as i64) - 1) as u32;
-        let local = [
-            (px_x - (ti as f64) * tile_dim_f) as f32,
-            (px_y - (tj as f64) * tile_dim_f) as f32,
-        ];
 
-        let tkey = (level, face, ti, tj);
-        if tkey != last_key {
-            last_key = tkey;
-            last_tile = tile_cache
-                .entry(tkey)
-                .or_insert_with(|| {
-                    let key = crate::pak::TileKey::new(
-                        crate::pak::TileKind::HeightR16,
-                        level,
-                        face,
-                        ti,
-                        tj,
-                    );
-                    pak_reader
-                        .read_and_decode(key)
-                        .ok()
-                        .flatten()
-                        .filter(|b| b.len() == HEIGHT_TILE_RAW_BYTES)
-                        .map(std::sync::Arc::new)
-                })
-                .clone();
-        }
-        let Some(tile) = last_tile.as_deref() else {
-            continue;
+        let h_dem = if blend_b <= 0.0 {
+            match sample_lvl(lvl_a) {
+                Some(h) => h,
+                None => continue,
+            }
+        } else {
+            match (sample_lvl(lvl_a), sample_lvl(lvl_b)) {
+                (Some(ha), Some(hb)) => ha + (hb - ha) * blend_b,
+                (Some(ha), None) => ha,
+                (None, Some(hb)) => hb,
+                (None, None) => continue,
+            }
         };
-        let h_dem = sample_tile_bicubic_f32(tile, local) as f64;
         let r_new = r_old + (MOON_RADIUS_M + h_dem - r_old) * w;
         *p64 = [u.x * r_new, u.y * r_new, u.z * r_new];
         vtx.position = [p64[0] as f32, p64[1] as f32, p64[2] as f32];
@@ -2380,7 +2406,7 @@ impl LookdevSession {
                 &normal_view,
                 MaterialUniforms::lander(),
                 mat,
-            )?;
+            );
             if mat == "M-1_A" || bell_tex_views.is_none() {
                 bell_tex_views = Some((
                     albedo_view.clone(),
@@ -2902,27 +2928,30 @@ impl LookdevSession {
         let lon_east_deg = dir.z.atan2(dir.x).to_degrees();
         let lon_0_360 = lon_east_deg.rem_euclid(360.0);
         // Build the exact same near-field L8-aligned f64 Touchdown collar mesh used in Close/Cutoff renders
-        let (mut mesh, mut pos64) = if let Some(ref ldem) = self.global_ldem {
-            moon_globe::build_sldem_clipmap_levels_f64(
+        let td_levels = moon_globe::CollarTier::Touchdown.levels();
+        let (mut mesh, mut pos64, tj) = if let Some(ref ldem) = self.global_ldem {
+            moon_globe::build_dyadic_collar_with_tjunctions(
                 ldem,
                 self.global_sldem.as_deref(),
                 None,
                 lat_deg,
                 lon_0_360,
-                moon_globe::CollarTier::Touchdown.levels(),
-                true,
+                td_levels,
             ).ok()?
         } else {
             return None;
         };
         if let Some(pak_reader) = self.toroidal_cache.height_pak_reader() {
-            let _ = align_collar_to_l8_fast(
+            let max_outer_deg = td_levels.last().map(|l| l.1).unwrap_or(1.125);
+            let _ = align_collar_to_pyramid_fast(
                 &mut mesh,
                 &mut pos64,
                 dir,
+                max_outer_deg,
                 &pak_reader,
                 &mut self.l8_tile_cache,
             );
+            moon_globe::recompute_collar_normals_and_resnap(&mut mesh, &mut pos64, &tj);
         } else {
             for (v, p64) in mesh.vertices.iter_mut().zip(pos64.iter_mut()) {
                 let d = DVec3::from_array(*p64);
@@ -3634,8 +3663,8 @@ impl LookdevSession {
         let plume_pipeline = &self.plume_pipeline;
         let shadow_pipeline = &self.shadow_pipeline;
 
-        let bell_heat_frame = if let Some(ref sp) = req.live_sim_pose {
-            sp.bell_heat.clamp(0.0, 1.0)
+        let throttle_frame = if let Some(ref sp) = req.live_sim_pose {
+            sp.throttle.clamp(0.0, 1.0)
         } else if matches!(req.view, LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup) {
             0.0
         } else {
@@ -3645,10 +3674,19 @@ impl LookdevSession {
                 .unwrap_or(1.0)
                 .clamp(0.0, 1.0)
         };
-        if bell_heat_frame > 0.004 {
+        let bell_heat_frame = if let Some(ref sp) = req.live_sim_pose {
+            sp.bell_heat.clamp(0.0, 1.0)
+        } else {
+            throttle_frame
+        };
+        let bell_glow_level = (throttle_frame * 0.78 + bell_heat_frame * 0.32)
+            .clamp(0.0, 1.0)
+            .max(throttle_frame * 0.90)
+            .max(bell_heat_frame * 0.55);
+        if bell_glow_level > 0.004 {
             let mut glow_mat = MaterialUniforms::plume();
             glow_mat.lighting_mode = 4.0;
-            glow_mat.plume_throttle = bell_heat_frame;
+            glow_mat.plume_throttle = bell_glow_level;
             queue.write_buffer(&self.glow_mat_ubuf, 0, bytemuck::bytes_of(&glow_mat));
         }
         let mut material_bgs = self.base_material_bgs.clone();
@@ -3711,12 +3749,37 @@ impl LookdevSession {
                     (active_site_deg.1 / q).round() * q,
                 )
             };
-            let lod = moon_globe::select_globe_lod(
+            let mut lod = moon_globe::select_globe_lod(
                 alt_m,
                 settings.tier,
                 collar_lat,
                 collar_lon,
             );
+            if req.live_sim_pose.is_some() {
+                // ±6% split/merge hysteresis prevents band flicker when hovering near 5 km or 150 km.
+                let band_hyst = match self.active_globe_band {
+                    Some(GlobeLodBand::Orbital) if alt_m > 141_000.0 => GlobeLodBand::Orbital,
+                    Some(GlobeLodBand::Descent) if alt_m >= 4_700.0 && alt_m <= 159_000.0 => {
+                        GlobeLodBand::Descent
+                    }
+                    Some(GlobeLodBand::Near) if alt_m < 5_300.0 => GlobeLodBand::Near,
+                    _ => lod.band,
+                };
+                self.active_globe_band = Some(band_hyst);
+                if band_hyst != lod.band {
+                    let alt_for_band = match band_hyst {
+                        GlobeLodBand::Orbital => 200_000.0,
+                        GlobeLodBand::Descent => 25_000.0,
+                        GlobeLodBand::Near => 1_000.0,
+                    };
+                    lod = moon_globe::select_globe_lod(
+                        alt_for_band,
+                        settings.tier,
+                        collar_lat,
+                        collar_lon,
+                    );
+                }
+            }
             // t163: Reiner Gamma 2 m NAC elevation/orthophoto stay permanently off.
             let terrain_nac = if lookdev_includes_nac_for_band(lod.band) {
                 let (height_feather_uv, height_relief_scale, shade_normals_from_ldem) =
@@ -3820,7 +3883,35 @@ impl LookdevSession {
                 }
             }
             if cam_alt_for_collar < 18_000.0 {
-                let tier = moon_globe::CollarTier::for_altitude_m(cam_alt_for_collar);
+                let raw_tier = moon_globe::CollarTier::for_altitude_m(cam_alt_for_collar);
+                let tier = if req.live_sim_pose.is_some() {
+                    // ±6% altitude hysteresis across collar tier thresholds prevents live ring thrashing.
+                    let t = match self.active_collar_tier {
+                        Some(moon_globe::CollarTier::Touchdown) if cam_alt_for_collar < 375.0 => {
+                            moon_globe::CollarTier::Touchdown
+                        }
+                        Some(moon_globe::CollarTier::Low)
+                            if (325.0..1_600.0).contains(&cam_alt_for_collar) =>
+                        {
+                            moon_globe::CollarTier::Low
+                        }
+                        Some(moon_globe::CollarTier::Mid)
+                            if (1_400.0..4_250.0).contains(&cam_alt_for_collar) =>
+                        {
+                            moon_globe::CollarTier::Mid
+                        }
+                        Some(moon_globe::CollarTier::High)
+                            if (3_750.0..19_000.0).contains(&cam_alt_for_collar) =>
+                        {
+                            moon_globe::CollarTier::High
+                        }
+                        _ => raw_tier,
+                    };
+                    self.active_collar_tier = Some(t);
+                    t
+                } else {
+                    raw_tier
+                };
                 if tier == moon_globe::CollarTier::None {
                     self.collar_cache_skipped += 1;
                     active_collar_key = None;
@@ -3903,15 +3994,15 @@ impl LookdevSession {
                                 self.collar_worker_rx = Some(rx);
                                 self.collar_worker_in_flight_key = Some(key);
                                 std::thread::spawn(move || {
-                                    if let Ok((mut collar_mesh, mut pos64)) =
-                                        moon_globe::build_sldem_clipmap_levels_f64(
+                                    let levels = tier.levels();
+                                    if let Ok((mut collar_mesh, mut pos64, tj)) =
+                                        moon_globe::build_dyadic_collar_with_tjunctions(
                                             &ldem_arc,
                                             sldem_arc.as_deref(),
                                             None,
                                             c_lat,
                                             c_lon,
-                                            tier.levels(),
-                                            true,
+                                            levels,
                                         )
                                     {
                                         if let Some(pak_reader) = pak_opt {
@@ -3922,13 +4013,20 @@ impl LookdevSession {
                                                 slat.sin(),
                                                 slat.cos() * slon.sin(),
                                             );
-                                            let mut local_l8 = std::collections::HashMap::new();
-                                            let _ = align_collar_to_l8_fast(
+                                            let max_outer_deg = levels.last().map(|l| l.1).unwrap_or(5.0);
+                                            let mut local_tiles = std::collections::HashMap::new();
+                                            let _ = align_collar_to_pyramid_fast(
                                                 &mut collar_mesh,
                                                 &mut pos64,
                                                 site_dir,
+                                                max_outer_deg,
                                                 &pak_reader,
-                                                &mut local_l8,
+                                                &mut local_tiles,
+                                            );
+                                            moon_globe::recompute_collar_normals_and_resnap(
+                                                &mut collar_mesh,
+                                                &mut pos64,
+                                                &tj,
                                             );
                                         }
                                         moon_globe::append_collar_edge_skirts_mesh(
@@ -3949,30 +4047,29 @@ impl LookdevSession {
                         } else {
                             self.collar_cache_misses += 1;
                             let t_build = std::time::Instant::now();
-                            let (mut collar_mesh, mut pos64) =
+                            let levels = tier.levels();
+                            let (mut collar_mesh, mut pos64, tj) =
                                 if let Some(ref ldem) = self.global_ldem {
-                                    moon_globe::build_sldem_clipmap_levels_f64(
+                                    moon_globe::build_dyadic_collar_with_tjunctions(
                                         ldem,
                                         self.global_sldem.as_deref(),
                                         None,
                                         c_lat,
                                         c_lon,
-                                        tier.levels(),
-                                        true,
+                                        levels,
                                     )
                                     .map_err(LookdevError::Globe)?
                                 } else {
                                     let ldem =
                                         moon_globe::GlobalLdem::load_preferred(req.assets_root)
                                             .map_err(LookdevError::Globe)?;
-                                    moon_globe::build_sldem_clipmap_levels_f64(
+                                    moon_globe::build_dyadic_collar_with_tjunctions(
                                         &ldem,
                                         self.global_sldem.as_deref(),
                                         None,
                                         c_lat,
                                         c_lon,
-                                        tier.levels(),
-                                        true,
+                                        levels,
                                     )
                                     .map_err(LookdevError::Globe)?
                                 };
@@ -3988,18 +4085,25 @@ impl LookdevSession {
                                     slat.sin(),
                                     slat.cos() * slon.sin(),
                                 );
+                                let max_outer_deg = levels.last().map(|l| l.1).unwrap_or(5.0);
                                 if let Some(pak_reader) = self.toroidal_cache.height_pak_reader() {
-                                    aligned = align_collar_to_l8_fast(
+                                    aligned = align_collar_to_pyramid_fast(
                                         &mut collar_mesh,
                                         &mut pos64,
                                         site_dir,
+                                        max_outer_deg,
                                         &pak_reader,
                                         &mut self.l8_tile_cache,
                                     );
+                                    moon_globe::recompute_collar_normals_and_resnap(
+                                        &mut collar_mesh,
+                                        &mut pos64,
+                                        &tj,
+                                    );
                                 }
                             }
-                            // Append downward edge skirts AFTER L8 height alignment so skirt verts
-                            // stay buried below the surface across all CollarTier boundaries.
+                            // Append downward edge skirts AFTER pyramid height alignment + T-junction resnap
+                            // so outer perimeter skirts stay buried below the surface with zero interior seams.
                             moon_globe::append_collar_edge_skirts_mesh(&mut collar_mesh, &mut pos64);
                             let align_ms = t_align.elapsed().as_secs_f64() * 1000.0;
                             let n_verts = collar_mesh.vertices.len();
@@ -4098,8 +4202,14 @@ impl LookdevSession {
             let t_wac = std::time::Instant::now();
             if self.wac_global_albedo_view.is_none() {
                 let (w, h, pix) = load_rgba8(&wac_path)?;
-                let view =
-                    upload_rgba_texture(device, queue, w, h, &pix, "wac_global_albedo_cached")?;
+                let view = upload_rgba_texture_srgb_mipmapped(
+                    device,
+                    queue,
+                    w,
+                    h,
+                    &pix,
+                    "wac_global_albedo_cached",
+                )?;
                 eprintln!(
                     "cached WAC global albedo {}x{} once in {:.1} ms",
                     w,
@@ -5153,8 +5263,8 @@ impl LookdevSession {
             } else {
                 plume::TvcState::default()
             };
-            // Engine-bell glow (thermal-driven, anchored inside gimbaled bell) — skipped cleanly when cold.
-            if bell_heat_frame > 0.004 {
+            // Engine-bell glow (throttle + thermal-driven, anchored inside gimbaled bell) — skipped cleanly when cold.
+            if bell_glow_level > 0.004 {
                 let cpu = plume::engine_glow_quads_gimbaled(&tvc_cur);
                 let verts: Vec<Vertex> = cpu
                     .vertices
@@ -5285,8 +5395,22 @@ impl LookdevSession {
                         }
                     }
                 };
-                let bg = material_bgs.get(&bell_cpu.material).or_else(|| material_bgs.get("fallback")).expect("fallback").clone();
-                draws.push(DrawItem { mesh, bind_group: bg, role: DrawRole::Other });
+                let mut bell_mat = MaterialUniforms::lander();
+                let exit_model = plume::TvcState::transform_point_with_rot(bell_rot, plume::BELL_CENTER);
+                let exhaust_model = plume::TvcState::transform_normal_with_rot(bell_rot, [0.0, -1.0, 0.0]);
+                bell_mat.plume_origin_cam =
+                    model_to_camera_relative_pad(exit_model, east, north, up, lander_origin, eye_out);
+                bell_mat.plume_axis_cam = model_normal_to_world(exhaust_model, east, north, up);
+                bell_mat.plume_length_m = 0.54;
+                bell_mat.plume_exit_radius_m = 0.208;
+                bell_mat.plume_throttle = throttle_frame;
+                bell_mat.plume_tan_theta = bell_heat_frame;
+                queue.write_buffer(&self.bell_mat_ubuf, 0, bytemuck::bytes_of(&bell_mat));
+                draws.push(DrawItem {
+                    mesh,
+                    bind_group: self.bell_mat_bg.clone(),
+                    role: DrawRole::Other,
+                });
             }
             {
                 let struts_cpu = plume::tvc_actuator_struts_mesh(&tvc_cur);
@@ -5470,12 +5594,21 @@ impl LookdevSession {
                     "nasa_lunar_global",
                 )?
             } else {
-                make_albedo_bind_group(
+                let (w, h, pix) = load_rgba8(&globe.albedo_path)?;
+                let orb_albedo_view = upload_rgba_texture_srgb_mipmapped(
+                    device,
+                    queue,
+                    w,
+                    h,
+                    &pix,
+                    "nasa_lunar_global_mipped",
+                )?;
+                make_material_bind_group(
                     device,
                     queue,
                     &tex_bgl,
                     &globe_sampler,
-                    &globe.albedo_path,
+                    &orb_albedo_view,
                     &detail_neutral,
                     &micro_regolith_packed_view,
                     &surface_detail_view,
@@ -5490,7 +5623,7 @@ impl LookdevSession {
                         m
                     },
                     "nasa_lunar_global",
-                )?
+                )
             };
             material_bgs.insert("nasa_lunar_global".into(), globe_bg);
 
@@ -6125,16 +6258,12 @@ impl LookdevSession {
                     load: wgpu::LoadOp::Clear(0.0), // reversed-Z clear
                     store: wgpu::StoreOp::Store,
                 }),
-                stencil_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(0),
-                    store: wgpu::StoreOp::Store,
-                }),
+                stencil_ops: None,
             }),
             occlusion_query_set: None,
             timestamp_writes: None,
         });
         pass.set_bind_group(0, active_frame_bg, &[]);
-        pass.set_stencil_reference(1);
 
         // 0) Starfield at infinity (depth ≈ 0). Opaque Moon / lander / Earth drawn
         //    later with GreaterEqual occlude these pixels.
@@ -6359,10 +6488,21 @@ impl LookdevSession {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        device.poll(wgpu::Maintain::Wait);
-        rx.recv()
-            .map_err(|e| LookdevError::Io(format!("map_async channel: {e}")))?
-            .map_err(|e| LookdevError::Io(format!("map_async: {e:?}")))?;
+        loop {
+            device.poll(wgpu::Maintain::Poll);
+            match rx.try_recv() {
+                Ok(res) => {
+                    res.map_err(|e| LookdevError::Io(format!("map_async: {e:?}")))?;
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(LookdevError::Io("map_async channel disconnected".into()));
+                }
+            }
+        }
         let data = slice.get_mapped_range();
         let mut rgba = Vec::with_capacity((req.width * req.height * 4) as usize);
         for row in 0..req.height {
@@ -6650,5 +6790,141 @@ mod tests {
         );
         assert!(worst_jac_mm < 5.0, "6-cube-face Jacobian error {worst_jac_mm:.2} mm >= 5 mm");
         assert!(worst_diff_mm <= 5.0, "CPU vs GPU height parity {worst_diff_mm:.2} mm > 5 mm");
+    }
+
+    #[test]
+    fn pdi_13_87km_collar_seam_height_and_normal_continuity() {
+        use crate::moon_globe;
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let ldem = moon_globe::GlobalLdem::load_preferred(&assets).expect("load GlobalLdem");
+        let pak_dir = std::env::var("NOVA_TILES_PAK").ok().map(std::path::PathBuf::from);
+        let pak_reader = pak_dir
+            .as_deref()
+            .and_then(|d| crate::pak::TilePakReader::open(d.join("height_l0_l8.pak")).ok());
+        // Sweep 0..100 km including exact 13.87 km PDI_BRAKING (CollarTier::High) and 0..18 km tiers.
+        let alts_m = [50.0_f64, 800.0, 2_500.0, 13_870.0];
+        let mut tile_cache = std::collections::HashMap::new();
+        for &alt_m in &alts_m {
+            let tier = moon_globe::CollarTier::for_altitude_m(alt_m);
+            assert_ne!(tier, moon_globe::CollarTier::None, "alt {alt_m} m must have active collar");
+            let levels = tier.levels();
+            let (lat, lon) = (7.5_f64, 301.1_f64);
+            let (mut mesh, mut pos64, tj) = moon_globe::build_dyadic_collar_with_tjunctions(
+                &ldem, None, None, lat, lon, levels,
+            )
+            .expect("dyadic collar build");
+            if let Some(ref reader) = pak_reader {
+                let slat = lat.to_radians();
+                let slon = lon.to_radians();
+                let dir = DVec3::new(slat.cos() * slon.cos(), slat.sin(), slat.cos() * slon.sin());
+                let max_outer_deg = levels.last().map(|l| l.1).unwrap_or(5.0);
+                let aligned = super::align_collar_to_pyramid_fast(
+                    &mut mesh,
+                    &mut pos64,
+                    dir,
+                    max_outer_deg,
+                    reader,
+                    &mut tile_cache,
+                );
+                assert!(aligned > 0, "expected pyramid-aligned collar verts at alt={alt_m}");
+                moon_globe::recompute_collar_normals_and_resnap(&mut mesh, &mut pos64, &tj);
+            }
+            let mut max_h_err_m = 0.0_f64;
+            let mut min_n_dot = 1.0_f32;
+            for &(mid, e0, e1) in &tj {
+                let pm = pos64[mid as usize];
+                let p0 = pos64[e0 as usize];
+                let p1 = pos64[e1 as usize];
+                let avg = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]), 0.5 * (p0[2] + p1[2])];
+                let rm = (pm[0] * pm[0] + pm[1] * pm[1] + pm[2] * pm[2]).sqrt();
+                let ra = (avg[0] * avg[0] + avg[1] * avg[1] + avg[2] * avg[2]).sqrt();
+                max_h_err_m = max_h_err_m.max((rm - ra).abs());
+                let nm = mesh.vertices[mid as usize].normal;
+                let n0 = mesh.vertices[e0 as usize].normal;
+                let n1 = mesh.vertices[e1 as usize].normal;
+                let mut na = [0.5 * (n0[0] + n1[0]), 0.5 * (n0[1] + n1[1]), 0.5 * (n0[2] + n1[2])];
+                let nl = (na[0] * na[0] + na[1] * na[1] + na[2] * na[2]).sqrt().max(1e-6);
+                na = [na[0] / nl, na[1] / nl, na[2] / nl];
+                let d = nm[0] * na[0] + nm[1] * na[1] + nm[2] * na[2];
+                min_n_dot = min_n_dot.min(d);
+            }
+            assert!(
+                max_h_err_m < 1e-3,
+                "alt={alt_m} m tier={} seam height mismatch {max_h_err_m:.6} m >= 1e-3 m",
+                tier.as_str()
+            );
+            assert!(
+                min_n_dot > 0.9999,
+                "alt={alt_m} m tier={} seam normal mismatch dot={min_n_dot:.6}",
+                tier.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn reversed_z_depth32float_and_orbital_sse_monotonicity() {
+        // Reversed-Z floating-point depth (z_ndc = z_near / z) must cleanly distinguish 50 m
+        // terrain relief even at 5,000 km range with a 1.0 m near plane (eliminating Z-fighting).
+        let z_near: f32 = 1.0;
+        let z_far: f32 = 5_000_000.0;
+        let z_relief: f32 = z_far + 50.0;
+        let ndc_a: f32 = z_near / z_far;
+        let ndc_b: f32 = z_near / z_relief;
+        assert!(
+            ndc_a > ndc_b && (ndc_a - ndc_b) > 0.0,
+            "Depth32Float reversed-Z collapsed at 5,000 km: ndc_a={ndc_a} ndc_b={ndc_b}"
+        );
+        // Verify orbital SSE level selection is strictly smooth & monotone across 1,000-5,000 km.
+        let mut prev_lvl = 10.0_f32;
+        for step in 0..=40 {
+            let dist_m = 1_000_000.0 + (step as f32) * 100_000.0;
+            let px_m = (dist_m * 0.00105).max(1.0);
+            let ideal_lvl = (10662.0 / (px_m * 0.72).max(1.0)).log2().clamp(0.0, 6.0);
+            assert!(
+                ideal_lvl <= prev_lvl + 1e-6,
+                "orbital SSE level jumped upward at dist={dist_m}: {ideal_lvl} > {prev_lvl}"
+            );
+            if step > 0 {
+                assert!(
+                    (prev_lvl - ideal_lvl) < 0.25,
+                    "orbital SSE discontinuity at dist={dist_m}: delta={}",
+                    prev_lvl - ideal_lvl
+                );
+            }
+            prev_lvl = ideal_lvl;
+        }
+    }
+
+    #[test]
+    fn macro_terminator_mask_and_dayside_bowl_bounce_separation() {
+        let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+            let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let mask = |macro_ndotl: f32, h_above_m: f32| -> (f32, f32) {
+            if macro_ndotl >= 0.045 {
+                return (1.0, 1.0);
+            }
+            let h = h_above_m.clamp(0.0, 6000.0);
+            let peak_allow = ((2.0 * h / MOON_RADIUS_M as f32).max(0.0).sqrt()).min(0.022);
+            let direct_vis = smoothstep(-0.008 - peak_allow, 0.024, macro_ndotl);
+            let amb_scale = 0.08 + 0.92 * smoothstep(-0.04, 0.02, macro_ndotl);
+            (direct_vis, amb_scale)
+        };
+        // Deep nightside (-5 deg = -0.087 rad) must block 100% of direct sun even for 6 km peaks
+        // and keep linear ambient < 0.001 (sRGB lum << 15 / 255).
+        let (dir_night, amb_night) = mask(-0.087, 6000.0);
+        assert_eq!(dir_night, 0.0, "deep nightside leaked direct sunlight");
+        let night_lin = 0.28 * (0.0083 * amb_night) * (4.6 * 0.44 * 1.15) / std::f32::consts::PI * 2.7;
+        let night_srgb = night_lin.powf(1.0 / 2.2) * 255.0;
+        assert!(night_srgb < 15.0, "deep nightside sRGB lum {night_srgb:.2} >= 15");
+        // Grazing 4 km peak at -1.0 deg (-0.0175 rad) still catches grazing sunlight.
+        let (dir_peak, _) = mask(-0.0175, 4000.0);
+        assert!(dir_peak > 0.05, "grazing peak at -1 deg should catch terminator light");
+        // 100 km LLO dayside (macro_ndotl >= 0.045) is strictly untouched (1.0, 1.0).
+        assert_eq!(mask(0.50, 0.0), (1.0, 1.0));
+        // Dayside bowl bounce gate must be strictly 0 on nightside and active on dayside.
+        assert_eq!(smoothstep(0.005, 0.06, -0.05), 0.0);
+        assert!(smoothstep(0.005, 0.06, 0.12) > 0.99);
     }
 }

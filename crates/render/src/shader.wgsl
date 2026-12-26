@@ -250,9 +250,18 @@ fn eval_crater_octave_analytic(
             let s2 = 2.0 * d.x * d.y;
             let c3 = d.x * c2 - d.y * s2;
             let s3 = d.x * s2 + d.y * c2;
+            let c4 = c2 * c2 - s2 * s2;
+            let s4 = 2.0 * c2 * s2;
+            let c5 = d.x * c4 - d.y * s4;
+            let s5 = d.x * s4 + d.y * c4;
             let ph2 = rnd.y * 6.2831853;
             let ph3 = rnd.z * 6.2831853;
-            let irr = 0.045 * (c2 * cos(ph2) + s2 * sin(ph2)) + 0.025 * (c3 * cos(ph3) + s3 * sin(ph3));
+            let ph4 = rnd2.y * 6.2831853;
+            let ph5 = rnd2.z * 6.2831853;
+            let irr = 0.058 * (c2 * cos(ph2) + s2 * sin(ph2))
+                + 0.036 * (c3 * cos(ph3) + s3 * sin(ph3))
+                + 0.022 * (c4 * cos(ph4) + s4 * sin(ph4))
+                + 0.014 * (c5 * cos(ph5) + s5 * sin(ph5));
             let r_eff = max(r_m * (1.0 + irr), 0.5);
             let q = dist_m / r_eff;
             if (q > 2.3) {
@@ -263,15 +272,17 @@ fn eval_crater_octave_analytic(
             let depth_m = (2.0 * r_m) * (0.045 + 0.115 * fresh) * (0.82 + 0.36 * rnd.z);
             let rim_h_m = depth_m * (0.055 + 0.065 * fresh) * (0.80 + 0.40 * rnd2.z);
 
-            // Inner bowl (q < 1.0): C1-smooth parabolic-cubic profile, steep upper wall, gentle floor
+            // Inner bowl (q < 1.0): C1-smooth parabolic-cubic profile with subtle slumped terrace break
             var h_bowl = 0.0;
             var dh_bowl_dq = 0.0;
             if (q < 1.0) {
                 let t = q * q;
                 let s = t * t * (3.0 - 2.0 * t);
                 let ds_dt = 6.0 * t * (1.0 - t);
-                h_bowl = -depth_m * (1.0 - s);
-                dh_bowl_dq = depth_m * ds_dt * 2.0 * q;
+                let slump = 0.032 * fresh * sin(q * 12.566 + ph3) * smoothstep(0.35, 0.72, q) * (1.0 - smoothstep(0.84, 0.99, q));
+                let dslump_dq = 0.032 * fresh * 12.566 * cos(q * 12.566 + ph3) * smoothstep(0.35, 0.72, q) * (1.0 - smoothstep(0.84, 0.99, q));
+                h_bowl = -depth_m * (1.0 - s - slump);
+                dh_bowl_dq = depth_m * (ds_dt * 2.0 * q + dslump_dq);
             }
 
             // Asymmetric rim + gentle outer ejecta backslope (C1 at q=1.0; outer sigma=0.72 prevents self-shadowing)
@@ -359,7 +370,7 @@ fn eval_step6_crater_bowls_en_smooth(en_m: vec2<f32>) -> f32 {
     return b1 + b2;
 }
 
-// Shared vertex displacement for both main pass and shadow pass (Step 6 bowls + Step 7A clipmap geomorphing).
+// Shared vertex displacement for both main pass and shadow pass (Step 6 bowls).
 // Strictly inactive at >= 18 km (100 km LLO stays bit-unchanged).
 fn displace_terrain_cam_rel(in_pos: vec3<f32>) -> vec3<f32> {
     var cam_rel = in_pos;
@@ -370,34 +381,29 @@ fn displace_terrain_cam_rel(in_pos: vec3<f32>) -> vec3<f32> {
             let up_v = safe_normalize3(world, vec3<f32>(0.0, 1.0, 0.0));
             var dh = 0.0;
 
-            // Step 7A: Clipmap ring-margin vertex elevation geomorphing (outer 14% of each ring).
-            // Strictly 0.0 inside the un-morphed inner 72% collision/landing zone (< 0.01 m CPU parity).
+            // Fade procedural bowls smoothly before the L8 ring edge (do NOT inject a
+            // toroidal tile-boundary (h_coarse - h_fine) vertex step onto the continuous
+            // dyadic CPU collar, which caused straight diagonal seams at 13-14 km PDI).
             var l8_margin_fade = 1.0;
             if (frame.local_n_half_deg > 0.5) {
                 let face = tor_face_of(world);
                 let uv = tor_face_uv(face, world);
                 let lvl = tor_height_level(world);
-                if (lvl > 0) {
-                    let morph = tor_ring_margin_blend(lvl, face, uv);
-                    if (lvl == 8) {
-                        l8_margin_fade = 1.0 - morph;
-                    }
-                    if (morph > 0.001) {
-                        let loc_f = tor_locate(lvl, face, uv);
-                        let loc_c = tor_locate(lvl - 1, face, uv);
-                        if (loc_f.ok && loc_c.ok) {
-                            let h_fine = tor_height_bicubic(lvl, face, loc_f);
-                            let h_coarse = tor_height_bicubic(lvl - 1, face, loc_c);
-                            dh += (h_coarse - h_fine) * morph;
-                        }
-                    }
+                if (lvl == 8) {
+                    l8_margin_fade = 1.0 - tor_ring_margin_blend(lvl, face, uv);
+                } else {
+                    l8_margin_fade = 0.0;
                 }
             }
 
             // Step 6: sparse 5-50 m weathered crater bowls, smoothly morphed at L8 ring margin.
+            // Keep < 400 m touchdown radius identical to CPU terrain_eval; tighten above 400 m
+            // so coarse mid-altitude vertices never alias bowls across ring edges.
             let bowl_w = 1.0 - smoothstep(2000.0, 18000.0, cam_alt_m);
             let dist_m = length(cam_rel);
-            let ring_w = (1.0 - smoothstep(600.0, 2200.0, dist_m)) * l8_margin_fade;
+            let bowl_fade_near = select(600.0, 450.0, cam_alt_m >= 400.0);
+            let bowl_fade_far = select(2200.0, 1050.0, cam_alt_m >= 400.0);
+            let ring_w = (1.0 - smoothstep(bowl_fade_near, bowl_fade_far, dist_m)) * l8_margin_fade;
             if (bowl_w * ring_w > 0.001) {
                 let cam_en = frame.global_detail_origin.xy;
                 let en_m = cam_en + vec2<f32>(
@@ -553,7 +559,8 @@ fn apply_detail(base_rgb: vec3<f32>, uv: vec2<f32>, dist_m: f32) -> vec3<f32> {
 
 fn apply_surround(wac_rgb: vec3<f32>, cam_rel: vec3<f32>) -> vec3<f32> {
     let half_ext = material.surround_half_extent_m;
-    if (half_ext < 1.0) {
+    let cam_alt_s = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
+    if (half_ext < 1.0 || cam_alt_s > 180000.0) {
         return wac_rgb;
     }
     let world = cam_rel + frame.camera_pos_world_f32;
@@ -827,7 +834,7 @@ fn lunar_opposition_surge(phase: f32) -> f32 {
 fn horizon_texel_level(level: i32, base_lvl: i32, face: i32, slot: vec2<i32>, local_px: vec2<f32>) -> vec2<f32> {
     let face_slot = max(tor_face_slot(face), 0);
     let ring = tor_ring();
-    let tile_dim = 96;
+    let tile_dim = 128;
     let level_px = ring * tile_dim;
     let li = clamp(level - base_lvl, 0, 3);
     let lx = li % 2;
@@ -836,7 +843,7 @@ fn horizon_texel_level(level: i32, base_lvl: i32, face: i32, slot: vec2<i32>, lo
         face_slot * 2 * level_px + lx * level_px + slot.x * tile_dim,
         ly * level_px + slot.y * tile_dim,
     );
-    let xy = clamp(local_px * (96.0 / 256.0) - vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(94.999));
+    let xy = clamp(local_px * (128.0 / 256.0) - vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(126.999));
     let base = vec2<i32>(i32(floor(xy.x)), i32(floor(xy.y)));
     let f = xy - vec2<f32>(base);
     let e00 = textureLoad(horizon_tex, org + base, 0).rg;
@@ -918,15 +925,135 @@ fn soft_terminator_ndotl(raw_ndotl: f32, cam_rel: vec3<f32>) -> f32 {
     return (t * t) / (4.0 * w);
 }
 
+// Smooth macro-sphere terminator mask preventing perturbed crater normals from catching
+// direct sunlight past the lunar horizon (allows grazing DEM peaks < 1-2 deg only).
+// Strictly returns 1.0 when macro_ndotl >= 0.045 so 100 km LLO stays bit-identical.
+fn macro_horizon_sun_mask(world_p: vec3<f32>, sun: vec3<f32>) -> vec2<f32> {
+    let up_macro = safe_normalize3(world_p, vec3<f32>(0.0, 1.0, 0.0));
+    let macro_ndotl = dot(up_macro, sun);
+    if (macro_ndotl >= 0.045) {
+        return vec2<f32>(1.0, 1.0);
+    }
+    let h_above_m = clamp(length(world_p) - MOON_RADIUS_M, 0.0, 6000.0);
+    // Physical horizon dip for peak elevation h: sqrt(2h/R), capped to 0.022 rad (~1.26 deg)
+    // so grazing rims catch sun within < 1.8 deg while deep nightside stays strictly dark.
+    let peak_allow = min(sqrt(max(2.0 * h_above_m / MOON_RADIUS_M, 0.0)), 0.022);
+    let direct_vis = smoothstep(-0.008 - peak_allow, 0.024, macro_ndotl);
+    let amb_scale = mix(0.08, 1.0, smoothstep(-0.04, 0.02, macro_ndotl));
+    return vec2<f32>(direct_vis, amb_scale);
+}
+
+// Analytical lunar sphere umbra + solar-disc penumbra visibility for spacecraft in orbit/descent.
+// Returns 1.0 everywhere on the sunlit hemisphere (dot(world_pos, sun) >= 0) so sunlit views are unchanged.
+fn lunar_eclipse_visibility(world_pos: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
+    let proj = dot(world_pos, sun_dir);
+    if (proj >= 0.0) {
+        return 1.0;
+    }
+    let perp = world_pos - sun_dir * proj;
+    let d_perp = length(perp);
+    let penumbra_half = max(-proj * 0.00465, 1.0);
+    return smoothstep(MOON_RADIUS_M - penumbra_half, MOON_RADIUS_M + penumbra_half, d_perp);
+}
+
+// Crisp local heightfield shadow raymarch against resident toroidal L8/L7/L6 DEM (< 45 km only).
+// Captures jagged rim-cast geometric shadows at 28 m .. 2.9 km that complement the 95 km horizon map.
+// Strictly bypassed at >= 45 km (100 km LLO returns 1.0 bit-identically).
+fn sample_near_heightfield_shadow(world_p: vec3<f32>, sun: vec3<f32>, dist_m: f32) -> f32 {
+    if (frame.local_n_half_deg < 0.5 || material.lighting_mode > 0.5 || dist_m > 65000.0) {
+        return 1.0;
+    }
+    let cam_alt_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
+    if (cam_alt_m >= 45000.0) {
+        return 1.0;
+    }
+    let up = safe_normalize3(world_p, vec3<f32>(0.0, 1.0, 0.0));
+    let sin_e = dot(up, sun);
+    // Above ~38 deg sun elevation local crater walls rarely cast self-shadows; below -1.5 deg macro mask handles it.
+    if (sin_e > 0.62 || sin_e < -0.026) {
+        return 1.0;
+    }
+    let sun_h_raw = sun - up * sin_e;
+    let sun_h_len = length(sun_h_raw);
+    if (sun_h_len < 1e-4) {
+        return 1.0;
+    }
+    let sun_h = sun_h_raw / sun_h_len;
+    let sun_elev = asin(clamp(sin_e, -1.0, 1.0));
+
+    let face0 = tor_face_of(world_p);
+    let uv0 = tor_face_uv(face0, world_p);
+    let lvl0 = tor_height_level(world_p);
+    if (lvl0 < 5) {
+        return 1.0;
+    }
+    let loc0 = tor_locate(lvl0, face0, uv0);
+    if (!loc0.ok) {
+        return 1.0;
+    }
+    let h0 = tor_height_bicubic(lvl0, face0, loc0);
+    let steps_d = array<f32, 8>(32.0, 72.0, 150.0, 310.0, 620.0, 1180.0, 2150.0, 3600.0);
+    var max_block_rad = -1.5;
+    for (var i = 0; i < 8; i++) {
+        let d = steps_d[i];
+        let p_s = world_p + sun_h * d;
+        let f_s = tor_face_of(p_s);
+        let uv_s = tor_face_uv(f_s, p_s);
+        var h_s = h0;
+        var ok_s = false;
+        // Prefer lvl0 for crisp near steps, falling back one level for outer steps.
+        let l_try = select(lvl0, max(lvl0 - 1, 5), i >= 5);
+        let loc_s = tor_locate(l_try, f_s, uv_s);
+        if (loc_s.ok) {
+            h_s = tor_height_bicubic(l_try, f_s, loc_s);
+            ok_s = true;
+        } else if (l_try > 5) {
+            let loc_fb = tor_locate(l_try - 1, f_s, uv_s);
+            if (loc_fb.ok) {
+                h_s = tor_height_bicubic(l_try - 1, f_s, loc_fb);
+                ok_s = true;
+            }
+        }
+        if (ok_s) {
+            // Account for lunar curvature drop along tangent step d.
+            let curv_drop = (d * d) / (2.0 * MOON_RADIUS_M);
+            let dh = (h_s - curv_drop) - h0;
+            let elev_rad = atan2(dh, d);
+            max_block_rad = max(max_block_rad, elev_rad);
+        }
+    }
+    let penumbra = 0.00465 + 0.0014 * smoothstep(2000.0, 35000.0, dist_m);
+    let vis = 1.0 - smoothstep(sun_elev - penumbra, sun_elev + penumbra, max_block_rad);
+    let fade = (1.0 - smoothstep(32000.0, 45000.0, cam_alt_m)) * (1.0 - smoothstep(45000.0, 65000.0, dist_m));
+    return mix(1.0, vis, fade);
+}
+
 fn lit_lunar(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f32>, cam_rel: vec3<f32>) -> vec3<f32> {
     let globe = material._plume_pad > 0.5;
+    let cam_alt_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
     var albedo = albedo_in;
     if (globe) {
+        if (cam_alt_m < 60000.0) {
+            let up_alb = safe_normalize3(cam_rel + frame.camera_pos_world_f32, vec3<f32>(0.0, 1.0, 0.0));
+            let polar_w = smoothstep(0.84, 0.93, abs(up_alb.y));
+            if (polar_w > 0.001) {
+                let lum_raw = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+                // LROC WAC polar mosaics contain baked-in permanent shadow black pixels (lum ~ 0).
+                // Restore baked PSR voids to physical lunar polar highland reflectance (~0.155)
+                // so real 3D DEM shadows + dayside bowl bounce drive contrast instead of baked #000.
+                let psr_void = (1.0 - smoothstep(0.015, 0.085, lum_raw)) * polar_w;
+                albedo = mix(albedo, vec3<f32>(0.124, 0.122, 0.118), psr_void);
+            }
+        }
         // Contrast around the local mare/highland mid level, luminance only,
         // so maria stay dark while highland and ray detail separates.
         let lum = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
         let lum_c = GLOBE_PIVOT * pow(max(lum, 1e-5) / GLOBE_PIVOT, GLOBE_CONTRAST);
         albedo = albedo * (lum_c / max(lum, 1e-5));
+        if (cam_alt_m < 60000.0) {
+            // Subtle warm-neutral lunar regolith tint matching Apollo/Nobile reference (~[143.7, 140.3, 135.1]).
+            albedo = albedo * vec3<f32>(1.024, 1.000, 0.964);
+        }
     }
     let raw_ndotl = dot(n, sun);
     let ndotl = soft_terminator_ndotl(raw_ndotl, cam_rel);
@@ -944,17 +1071,25 @@ fn lit_lunar(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<
     let world_p = cam_rel + frame.camera_pos_world_f32;
     let h_info = sample_horizon_info(world_p, sun);
     let horiz_shadow = h_info.x;
-    let shadow = min(local_shadow, horiz_shadow);
-    // Step 8b: subtle crater-floor interreflection bounce ONLY in strongly concave bowls (< 60 km),
-    // leaving open flat cast shadows and 100 km LLO strictly at frame.ambient (0.0083).
-    var eff_ambient = frame.ambient;
-    let cam_alt_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
-    if (cam_alt_m < 60000.0 && h_info.y > 0.06) {
+    let near_hf_shadow = sample_near_heightfield_shadow(world_p, sun, length(cam_rel));
+    let term_mask = macro_horizon_sun_mask(world_p, sun);
+    let geom_shadow = min(min(local_shadow, horiz_shadow), near_hf_shadow);
+    let shadow = geom_shadow * term_mask.x;
+    // Dayside-only crater-bowl indirect regolith bounce (< 60 km), strictly off on planetary nightside
+    // and leaving 100 km LLO strictly at frame.ambient (0.0083).
+    var eff_ambient = frame.ambient * term_mask.y;
+    if (cam_alt_m < 60000.0 && term_mask.x > 0.01) {
         let up_b = safe_normalize3(world_p, vec3<f32>(0.0, 1.0, 0.0));
-        let sun_elev_b = asin(clamp(dot(up_b, sun), -1.0, 1.0));
-        let bowl_bounce = smoothstep(0.06, 0.32, h_info.y) * smoothstep(0.02, 0.22, sun_elev_b);
-        let in_shadow = 1.0 - shadow * smoothstep(0.0, 0.15, ndotl);
-        eff_ambient = mix(frame.ambient, 0.072, bowl_bounce * in_shadow);
+        let sun_up_b = dot(up_b, sun);
+        let sun_elev_b = asin(clamp(sun_up_b, -1.0, 1.0));
+        let dayside_b = smoothstep(0.005, 0.06, sun_up_b);
+        let sun_h_b = safe_normalize3(sun - up_b * sun_up_b, up_b);
+        // Walls facing the sunlit opposite rim receive stronger indirect regolith bounce.
+        let opp_wall = 0.55 + 0.45 * saturate(dot(n, -sun_h_b));
+        let in_shadow = 1.0 - geom_shadow * smoothstep(0.0, 0.16, ndotl);
+        let rim_concavity = smoothstep(0.025, 0.25, max(h_info.y, select(0.0, 0.18, near_hf_shadow < 0.85)));
+        let bowl_bounce = rim_concavity * smoothstep(0.01, 0.18, sun_elev_b) * dayside_b * opp_wall;
+        eff_ambient = mix(eff_ambient, 0.088, bowl_bounce * in_shadow);
     }
     // Pad exposure stays 2.70; scale lands sunlit ground near IM-3 mid-gray (~113).
     var gain = SUN_IRRADIANCE * 0.44;
@@ -962,7 +1097,11 @@ fn lit_lunar(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<
         gain = gain * GLOBE_LIGHT_GAIN;
     }
     // Direct-to-ambient contrast comes from frame.ambient (~1/120).
-    let lit = albedo * (eff_ambient + (1.0 - eff_ambient) * photo * shadow) * gain / PI;
+    var lit = albedo * (eff_ambient + (1.0 - eff_ambient) * photo * shadow) * gain / PI;
+    if (globe && cam_alt_m < 60000.0) {
+        // Soft sunlit-wall shoulder prevents 255 clipping on bright polar highland rims (~160-198 sRGB).
+        lit = lit / (vec3<f32>(1.0) + max(lit - vec3<f32>(0.34), vec3<f32>(0.0)) * 0.78);
+    }
     return lit;
 }
 
@@ -1011,13 +1150,20 @@ fn lit_lunar_micro(
     let globe = material._plume_pad > 0.5;
     var albedo = albedo_in;
     if (globe) {
+        let up_alb_m = safe_normalize3(cam_rel + frame.camera_pos_world_f32, vec3<f32>(0.0, 1.0, 0.0));
+        let polar_wm = smoothstep(0.84, 0.93, abs(up_alb_m.y));
+        if (polar_wm > 0.001) {
+            let lum_raw_m = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let psr_void_m = (1.0 - smoothstep(0.015, 0.085, lum_raw_m)) * polar_wm;
+            albedo = mix(albedo, vec3<f32>(0.124, 0.122, 0.118), psr_void_m);
+        }
         let cam_alt_c = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
         let close_c_w = (1.0 - smoothstep(1200.0, 4000.0, cam_alt_c)) * micro_w;
         let eff_contrast = mix(1.12, 1.08, close_c_w);
         let eff_pivot = mix(0.145, 0.14, close_c_w);
         let lum = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
         let lum_c = eff_pivot * pow(max(lum, 1e-5) / eff_pivot, eff_contrast);
-        albedo = albedo * (lum_c / max(lum, 1e-5));
+        albedo = albedo * (lum_c / max(lum, 1e-5)) * vec3<f32>(1.024, 1.000, 0.964);
     }
     let raw_ndotl = dot(n, sun);
     let ndotl = soft_terminator_ndotl(raw_ndotl, cam_rel);
@@ -1033,33 +1179,44 @@ fn lit_lunar_micro(
     photo = photo * mix(0.84, 1.0, graze);
     let world_p = cam_rel + frame.camera_pos_world_f32;
     let up_terr_s = safe_normalize3(world_p, n);
-    let terr_n_off = up_terr_s * clamp(length(cam_rel) * 0.0014, 0.024, 0.050);
+    let dist_cam_m = length(cam_rel);
+    let terr_n_off = up_terr_s * clamp(dist_cam_m * 0.0014, 0.024, 0.050);
     let local_shadow_raw = sample_shadow(cam_rel + terr_n_off, max(raw_ndotl, 0.0));
     let local_shadow = mix(1.0, local_shadow_raw, smoothstep(0.0, 0.20, max(raw_ndotl, 0.0)));
     let h_info = sample_horizon_info(world_p, sun);
     let horiz_shadow = h_info.x;
-    let shadow = min(local_shadow, horiz_shadow) * micro_shadow;
-    var eff_ambient = frame.ambient;
-    let in_shadow_bowl = 1.0 - min(local_shadow, horiz_shadow) * smoothstep(0.0, 0.18, ndotl);
-    // Subtle mid-alt crater-floor regolith interreflection so 8.5 km / RNG 206 km shadowed bowls
-    // show faint lunar floor detail instead of crushing to pure #000 while keeping Apollo contrast.
-    let dist_cam_m = length(cam_rel);
-    let mid_fill_w = smoothstep(250.0, 2600.0, dist_cam_m) * in_shadow_bowl;
-    eff_ambient = mix(eff_ambient, 0.015, mid_fill_w * 0.70);
-    if (h_info.y > 0.04) {
-        let up_b = safe_normalize3(world_p, vec3<f32>(0.0, 1.0, 0.0));
-        let sun_elev_b = asin(clamp(dot(up_b, sun), -1.0, 1.0));
-        let bowl_bounce = smoothstep(0.04, 0.30, h_info.y) * smoothstep(0.02, 0.22, sun_elev_b);
-        eff_ambient = max(eff_ambient, mix(frame.ambient, 0.032, bowl_bounce * in_shadow_bowl));
+    let near_hf_shadow = sample_near_heightfield_shadow(world_p, sun, dist_cam_m);
+    let term_mask = macro_horizon_sun_mask(world_p, sun);
+    let geom_shadow = min(min(local_shadow, horiz_shadow), near_hf_shadow);
+    let shadow = geom_shadow * micro_shadow * term_mask.x;
+    var eff_ambient = frame.ambient * term_mask.y;
+    let in_shadow_bowl = 1.0 - geom_shadow * smoothstep(0.0, 0.18, ndotl);
+    // Dayside-only directional crater-bowl regolith bounce so steep inner walls & gullies stay
+    // legible (~17-30 lum, ~0.10-0.12 shadow/sunlit ratio) while planetary nightside stays dark.
+    let sun_up_m = dot(up_terr_s, sun);
+    let dayside_gate = smoothstep(0.005, 0.06, sun_up_m);
+    let sun_h_m = safe_normalize3(sun - up_terr_s * sun_up_m, up_terr_s);
+    let opp_wall_m = 0.55 + 0.45 * saturate(dot(n, -sun_h_m));
+    let mid_fill_w = smoothstep(250.0, 2600.0, dist_cam_m) * in_shadow_bowl * dayside_gate * opp_wall_m;
+    eff_ambient = mix(eff_ambient, 0.036, mid_fill_w * 0.85);
+    let rim_concav_m = smoothstep(0.025, 0.25, max(h_info.y, select(0.0, 0.18, near_hf_shadow < 0.85)));
+    if (rim_concav_m > 0.01 && dayside_gate > 0.01) {
+        let sun_elev_b = asin(clamp(sun_up_m, -1.0, 1.0));
+        let bowl_bounce = rim_concav_m * smoothstep(0.01, 0.18, sun_elev_b) * dayside_gate * opp_wall_m;
+        eff_ambient = max(eff_ambient, mix(eff_ambient, 0.078, bowl_bounce * in_shadow_bowl));
     }
     var gain = SUN_IRRADIANCE * 0.44 * close_regolith_lift_gain(micro_w);
     if (globe) {
         gain = gain * GLOBE_LIGHT_GAIN;
     }
-    // Crease-only cavity AO (~1.0 on flat soil); frame.ambient = 0.0083 keeps open shadows pitch black.
+    // Crease-only cavity AO (~1.0 on flat soil); frame.ambient = 0.0083 keeps open shadows crisp.
     let direct_term = (1.0 - eff_ambient) * photo * shadow * cavity_ao;
-    let amb_term = eff_ambient * mix(0.85, 1.0, cavity_ao);
-    return albedo * (amb_term + direct_term) * gain / PI;
+    let amb_term = eff_ambient * mix(0.82, 1.0, cavity_ao);
+    var lit = albedo * (amb_term + direct_term) * gain / PI;
+    if (globe) {
+        lit = lit / (vec3<f32>(1.0) + max(lit - vec3<f32>(0.34), vec3<f32>(0.0)) * 0.78);
+    }
+    return lit;
 }
 
 // Step 9: Spacecraft PBR parity vs docs/refs/im3_gold_front.png & im3_gold_side.png.
@@ -1161,7 +1318,8 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
     let h = normalize(v + l);
     let ndotl = max(dot(n_mapped, l), 0.0);
     let ndotv = max(dot(n_mapped, v), 0.001);
-    let shadow = sample_shadow_lander(cam_rel, n, ndotl);
+    let eclipse_vis = lunar_eclipse_visibility(world_pbr, l);
+    let shadow = sample_shadow_lander(cam_rel, n, ndotl) * eclipse_vis;
 
     // Calibrated spacecraft irradiance: crisp sunlit white panels (~210-240 sRGB, < 2% clip).
     let sun_diff = mix(SUN_IRRADIANCE * 0.10, SUN_IRRADIANCE * 0.44, smoothstep(0.06, 0.28, albedo_lum));
@@ -1188,13 +1346,20 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
     let refl = reflect(-v, n_mapped);
     let sun_up_pbr = max(dot(sun, up_pbr), 0.0);
     let ground_mask = smoothstep(0.25, -0.35, dot(refl, up_pbr));
-    let ground_env = vec3<f32>(0.008) + vec3<f32>(0.18) * ground_mask * (0.35 + 0.65 * sun_up_pbr);
+    var ground_env = vec3<f32>(0.008) + vec3<f32>(0.18) * ground_mask * (0.35 + 0.65 * sun_up_pbr);
     let f_env = fresnel_schlick(ndotv, f0);
+    // Darken lunar ground bounce & ambient when spacecraft is over the nightside or in lunar umbra.
+    var amb_eclipse = 1.0;
+    if (eclipse_vis < 0.999 || dot(up_pbr, l) < 0.02) {
+        let ground_day = smoothstep(-0.02, 0.08, dot(up_pbr, l)) * eclipse_vis;
+        ground_env *= mix(0.04, 1.0, ground_day);
+        amb_eclipse = mix(0.18, 1.0, eclipse_vis);
+    }
     let env_spec = f_env * ground_env * (1.0 - roughness * 0.50) * mix(0.20, 1.0, metallic);
 
     // Controlled sunlit metallic fill (crinkled gold foil & bright silver struts/footpads).
     let lit_fill = f0 * (0.18 * sun_spec) * ndotl * shadow * metallic;
-    let ambient_diff = albedo * (frame.ambient + 0.002) * (1.0 - metallic);
+    let ambient_diff = albedo * (frame.ambient + 0.002) * (1.0 - metallic) * amb_eclipse;
 
     // Step 9b: Subtle warm upward bounce from PRI ground impingement glow onto lower skirt & inner legs.
     var pri_bounce = vec3<f32>(0.0);
@@ -1216,6 +1381,42 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
     let lift = flat_paint * (1.0 - cell_like);
     let toe_mul = mix(0.20, 0.72, lift);
     lit *= mix(1.0, toe_mul, dark_d);
+
+    // Phase 4F: Real throttle-driven radiative combustion glow inside the engine bell throat & liner.
+    // Strictly inactive on all non-bell lander meshes (where plume_throttle == plume_tan_theta == 0).
+    if (material.plume_throttle > 0.002 || material.plume_tan_theta > 0.002) {
+        let thr = clamp(material.plume_throttle, 0.0, 1.0);
+        let heat = clamp(max(material.plume_tan_theta, thr * 0.90), 0.0, 1.0);
+        let bell_up = safe_normalize3(-material.plume_axis_cam, body_up);
+        let dp = cam_rel - material.plume_origin_cam;
+        let h_bell = dot(dp, bell_up);
+        let rad_v = dp - bell_up * h_bell;
+        let r_bell = length(rad_v);
+        let r_hat = select(vec3<f32>(0.0), rad_v / r_bell, r_bell > 1e-4);
+        let exit_r = max(material.plume_exit_radius_m, 0.15);
+        let bell_len = max(material.plume_length_m, 0.30);
+        let in_cyl = (1.0 - smoothstep(exit_r * 0.96, exit_r * 1.06, r_bell))
+            * smoothstep(-0.025, 0.015, h_bell)
+            * (1.0 - smoothstep(bell_len + 0.04, bell_len + 0.14, h_bell));
+        // Strictly detect inward-facing nozzle liner (outer bell wall normals point radially outward).
+        let inward_n = smoothstep(0.04, -0.26, dot(n, r_hat));
+        let inner_w = inward_n * in_cyl;
+        let h_frac = clamp(h_bell / bell_len, 0.0, 1.0);
+        let rib_mod = 0.90 + 0.10 * sin(uv.x * 150.796);
+        let throat_w = smoothstep(0.55, 0.96, h_frac);
+        let mid_w = smoothstep(0.16, 0.62, h_frac) * (1.0 - smoothstep(0.75, 1.0, h_frac));
+        let lower_w = 1.0 - smoothstep(0.06, 0.42, h_frac);
+        let throat_rgb = vec3<f32>(2.40, 1.75, 0.82) * pow(thr, 1.15)
+            + vec3<f32>(0.95, 0.36, 0.08) * pow(heat, 1.30);
+        let mid_rgb = vec3<f32>(1.25, 0.42, 0.075) * pow(heat, 1.25)
+            + vec3<f32>(0.65, 0.30, 0.08) * pow(thr, 1.30);
+        let lower_rgb = vec3<f32>(0.52, 0.11, 0.022) * pow(heat, 1.35);
+        let inner_emit = (throat_rgb * throat_w + mid_rgb * mid_w + lower_rgb * lower_w) * rib_mod * inner_w;
+        // Subtle exterior radiative cherry heat band on the upper/mid bell exterior during sustained burn.
+        let ext_band = (1.0 - inner_w) * in_cyl * smoothstep(0.12, 0.45, h_frac) * (1.0 - smoothstep(0.72, 0.98, h_frac));
+        let ext_emit = vec3<f32>(0.55, 0.09, 0.015) * (0.08 * pow(heat, 2.0) * ext_band);
+        lit += inner_emit + ext_emit;
+    }
     return lit;
 }
 
@@ -1543,6 +1744,47 @@ fn tor_ring_margin_blend(level: i32, face: i32, uv: vec2<f32>) -> f32 {
     return 1.0 - smoothstep(0.0, margin_tiles, edge_tiles);
 }
 
+// Smooth [0..1] fade across the outer 18% margin of any tile whose neighbor at `level`
+// is not yet resident (async streaming frontier) so tile-residency boundaries never form a seam.
+fn tor_residency_border_blend(level: i32, face: i32, uv: vec2<f32>, is_albedo: bool) -> f32 {
+    if (level <= 0) {
+        return 0.0;
+    }
+    let n = f32(1u << u32(level));
+    let tf = clamp(uv, vec2<f32>(0.0), vec2<f32>(0.999999)) * n;
+    let f = fract(tf);
+    let margin = 0.18;
+    let step_tile = 1.0 / n;
+    var b = 0.0;
+    if (f.x < margin && uv.x > step_tile) {
+        let nb_uv = vec2<f32>(uv.x - step_tile, uv.y);
+        let ok = select(tor_locate(level, face, nb_uv).ok, tor_locate_albedo(level, face, nb_uv).ok, is_albedo);
+        if (!ok) {
+            b = max(b, 1.0 - smoothstep(0.0, margin, f.x));
+        }
+    } else if (f.x > 1.0 - margin && uv.x < 1.0 - step_tile) {
+        let nb_uv = vec2<f32>(uv.x + step_tile, uv.y);
+        let ok = select(tor_locate(level, face, nb_uv).ok, tor_locate_albedo(level, face, nb_uv).ok, is_albedo);
+        if (!ok) {
+            b = max(b, 1.0 - smoothstep(0.0, margin, 1.0 - f.x));
+        }
+    }
+    if (f.y < margin && uv.y > step_tile) {
+        let nb_uv = vec2<f32>(uv.x, uv.y - step_tile);
+        let ok = select(tor_locate(level, face, nb_uv).ok, tor_locate_albedo(level, face, nb_uv).ok, is_albedo);
+        if (!ok) {
+            b = max(b, 1.0 - smoothstep(0.0, margin, f.y));
+        }
+    } else if (f.y > 1.0 - margin && uv.y < 1.0 - step_tile) {
+        let nb_uv = vec2<f32>(uv.x, uv.y + step_tile);
+        let ok = select(tor_locate(level, face, nb_uv).ok, tor_locate_albedo(level, face, nb_uv).ok, is_albedo);
+        if (!ok) {
+            b = max(b, 1.0 - smoothstep(0.0, margin, 1.0 - f.y));
+        }
+    }
+    return b;
+}
+
 // Finest resident height level at world point p, or -1.
 fn tor_height_level(p: vec3<f32>) -> i32 {
     let face = tor_face_of(p);
@@ -1555,13 +1797,27 @@ fn tor_height_level(p: vec3<f32>) -> i32 {
     return -1;
 }
 
-fn tor_normal_at_level(level: i32, face: i32, uv: vec2<f32>, up: vec3<f32>) -> vec3<f32> {
+fn tor_sample_height_offset(level: i32, face: i32, uv: vec2<f32>, d: vec2<f32>, cross_face: bool) -> f32 {
+    let raw = uv + d;
+    if (cross_face && (raw.x < 0.0 || raw.x >= 1.0 || raw.y < 0.0 || raw.y >= 1.0)) {
+        let dir2 = tor_uv_to_dir(face, raw);
+        let f2 = tor_face_of(dir2);
+        let uv2 = tor_face_uv(f2, dir2);
+        let loc2 = tor_locate(level, f2, uv2);
+        if (loc2.ok) {
+            return tor_height_bicubic(level, f2, loc2);
+        }
+    }
+    return tor_height_bicubic(level, face, tor_locate_offset(level, face, uv, d));
+}
+
+fn tor_normal_at_level(level: i32, face: i32, uv: vec2<f32>, up: vec3<f32>, cross_face: bool) -> vec3<f32> {
     let n_face = f32(256u << u32(level));
     let step = 1.0 / n_face;
-    let h_e = tor_height_bicubic(level, face, tor_locate_offset(level, face, uv, vec2<f32>(step, 0.0)));
-    let h_w = tor_height_bicubic(level, face, tor_locate_offset(level, face, uv, vec2<f32>(-step, 0.0)));
-    let h_n = tor_height_bicubic(level, face, tor_locate_offset(level, face, uv, vec2<f32>(0.0, -step)));
-    let h_s = tor_height_bicubic(level, face, tor_locate_offset(level, face, uv, vec2<f32>(0.0, step)));
+    let h_e = tor_sample_height_offset(level, face, uv, vec2<f32>(step, 0.0), cross_face);
+    let h_w = tor_sample_height_offset(level, face, uv, vec2<f32>(-step, 0.0), cross_face);
+    let h_n = tor_sample_height_offset(level, face, uv, vec2<f32>(0.0, -step), cross_face);
+    let h_s = tor_sample_height_offset(level, face, uv, vec2<f32>(0.0, step), cross_face);
     let texel_m = (3.14159265 * 0.5 * MOON_RADIUS_M) / n_face;
     let slope_e = clamp((h_e - h_w) / max(2.0 * texel_m, 1.0), -1.5, 1.5);
     let slope_n = clamp((h_n - h_s) / max(2.0 * texel_m, 1.0), -1.5, 1.5);
@@ -1579,21 +1835,62 @@ fn tor_normal_at_level(level: i32, face: i32, uv: vec2<f32>, up: vec3<f32>) -> v
     return n;
 }
 
-fn tor_normal(p: vec3<f32>) -> vec3<f32> {
+fn tor_normal(p: vec3<f32>, dist_m: f32) -> vec3<f32> {
     let up = normalize(p);
+    let face = tor_face_of(p);
+    let uv = tor_face_uv(face, p);
+    let cam_alt_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
+
+    // High-altitude orbital (> 180 km, leaving 100 km LLO strictly bit-identical):
+    // Select toroidal level by angular screen-space pixel footprint (SSE) instead of
+    // hard camera-distance ring residency, and crossfade parent<->child smoothly to
+    // eliminate concentric detail rings and sub-pixel normal aliasing at 1,000-5,000 km.
+    if (cam_alt_m > 180000.0) {
+        let px_m = max(dist_m * 0.00105, 1.0);
+        let ideal_lvl = clamp(log2(10662.0 / max(px_m * 0.72, 1.0)), 0.0, 6.0);
+        let l_cap = i32(ceil(ideal_lvl));
+        var level = -1;
+        for (var l = l_cap; l >= 0; l--) {
+            if (tor_locate(l, face, uv).ok) {
+                level = l;
+                break;
+            }
+        }
+        if (level < 0) {
+            return up;
+        }
+        var n_out = tor_normal_at_level(level, face, uv, up, true);
+        if (level > 0 && tor_locate(level - 1, face, uv).ok) {
+            let sse_morph = select(0.0, clamp(f32(level) - ideal_lvl, 0.0, 1.0), level == l_cap);
+            let ring_morph = max(
+                tor_ring_margin_blend(level, face, uv),
+                tor_residency_border_blend(level, face, uv, false),
+            );
+            let morph = max(sse_morph, ring_morph);
+            if (morph > 0.001) {
+                let n_coarse = tor_normal_at_level(level - 1, face, uv, up, true);
+                n_out = safe_normalize3(mix(n_out, n_coarse, morph), n_out);
+            }
+        }
+        // Normal-variance attenuation at orbital footprint (>350 m/px) suppresses micro-dimple shimmer.
+        let n_atten = clamp(1.0 / (1.0 + pow(max(px_m - 350.0, 0.0) / 1500.0, 1.25)), 0.25, 1.0);
+        return safe_normalize3(mix(up, n_out, n_atten), up);
+    }
+
     let level = tor_height_level(p);
     if (level < 0) {
         return up;
     }
-    let face = tor_face_of(p);
-    let uv = tor_face_uv(face, p);
-    let n_fine = tor_normal_at_level(level, face, uv, up);
-    // Step 7A: geomorph normals across outer 14% ring margin below 18 km (100 km LLO stays bit-unchanged).
-    let cam_alt_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
-    if (cam_alt_m < 18000.0 && level > 0) {
-        let morph = tor_ring_margin_blend(level, face, uv);
+    let cross_face = cam_alt_m < 60000.0;
+    let n_fine = tor_normal_at_level(level, face, uv, up, cross_face);
+    // Geomorph normals across toroidal ring + residency borders below 60 km (100 km LLO stays bit-unchanged).
+    if (cross_face && level > 0) {
+        let morph = max(
+            tor_ring_margin_blend(level, face, uv),
+            tor_residency_border_blend(level, face, uv, false),
+        );
         if (morph > 0.001 && tor_locate(level - 1, face, uv).ok) {
-            let n_coarse = tor_normal_at_level(level - 1, face, uv, up);
+            let n_coarse = tor_normal_at_level(level - 1, face, uv, up, true);
             return safe_normalize3(mix(n_fine, n_coarse, morph), n_fine);
         }
     }
@@ -1692,10 +1989,38 @@ fn tor_albedo_aniso(
     return textureSampleGrad(albedo_tex, albedo_samp, atlas_uv, dx_px / dims, dy_px / dims).rgb;
 }
 
-fn tor_albedo(p: vec3<f32>, ddx_cam_rel: vec3<f32>, ddy_cam_rel: vec3<f32>) -> vec4<f32> {
+fn tor_albedo(p: vec3<f32>, dist_m: f32, ddx_cam_rel: vec3<f32>, ddy_cam_rel: vec3<f32>) -> vec4<f32> {
     let face = tor_face_of(p);
     let uv = tor_face_uv(face, p);
     let cam_alt_m = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
+    if (cam_alt_m > 180000.0) {
+        let px_m = max(dist_m * 0.00105, 1.0);
+        let ideal_lvl = clamp(log2(10662.0 / max(px_m * 0.72, 1.0)), 0.0, 6.0);
+        let l_cap = i32(ceil(ideal_lvl));
+        for (var l = l_cap; l >= 0; l--) {
+            let loc = tor_locate_albedo(l, face, uv);
+            if (loc.ok) {
+                let c_fine = tor_albedo_bilinear(l, face, loc);
+                if (l > 0) {
+                    let sse_morph = select(0.0, clamp(f32(l) - ideal_lvl, 0.0, 1.0), l == l_cap);
+                    let ring_morph = max(
+                        tor_ring_margin_blend(l, face, uv),
+                        tor_residency_border_blend(l, face, uv, true),
+                    );
+                    let morph = max(sse_morph, ring_morph);
+                    if (morph > 0.001) {
+                        let loc_c = tor_locate_albedo(l - 1, face, uv);
+                        if (loc_c.ok) {
+                            let c_coarse = tor_albedo_bilinear(l - 1, face, loc_c);
+                            return vec4<f32>(mix(c_fine, c_coarse, morph), 1.0);
+                        }
+                    }
+                }
+                return vec4<f32>(c_fine, 1.0);
+            }
+        }
+        return vec4<f32>(0.11, 0.11, 0.11, 1.0);
+    }
     let use_aniso = cam_alt_m < 60000.0;
     for (var l = 7; l >= 0; l--) {
         let loc = tor_locate_albedo(l, face, uv);
@@ -1705,7 +2030,10 @@ fn tor_albedo(p: vec3<f32>, ddx_cam_rel: vec3<f32>, ddy_cam_rel: vec3<f32>) -> v
             }
             let c_fine = tor_albedo_aniso(l, face, loc, uv, ddx_cam_rel, ddy_cam_rel);
             if (l > 0) {
-                let morph = tor_ring_margin_blend(l, face, uv);
+                let morph = max(
+                    tor_ring_margin_blend(l, face, uv),
+                    tor_residency_border_blend(l, face, uv, true),
+                );
                 if (morph > 0.001) {
                     let loc_c = tor_locate_albedo(l - 1, face, uv);
                     if (loc_c.ok) {
@@ -2153,15 +2481,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let s_ddy = clamp_finite_vec2(ddy_uv, 0.25);
         tex = textureSampleGrad(albedo_tex, albedo_samp, albedo_uv, s_ddx, s_ddy);
     }
+    let dist_m = length(in.cam_rel);
     if (frame.local_n_half_deg > 0.5 && material.lighting_mode < 0.5 && material._plume_pad > 0.5) {
-        tex = tor_albedo(in.cam_rel + frame.camera_pos_world_f32, ddx_cam_rel, ddy_cam_rel);
+        tex = tor_albedo(in.cam_rel + frame.camera_pos_world_f32, dist_m, ddx_cam_rel, ddy_cam_rel);
     }
     var albedo = tex.rgb;
     // Pre-Step-3: Rec.709 desaturation on toroidal BC1 / site albedo paths.
     if (frame.local_n_half_deg > 0.5 && material.lighting_mode < 0.5) {
         albedo = desaturate_bc1_albedo(albedo);
     }
-    let dist_m = length(in.cam_rel);
     let mode = material.lighting_mode;
 
     if (material.surround_half_extent_m > 0.5) {
@@ -2189,12 +2517,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (frame.local_n_half_deg > 0.5) {
             // t201: toroidal height rings replace the static site atlas.
             let world_p = in.cam_rel + frame.camera_pos_world_f32;
-            lunar_n = tor_normal(world_p);
+            lunar_n = tor_normal(world_p, dist_m);
         } else {
             let wn = textureSampleGrad(normal_tex, albedo_samp, in.uv, ddx_uv, ddy_uv).xyz * 2.0 - 1.0;
             // Skip the flat (0,0,1) placeholder so callers can force vertex normals.
             if (length(wn - vec3<f32>(0.0, 0.0, 1.0)) > 0.04 && dot(wn, wn) > 0.25) {
                 lunar_n = normalize(wn);
+                if (cam_alt_albedo_m > 180000.0) {
+                    let up_orb = safe_normalize3(in.cam_rel + frame.camera_pos_world_f32, geom_n);
+                    let px_m = max(dist_m * 0.00105, 1.0);
+                    let n_atten = clamp(1.0 / (1.0 + pow(max(px_m - 350.0, 0.0) / 1500.0, 1.25)), 0.25, 1.0);
+                    lunar_n = safe_normalize3(mix(up_orb, lunar_n, n_atten), up_orb);
+                }
             }
         }
     }
@@ -2274,6 +2608,28 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let mg = (du_world * mg_e + dv_world * mg_n) * meso_w;
                 lunar_n = safe_normalize3(lunar_n - (mg - lunar_n * dot(mg, lunar_n)), lunar_n);
                 albedo = albedo * (1.0 + clamp(mh0 * (0.07 + 0.08 * mid_boost) * meso_w, -0.14, 0.14));
+            }
+            // Steep-wall radial gully & talus slumping striations down crater walls (> ~9 deg slope).
+            // Anisotropic cross-slope chutes band-limited by px_m so zero shimmer appears in motion.
+            let slope_vec = up_m - lunar_n * dot(up_m, lunar_n);
+            let slope_mag = length(slope_vec);
+            let gully_w = macro_w * smoothstep(0.14, 0.42, slope_mag)
+                * (1.0 - smoothstep(18000.0, 52000.0, dist_m))
+                * micro_band_weight(14.0, px_m);
+            if (gully_w > 0.004 && slope_mag > 0.05) {
+                let down_dir = slope_vec / slope_mag;
+                let across_dir = safe_normalize3(cross(up_m, down_dir), du_world);
+                let s_down = dot(world, down_dir);
+                let s_across = dot(world, across_dir);
+                // Two band-limited downslope-elongated octaves (5.5:1 aspect ratio)
+                let g1 = gnoise2_grad(vec2<f32>(s_across * 0.022, s_down * 0.0040));
+                let g2 = gnoise2_grad(vec2<f32>(s_across * 0.062 + 7.3, s_down * 0.011 - 4.1));
+                let w2 = micro_band_weight(5.0, px_m);
+                let gully_v = g1.x * 0.62 + g2.x * 0.38 * w2;
+                let gully_gx = (g1.y * 0.022 * 0.62 + g2.y * 0.062 * 0.38 * w2) * (5.2 * gully_w * crater_damp);
+                let gully_n = across_dir * gully_gx;
+                lunar_n = safe_normalize3(lunar_n - (gully_n - lunar_n * dot(gully_n, lunar_n)), lunar_n);
+                albedo = albedo * (1.0 + clamp(gully_v * 0.11 * gully_w, -0.11, 0.11));
             }
             let sun_t_raw = vec2<f32>(dot(sun, du_world), dot(sun, dv_world));
             let sun_horiz_c = max(length(sun_t_raw), 1e-4);
@@ -2706,23 +3062,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var out_rgb: vec3<f32>;
         if (in.normal.x < 1.5) {
             let d = length(in.uv * 2.0 - 1.0);
-            let core_profile = pow(saturate(1.0 - d), 1.20) * 1.95 + exp(-d * d * 4.2) * 1.65;
-            let t_local = saturate(heat * (1.0 - 0.35 * d));
-            out_rgb = mix(mix(cherry_rgb, amber_rgb, smoothstep(0.08, 0.50, t_local)), core_rgb, smoothstep(0.45, 0.95, t_local));
+            let core_profile = pow(saturate(1.0 - d), 1.45) * 1.15 + exp(-d * d * 5.2) * 1.10;
+            let t_local = saturate(heat * (1.0 - 0.42 * d));
+            out_rgb = mix(mix(cherry_rgb, amber_rgb, smoothstep(0.08, 0.52, t_local)), core_rgb, smoothstep(0.55, 0.96, t_local));
             g = core_profile * pow(heat, 1.35);
         } else if (in.normal.x < 2.5) {
             let v_ax = saturate(in.uv.y);
-            let wall_temp = saturate(heat * (1.10 - 0.62 * v_ax));
-            out_rgb = mix(mix(cherry_rgb, amber_rgb, smoothstep(0.06, 0.48, wall_temp)), core_rgb, smoothstep(0.48, 0.96, wall_temp));
-            let axial_intensity = mix(2.30, 0.78, pow(v_ax, 0.85));
+            let wall_temp = saturate(heat * (0.92 - 0.65 * v_ax));
+            out_rgb = mix(mix(cherry_rgb, amber_rgb, smoothstep(0.06, 0.50, wall_temp)), core_rgb, smoothstep(0.62, 0.98, wall_temp));
+            let axial_intensity = mix(1.05, 0.28, pow(v_ax, 0.90));
             g = axial_intensity * pow(heat, 1.45);
         } else {
             let rim_fade = (1.0 - saturate(in.uv.y)) * smoothstep(0.0, 0.15, 1.0 - saturate(in.uv.y));
-            let rim_temp = saturate(heat * 0.52);
+            let rim_temp = saturate(heat * 0.45);
             out_rgb = mix(cherry_rgb, amber_rgb, smoothstep(0.05, 0.65, rim_temp));
-            g = rim_fade * 0.95 * pow(heat, 1.55);
+            g = rim_fade * 0.42 * pow(heat, 1.55);
         }
-        return vec4<f32>(out_rgb * g, 0.0);
+        return vec4<f32>(tonemap_filmic(out_rgb * g), 0.0);
     } else if (mode > 2.5) {
         // Phase 4C: Physically restrained vacuum methalox exhaust — very faint / barely visible shimmer.
         let throttle = clamp(material.plume_throttle, 0.0, 1.0);

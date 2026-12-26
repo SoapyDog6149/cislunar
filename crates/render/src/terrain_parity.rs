@@ -93,7 +93,8 @@ fn load_r16_texel(tile_slot: u32, x: i32, y: i32) -> f32 {
 
 fn hash23_bowl_s6(p: vec2<f32>) -> vec3<f32> {
     var q = fract(vec3<f32>(p.x, p.y, p.x) * vec3<f32>(0.1031, 0.1030, 0.0973));
-    q += dot(q, q.yzx + 33.33);
+    let d = (q.x * (q.y + 33.33) + q.y * (q.z + 33.33)) + q.z * (q.x + 33.33);
+    q += vec3<f32>(d);
     return fract((q.xxy + q.yzz) * q.zyx);
 }
 
