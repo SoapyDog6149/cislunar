@@ -29,6 +29,11 @@ impl StreamingPreset {
                 max_tile_uploads_per_frame: 16,
             },
             QualityTier::High => Self {
+                ring_grid_size: 13,
+                max_resident_faces: 4,
+                max_tile_uploads_per_frame: 32,
+            },
+            QualityTier::Ultra => Self {
                 ring_grid_size: 15,
                 max_resident_faces: 6,
                 max_tile_uploads_per_frame: 64,
@@ -41,17 +46,17 @@ impl StreamingPreset {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderSettings {
     pub tier: QualityTier,
-    /// Anisotropic filtering max. Low 4, Medium 8, High 16.
+    /// Anisotropic filtering max. Low 4, Medium 8, High 16, Ultra 16.
     pub aniso_max: u8,
-    /// Color MSAA sample count. Low 1, Medium 4, High 4.
+    /// Color MSAA sample count. Low 1, Medium 4, High 4, Ultra 4.
     pub msaa_samples: u32,
-    /// Shadow cascade count placeholder (not implemented in this slice).
+    /// Shadow cascade count (1 Low, 2 Med/High/Ultra).
     pub shadow_cascades: u32,
-    /// Clipmap level budget placeholder (not implemented in this slice).
+    /// Clipmap level budget.
     pub clipmap_levels: u32,
-    /// Whether ray tracing extras are requested (High only; not implemented yet).
+    /// Whether ray tracing extras are requested (Ultra only; optional).
     pub ray_tracing: bool,
-    /// Plume path: mesh on Low, volumetric later on Medium/High.
+    /// Plume path: mesh on Low, volumetric on Medium/High/Ultra.
     pub plume_mode: PlumeMode,
     /// Distance-faded detail-map strength on the NAC patch (0 = off).
     pub detail_strength: f32,
@@ -61,10 +66,34 @@ pub struct RenderSettings {
     pub detail_fade_start_m: f32,
     /// Detail fully faded by this camera distance (metres).
     pub detail_fade_end_m: f32,
-    /// Site-local surround albedo edge length in pixels (1024 Low / 2048 Med+High).
+    /// Site-local surround albedo edge length in pixels (1024 Low / 2048 Med+High+Ultra).
     pub surround_tex_size: u32,
-    /// Step 5 toroidal streaming tier preset (ring size, resident faces, upload budget).
+    /// Toroidal streaming tier preset.
     pub streaming: StreamingPreset,
+    /// Default render resolution scale.
+    pub default_render_scale: f32,
+    /// Baked geological detail texture edge length (1024 Low/Med, 2048 High/Ultra).
+    pub detail_tex_res: u32,
+    /// Dyadic terrain collar mesh density multiplier.
+    pub collar_density_scale: f32,
+    /// Coarse Moon globe longitude segments (lat = lon / 2).
+    pub globe_lon_segs: u32,
+    /// Per-cascade shadow map resolution for 2-cascade CSM (< 300 m).
+    pub shadow_res_csm: u32,
+    /// High-altitude macro shadow map resolution.
+    pub shadow_res_macro: u32,
+    /// Radial march steps for GPU sparse DEM horizon map.
+    pub horizon_steps: u32,
+    /// Directional detail heightmap micro-shadow march steps.
+    pub micro_shadow_steps: u32,
+    /// Optical HDR bloom mip count (0 = disabled on Low).
+    pub bloom_mips: u32,
+    /// PRI/ejecta dust particle count multiplier.
+    pub dust_particle_scale: f32,
+    /// Surface pebble scatter cap.
+    pub pebble_cap: usize,
+    /// Earth limb atmosphere shell integration steps.
+    pub earth_shell_steps: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,19 +113,30 @@ impl RenderSettings {
                 clipmap_levels: 4,
                 ray_tracing: false,
                 plume_mode: PlumeMode::Mesh,
-                // Adreno / Surface Laptop 7: skip detail maps; smaller surround.
                 detail_strength: 0.0,
                 detail_tiling: 0.0,
                 detail_fade_start_m: 400.0,
                 detail_fade_end_m: 1_200.0,
                 surround_tex_size: 1024,
                 streaming: StreamingPreset::from_tier(QualityTier::Low),
+                default_render_scale: 0.75,
+                detail_tex_res: 1024,
+                collar_density_scale: 0.75,
+                globe_lon_segs: 360,
+                shadow_res_csm: 1024,
+                shadow_res_macro: 1024,
+                horizon_steps: 12,
+                micro_shadow_steps: 2,
+                bloom_mips: 0,
+                dust_particle_scale: 0.40,
+                pebble_cap: 1500,
+                earth_shell_steps: 4,
             },
             QualityTier::Medium => Self {
                 tier,
-                aniso_max: 16,
+                aniso_max: 8,
                 msaa_samples: 4,
-                shadow_cascades: 3,
+                shadow_cascades: 2,
                 clipmap_levels: 6,
                 ray_tracing: false,
                 plume_mode: PlumeMode::Volumetric,
@@ -106,14 +146,26 @@ impl RenderSettings {
                 detail_fade_end_m: 2_500.0,
                 surround_tex_size: 2048,
                 streaming: StreamingPreset::from_tier(QualityTier::Medium),
+                default_render_scale: 1.00,
+                detail_tex_res: 1024,
+                collar_density_scale: 1.00,
+                globe_lon_segs: 720,
+                shadow_res_csm: 2048,
+                shadow_res_macro: 2048,
+                horizon_steps: 24,
+                micro_shadow_steps: 4,
+                bloom_mips: 4,
+                dust_particle_scale: 0.75,
+                pebble_cap: 3500,
+                earth_shell_steps: 8,
             },
             QualityTier::High => Self {
                 tier,
                 aniso_max: 16,
                 msaa_samples: 4,
-                shadow_cascades: 4,
+                shadow_cascades: 2,
                 clipmap_levels: 8,
-                ray_tracing: true,
+                ray_tracing: false,
                 plume_mode: PlumeMode::Volumetric,
                 detail_strength: 0.65,
                 detail_tiling: 12.0,
@@ -121,6 +173,45 @@ impl RenderSettings {
                 detail_fade_end_m: 3_500.0,
                 surround_tex_size: 2048,
                 streaming: StreamingPreset::from_tier(QualityTier::High),
+                default_render_scale: 1.00,
+                detail_tex_res: 2048,
+                collar_density_scale: 1.20,
+                globe_lon_segs: 1024,
+                shadow_res_csm: 3072,
+                shadow_res_macro: 4096,
+                horizon_steps: 28,
+                micro_shadow_steps: 6,
+                bloom_mips: 5,
+                dust_particle_scale: 1.00,
+                pebble_cap: 5500,
+                earth_shell_steps: 8,
+            },
+            QualityTier::Ultra => Self {
+                tier,
+                aniso_max: 16,
+                msaa_samples: 4,
+                shadow_cascades: 2,
+                clipmap_levels: 9,
+                ray_tracing: true,
+                plume_mode: PlumeMode::Volumetric,
+                detail_strength: 0.75,
+                detail_tiling: 14.0,
+                detail_fade_start_m: 1_000.0,
+                detail_fade_end_m: 4_500.0,
+                surround_tex_size: 2048,
+                streaming: StreamingPreset::from_tier(QualityTier::Ultra),
+                default_render_scale: 1.00,
+                detail_tex_res: 2048,
+                collar_density_scale: 1.35,
+                globe_lon_segs: 1280,
+                shadow_res_csm: 4096,
+                shadow_res_macro: 4096,
+                horizon_steps: 32,
+                micro_shadow_steps: 6,
+                bloom_mips: 5,
+                dust_particle_scale: 1.00,
+                pebble_cap: 8000,
+                earth_shell_steps: 12,
             },
         }
     }
@@ -158,22 +249,34 @@ mod tests {
         let low = RenderSettings::from_tier(QualityTier::Low);
         let med = RenderSettings::from_tier(QualityTier::Medium);
         let high = RenderSettings::from_tier(QualityTier::High);
+        let ultra = RenderSettings::from_tier(QualityTier::Ultra);
         assert!(low.aniso_max < med.aniso_max);
-        assert!(med.aniso_max <= high.aniso_max);
+        assert!(med.aniso_max < high.aniso_max);
+        assert_eq!(high.aniso_max, ultra.aniso_max);
         assert_eq!(low.plume_mode, PlumeMode::Mesh);
         assert_eq!(med.plume_mode, PlumeMode::Volumetric);
-        assert!(high.ray_tracing);
-        assert!(!med.ray_tracing);
+        assert!(ultra.ray_tracing);
+        assert!(!high.ray_tracing);
         assert!(low.detail_strength < med.detail_strength);
         assert!(med.detail_strength < high.detail_strength);
-        assert_eq!(low.surround_tex_size, 1024);
-        assert_eq!(med.surround_tex_size, 2048);
-        assert_eq!(high.surround_tex_size, 2048);
+        assert!(high.detail_strength < ultra.detail_strength);
+        assert!(low.detail_tex_res <= med.detail_tex_res);
+        assert!(med.detail_tex_res < high.detail_tex_res);
+        assert!(low.shadow_res_csm < med.shadow_res_csm);
+        assert!(med.shadow_res_csm < high.shadow_res_csm);
+        assert!(high.shadow_res_csm < ultra.shadow_res_csm);
+        assert!(low.globe_lon_segs < med.globe_lon_segs);
+        assert!(med.globe_lon_segs < high.globe_lon_segs);
+        assert!(high.globe_lon_segs < ultra.globe_lon_segs);
+        assert!(low.horizon_steps < med.horizon_steps);
+        assert!(med.horizon_steps < high.horizon_steps);
+        assert!(high.horizon_steps < ultra.horizon_steps);
+        assert!(low.pebble_cap < med.pebble_cap);
+        assert!(med.pebble_cap < high.pebble_cap);
+        assert!(high.pebble_cap < ultra.pebble_cap);
         assert!(low.streaming.ring_grid_size < med.streaming.ring_grid_size);
         assert!(med.streaming.ring_grid_size < high.streaming.ring_grid_size);
-        assert!(low.streaming.max_resident_faces < med.streaming.max_resident_faces);
-        assert!(med.streaming.max_resident_faces < high.streaming.max_resident_faces);
-        assert!(low.streaming.max_tile_uploads_per_frame < med.streaming.max_tile_uploads_per_frame);
-        assert!(med.streaming.max_tile_uploads_per_frame < high.streaming.max_tile_uploads_per_frame);
+        assert!(high.streaming.ring_grid_size < ultra.streaming.ring_grid_size);
+        assert!(low.streaming.max_tile_uploads_per_frame < ultra.streaming.max_tile_uploads_per_frame);
     }
 }

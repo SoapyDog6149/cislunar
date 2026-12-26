@@ -19,12 +19,13 @@ pub const HORIZON_TILE_DIM: u32 = 128;
 pub const HORIZON_MIN_LEVEL: i32 = 4;
 pub const HORIZON_MAX_LEVEL: i32 = 7;
 
-/// Tier-scaled radial march step count per texel (Low 12, Medium 24, High 28).
+/// Tier-scaled radial march step count per texel (Low 12, Medium 24, High 28, Ultra 32).
 pub const fn horizon_steps_for_tier(tier: QualityTier) -> u32 {
     match tier {
         QualityTier::Low => 12,
         QualityTier::Medium => 24,
         QualityTier::High => 28,
+        QualityTier::Ultra => 32,
     }
 }
 
@@ -787,6 +788,7 @@ mod tests {
         assert_eq!(horizon_steps_for_tier(QualityTier::Low), 12);
         assert_eq!(horizon_steps_for_tier(QualityTier::Medium), 24);
         assert_eq!(horizon_steps_for_tier(QualityTier::High), 28);
+        assert_eq!(horizon_steps_for_tier(QualityTier::Ultra), 32);
     }
 
     #[test]

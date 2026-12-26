@@ -1,14 +1,17 @@
-//! X-Plane 12-inspired `Settings` screen for the 6-DOF lunar simulation:
-//! left category rail (`Graphics`, `Audio`, `Physics & Sim`,
-//! `Controls & Bindings`, `Controller / HOTAS`), right scrollable panel,
-//! slim `< Main Menu` / `SETTINGS` header bar, and bottom `Reset Defaults` /
-//! `Apply` bar.
+//! Wired `Settings` screen synchronized directly with `LiveSimSettings` (`config.toml`)
+//! and `render::RenderSettings` (`Low` / `Medium` / `High` / `Ultra`).
+//!
+//! Every Graphics, Camera, HUD, and Display control is live-wired; Audio mixer sliders
+//! (`Master`, `Music`, `SFX`, `Mute`) are persisted to `config.toml` and flagged for Run 3
+//! audio playback integration. Dead/stub controls have been removed.
 
 use egui::{
     Align2, Color32, ComboBox, FontId, Pos2, Rect, ScrollArea, Sense, Slider, Stroke, StrokeKind,
     TextureHandle, Ui, UiBuilder, Vec2,
 };
 
+use crate::contracts::QualityTier;
+use crate::live_settings::LiveSimSettings;
 use crate::theme::{
     self, ACCENT, ACCENT_HOVER, ACCENT_SOFT, CARD_BG, CARD_BG_HOVER, HAIRLINE, HAIRLINE_STRONG,
     PANEL_BG, PANEL_BG_DARK, RADIUS, TEXT_MUTED, TEXT_PRIMARY,
@@ -25,230 +28,62 @@ pub enum SettingsAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Graphics,
+    CameraHud,
     Audio,
-    Physics,
     Controls,
-    Controller,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 5] = [
+    pub const ALL: [SettingsTab; 4] = [
         SettingsTab::Graphics,
+        SettingsTab::CameraHud,
         SettingsTab::Audio,
-        SettingsTab::Physics,
         SettingsTab::Controls,
-        SettingsTab::Controller,
     ];
 
     fn label(self) -> &'static str {
         match self {
-            SettingsTab::Graphics => "Graphics",
-            SettingsTab::Audio => "Audio",
-            SettingsTab::Physics => "Physics & Sim",
-            SettingsTab::Controls => "Controls & Bindings",
-            SettingsTab::Controller => "Controller / HOTAS",
+            SettingsTab::Graphics => "Graphics & Display",
+            SettingsTab::CameraHud => "Camera & HUD",
+            SettingsTab::Audio => "Audio (Run 3)",
+            SettingsTab::Controls => "Controls Reference",
         }
     }
 
     fn subtitle(self) -> &'static str {
         match self {
-            SettingsTab::Graphics => "Renderer, clipmap & HUD",
-            SettingsTab::Audio => "Vacuum acoustics & alarms",
-            SettingsTab::Physics => "Integrator & realism",
-            SettingsTab::Controls => "Keyboard bindings",
-            SettingsTab::Controller => "Axes, deadzone & expo",
+            SettingsTab::Graphics => "Tier, scale, HDR, bloom & shadows",
+            SettingsTab::CameraHud => "FOV, sensitivity, scale & clock",
+            SettingsTab::Audio => "Persisted mixer (deferred to Run 3)",
+            SettingsTab::Controls => "Live KSP flight & camera keybinds",
         }
     }
 }
 
-/// Quality tier aligned with `contracts::QualityTier`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QualityTierOption {
-    Low,
-    Medium,
-    High,
-    Ultra,
-}
-
-impl QualityTierOption {
-    pub const ALL: [QualityTierOption; 4] = [
-        QualityTierOption::Low,
-        QualityTierOption::Medium,
-        QualityTierOption::High,
-        QualityTierOption::Ultra,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            QualityTierOption::Low => "Low",
-            QualityTierOption::Medium => "Medium",
-            QualityTierOption::High => "High",
-            QualityTierOption::Ultra => "Ultra",
-        }
+fn quality_tier_label(t: QualityTier) -> &'static str {
+    match t {
+        QualityTier::Low => "Low",
+        QualityTier::Medium => "Medium",
+        QualityTier::High => "High",
+        QualityTier::Ultra => "Ultra",
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DisplayMode {
-    Windowed,
-    Borderless,
-    Fullscreen,
-}
-
-impl DisplayMode {
-    pub const ALL: [DisplayMode; 3] = [
-        DisplayMode::Windowed,
-        DisplayMode::Borderless,
-        DisplayMode::Fullscreen,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            DisplayMode::Windowed => "Windowed",
-            DisplayMode::Borderless => "Borderless",
-            DisplayMode::Fullscreen => "Fullscreen",
-        }
+fn quality_tier_spec(t: QualityTier) -> &'static str {
+    match t {
+        QualityTier::Low => "1024² detail · 4× aniso · 1024 CSM · 12 horizon steps · 2× MSAA",
+        QualityTier::Medium => "1024² detail · 8× aniso · 2048 CSM · 16 horizon steps · 4× MSAA",
+        QualityTier::High => "2048² detail · 16× aniso · 3072 CSM · 24 horizon steps · 4× MSAA",
+        QualityTier::Ultra => "2048² detail · 16× aniso · 4096 CSM · 32 horizon steps · 4× MSAA",
     }
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AcousticModel {
-    VacuumAuthentic,
-    CinematicExternal,
-}
-
-impl AcousticModel {
-    fn label(self) -> &'static str {
-        match self {
-            AcousticModel::VacuumAuthentic => "Vacuum Authentic (structure-borne cockpit only)",
-            AcousticModel::CinematicExternal => "Cinematic External",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GravityModel {
-    PointMass,
-    J2Harmonics,
-}
-
-impl GravityModel {
-    fn label(self) -> &'static str {
-        match self {
-            GravityModel::PointMass => "Point Mass (spherical)",
-            GravityModel::J2Harmonics => "J2 / Harmonics",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CollisionMode {
-    RealisticImpact,
-    SafeBounce,
-}
-
-impl CollisionMode {
-    fn label(self) -> &'static str {
-        match self {
-            CollisionMode::RealisticImpact => "Realistic Impact (destruct / tip-over)",
-            CollisionMode::SafeBounce => "Safe Bounce (training)",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RealismPreset {
-    Realistic,
-    Assisted,
-}
-
-impl RealismPreset {
-    fn label(self) -> &'static str {
-        match self {
-            RealismPreset::Realistic => "Realistic",
-            RealismPreset::Assisted => "Assisted",
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct KeyBinding {
-    pub category: &'static str,
-    pub action: &'static str,
-    pub key: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct AxisBinding {
-    pub name: &'static str,
-    pub assignment: &'static str,
-    pub invert: bool,
-    pub value: f32,
-}
-
-const KEY_CHOICES: &[&str] = &[
-    "W", "S", "A", "D", "Q", "E", "I", "K", "J", "L", "U", "O", "Shift", "Ctrl", "Space", "Tab",
-    "P", "R", "C", "T", "G", "B", "F", "X", ",", ".", "Unbound",
-];
-
-const AXIS_CHOICES: &[&str] = &[
-    "None",
-    "Axis 0 (X / Roll)",
-    "Axis 1 (Y / Pitch)",
-    "Axis 2 (Z / Yaw)",
-    "Axis 3 (Throttle)",
-    "Axis 4 (Rocker)",
-    "Axis 5 (Dial X)",
-    "Axis 6 (Dial Y)",
-];
-
-const MOCK_DEVICES: &[&str] = &[
-    "None (Keyboard Only)",
-    "Thrustmaster T.16000M FCS (mock)",
-    "VPC MongoosT-50CM3 (mock)",
-    "Logitech X56 Rhino HOTAS (mock)",
-];
 
 pub struct SettingsState {
     pub active_tab: SettingsTab,
     pub dirty: bool,
+    pub draft: LiveSimSettings,
+    pub status_msg: Option<String>,
     applied_flash_frames: u16,
-
-    // Graphics
-    pub quality_tier: QualityTierOption,
-    pub display_mode: DisplayMode,
-    pub resolution: &'static str,
-    pub vsync: bool,
-    pub target_fps_cap: u32,
-    pub clipmap_detail: f32,
-    pub shadow_resolution: u32,
-    pub show_perf_overlay: bool,
-
-    // Audio
-    pub master_volume: f32,
-    pub engine_rcs_volume: f32,
-    pub avionics_volume: f32,
-    pub acoustic_model: AcousticModel,
-    pub muted: bool,
-
-    // Physics & Sim
-    pub integrator_hz: u32,
-    pub gravity_model: GravityModel,
-    pub propellant_depletion: bool,
-    pub collision_mode: CollisionMode,
-    pub max_time_warp: u32,
-    pub realism_preset: RealismPreset,
-
-    // Controls & Bindings
-    pub bindings: Vec<KeyBinding>,
-
-    // Controller / HOTAS
-    pub selected_device: &'static str,
-    pub axes: Vec<AxisBinding>,
-    pub deadzone: f32,
-    pub expo: f32,
-
-    // Background cache
     backdrop_loaded: bool,
     backdrop_tex: Option<TextureHandle>,
 }
@@ -264,51 +99,30 @@ impl SettingsState {
         Self {
             active_tab: SettingsTab::Graphics,
             dirty: false,
+            draft: LiveSimSettings::load_from_disk(),
+            status_msg: None,
             applied_flash_frames: 0,
-
-            quality_tier: QualityTierOption::High,
-            display_mode: DisplayMode::Borderless,
-            resolution: "1920x1080",
-            vsync: true,
-            target_fps_cap: 60,
-            clipmap_detail: 0.75_f32,
-            shadow_resolution: 2048,
-            show_perf_overlay: true,
-
-            master_volume: 0.80_f32,
-            engine_rcs_volume: 0.70_f32,
-            avionics_volume: 0.85_f32,
-            acoustic_model: AcousticModel::VacuumAuthentic,
-            muted: false,
-
-            integrator_hz: 200,
-            gravity_model: GravityModel::J2Harmonics,
-            propellant_depletion: true,
-            collision_mode: CollisionMode::RealisticImpact,
-            max_time_warp: 25,
-            realism_preset: RealismPreset::Realistic,
-
-            bindings: default_bindings(),
-
-            selected_device: MOCK_DEVICES[0],
-            axes: default_axes(),
-            deadzone: 0.05_f32,
-            expo: 0.25_f32,
-
             backdrop_loaded: false,
             backdrop_tex: None,
         }
     }
 
+    pub fn sync_from_live(&mut self, live: &LiveSimSettings) {
+        self.draft = live.clamped();
+        self.dirty = false;
+        self.status_msg = None;
+    }
+
+    pub fn apply_to_live(&self, live: &mut LiveSimSettings) {
+        *live = self.draft.clamped();
+    }
+
     pub fn reset_defaults(&mut self) {
-        let tab = self.active_tab;
-        let bg_loaded = self.backdrop_loaded;
-        let bg_tex = self.backdrop_tex.take();
-        *self = Self::new();
-        self.active_tab = tab;
-        self.backdrop_loaded = bg_loaded;
-        self.backdrop_tex = bg_tex;
+        let windows = self.draft.windows.clone();
+        self.draft = LiveSimSettings::default();
+        self.draft.windows = windows;
         self.dirty = true;
+        self.status_msg = Some("Defaults staged (click Apply to save)".into());
     }
 
     fn ensure_backdrop(&mut self, ctx: &egui::Context) -> Option<&TextureHandle> {
@@ -324,40 +138,6 @@ impl SettingsState {
     }
 }
 
-fn default_bindings() -> Vec<KeyBinding> {
-    vec![
-        KeyBinding { category: "Flight", action: "Throttle +", key: "Shift".to_owned() },
-        KeyBinding { category: "Flight", action: "Throttle -", key: "Ctrl".to_owned() },
-        KeyBinding { category: "Flight", action: "Pitch Up / Down", key: "S".to_owned() },
-        KeyBinding { category: "Flight", action: "Pitch Nose Down", key: "W".to_owned() },
-        KeyBinding { category: "Flight", action: "Yaw Left / Right", key: "Q".to_owned() },
-        KeyBinding { category: "Flight", action: "Roll Left / Right", key: "A".to_owned() },
-        KeyBinding { category: "Flight", action: "RCS Translate Fwd/Back", key: "I".to_owned() },
-        KeyBinding { category: "Flight", action: "RCS Translate Lat/Vert", key: "J".to_owned() },
-        KeyBinding { category: "GNC / Mode", action: "RCAH Attitude Hold", key: "T".to_owned() },
-        KeyBinding { category: "GNC / Mode", action: "Hold Prograde", key: "K".to_owned() },
-        KeyBinding { category: "GNC / Mode", action: "Hold Retrograde", key: "L".to_owned() },
-        KeyBinding { category: "GNC / Mode", action: "Stage / Abort", key: "Space".to_owned() },
-        KeyBinding { category: "Sim", action: "Pause / Resume", key: "P".to_owned() },
-        KeyBinding { category: "Sim", action: "Time-Warp +", key: ".".to_owned() },
-        KeyBinding { category: "Sim", action: "Time-Warp -", key: ",".to_owned() },
-        KeyBinding { category: "Sim", action: "Cycle Camera", key: "C".to_owned() },
-        KeyBinding { category: "Sim", action: "Reset Scenario", key: "R".to_owned() },
-    ]
-}
-
-fn default_axes() -> Vec<AxisBinding> {
-    vec![
-        AxisBinding { name: "Throttle", assignment: "Axis 3 (Throttle)", invert: false, value: 0.00 },
-        AxisBinding { name: "Pitch", assignment: "Axis 1 (Y / Pitch)", invert: false, value: 0.02 },
-        AxisBinding { name: "Roll", assignment: "Axis 0 (X / Roll)", invert: false, value: -0.01 },
-        AxisBinding { name: "Yaw", assignment: "Axis 2 (Z / Yaw)", invert: false, value: 0.00 },
-        AxisBinding { name: "Translate X", assignment: "None", invert: false, value: 0.00 },
-        AxisBinding { name: "Translate Y", assignment: "None", invert: false, value: 0.00 },
-        AxisBinding { name: "Translate Z", assignment: "None", invert: false, value: 0.00 },
-    ]
-}
-
 pub fn show(ui: &mut Ui, state: &mut SettingsState) -> SettingsAction {
     let rect = ui.max_rect();
     let painter = ui.painter_at(rect);
@@ -367,18 +147,18 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState) -> SettingsAction {
     }
 
     if let Some(tex) = state.ensure_backdrop(ui.ctx()) {
-        theme::paint_cover_texture(&painter, rect, tex, 0.5_f32, 0.5_f32, 1.08_f32, 0.28_f32);
+        theme::paint_cover_texture(&painter, rect, tex, 0.5_f32, 0.5_f32, 1.08_f32, 0.24_f32);
     } else {
         theme::paint_fallback_space(&painter, rect);
     }
-    painter.rect_filled(rect, 0.0_f32, Color32::from_rgba_unmultiplied(8, 11, 16, 188));
+    painter.rect_filled(rect, 0.0_f32, Color32::from_rgba_unmultiplied(16, 17, 17, 212));
 
     let mut action = SettingsAction::None;
 
     // ── Slim top bar ──────────────────────────────────────────────────────────
-    let top_bar_h = 40.0_f32;
+    let top_bar_h = 38.0_f32;
     let top_bar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), top_bar_h));
-    painter.rect_filled(top_bar, 0.0_f32, Color32::from_rgba_unmultiplied(12, 16, 22, 240));
+    painter.rect_filled(top_bar, 0.0_f32, Color32::from_rgb(0x20, 0x22, 0x21));
     painter.line_segment(
         [top_bar.left_bottom(), top_bar.right_bottom()],
         Stroke::new(1.0_f32, HAIRLINE),
@@ -416,18 +196,17 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState) -> SettingsAction {
         Pos2::new(rect.left() + pad, top_bar.bottom() + pad),
         Pos2::new(rect.right() - pad, rect.bottom() - bot_bar_h),
     );
-    let rail_w = 220.0_f32.min(content.width() * 0.28_f32).max(160.0_f32);
+    let rail_w = 224.0_f32.min(content.width() * 0.28_f32).max(168.0_f32);
     let rail_rect = Rect::from_min_size(content.min, Vec2::new(rail_w, content.height()));
     let body_rect = Rect::from_min_max(
         Pos2::new(rail_rect.right() + gutter, content.top()),
         content.right_bottom(),
     );
 
-    // Left tab rail
     let rp = ui.painter_at(rail_rect);
     draw_panel_chrome(&rp, rail_rect, "CATEGORIES");
     let rail_inner = Rect::from_min_max(
-        Pos2::new(rail_rect.left() + 8.0_f32, rail_rect.top() + 34.0_f32),
+        Pos2::new(rail_rect.left() + 8.0_f32, rail_rect.top() + 30.0_f32),
         Pos2::new(rail_rect.right() - 8.0_f32, rail_rect.bottom() - 8.0_f32),
     );
     ui.scope_builder(UiBuilder::new().max_rect(rail_inner), |ui| {
@@ -435,7 +214,7 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState) -> SettingsAction {
         for tab in SettingsTab::ALL {
             let active = state.active_tab == tab;
             let (tr, resp) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0_f32), Sense::click());
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0_f32), Sense::click());
             let tp = ui.painter_at(tr);
             let bg = if active {
                 ACCENT_SOFT
@@ -455,17 +234,17 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState) -> SettingsAction {
                 tp.rect_stroke(tr, RADIUS, Stroke::new(1.0_f32, HAIRLINE), StrokeKind::Inside);
             }
             tp.text(
-                Pos2::new(tr.left() + 12.0_f32, tr.top() + 15.0_f32),
+                Pos2::new(tr.left() + 10.0_f32, tr.top() + 14.0_f32),
                 Align2::LEFT_CENTER,
                 tab.label(),
-                FontId::proportional(12.0_f32),
-                if active { TEXT_PRIMARY } else { Color32::from_rgb(206, 212, 220) },
+                FontId::proportional(11.5_f32),
+                if active { TEXT_PRIMARY } else { Color32::from_rgb(206, 210, 214) },
             );
             tp.text(
-                Pos2::new(tr.left() + 12.0_f32, tr.top() + 31.0_f32),
+                Pos2::new(tr.left() + 10.0_f32, tr.top() + 29.0_f32),
                 Align2::LEFT_CENTER,
                 tab.subtitle(),
-                FontId::monospace(9.0_f32),
+                FontId::monospace(8.5_f32),
                 TEXT_MUTED,
             );
             if resp.clicked() {
@@ -474,12 +253,11 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState) -> SettingsAction {
         }
     });
 
-    // Right scrollable settings panel
     let bp = ui.painter_at(body_rect);
     draw_panel_chrome(&bp, body_rect, &state.active_tab.label().to_uppercase());
     let body_inner = Rect::from_min_max(
-        Pos2::new(body_rect.left() + 16.0_f32, body_rect.top() + 36.0_f32),
-        Pos2::new(body_rect.right() - 16.0_f32, body_rect.bottom() - 12.0_f32),
+        Pos2::new(body_rect.left() + 14.0_f32, body_rect.top() + 32.0_f32),
+        Pos2::new(body_rect.right() - 14.0_f32, body_rect.bottom() - 10.0_f32),
     );
     ui.scope_builder(UiBuilder::new().max_rect(body_inner), |ui| {
         ScrollArea::vertical()
@@ -487,10 +265,9 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState) -> SettingsAction {
             .auto_shrink([false, false])
             .show(ui, |ui| match state.active_tab {
                 SettingsTab::Graphics => draw_graphics_tab(ui, state),
+                SettingsTab::CameraHud => draw_camera_hud_tab(ui, state),
                 SettingsTab::Audio => draw_audio_tab(ui, state),
-                SettingsTab::Physics => draw_physics_tab(ui, state),
-                SettingsTab::Controls => draw_controls_tab(ui, state),
-                SettingsTab::Controller => draw_controller_tab(ui, state),
+                SettingsTab::Controls => draw_controls_tab(ui),
             });
     });
 
@@ -523,12 +300,16 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState) -> SettingsAction {
     }
 
     if state.applied_flash_frames > 0 {
+        let msg = state
+            .status_msg
+            .as_deref()
+            .unwrap_or("Saved to config.toml");
         painter.text(
             Pos2::new(rect.right() - pad - 144.0_f32, rect.bottom() - 25.0_f32),
             Align2::RIGHT_CENTER,
-            "Settings applied (session)",
+            msg,
             FontId::monospace(10.0_f32),
-            Color32::from_rgb(132, 198, 238),
+            Color32::from_rgb(138, 206, 152),
         );
     } else if state.dirty {
         painter.text(
@@ -553,13 +334,14 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState) -> SettingsAction {
     painter.text(
         apply_rect.center(),
         Align2::CENTER_CENTER,
-        "Apply",
-        FontId::proportional(12.5_f32),
+        "Apply & Save",
+        FontId::proportional(12.0_f32),
         TEXT_PRIMARY,
     );
     if apply_resp.clicked() {
         state.dirty = false;
         state.applied_flash_frames = 180;
+        state.status_msg = Some("Applied & saved to config.toml".into());
         action = SettingsAction::Applied;
     }
 
@@ -570,14 +352,14 @@ fn draw_panel_chrome(painter: &egui::Painter, rect: Rect, title: &str) {
     painter.rect_filled(rect, RADIUS, PANEL_BG);
     painter.rect_stroke(rect, RADIUS, Stroke::new(1.0_f32, HAIRLINE), StrokeKind::Inside);
 
-    let hdr = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 26.0_f32));
+    let hdr = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 24.0_f32));
     painter.rect_filled(hdr, RADIUS, PANEL_BG_DARK);
     painter.line_segment([hdr.left_bottom(), hdr.right_bottom()], Stroke::new(1.0_f32, HAIRLINE));
     painter.text(
-        Pos2::new(hdr.left() + 12.0_f32, hdr.center().y),
+        Pos2::new(hdr.left() + 10.0_f32, hdr.center().y),
         Align2::LEFT_CENTER,
         title,
-        FontId::monospace(10.5_f32),
+        FontId::monospace(10.0_f32),
         TEXT_PRIMARY,
     );
 }
@@ -587,28 +369,28 @@ fn setting_section(ui: &mut Ui, title: &str) {
     ui.label(
         egui::RichText::new(title)
             .monospace()
-            .size(10.0_f32)
+            .size(9.5_f32)
             .color(TEXT_MUTED),
     );
-    ui.add_space(6.0_f32);
+    ui.add_space(4.0_f32);
 }
 
 fn setting_row(ui: &mut Ui, label: &str, desc: &str, control: impl FnOnce(&mut Ui)) {
     let row_frame = egui::Frame::NONE
-        .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 14)))
+        .fill(Color32::from_rgba_unmultiplied(28, 30, 29, 175))
+        .stroke(Stroke::new(1.0_f32, HAIRLINE))
         .corner_radius(RADIUS)
-        .inner_margin(egui::Margin::symmetric(12, 8));
+        .inner_margin(egui::Margin::symmetric(10, 6));
     row_frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            let label_w = (ui.available_width() * 0.46_f32).max(160.0_f32);
+            let label_w = (ui.available_width() * 0.50_f32).max(165.0_f32);
             ui.allocate_ui_with_layout(
-                Vec2::new(label_w, 34.0_f32),
+                Vec2::new(label_w, 32.0_f32),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    ui.label(egui::RichText::new(label).size(12.0_f32).color(TEXT_PRIMARY));
-                    ui.label(egui::RichText::new(desc).size(10.0_f32).color(TEXT_MUTED));
+                    ui.label(egui::RichText::new(label).size(11.5_f32).color(TEXT_PRIMARY));
+                    ui.label(egui::RichText::new(desc).size(9.5_f32).color(TEXT_MUTED));
                 },
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
@@ -618,16 +400,26 @@ fn setting_row(ui: &mut Ui, label: &str, desc: &str, control: impl FnOnce(&mut U
 }
 
 fn draw_graphics_tab(ui: &mut Ui, state: &mut SettingsState) {
-    setting_section(ui, "DISPLAY & QUALITY");
+    setting_section(ui, "QUALITY TIER & DISPLAY");
 
-    setting_row(ui, "Quality Tier", "Preset mapped to contracts::QualityTier", |ui| {
+    let tier_desc = quality_tier_spec(state.draft.quality_tier);
+    setting_row(ui, "Quality Tier", tier_desc, |ui| {
         ComboBox::from_id_salt("set_gfx_tier")
-            .selected_text(state.quality_tier.label())
-            .width(150.0_f32)
+            .selected_text(quality_tier_label(state.draft.quality_tier))
+            .width(140.0_f32)
             .show_ui(ui, |ui| {
-                for opt in QualityTierOption::ALL {
+                for opt in [
+                    QualityTier::Low,
+                    QualityTier::Medium,
+                    QualityTier::High,
+                    QualityTier::Ultra,
+                ] {
                     if ui
-                        .selectable_value(&mut state.quality_tier, opt, opt.label())
+                        .selectable_value(
+                            &mut state.draft.quality_tier,
+                            opt,
+                            quality_tier_label(opt),
+                        )
                         .changed()
                     {
                         state.dirty = true;
@@ -636,75 +428,40 @@ fn draw_graphics_tab(ui: &mut Ui, state: &mut SettingsState) {
             });
     });
 
-    setting_row(ui, "Display Mode", "Viewport presentation mode", |ui| {
-        ComboBox::from_id_salt("set_gfx_mode")
-            .selected_text(state.display_mode.label())
-            .width(150.0_f32)
-            .show_ui(ui, |ui| {
-                for opt in DisplayMode::ALL {
-                    if ui
-                        .selectable_value(&mut state.display_mode, opt, opt.label())
-                        .changed()
-                    {
-                        state.dirty = true;
-                    }
-                }
-            });
-    });
-
-    setting_row(ui, "Resolution", "Backbuffer target dimensions", |ui| {
-        ComboBox::from_id_salt("set_gfx_res")
-            .selected_text(state.resolution)
-            .width(150.0_f32)
-            .show_ui(ui, |ui| {
-                for res in ["1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160"] {
-                    if ui.selectable_value(&mut state.resolution, res, res).changed() {
-                        state.dirty = true;
-                    }
-                }
-            });
-    });
-
-    setting_row(ui, "VSync", "Synchronize swaps to monitor refresh", |ui| {
-        let vsync = state.vsync;
-        if ui.checkbox(&mut state.vsync, if vsync { "Enabled" } else { "Off" }).changed() {
-            state.dirty = true;
-        }
-    });
-
-    setting_row(ui, "Target FPS Cap", "Frame pacing ceiling (0 = uncapped)", |ui| {
-        let cap_label = if state.target_fps_cap == 0 {
-            "Uncapped".to_owned()
+    setting_row(ui, "Display Mode", "Borderless fullscreen or resizable window (F11)", |ui| {
+        let label = if state.draft.borderless_fullscreen {
+            "Borderless Fullscreen"
         } else {
-            format!("{} fps", state.target_fps_cap)
+            "Windowed"
         };
-        ComboBox::from_id_salt("set_gfx_fps")
-            .selected_text(cap_label)
-            .width(150.0_f32)
+        ComboBox::from_id_salt("set_gfx_mode")
+            .selected_text(label)
+            .width(160.0_f32)
             .show_ui(ui, |ui| {
-                for cap in [30_u32, 60, 120, 144, 0] {
-                    let lbl = if cap == 0 {
-                        "Uncapped".to_owned()
-                    } else {
-                        format!("{cap} fps")
-                    };
-                    if ui
-                        .selectable_value(&mut state.target_fps_cap, cap, lbl)
-                        .changed()
-                    {
-                        state.dirty = true;
-                    }
+                if ui
+                    .selectable_value(
+                        &mut state.draft.borderless_fullscreen,
+                        true,
+                        "Borderless Fullscreen",
+                    )
+                    .changed()
+                {
+                    state.dirty = true;
+                }
+                if ui
+                    .selectable_value(&mut state.draft.borderless_fullscreen, false, "Windowed")
+                    .changed()
+                {
+                    state.dirty = true;
                 }
             });
     });
 
-    setting_section(ui, "LUNAR RENDERER");
-
-    setting_row(ui, "Terrain Clipmap Detail", "DEM tessellation bias across orbital altitudes", |ui| {
+    setting_row(ui, "Render Scale", "Internal 3D framebuffer resolution multiplier", |ui| {
         ui.spacing_mut().slider_width = 160.0_f32;
         if ui
             .add(
-                Slider::new(&mut state.clipmap_detail, 0.25_f32..=1.0_f32)
+                Slider::new(&mut state.draft.render_scale, 0.50_f32..=1.25_f32)
                     .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
             )
             .changed()
@@ -713,14 +470,34 @@ fn draw_graphics_tab(ui: &mut Ui, state: &mut SettingsState) {
         }
     });
 
-    setting_row(ui, "Shadow Resolution", "Directional sun shadow map size (regolith craters)", |ui| {
-        ComboBox::from_id_salt("set_gfx_shadow")
-            .selected_text(format!("{} px", state.shadow_resolution))
-            .width(150.0_f32)
+    setting_row(ui, "VSync", "Synchronize present to display refresh (applied on startup)", |ui| {
+        let on = state.draft.vsync;
+        if ui
+            .checkbox(&mut state.draft.vsync, if on { "Enabled" } else { "Off" })
+            .changed()
+        {
+            state.dirty = true;
+        }
+    });
+
+    setting_row(ui, "Target FPS Cap", "Frame pacing ceiling when VSync is off (0 = uncapped)", |ui| {
+        let cap_label = if state.draft.fps_cap == 0 {
+            "Uncapped".to_owned()
+        } else {
+            format!("{} fps", state.draft.fps_cap)
+        };
+        ComboBox::from_id_salt("set_gfx_fps")
+            .selected_text(cap_label)
+            .width(140.0_f32)
             .show_ui(ui, |ui| {
-                for sz in [1024_u32, 2048, 4096] {
+                for cap in [30_u32, 60, 120, 144, 0] {
+                    let lbl = if cap == 0 {
+                        "Uncapped".to_owned()
+                    } else {
+                        format!("{cap} fps")
+                    };
                     if ui
-                        .selectable_value(&mut state.shadow_resolution, sz, format!("{sz} px"))
+                        .selectable_value(&mut state.draft.fps_cap, cap, lbl)
                         .changed()
                     {
                         state.dirty = true;
@@ -729,12 +506,148 @@ fn draw_graphics_tab(ui: &mut Ui, state: &mut SettingsState) {
             });
     });
 
-    setting_row(ui, "Telemetry / FPS Overlay", "Show frame time & solver diagnostics in-game", |ui| {
-        let show_perf_overlay = state.show_perf_overlay;
+    setting_section(ui, "LUNAR RENDERER & HDR POST-PROCESSING");
+
+    setting_row(ui, "Terrain LOD / SSE Scale", "Scales collar subdivision density and horizon tessellation", |ui| {
+        ui.spacing_mut().slider_width = 160.0_f32;
+        if ui
+            .add(
+                Slider::new(&mut state.draft.terrain_lod_scale, 0.50_f32..=1.50_f32)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+            )
+            .changed()
+        {
+            state.dirty = true;
+        }
+    });
+
+    setting_row(ui, "Shadows (CSM + Horizon)", "Toggle directional shadow cascades and heightfield shadows", |ui| {
+        let on = state.draft.fx_shadows;
+        if ui
+            .checkbox(&mut state.draft.fx_shadows, if on { "Enabled" } else { "Off" })
+            .changed()
+        {
+            state.dirty = true;
+        }
+    });
+
+    setting_row(ui, "Optical HDR Bloom", "5-mip Karis bloom on >1.15 linear HDR bright limbs, Sun & throat", |ui| {
+        let on = state.draft.fx_bloom;
+        if ui
+            .checkbox(&mut state.draft.fx_bloom, if on { "Enabled" } else { "Off" })
+            .changed()
+        {
+            state.dirty = true;
+        }
+    });
+
+    setting_row(ui, "Photographic Auto-EV", "Clamped luminance auto-exposure (sunlit orbital / backlit limb)", |ui| {
+        let on = state.draft.auto_ev;
+        if ui
+            .checkbox(&mut state.draft.auto_ev, if on { "Auto-EV" } else { "Manual" })
+            .changed()
+        {
+            state.dirty = true;
+        }
+    });
+
+    setting_row(ui, "Exposure EV Trim", "Fine exposure bias (-2.0 to +2.0 EV stops)", |ui| {
+        ui.spacing_mut().slider_width = 160.0_f32;
+        if ui
+            .add(
+                Slider::new(&mut state.draft.ev_trim, -2.0_f32..=2.0_f32)
+                    .custom_formatter(|v, _| format!("{:+.2} EV", v)),
+            )
+            .changed()
+        {
+            state.dirty = true;
+        }
+    });
+
+    setting_row(ui, "PSI Regolith Dust & Plume", "Toggle low-altitude engine dust sheet particles", |ui| {
+        let on = state.draft.fx_psi_dust;
+        if ui
+            .checkbox(&mut state.draft.fx_psi_dust, if on { "Enabled" } else { "Off" })
+            .changed()
+        {
+            state.dirty = true;
+        }
+    });
+}
+
+fn draw_camera_hud_tab(ui: &mut Ui, state: &mut SettingsState) {
+    setting_section(ui, "FREE CAMERA");
+
+    setting_row(ui, "Vertical Field of View", "Camera vertical FOV (30° to 75°)", |ui| {
+        ui.spacing_mut().slider_width = 160.0_f32;
+        if ui
+            .add(
+                Slider::new(&mut state.draft.camera_fov_deg, 30.0_f32..=75.0_f32)
+                    .custom_formatter(|v, _| format!("{:.0}°", v)),
+            )
+            .changed()
+        {
+            state.dirty = true;
+        }
+    });
+
+    setting_row(ui, "Mouse Orbit Sensitivity", "RMB orbit drag speed multiplier", |ui| {
+        ui.spacing_mut().slider_width = 160.0_f32;
+        if ui
+            .add(
+                Slider::new(&mut state.draft.mouse_sensitivity, 0.30_f32..=2.50_f32)
+                    .custom_formatter(|v, _| format!("{:.2}×", v)),
+            )
+            .changed()
+        {
+            state.dirty = true;
+        }
+    });
+
+    setting_row(ui, "Invert Camera Y", "Flip vertical mouse orbit direction", |ui| {
+        let inv = state.draft.invert_y;
+        if ui
+            .checkbox(&mut state.draft.invert_y, if inv { "Inverted" } else { "Normal" })
+            .changed()
+        {
+            state.dirty = true;
+        }
+    });
+
+    setting_section(ui, "COCKPIT HUD (zTHEME)");
+
+    setting_row(ui, "HUD UI Scale", "Global egui zoom factor for DPI comfort", |ui| {
+        ui.spacing_mut().slider_width = 160.0_f32;
+        if ui
+            .add(
+                Slider::new(&mut state.draft.hud_scale, 0.80_f32..=1.25_f32)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+            )
+            .changed()
+        {
+            state.dirty = true;
+        }
+    });
+
+    setting_row(ui, "Panel Opacity", "Matte charcoal opacity across cockpit HUD & tool windows", |ui| {
+        ui.spacing_mut().slider_width = 160.0_f32;
+        if ui
+            .add(
+                Slider::new(&mut state.draft.glass_opacity, 0.45_f32..=0.95_f32)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+            )
+            .changed()
+        {
+            state.dirty = true;
+        }
+    });
+
+    setting_row(ui, "Default Mission Clock", "Start flight clock in MET or full UTC", |ui| {
+        let utc = state.draft.clock_default_utc;
         if ui
             .checkbox(
-                &mut state.show_perf_overlay,
-                if show_perf_overlay { "Visible" } else { "Hidden" },
+                &mut state.draft.clock_default_utc,
+                if utc { "UTC Date+Time" } else { "MET (T+)" },
             )
             .changed()
         {
@@ -744,24 +657,24 @@ fn draw_graphics_tab(ui: &mut Ui, state: &mut SettingsState) {
 }
 
 fn draw_audio_tab(ui: &mut Ui, state: &mut SettingsState) {
-    setting_section(ui, "LEVELS");
+    setting_section(ui, "AUDIO MIXER (PERSISTED — PLAYBACK DEFERRED TO RUN 3)");
 
-    setting_row(ui, "Master Mute", "Silence all simulation audio buses", |ui| {
-        let muted = state.muted;
+    setting_row(ui, "Mute All Audio", "Persisted mute flag (audio engine lands in Run 3)", |ui| {
+        let muted = state.draft.audio_muted;
         if ui
-            .checkbox(&mut state.muted, if muted { "Muted" } else { "Active" })
+            .checkbox(&mut state.draft.audio_muted, if muted { "Muted" } else { "Active" })
             .changed()
         {
             state.dirty = true;
         }
     });
 
-    ui.add_enabled_ui(!state.muted, |ui| {
-        setting_row(ui, "Master Volume", "Global output gain", |ui| {
-            ui.spacing_mut().slider_width = 180.0_f32;
+    ui.add_enabled_ui(!state.draft.audio_muted, |ui| {
+        setting_row(ui, "Master Volume", "Persisted master gain (Run 3)", |ui| {
+            ui.spacing_mut().slider_width = 160.0_f32;
             if ui
                 .add(
-                    Slider::new(&mut state.master_volume, 0.0_f32..=1.0_f32)
+                    Slider::new(&mut state.draft.audio_master, 0.0_f32..=1.0_f32)
                         .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
                 )
                 .changed()
@@ -770,11 +683,11 @@ fn draw_audio_tab(ui: &mut Ui, state: &mut SettingsState) {
             }
         });
 
-        setting_row(ui, "Main Engine / RCS Thrusters", "Propulsion rumble & solenoid valve transients", |ui| {
-            ui.spacing_mut().slider_width = 180.0_f32;
+        setting_row(ui, "Music Volume", "Persisted orbital soundtrack gain (Run 3)", |ui| {
+            ui.spacing_mut().slider_width = 160.0_f32;
             if ui
                 .add(
-                    Slider::new(&mut state.engine_rcs_volume, 0.0_f32..=1.0_f32)
+                    Slider::new(&mut state.draft.audio_music, 0.0_f32..=1.0_f32)
                         .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
                 )
                 .changed()
@@ -783,11 +696,11 @@ fn draw_audio_tab(ui: &mut Ui, state: &mut SettingsState) {
             }
         });
 
-        setting_row(ui, "Avionics & GNC Callouts", "Master caution tones, radar lock & altitude callouts", |ui| {
-            ui.spacing_mut().slider_width = 180.0_f32;
+        setting_row(ui, "SFX Volume", "Persisted engine, RCS & avionics SFX gain (Run 3)", |ui| {
+            ui.spacing_mut().slider_width = 160.0_f32;
             if ui
                 .add(
-                    Slider::new(&mut state.avionics_volume, 0.0_f32..=1.0_f32)
+                    Slider::new(&mut state.draft.audio_sfx, 0.0_f32..=1.0_f32)
                         .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
                 )
                 .changed()
@@ -796,362 +709,23 @@ fn draw_audio_tab(ui: &mut Ui, state: &mut SettingsState) {
             }
         });
     });
-
-    setting_section(ui, "ACOUSTIC PROPAGATION");
-
-    setting_row(
-        ui,
-        "Acoustic Model",
-        "External sound attenuation in lunar vacuum",
-        |ui| {
-            ComboBox::from_id_salt("set_audio_model")
-                .selected_text(state.acoustic_model.label())
-                .width(290.0_f32)
-                .show_ui(ui, |ui| {
-                    for m in [AcousticModel::VacuumAuthentic, AcousticModel::CinematicExternal] {
-                        if ui
-                            .selectable_value(&mut state.acoustic_model, m, m.label())
-                            .changed()
-                        {
-                            state.dirty = true;
-                        }
-                    }
-                });
-        },
-    );
 }
 
-fn draw_physics_tab(ui: &mut Ui, state: &mut SettingsState) {
-    setting_section(ui, "SOLVER & REALISM");
-
-    setting_row(ui, "Realism Preset", "Quick switch between flight-certified and assisted physics", |ui| {
-        ComboBox::from_id_salt("set_phys_preset")
-            .selected_text(state.realism_preset.label())
-            .width(180.0_f32)
-            .show_ui(ui, |ui| {
-                for p in [RealismPreset::Realistic, RealismPreset::Assisted] {
-                    if ui
-                        .selectable_value(&mut state.realism_preset, p, p.label())
-                        .changed()
-                    {
-                        if p == RealismPreset::Realistic {
-                            state.propellant_depletion = true;
-                            state.collision_mode = CollisionMode::RealisticImpact;
-                        }
-                        state.dirty = true;
-                    }
-                }
-            });
-    });
-
-    setting_row(ui, "Integrator Sub-Step Rate", "6-DOF RK4 fixed physics rate per second", |ui| {
-        ComboBox::from_id_salt("set_phys_hz")
-            .selected_text(format!("{} Hz", state.integrator_hz))
-            .width(180.0_f32)
-            .show_ui(ui, |ui| {
-                for hz in [100_u32, 200, 400] {
-                    if ui
-                        .selectable_value(&mut state.integrator_hz, hz, format!("{hz} Hz"))
-                        .changed()
-                    {
-                        state.dirty = true;
-                    }
-                }
-            });
-    });
-
-    setting_row(ui, "Gravity Model", "Orbital perturbation fidelity around the Moon", |ui| {
-        ComboBox::from_id_salt("set_phys_grav")
-            .selected_text(state.gravity_model.label())
-            .width(180.0_f32)
-            .show_ui(ui, |ui| {
-                for g in [GravityModel::PointMass, GravityModel::J2Harmonics] {
-                    if ui
-                        .selectable_value(&mut state.gravity_model, g, g.label())
-                        .changed()
-                    {
-                        state.dirty = true;
-                    }
-                }
-            });
-    });
-
-    let locked_prop = state.realism_preset == RealismPreset::Realistic;
-    setting_row(
-        ui,
-        "Propellant Depletion & CG Shift",
-        if locked_prop {
-            "Locked ON under Realistic preset"
-        } else {
-            "Burn tanks and shift vehicle mass/inertia dynamically"
-        },
-        |ui| {
-            ui.add_enabled_ui(!locked_prop, |ui| {
-                let propellant_depletion = state.propellant_depletion;
-                if ui
-                    .checkbox(
-                        &mut state.propellant_depletion,
-                        if propellant_depletion { "Enabled" } else { "Infinite" },
-                    )
-                    .changed()
-                {
-                    state.dirty = true;
-                }
-            });
-        },
-    );
-
-    setting_row(ui, "Terrain Collision Mode", "Surface contact & leg-impact failure handling", |ui| {
-        ComboBox::from_id_salt("set_phys_col")
-            .selected_text(state.collision_mode.label())
-            .width(240.0_f32)
-            .show_ui(ui, |ui| {
-                for c in [CollisionMode::RealisticImpact, CollisionMode::SafeBounce] {
-                    if ui
-                        .selectable_value(&mut state.collision_mode, c, c.label())
-                        .changed()
-                    {
-                        state.dirty = true;
-                    }
-                }
-            });
-    });
-
-    setting_row(ui, "Max Time-Warp", "Highest allowed simulation acceleration multiplier", |ui| {
-        ComboBox::from_id_salt("set_phys_warp")
-            .selected_text(format!("{}×", state.max_time_warp))
-            .width(180.0_f32)
-            .show_ui(ui, |ui| {
-                for w in [1_u32, 5, 10, 25, 50] {
-                    if ui
-                        .selectable_value(&mut state.max_time_warp, w, format!("{w}×"))
-                        .changed()
-                    {
-                        state.dirty = true;
-                    }
-                }
-            });
-    });
-}
-
-fn draw_controls_tab(ui: &mut Ui, state: &mut SettingsState) {
-    // Detect duplicate keys (excluding "Unbound").
-    let mut key_counts = std::collections::HashMap::<&str, usize>::new();
-    for b in &state.bindings {
-        if b.key != "Unbound" {
-            *key_counts.entry(b.key.as_str()).or_insert(0) += 1;
-        }
-    }
-    let conflicts: Vec<bool> = state
-        .bindings
-        .iter()
-        .map(|b| b.key != "Unbound" && key_counts.get(b.key.as_str()).copied().unwrap_or(0) > 1)
-        .collect();
-
-    let total_conflicts = conflicts.iter().filter(|&&c| c).count();
-    if total_conflicts > 0 {
-        let warn_frame = egui::Frame::NONE
-            .fill(Color32::from_rgba_unmultiplied(120, 74, 24, 52))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(201, 138, 58)))
-            .corner_radius(RADIUS)
-            .inner_margin(egui::Margin::symmetric(10, 6));
-        warn_frame.show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(format!(
-                    "[!] {total_conflicts} binding entries share a key — resolve conflicts before flight"
-                ))
-                .monospace()
-                .size(10.0_f32)
-                .color(Color32::from_rgb(232, 198, 122)),
-            );
+fn draw_controls_tab(ui: &mut Ui) {
+    setting_section(ui, "ACTIVE FLIGHT & CAMERA KEYBINDS");
+    let rows = [
+        ("Attitude (RCAH)", "W/S Pitch · A/D Yaw · Q/E Roll"),
+        ("Main Engine Throttle", "Shift Increase · Ctrl Decrease · Z 100% · X Cut 0%"),
+        ("Flight Systems", "T Toggle RCAH · F Hold Invert RCAH · R Toggle RCS"),
+        ("RCS Translation", "H/N Forward/Back · J/L Left/Right · I/K Down/Up"),
+        ("Free Camera", "RMB Drag Orbit (unclamped) · MMB Drag Pan · Double-MMB Reset CG · Scroll Zoom"),
+        ("Camera Presets", "V Cycle · 1–5 Presets · ` Reset Camera · Arrow Keys Orbit"),
+        ("Time Warp", ", Decrease · . Increase · / Immediate Stop (1×) · Space/P Pause"),
+        ("Display & UI", "F2 Hide/Show HUD · F11 / Alt+Enter Fullscreen · Esc Pause Modal · F5 Revert Flight"),
+    ];
+    for (k, v) in rows {
+        setting_row(ui, k, "Active binding", |ui| {
+            ui.label(egui::RichText::new(v).monospace().size(10.5_f32).color(TEXT_PRIMARY));
         });
-        ui.add_space(6.0_f32);
-    }
-
-    let mut current_cat = "";
-    for (idx, binding) in state.bindings.iter_mut().enumerate() {
-        if binding.category != current_cat {
-            current_cat = binding.category;
-            setting_section(ui, &current_cat.to_uppercase());
-        }
-        let is_conflict = conflicts[idx];
-        let row_stroke = if is_conflict {
-            Stroke::new(1.0_f32, Color32::from_rgb(201, 138, 58))
-        } else {
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 14))
-        };
-        let row_fill = if is_conflict {
-            Color32::from_rgba_unmultiplied(120, 74, 24, 34)
-        } else {
-            Color32::TRANSPARENT
-        };
-        egui::Frame::NONE
-            .fill(row_fill)
-            .stroke(row_stroke)
-            .corner_radius(RADIUS)
-            .inner_margin(egui::Margin::symmetric(12, 6))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let act_w = (ui.available_width() * 0.52_f32).max(160.0_f32);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(act_w, 22.0_f32),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.label(
-                                egui::RichText::new(binding.action)
-                                    .size(11.5_f32)
-                                    .color(TEXT_PRIMARY),
-                            );
-                        },
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ComboBox::from_id_salt(("set_key_bind", idx))
-                            .selected_text(&binding.key)
-                            .width(120.0_f32)
-                            .show_ui(ui, |ui| {
-                                for k in KEY_CHOICES {
-                                    if ui
-                                        .selectable_value(&mut binding.key, (*k).to_owned(), *k)
-                                        .changed()
-                                    {
-                                        state.dirty = true;
-                                    }
-                                }
-                            });
-                        if is_conflict {
-                            ui.add_space(6.0_f32);
-                            ui.label(
-                                egui::RichText::new("[!] Conflict")
-                                    .monospace()
-                                    .size(9.5_f32)
-                                    .color(Color32::from_rgb(232, 198, 122)),
-                            );
-                        }
-                    });
-                });
-            });
-        ui.add_space(3.0_f32);
-    }
-}
-
-fn draw_controller_tab(ui: &mut Ui, state: &mut SettingsState) {
-    setting_section(ui, "DEVICE (GILRS-READY)");
-
-    setting_row(
-        ui,
-        "Active Device",
-        "Mock enumeration placeholder until gilrs backend is wired",
-        |ui| {
-            ComboBox::from_id_salt("set_hotas_dev")
-                .selected_text(state.selected_device)
-                .width(250.0_f32)
-                .show_ui(ui, |ui| {
-                    for dev in MOCK_DEVICES {
-                        if ui
-                            .selectable_value(&mut state.selected_device, dev, *dev)
-                            .changed()
-                        {
-                            state.dirty = true;
-                        }
-                    }
-                });
-        },
-    );
-
-    setting_section(ui, "CURVES & RESPONSE");
-
-    setting_row(ui, "Center Deadzone", "Suppress small stick drift near neutral", |ui| {
-        ui.spacing_mut().slider_width = 180.0_f32;
-        if ui
-            .add(
-                Slider::new(&mut state.deadzone, 0.0_f32..=0.25_f32)
-                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-            )
-            .changed()
-        {
-            state.dirty = true;
-        }
-    });
-
-    setting_row(ui, "Exponential Curve", "Soften authority near center for terminal hover", |ui| {
-        ui.spacing_mut().slider_width = 180.0_f32;
-        if ui
-            .add(
-                Slider::new(&mut state.expo, 0.0_f32..=0.80_f32)
-                    .custom_formatter(|v, _| format!("{:.2}", v)),
-            )
-            .changed()
-        {
-            state.dirty = true;
-        }
-    });
-
-    setting_section(ui, "AXIS ASSIGNMENTS & LIVE READOUT");
-
-    for (idx, axis) in state.axes.iter_mut().enumerate() {
-        egui::Frame::NONE
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 14)))
-            .corner_radius(RADIUS)
-            .inner_margin(egui::Margin::symmetric(12, 7))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(110.0_f32, 22.0_f32),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.label(
-                                egui::RichText::new(axis.name)
-                                    .size(11.5_f32)
-                                    .color(TEXT_PRIMARY),
-                            );
-                        },
-                    );
-                    ComboBox::from_id_salt(("set_axis_assign", idx))
-                        .selected_text(axis.assignment)
-                        .width(156.0_f32)
-                        .show_ui(ui, |ui| {
-                            for opt in AXIS_CHOICES {
-                                if ui
-                                    .selectable_value(&mut axis.assignment, opt, *opt)
-                                    .changed()
-                                {
-                                    state.dirty = true;
-                                }
-                            }
-                        });
-                    if ui.checkbox(&mut axis.invert, "Invert").changed() {
-                        state.dirty = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let shown = if axis.invert { -axis.value } else { axis.value };
-                        ui.label(
-                            egui::RichText::new(format!("{shown:+.2}"))
-                                .monospace()
-                                .size(10.0_f32)
-                                .color(TEXT_MUTED),
-                        );
-                        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(110.0_f32, 10.0_f32), Sense::hover());
-                        let bp = ui.painter_at(bar_rect);
-                        bp.rect_filled(bar_rect, 1.0_f32, PANEL_BG_DARK);
-                        bp.rect_stroke(bar_rect, 1.0_f32, Stroke::new(1.0_f32, HAIRLINE), StrokeKind::Inside);
-                        let mid_x = bar_rect.center().x;
-                        bp.line_segment(
-                            [Pos2::new(mid_x, bar_rect.top()), Pos2::new(mid_x, bar_rect.bottom())],
-                            Stroke::new(1.0_f32, HAIRLINE_STRONG),
-                        );
-                        let x = (mid_x + shown.clamp(-1.0, 1.0) * (bar_rect.width() * 0.5_f32 - 2.0_f32))
-                            .clamp(bar_rect.left() + 2.0_f32, bar_rect.right() - 2.0_f32);
-                        let fill_r = Rect::from_min_max(
-                            Pos2::new(x.min(mid_x), bar_rect.top() + 2.0_f32),
-                            Pos2::new(x.max(mid_x), bar_rect.bottom() - 2.0_f32),
-                        );
-                        bp.rect_filled(fill_r, 0.0_f32, ACCENT);
-                    });
-                });
-            });
-        ui.add_space(3.0_f32);
     }
 }

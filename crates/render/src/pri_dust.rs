@@ -593,6 +593,7 @@ pub fn build_pri_dust_pass(
 /// Persistent GPU-instanced PRI dust + vacuum plume + RCS gas jet renderer.
 pub struct PriDustRenderer {
     pub pipeline: wgpu::RenderPipeline,
+    pub pipeline_hdr: wgpu::RenderPipeline,
     _bgl: wgpu::BindGroupLayout,
     pub mesh: GpuMesh,
     ubuf: wgpu::Buffer,
@@ -616,7 +617,23 @@ impl PriDustRenderer {
         depth_format: wgpu::TextureFormat,
         sample_count: u32,
     ) -> Self {
+        Self::new_msaa_hdr(device, color_format, depth_format, sample_count, sample_count)
+    }
+
+    pub fn new_msaa_hdr(
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        sample_count: u32,
+        hdr_sample_count: u32,
+    ) -> Self {
         let (pipeline, bgl) = create_pri_pipeline(device, color_format, depth_format, sample_count);
+        let (pipeline_hdr, _bgl_hdr) = create_pri_pipeline(
+            device,
+            wgpu::TextureFormat::Rgba16Float,
+            depth_format,
+            hdr_sample_count,
+        );
         let mesh = unit_quad_mesh(device);
         let u = PriUniforms {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
@@ -646,6 +663,7 @@ impl PriDustRenderer {
         });
         Self {
             pipeline,
+            pipeline_hdr,
             _bgl: bgl,
             mesh,
             ubuf,
@@ -759,15 +777,19 @@ fn vs_pri(in: VsIn) -> VsOut {
         world_p = center + dir * (in.corner.x * radius * aspect) + side * (in.corner.y * radius * 0.46);
     }
 
+    let is_hdr = u.params.x < 0.0;
+    let exp_abs = abs(u.params.x);
     var col: vec3<f32>;
     if (kind > 3.5) {
         // Icy-white / pale-cyan vacuum RCS cold-gas / bipropellant jet.
         let rcs_tint = mix(vec3<f32>(0.90, 0.97, 1.00), vec3<f32>(0.68, 0.88, 1.00), radial_t);
-        col = tonemap_filmic_pri(rcs_tint * (0.85 + 0.55 * (1.0 - radial_t)) * u.params.x * 0.42);
+        let raw = rcs_tint * (0.85 + 0.55 * (1.0 - radial_t)) * exp_abs * 0.42;
+        col = select(tonemap_filmic_pri(raw), raw, is_hdr);
     } else if (kind > 1.5 && kind < 2.5) {
         // Pale blue-violet / white vacuum methalox plume over-expansion (no orange campfire flame).
         let core_tint = mix(vec3<f32>(0.84, 0.90, 1.00), vec3<f32>(0.62, 0.72, 0.96), radial_t);
-        col = tonemap_filmic_pri(core_tint * (0.42 + 0.48 * (1.0 - radial_t)) * u.params.x * 0.36);
+        let raw = core_tint * (0.42 + 0.48 * (1.0 - radial_t)) * exp_abs * 0.36;
+        col = select(tonemap_filmic_pri(raw), raw, is_hdr);
     } else {
         // Strict sun_dir-shaded lunar regolith dust (bright sunlit arcs, dark in lander shadow).
         let lit_s = in.params.y;
@@ -777,7 +799,8 @@ fn vs_pri(in: VsIn) -> VsOut {
         // Subtle warm bell-reflection tint only very close to the stagnation zone.
         let core_w = (1.0 - radial_t) * (1.0 - radial_t);
         let glow_inner = vec3<f32>(0.95, 0.74, 0.52) * u.params.z * core_w * 0.14;
-        col = tonemap_filmic_pri((sun_lit + glow_inner) * u.params.x);
+        let raw = (sun_lit + glow_inner) * exp_abs;
+        col = select(tonemap_filmic_pri(raw), raw, is_hdr);
     }
 
     var out: VsOut;

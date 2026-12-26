@@ -27,11 +27,13 @@ impl Default for Settings {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum QualityTier {
     Low,
+    #[default]
     Medium,
     High,
+    Ultra,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,14 +133,20 @@ pub struct ScenarioManifest {
     pub latitude_deg: f64,
     pub longitude_deg: f64,
     pub epoch_utc: String,
+    #[serde(default)]
+    pub epoch_jd_utc: Option<f64>,
+    #[serde(default)]
+    pub illum_manual_override: bool,
+    #[serde(default)]
+    pub solar_elevation_deg: f64,
     pub starting_altitude_km: f64,
     pub lighting_summary: String,
     #[serde(default)]
     pub start_phase_id: String,
     #[serde(default)]
-    pub apolune_alt_km: f64,
+    pub apoapsis_alt_km: f64,
     #[serde(default)]
-    pub perilune_alt_km: f64,
+    pub periapsis_alt_km: f64,
     #[serde(default)]
     pub inclination_deg: f64,
 }

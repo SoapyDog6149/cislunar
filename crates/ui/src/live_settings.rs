@@ -15,8 +15,10 @@ pub struct FloatingWindowState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct LiveSimSettings {
+    pub quality_tier: crate::contracts::QualityTier,
     pub borderless_fullscreen: bool,
     pub render_scale: f32,
+    pub terrain_lod_scale: f32,
     pub vsync: bool,
     pub fps_cap: u32,
     pub hud_scale: f32,
@@ -27,26 +29,41 @@ pub struct LiveSimSettings {
     pub fx_psi_dust: bool,
     pub fx_shadows: bool,
     pub fx_bloom: bool,
+    pub auto_ev: bool,
+    pub ev_trim: f32,
     pub clock_default_utc: bool,
+    /// Audio mixer fields persisted for Run 3 audio playback backend.
+    pub audio_master: f32,
+    pub audio_music: f32,
+    pub audio_sfx: f32,
+    pub audio_muted: bool,
     pub windows: BTreeMap<String, FloatingWindowState>,
 }
 
 impl Default for LiveSimSettings {
     fn default() -> Self {
         Self {
+            quality_tier: crate::contracts::QualityTier::Medium,
             borderless_fullscreen: true,
             render_scale: 1.0,
+            terrain_lod_scale: 1.0,
             vsync: true,
             fps_cap: 60,
             hud_scale: 1.0,
-            glass_opacity: 0.78,
+            glass_opacity: 0.90,
             camera_fov_deg: 44.0,
             mouse_sensitivity: 1.0,
             invert_y: false,
             fx_psi_dust: true,
             fx_shadows: true,
             fx_bloom: true,
+            auto_ev: true,
+            ev_trim: 0.0,
             clock_default_utc: false,
+            audio_master: 0.80,
+            audio_music: 0.70,
+            audio_sfx: 0.85,
+            audio_muted: false,
             windows: BTreeMap::new(),
         }
     }
@@ -124,10 +141,15 @@ impl LiveSimSettings {
     pub fn clamped(&self) -> Self {
         let mut s = self.clone();
         s.render_scale = s.render_scale.clamp(0.50, 1.25);
+        s.terrain_lod_scale = s.terrain_lod_scale.clamp(0.50, 1.50);
         s.hud_scale = s.hud_scale.clamp(0.80, 1.25);
         s.glass_opacity = s.glass_opacity.clamp(0.45, 0.95);
         s.camera_fov_deg = s.camera_fov_deg.clamp(30.0, 75.0);
         s.mouse_sensitivity = s.mouse_sensitivity.clamp(0.30, 2.50);
+        s.ev_trim = s.ev_trim.clamp(-2.0, 2.0);
+        s.audio_master = s.audio_master.clamp(0.0, 1.0);
+        s.audio_music = s.audio_music.clamp(0.0, 1.0);
+        s.audio_sfx = s.audio_sfx.clamp(0.0, 1.0);
         s
     }
 }

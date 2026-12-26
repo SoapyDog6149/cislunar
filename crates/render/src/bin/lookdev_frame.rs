@@ -21,8 +21,16 @@ fn parse_size_env() -> (u32, u32) {
     (1280, 720)
 }
 
-fn build_preset(mode: &str) -> (LookdevView, Option<LookdevCameraPose>, Option<render::LiveSimLanderPose>) {
+fn build_preset(
+    mode: &str,
+) -> (
+    LookdevView,
+    Option<LookdevCameraPose>,
+    Option<render::LiveSimLanderPose>,
+    Option<f64>,
+) {
     let mut camera_override: Option<LookdevCameraPose> = None;
+    let mut epoch_jd: Option<f64> = None;
     let view = match mode {
         "orbital" | "orbit" | "globe" => LookdevView::Orbital,
         "earth" | "earth_limb" => LookdevView::EarthLimb,
@@ -45,7 +53,7 @@ fn build_preset(mode: &str) -> (LookdevView, Option<LookdevCameraPose>, Option<r
             let r_moon = 1_737_400.0_f64;
             let up = glam::DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
             let east = glam::DVec3::new(-up.z, 0.0, up.x).normalize();
-            let north = up.cross(east);
+            let north = east.cross(up).normalize();
             let eye = up * (r_moon + 30_000.0);
             let target = up * r_moon - east * 24_000.0 + north * 42_000.0;
             let elev = 15.0_f64.to_radians();
@@ -71,12 +79,10 @@ fn build_preset(mode: &str) -> (LookdevView, Option<LookdevCameraPose>, Option<r
             let r_moon = 1_737_400.0_f64;
             let up = glam::DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
             let east = glam::DVec3::new(-up.z, 0.0, up.x).normalize();
-            let north = east.cross(up).normalize();
+            let north = up.cross(east);
             let eye = up * (r_moon + 2_400.0) + east * 3_500.0 - north * 2_000.0;
             let target = up * (r_moon + 1_300.0) - east * 6_500.0 + north * 24_000.0;
             let elev = 6.8_f64.to_radians();
-            // Cross-light from ESE casts long jagged rim-cast shadows across the deep inner bowl
-            // while illuminating the sunlit Nobile wall & foreground rim without 255 clipping.
             let side = (east * 0.90 - north * 0.44).normalize();
             let sun_dir = (up * elev.sin() + side * elev.cos()).as_vec3();
             camera_override = Some(LookdevCameraPose {
@@ -87,7 +93,7 @@ fn build_preset(mode: &str) -> (LookdevView, Option<LookdevCameraPose>, Option<r
                 fovy_deg: 44.0,
                 sun_dir: Some(sun_dir),
                 ambient: Some(0.0083),
-                exposure: Some(1.68),
+                exposure: Some(2.40),
             });
             LookdevView::NearField
         }
@@ -98,10 +104,10 @@ fn build_preset(mode: &str) -> (LookdevView, Option<LookdevCameraPose>, Option<r
             let r_moon = 1_737_400.0_f64;
             let up = glam::DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
             let east = glam::DVec3::new(-up.z, 0.0, up.x).normalize();
-            let north = up.cross(east);
+            let north = east.cross(up).normalize();
             let eye = up * (r_moon + 13_870.0) + east * 8_000.0;
             let target = up * (r_moon - 1_200.0) - east * 26_000.0 - north * 1_200.0;
-            let elev = 14.5_f64.to_radians();
+            let elev = 18.0_f64.to_radians();
             let side = (east * 0.68 + north * 0.73).normalize();
             let sun_dir = (up * elev.sin() + side * elev.cos()).as_vec3();
             camera_override = Some(LookdevCameraPose {
@@ -112,9 +118,35 @@ fn build_preset(mode: &str) -> (LookdevView, Option<LookdevCameraPose>, Option<r
                 fovy_deg: 50.0,
                 sun_dir: Some(sun_dir),
                 ambient: Some(0.0083),
-                exposure: Some(render::vfx::unified_surface_exposure(elev as f32)),
+                exposure: Some(2.40),
             });
             LookdevView::NearField
+        }
+        "close_overhead" => {
+            // Close overhead grazing-light surface frame matching high-res regolith/crater reference.
+            let lat = 7.5_f64.to_radians();
+            let lon = (-58.9_f64).to_radians();
+            let r_moon = 1_737_400.0_f64;
+            let up = glam::DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
+            let east = glam::DVec3::new(-up.z, 0.0, up.x).normalize();
+            let north = east.cross(up).normalize();
+            let surface = up * (r_moon - 1_765.0);
+            let eye = surface + up * 165.0 - east * 32.0 - north * 18.0;
+            let target = surface + east * 14.0 + north * 8.0;
+            let elev = 12.0_f64.to_radians();
+            let side = (east * 0.86 + north * 0.51).normalize();
+            let sun_dir = (up * elev.sin() + side * elev.cos()).as_vec3();
+            camera_override = Some(LookdevCameraPose {
+                eye,
+                target,
+                up: Some(north),
+                z_near: 1.5,
+                fovy_deg: 46.0,
+                sun_dir: Some(sun_dir),
+                ambient: Some(0.0083),
+                exposure: Some(2.40),
+            });
+            LookdevView::CloseField
         }
         "orbital_1200km" => {
             let lat = 7.5_f64.to_radians();
@@ -122,7 +154,7 @@ fn build_preset(mode: &str) -> (LookdevView, Option<LookdevCameraPose>, Option<r
             let r_moon = 1_737_400.0_f64;
             let up = glam::DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
             let east = glam::DVec3::new(-up.z, 0.0, up.x).normalize();
-            let north = up.cross(east);
+            let north = east.cross(up).normalize();
             let eye = up * (r_moon + 1_200_000.0);
             let target = glam::DVec3::ZERO;
             let sun_dir = (up * 0.62 + east * 0.72 + north * 0.31).normalize().as_vec3();
@@ -134,18 +166,17 @@ fn build_preset(mode: &str) -> (LookdevView, Option<LookdevCameraPose>, Option<r
                 fovy_deg: 46.0,
                 sun_dir: Some(sun_dir),
                 ambient: Some(0.0083),
-                exposure: Some(2.35),
+                exposure: Some(2.40),
             });
-            LookdevView::LowLunarOrbit
+            LookdevView::Orbital
         }
         "orbital_4684km" => {
-            // 4,684 km half-lit terminator view matching image_f11853.jpg to verify zero nightside normal-bleed.
             let lat = 12.0_f64.to_radians();
             let lon = (-35.0_f64).to_radians();
             let r_moon = 1_737_400.0_f64;
             let up = glam::DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
             let east = glam::DVec3::new(-up.z, 0.0, up.x).normalize();
-            let north = up.cross(east);
+            let north = east.cross(up).normalize();
             let eye = up * (r_moon + 4_684_000.0);
             let target = glam::DVec3::ZERO;
             let sun_dir = (east * 0.96 + north * 0.14 - up * 0.24).normalize().as_vec3();
@@ -157,103 +188,259 @@ fn build_preset(mode: &str) -> (LookdevView, Option<LookdevCameraPose>, Option<r
                 fovy_deg: 46.0,
                 sun_dir: Some(sun_dir),
                 ambient: Some(0.0083),
-                exposure: Some(2.55),
+                exposure: Some(2.40),
             });
-            LookdevView::LowLunarOrbit
+            LookdevView::Orbital
         }
-        "eclipse_craft" => {
+        "utc_epoch_a" | "utc_epoch_b" => {
+            // Two distinct UTC epochs (7 days apart) proving real ephemeris L_sun & terminator shift.
+            let jd = if mode == "utc_epoch_a" {
+                sim::ephemeris::julian_day_utc(2027, 2, 15, 14, 22, 0.0)
+            } else {
+                sim::ephemeris::julian_day_utc(2027, 2, 22, 14, 22, 0.0)
+            };
+            epoch_jd = Some(jd);
+            let sky = sim::ephemeris::lunar_sky(jd);
             let lat = 7.5_f64.to_radians();
-            let lon = (-58.9_f64).to_radians();
+            let lon = (-35.0_f64).to_radians();
             let r_moon = 1_737_400.0_f64;
             let up = glam::DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
             let east = glam::DVec3::new(-up.z, 0.0, up.x).normalize();
-            let north = up.cross(east);
-            let craft_r = r_moon + 100_000.0;
-            let craft = up * craft_r;
-            let eye = craft + east * 7.5 + north * 4.5 + up * 2.2;
-            let sun_dir = (-up * 0.98 + east * 0.20).normalize().as_vec3();
+            let north = east.cross(up).normalize();
+            let eye = up * (r_moon + 3_200_000.0);
+            let target = glam::DVec3::ZERO;
+            let sun_dir = glam::Vec3::from_array(sky.sun_dir.map(|v| v as f32)).normalize();
             camera_override = Some(LookdevCameraPose {
                 eye,
-                target: craft + up * 1.4,
-                up: Some(up),
-                z_near: 0.25,
-                fovy_deg: 44.0,
+                target,
+                up: Some(north),
+                z_near: 1_500.0,
+                fovy_deg: 42.0,
                 sun_dir: Some(sun_dir),
                 ambient: Some(0.0083),
-                exposure: Some(2.70),
+                exposure: Some(2.40),
             });
-            LookdevView::LanderPad
+            LookdevView::Orbital
         }
-        "bell_closeup" | "bell_throat_up" => LookdevView::LanderPad,
+        "sunlit_orbital_horizon"
+        | "backlit_limb"
+        | "sun_glare"
+        | "sun_occluded"
+        | "eclipse_craft"
+        | "bell_closeup"
+        | "bell_throat_up" => LookdevView::LanderPad,
         _ => LookdevView::NearField,
     };
 
     let mut live_sim_pose: Option<render::LiveSimLanderPose> = None;
-    if matches!(mode, "eclipse_craft" | "bell_closeup" | "bell_throat_up") {
+    if matches!(
+        mode,
+        "sunlit_orbital_horizon"
+            | "backlit_limb"
+            | "sun_glare"
+            | "sun_occluded"
+            | "eclipse_craft"
+            | "bell_closeup"
+            | "bell_throat_up"
+    ) {
         let lat = 7.5_f64.to_radians();
         let lon = (-58.9_f64).to_radians();
         let r_moon = 1_737_400.0_f64;
         let up = glam::DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
         let east = glam::DVec3::new(-up.z, 0.0, up.x).normalize();
-        let north = up.cross(east);
-        let craft_alt = if mode == "eclipse_craft" { 100_000.0 } else { 101_850.0 };
+        let north = east.cross(up).normalize();
+        let craft_alt = match mode {
+            "sunlit_orbital_horizon" => 85_000.0,
+            "backlit_limb" => 110_000.0,
+            "sun_glare" | "sun_occluded" => 100_000.0,
+            "eclipse_craft" => 100_000.0,
+            _ => 101_850.0,
+        };
         let craft = up * (r_moon + craft_alt);
-        if mode == "bell_closeup" {
-            let eye = craft + east * 1.45 - up * 1.15 + north * 0.75;
-            let sun_dir = (east * 0.80 + up * 0.48 + north * 0.35).normalize().as_vec3();
-            camera_override = Some(LookdevCameraPose {
-                eye,
-                target: craft + up * 0.55,
-                up: Some(up),
-                z_near: 0.12,
-                fovy_deg: 38.0,
-                sun_dir: Some(sun_dir),
-                ambient: Some(0.0083),
-                exposure: Some(2.60),
-            });
-        } else if mode == "bell_throat_up" {
-            let eye = craft - up * 1.85 + east * 0.10 + north * 0.08;
-            let sun_dir = (east * 0.80 + up * 0.48 + north * 0.35).normalize().as_vec3();
-            camera_override = Some(LookdevCameraPose {
-                eye,
-                target: craft + up * 0.55,
-                up: Some(north),
-                z_near: 0.12,
-                fovy_deg: 34.0,
-                sun_dir: Some(sun_dir),
-                ambient: Some(0.0083),
-                exposure: Some(2.60),
-            });
+        let mut throttle = 0.0_f32;
+        let mut bell_heat = 0.0_f32;
+        match mode {
+            "sunlit_orbital_horizon" => {
+                // Bright sunlit spacecraft over fractured lunar horizon (matching sunlit orbital reference).
+                let eye = craft + east * 7.8 + north * 4.2 + up * 4.6;
+                let target = craft + up * 1.1 - east * 2.2 - up * 1.4;
+                let sun_dir = (up * 0.54 + east * 0.62 - north * 0.56).normalize().as_vec3();
+                camera_override = Some(LookdevCameraPose {
+                    eye,
+                    target,
+                    up: Some(up),
+                    z_near: 0.25,
+                    fovy_deg: 46.0,
+                    sun_dir: Some(sun_dir),
+                    ambient: Some(0.0083),
+                    exposure: Some(2.40),
+                });
+            }
+            "backlit_limb" => {
+                // Dark silhouetted spacecraft in front of bright backlit sunlit lunar limb + HDR optical bloom.
+                // Camera sits on the shadowed side looking past Nova-C toward the bright sunlit limb:
+                // sun_dir points away from camera and slightly downward onto the far limb so the camera-facing
+                // hull is in deep shadow (p50 ~ 0-10) while the horizon below/behind glows brightly.
+                let look_dir = (-east * 0.94 - up * 0.34).normalize();
+                let eye = craft - look_dir * 8.4 + up * 1.1;
+                let target = craft + look_dir * 2.0 + up * 1.3;
+                // Far-limb point along look_dir (~600 km along -east) has surface normal tilted toward -east,
+                // so sun_dir = (-east * 0.92 + up * 0.28) directly illuminates the far limb while backlighting craft!
+                let sun_dir = (-east * 0.96 - up * 0.10 + north * 0.08).normalize().as_vec3();
+                camera_override = Some(LookdevCameraPose {
+                    eye,
+                    target,
+                    up: Some(up),
+                    z_near: 0.25,
+                    fovy_deg: 44.0,
+                    sun_dir: Some(sun_dir),
+                    ambient: Some(0.0083),
+                    exposure: Some(2.40),
+                });
+            }
+            "sun_glare" => {
+                // Visible 0.53-deg HDR Sun disc + crisp vacuum corona/glare above lunar limb.
+                let sun_dir = (east * 0.92 + up * 0.36 + north * 0.14).normalize().as_vec3();
+                let sun_d = glam::DVec3::new(sun_dir.x as f64, sun_dir.y as f64, sun_dir.z as f64);
+                let eye = craft - sun_d * 10.5 - north * 2.8 + up * 0.8;
+                let target = craft + sun_d * 12.0 + up * 2.2;
+                camera_override = Some(LookdevCameraPose {
+                    eye,
+                    target,
+                    up: Some(up),
+                    z_near: 0.25,
+                    fovy_deg: 48.0,
+                    sun_dir: Some(sun_dir),
+                    ambient: Some(0.0083),
+                    exposure: Some(2.40),
+                });
+            }
+            "sun_occluded" => {
+                // Sun tucked behind the Moon limb -> depth occlusion cleanly extinguishes Sun disc & glare (0%).
+                let sun_dir = (east * 0.86 - up * 0.50 + north * 0.10).normalize().as_vec3();
+                let sun_d = glam::DVec3::new(sun_dir.x as f64, sun_dir.y as f64, sun_dir.z as f64);
+                let eye = craft - sun_d * 10.5 - north * 2.8 + up * 1.5;
+                let target = craft + sun_d * 12.0 + up * 1.8;
+                camera_override = Some(LookdevCameraPose {
+                    eye,
+                    target,
+                    up: Some(up),
+                    z_near: 0.25,
+                    fovy_deg: 48.0,
+                    sun_dir: Some(sun_dir),
+                    ambient: Some(0.0083),
+                    exposure: Some(2.40),
+                });
+            }
+            "eclipse_craft" => {
+                let eye = craft + east * 7.5 + north * 4.5 + up * 2.2;
+                let sun_dir = (-up * 0.98 + east * 0.20).normalize().as_vec3();
+                camera_override = Some(LookdevCameraPose {
+                    eye,
+                    target: craft + up * 1.4,
+                    up: Some(up),
+                    z_near: 0.25,
+                    fovy_deg: 44.0,
+                    sun_dir: Some(sun_dir),
+                    ambient: Some(0.0083),
+                    exposure: Some(2.40),
+                });
+            }
+            "bell_closeup" => {
+                throttle = 1.0;
+                bell_heat = 1.0;
+                let eye = craft + east * 1.45 - up * 1.15 + north * 0.75;
+                let sun_dir = (east * 0.80 + up * 0.48 + north * 0.35).normalize().as_vec3();
+                camera_override = Some(LookdevCameraPose {
+                    eye,
+                    target: craft + up * 0.55,
+                    up: Some(up),
+                    z_near: 0.12,
+                    fovy_deg: 38.0,
+                    sun_dir: Some(sun_dir),
+                    ambient: Some(0.0083),
+                    exposure: Some(2.40),
+                });
+            }
+            "bell_throat_up" => {
+                throttle = 1.0;
+                bell_heat = 1.0;
+                let eye = craft - up * 1.85 + east * 0.10 + north * 0.08;
+                let sun_dir = (east * 0.80 + up * 0.48 + north * 0.35).normalize().as_vec3();
+                camera_override = Some(LookdevCameraPose {
+                    eye,
+                    target: craft + up * 0.55,
+                    up: Some(north),
+                    z_near: 0.12,
+                    fovy_deg: 34.0,
+                    sun_dir: Some(sun_dir),
+                    ambient: Some(0.0083),
+                    exposure: Some(2.40),
+                });
+            }
+            _ => {}
         }
-        let is_eclipse = mode == "eclipse_craft";
         live_sim_pose = Some(render::LiveSimLanderPose {
             lander_origin_mci: craft.to_array(),
             body_east_mci: east.to_array(),
             body_north_mci: north.to_array(),
             body_up_mci: up.to_array(),
             hat_m: craft_alt,
-            throttle: if is_eclipse { 0.0 } else { 1.0 },
+            throttle,
             scour_accum: 0.0,
             footpad_imprint: 0.0,
             ground_r_m: r_moon,
-            time_since_cutoff_s: if is_eclipse { 60.0 } else { 0.0 },
+            time_since_cutoff_s: if throttle > 0.0 { 0.0 } else { 60.0 },
             pad_contact_load_n: 0.0,
             tvc_pitch_rad: 0.0,
             tvc_yaw_rad: 0.0,
-            bell_heat: if is_eclipse { 0.0 } else { 1.0 },
+            bell_heat,
             rcs_mask: 0,
             sim_time_s: 42.0,
         });
     }
-    (view, camera_override, live_sim_pose)
+    (view, camera_override, live_sim_pose, epoch_jd)
 }
 
 fn main() {
-    let args_vec: Vec<String> = std::env::args().skip(1).collect();
-    let manual_tier = std::env::var("NOVA_LOOKDEV_TIER")
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut manual_tier = std::env::var("NOVA_LOOKDEV_TIER")
         .ok()
         .and_then(|s| QualityTier::parse(&s))
         .unwrap_or(QualityTier::Medium);
+    let mut ev_trim = 0.0_f32;
+    let mut auto_ev = true;
+    let mut fx_bloom = true;
+    let mut args_vec: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < raw_args.len() {
+        match raw_args[i].as_str() {
+            "--tier" if i + 1 < raw_args.len() => {
+                if let Some(t) = QualityTier::parse(&raw_args[i + 1]) {
+                    manual_tier = t;
+                }
+                i += 2;
+            }
+            "--ev-trim" if i + 1 < raw_args.len() => {
+                if let Ok(v) = raw_args[i + 1].parse::<f32>() {
+                    ev_trim = v;
+                }
+                i += 2;
+            }
+            "--no-auto-ev" => {
+                auto_ev = false;
+                i += 1;
+            }
+            "--no-bloom" => {
+                fx_bloom = false;
+                i += 1;
+            }
+            _ => {
+                args_vec.push(raw_args[i].clone());
+                i += 1;
+            }
+        }
+    }
 
     if args_vec.first().map(|s| s.as_str()) == Some("--batch") {
         let assets = PathBuf::from(args_vec.get(1).map(|s| s.as_str()).unwrap_or("assets"));
@@ -264,6 +451,10 @@ fn main() {
             manual_tier,
         )
         .expect("init LookdevSession");
+        session.runtime_settings.instant_ev = true;
+        session.runtime_settings.auto_ev = auto_ev;
+        session.runtime_settings.ev_trim = ev_trim;
+        session.runtime_settings.fx_bloom = fx_bloom;
         let (def_w, def_h) = parse_size_env();
         for spec in args_vec.iter().skip(2) {
             // Format: mode=out.png or mode=out.png@WxH
@@ -275,7 +466,8 @@ fn main() {
                 (rest, (def_w, def_h))
             };
             let out = PathBuf::from(out_s);
-            let (view, camera_override, live_sim_pose) = build_preset(mode);
+            let (view, camera_override, live_sim_pose, epoch_jd) = build_preset(mode);
+            session.runtime_settings.epoch_jd_utc = epoch_jd;
             let req = LookdevRequest {
                 assets_root: &assets,
                 out_png: Some(&out),
@@ -289,13 +481,15 @@ fn main() {
                 camera_override,
                 live_sim_pose,
             };
+            let t0 = std::time::Instant::now();
             match session.render_frame(req) {
                 Ok(frame) => {
                     println!(
-                        "ok view={mode:?} size={}x{} tier={} -> {}",
+                        "ok view={mode:?} size={}x{} tier={} ms={:.1} -> {}",
                         w,
                         h,
                         frame.settings.tier.as_str(),
+                        t0.elapsed().as_secs_f64() * 1e3,
                         out.display()
                     );
                 }
@@ -319,7 +513,20 @@ fn main() {
     let mode = args_vec.get(2).cloned().unwrap_or_else(|| "near".into());
     let stride: u32 = args_vec.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
     let (width, height) = parse_size_env();
-    let (view, camera_override, live_sim_pose) = build_preset(&mode);
+    let (view, camera_override, live_sim_pose, epoch_jd) = build_preset(&mode);
+
+    let mut session = render::LookdevSession::new(
+        &assets,
+        GraphicsBackend::Dx12,
+        TierSelection::Manual,
+        manual_tier,
+    )
+    .expect("init LookdevSession");
+    session.runtime_settings.instant_ev = true;
+    session.runtime_settings.auto_ev = auto_ev;
+    session.runtime_settings.ev_trim = ev_trim;
+    session.runtime_settings.fx_bloom = fx_bloom;
+    session.runtime_settings.epoch_jd_utc = epoch_jd;
 
     let req = LookdevRequest {
         assets_root: &assets,
@@ -335,14 +542,16 @@ fn main() {
         live_sim_pose,
     };
 
-    match render_lookdev_png(req) {
-        Ok(settings) => {
+    let t0 = std::time::Instant::now();
+    match session.render_frame(req) {
+        Ok(frame) => {
             println!(
-                "ok view={mode:?} size={}x{} tier={} stride={} -> {}",
+                "ok view={mode:?} size={}x{} tier={} stride={} ms={:.1} -> {}",
                 width,
                 height,
-                settings.tier.as_str(),
+                frame.settings.tier.as_str(),
                 stride,
+                t0.elapsed().as_secs_f64() * 1e3,
                 out.display()
             );
         }

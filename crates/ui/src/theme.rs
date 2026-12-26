@@ -7,45 +7,45 @@ use egui::{
     TextureOptions, Vec2,
 };
 
-/// Desaturated charcoal-slate translucent panel surface (`rgba(16, 21, 28, 0.88)`).
-pub const PANEL_BG: Color32 = Color32::from_rgba_premultiplied(14, 18, 25, 224);
-/// Slightly denser dark panel for nested tables and dropdown bars.
-pub const PANEL_BG_DARK: Color32 = Color32::from_rgba_premultiplied(10, 14, 18, 232);
-/// Matte card surface inside vehicle grid.
-pub const CARD_BG: Color32 = Color32::from_rgba_premultiplied(21, 26, 34, 238);
-/// Matte card hover surface.
-pub const CARD_BG_HOVER: Color32 = Color32::from_rgba_premultiplied(27, 35, 44, 245);
-/// Subtle 1 px hairline border (`rgba(255, 255, 255, 0.12)`).
-pub const HAIRLINE: Color32 = Color32::from_rgba_premultiplied(31, 31, 31, 31);
-/// Stronger hairline for hovered or focused controls.
-pub const HAIRLINE_STRONG: Color32 = Color32::from_rgba_premultiplied(64, 64, 64, 64);
-/// Single restrained instrument steel-blue accent (`#1E7BB8`).
-pub const ACCENT: Color32 = Color32::from_rgb(0x1E, 0x7B, 0xB8);
-/// Accent hover state (`#268CCE`).
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x26, 0x8C, 0xCE);
+/// Matte dark charcoal panel surface (`#262827` @ ~91% alpha, KSP `zTheme`).
+pub const PANEL_BG: Color32 = Color32::from_rgba_premultiplied(35, 36, 35, 232);
+/// Recessed darker charcoal panel (`#1c1e1d` @ ~94% alpha) for inputs and nested tables.
+pub const PANEL_BG_DARK: Color32 = Color32::from_rgba_premultiplied(26, 28, 27, 240);
+/// Flat grey rectangular button/card surface (`#3b3e42`).
+pub const CARD_BG: Color32 = Color32::from_rgba_premultiplied(57, 60, 64, 245);
+/// Flat grey button/card hover surface (`#4c5056`).
+pub const CARD_BG_HOVER: Color32 = Color32::from_rgba_premultiplied(74, 78, 84, 250);
+/// Crisp 1 px square beveled border (`#4a4e54`).
+pub const HAIRLINE: Color32 = Color32::from_rgb(0x4A, 0x4E, 0x54);
+/// Stronger border for hovered or focused controls (`#666B73`).
+pub const HAIRLINE_STRONG: Color32 = Color32::from_rgb(0x66, 0x6B, 0x73);
+/// Single restrained instrument steel-blue accent (`#3B6B8C`).
+pub const ACCENT: Color32 = Color32::from_rgb(0x3B, 0x6B, 0x8C);
+/// Accent hover state (`#4A80A6`).
+pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x4A, 0x80, 0xA6);
 /// Darker pressed/active fill for primary accent buttons on mouse-down.
-pub const ACCENT_PRESSED: Color32 = Color32::from_rgb(0x10, 0x52, 0x80);
-/// Darker pressed/active fill for standard dark-glass buttons on mouse-down.
-pub const BUTTON_PRESSED_BG: Color32 = Color32::from_rgb(10, 14, 21);
+pub const ACCENT_PRESSED: Color32 = Color32::from_rgb(0x23, 0x47, 0x60);
+/// Recessed dark pressed fill for standard buttons on mouse-down (`#1c1e1d`).
+pub const BUTTON_PRESSED_BG: Color32 = Color32::from_rgb(0x1C, 0x1E, 0x1D);
 /// Subtle shifted highlight border on mouse-down.
-pub const BUTTON_PRESSED_BORDER: Color32 = Color32::from_rgb(76, 168, 228);
-/// Translucent steel-blue wash for selected rows/cards.
-pub const ACCENT_SOFT: Color32 = Color32::from_rgba_premultiplied(6, 25, 38, 52);
-/// Primary off-white text (`#EAECEF`).
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xEA, 0xEC, 0xEF);
-/// Muted secondary text (`#8E98A4`).
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x8E, 0x98, 0xA4);
-/// Dim tertiary label text.
-pub const TEXT_DIM: Color32 = Color32::from_rgb(0x64, 0x6E, 0x7A);
+pub const BUTTON_PRESSED_BORDER: Color32 = Color32::from_rgb(0x88, 0x92, 0x9C);
+/// Subtle wash for selected rows/cards.
+pub const ACCENT_SOFT: Color32 = Color32::from_rgba_premultiplied(44, 56, 66, 140);
+/// Primary crisp off-white text (`#E6E8EA`).
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xE6, 0xE8, 0xEA);
+/// Muted secondary text (`#A0A5AC`).
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0xA0, 0xA5, 0xAC);
+/// Dim tertiary label text (`#747980`).
+pub const TEXT_DIM: Color32 = Color32::from_rgb(0x74, 0x79, 0x80);
 /// Active status indicator green (restrained).
-pub const STATUS_ACTIVE: Color32 = Color32::from_rgb(0x5A, 0xB8, 0x82);
+pub const STATUS_ACTIVE: Color32 = Color32::from_rgb(0x6C, 0xBE, 0x7E);
 /// Deep space backdrop fallback fill.
-pub const SPACE_BG: Color32 = Color32::from_rgb(6, 9, 13);
+pub const SPACE_BG: Color32 = Color32::from_rgb(10, 11, 12);
 
-/// Sharp aerospace corner radius (`2 px`).
-pub const RADIUS: CornerRadius = CornerRadius::same(2);
+/// Crisp square `1 px` corner radius (`zTheme`).
+pub const RADIUS: CornerRadius = CornerRadius::same(1);
 
-/// Apply the restrained dark charcoal-slate aerospace visuals to `egui`.
+/// Apply the KSP `zTheme` matte dark charcoal visuals and disable global label text selection.
 pub fn apply_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.window_corner_radius = RADIUS;
@@ -53,8 +53,8 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.panel_fill = SPACE_BG;
     visuals.window_fill = PANEL_BG;
     visuals.window_stroke = Stroke::new(1.0_f32, HAIRLINE);
-    visuals.extreme_bg_color = Color32::from_rgb(10, 14, 19);
-    visuals.faint_bg_color = Color32::from_rgba_unmultiplied(255, 255, 255, 8);
+    visuals.extreme_bg_color = Color32::from_rgb(0x1C, 0x1E, 0x1D);
+    visuals.faint_bg_color = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.selection.bg_fill = ACCENT;
     visuals.selection.stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
@@ -72,14 +72,19 @@ pub fn apply_theme(ctx: &egui::Context) {
     set_widget(&mut visuals.widgets.inactive, CARD_BG, HAIRLINE, TEXT_PRIMARY);
     set_widget(&mut visuals.widgets.hovered, CARD_BG_HOVER, HAIRLINE_STRONG, TEXT_PRIMARY);
     set_widget(&mut visuals.widgets.active, BUTTON_PRESSED_BG, BUTTON_PRESSED_BORDER, TEXT_PRIMARY);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.25_f32, BUTTON_PRESSED_BORDER);
-    visuals.widgets.active.expansion = -0.5_f32;
-    set_widget(&mut visuals.widgets.open, CARD_BG_HOVER, ACCENT, TEXT_PRIMARY);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, BUTTON_PRESSED_BORDER);
+    visuals.widgets.active.expansion = 0.0_f32;
+    set_widget(&mut visuals.widgets.open, CARD_BG_HOVER, HAIRLINE_STRONG, TEXT_PRIMARY);
 
     visuals.widgets.noninteractive.corner_radius = RADIUS;
     visuals.slider_trailing_fill = true;
 
     ctx.set_visuals(visuals);
+    // Disable text selection/highlighting globally across floating windows, headers, and HUD labels
+    // (TextEdit widgets remain editable and selectable).
+    ctx.style_mut(|s| {
+        s.interaction.selectable_labels = false;
+    });
 }
 
 /// Paint a smooth vertex-colored vertical gradient filling `rect`.
@@ -181,4 +186,19 @@ pub fn load_local_texture(
     let size = [rgba.width() as usize, rgba.height() as usize];
     let color_image = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
     Some(ctx.load_texture(cache_key, color_image, TextureOptions::LINEAR))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_disables_text_selection() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        assert!(
+            !ctx.style().interaction.selectable_labels,
+            "KSP zTheme must disable global label text selection"
+        );
+    }
 }

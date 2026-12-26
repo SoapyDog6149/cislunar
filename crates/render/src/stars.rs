@@ -243,7 +243,7 @@ pub fn build_star_pass_scaled_msaa(
     let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("star-instances"),
         contents: bytemuck::cast_slice(instances),
-        usage: wgpu::BufferUsages::VERTEX,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
     });
     let (verts, idx) = unit_quad();
     let mesh = GpuMesh::upload(device, &verts, &idx);
@@ -346,6 +346,7 @@ pub fn build_star_pass_scaled_msaa(
 /// Persistent starfield renderer (compiles `stars.wgsl` and uploads the star instances once).
 pub struct StarRenderer {
     pub pipeline: wgpu::RenderPipeline,
+    pub pipeline_hdr: wgpu::RenderPipeline,
     pub bind_group: wgpu::BindGroup,
     pub mesh: GpuMesh,
     pub instance_buffer: wgpu::Buffer,
@@ -370,6 +371,17 @@ impl StarRenderer {
         instances: &[StarInstance],
         sample_count: u32,
     ) -> Self {
+        Self::new_msaa_hdr(device, color_format, depth_format, instances, sample_count, sample_count)
+    }
+
+    pub fn new_msaa_hdr(
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        instances: &[StarInstance],
+        sample_count: u32,
+        hdr_sample_count: u32,
+    ) -> Self {
         let pass = build_star_pass_scaled_msaa(
             device,
             color_format,
@@ -380,13 +392,35 @@ impl StarRenderer {
             1.0,
             sample_count,
         );
+        let pass_hdr = build_star_pass_scaled_msaa(
+            device,
+            wgpu::TextureFormat::Rgba16Float,
+            depth_format,
+            Mat4::IDENTITY,
+            [1280.0, 720.0],
+            &[],
+            1.0,
+            hdr_sample_count,
+        );
         Self {
             pipeline: pass.pipeline,
+            pipeline_hdr: pass_hdr.pipeline,
             bind_group: pass.bind_group,
             mesh: pass.mesh,
             instance_buffer: pass.instance_buffer,
             instance_count: pass.instance_count,
             uniform: pass._uniform,
+        }
+    }
+
+    pub fn update_instances(&mut self, queue: &wgpu::Queue, instances: &[StarInstance]) {
+        let count = (instances.len() as u32).min(self.instance_count);
+        if count > 0 {
+            queue.write_buffer(
+                &self.instance_buffer,
+                0,
+                bytemuck::cast_slice(&instances[..count as usize]),
+            );
         }
     }
 

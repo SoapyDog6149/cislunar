@@ -14,6 +14,9 @@ mod gpu;
 pub mod horizon_map;
 pub mod pri_dust;
 pub mod vfx;
+pub mod geo_detail;
+pub mod post_hdr;
+pub mod sun;
 mod lander;
 mod lookdev;
 mod descent_path;
@@ -35,14 +38,16 @@ pub use lander::{load_lander, DISCARDED_GROUND_NODE};
 pub use lookdev::{
     CompletedReadback, FrameStageTimings, LiveFrameResult, LiveSimLanderPose,
     lookdev_includes_nac_for_band, render_lookdev_frame, render_lookdev_png, LookdevCameraPose,
-    LookdevError, LookdevFrame, LookdevRequest, LookdevSession, LookdevView,
+    LookdevError, LookdevFrame, LookdevRequest, LookdevRuntimeSettings, LookdevSession,
+    LookdevView,
 };
 pub use descent_path::{recommended_bake_frames, sample_descent, sample_descent_at, DescentSite, DescentTelemetry};
 pub use telem_overlay::{burn_pdi_telemetry, burn_telemetry, render_legacy_hud_box, render_pdi_hud_box};
 pub use moon_globe::{
-    assemble_ldem64, load_moon_globe, load_moon_globe_with_lod, select_globe_lod, GlobalDemKind,
-    GlobalLdem, GlobalLdem16, GlobeLod, GlobeLodBand, LocalDenseOpts, SphereMeshOptions,
-    LDEM16_IMG_REL, LDEM64_MANIFEST_REL, MOON_RADIUS_M, NEAR_ALT_M, ORBITAL_ALT_M,
+    assemble_ldem64, deshade_wac_global_albedo, load_moon_globe, load_moon_globe_with_lod,
+    select_globe_lod, GlobalDemKind, GlobalLdem, GlobalLdem16, GlobeLod, GlobeLodBand,
+    LocalDenseOpts, SphereMeshOptions, LDEM16_IMG_REL, LDEM64_MANIFEST_REL, MOON_RADIUS_M,
+    NEAR_ALT_M, ORBITAL_ALT_M,
 };
 pub use rocks::{
     collider_rocks_in_bubble, generate_world_rocks, micro_relief_altitude_weight,
@@ -75,18 +80,26 @@ pub enum QualityTier {
     /// RTX 3060 laptop. Default.
     #[default]
     Medium,
-    /// RTX 5080 desktop.
+    /// High fidelity (RTX 3060+ / desktop GPU).
     High,
+    /// Ultra fidelity (RTX 5080 / high-VRAM desktop GPU).
+    Ultra,
 }
 
 impl QualityTier {
-    pub const ALL: [QualityTier; 3] = [QualityTier::Low, QualityTier::Medium, QualityTier::High];
+    pub const ALL: [QualityTier; 4] = [
+        QualityTier::Low,
+        QualityTier::Medium,
+        QualityTier::High,
+        QualityTier::Ultra,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             QualityTier::Low => "low",
             QualityTier::Medium => "medium",
             QualityTier::High => "high",
+            QualityTier::Ultra => "ultra",
         }
     }
 
@@ -95,6 +108,7 @@ impl QualityTier {
             "low" => Some(QualityTier::Low),
             "medium" => Some(QualityTier::Medium),
             "high" => Some(QualityTier::High),
+            "ultra" => Some(QualityTier::Ultra),
             _ => None,
         }
     }
@@ -104,7 +118,8 @@ impl QualityTier {
         match self {
             QualityTier::Low => "Surface Laptop 7 (Snapdragon X, Adreno)",
             QualityTier::Medium => "RTX 3060 laptop",
-            QualityTier::High => "RTX 5080 desktop",
+            QualityTier::High => "RTX 3060–4080 desktop / laptop",
+            QualityTier::Ultra => "RTX 5080 desktop",
         }
     }
 }
@@ -145,7 +160,8 @@ mod tests {
         for t in QualityTier::ALL {
             assert_eq!(QualityTier::parse(t.as_str()), Some(t));
         }
-        assert_eq!(QualityTier::parse("ultra"), None);
+        assert_eq!(QualityTier::parse("ultra"), Some(QualityTier::Ultra));
+        assert_eq!(QualityTier::parse("invalid"), None);
     }
 
     #[test]

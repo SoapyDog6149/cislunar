@@ -5,14 +5,15 @@
 //! heights/slopes at any arbitrary selenographic site (zero pad-specific tuning), and
 //! 400 Hz 6-leg `contact::step_200hz_with_400hz_contact` physical settling to rest.
 
-use crate::actuators::GimbalAngles;
+use crate::actuators::{tvc_thrust_body, tvc_torque_body, GimbalAngles};
 use crate::attitude_ctrl::{
-    allocate_rcs_torque, attitude_torque_cmd, AttitudeCommand, AttitudeGains,
+    allocate_rcs_torque, attitude_torque_cmd, quat_error_body, AttitudeCommand, AttitudeGains,
 };
 use crate::constants::{
     DOI_TARGET_PE_ALT_M, FOOTPADS_BODY_M, G0_M_S2, MAIN_PROP_INITIAL_KG, MOON_MU_M3_S2,
-    MOON_RADIUS_M, PHYSICS_DT_S, RCS_HE_INITIAL_KG, VR900_ISP_S,
-    VR900_MAX_THRUST_N, VR900_THROTTLE_MAX, VR900_THROTTLE_MIN,
+    MOON_RADIUS_M, MOON_SIDEREAL_RATE_RAD_S, PHYSICS_DT_S, RCS_HE_INITIAL_KG,
+    TVC_SERVO_TIME_CONSTANT_S, VR900_ISP_S, VR900_MAX_THRUST_N, VR900_THROTTLE_MAX,
+    VR900_THROTTLE_MIN,
 };
 const RCS_HE_ISP_S: f64 = 165.0;
 use crate::contact::{
@@ -20,11 +21,13 @@ use crate::contact::{
     BoulderCollider, ContactProbe, LanderContactState, LocalSurfaceQuery, RegolithContactParams,
     TerrainEvalEnuSurface,
 };
-use crate::dynamics::{step, ActuatorCommand, Vehicle, VehicleState};
+use crate::dynamics::{main_thrust_n, step, ActuatorCommand, Vehicle, VehicleState};
+use crate::ephemeris::{lunar_sky, DEFAULT_EPOCH_JD_UTC};
 use crate::frames::{
-    attitude_from_body_z_x, AngularRate, MoonCentered, Position, Vec3, Velocity,
+    attitude_from_body_z_x, AngularRate, BodyAttitude, MoonCentered, Position, Vec3, Velocity,
 };
 use crate::gravity::GravityModel;
+use crate::orbit::propagate_kepler;
 use crate::terrain_eval::{TerrainEval, TileHeightProvider};
 
 /// Flight phase of the closed-loop 6-DOF PDI -> Touchdown simulation.
@@ -203,13 +206,78 @@ fn mat3_to_quat(c0: [f64; 3], c1: [f64; 3], c2: [f64; 3]) -> [f64; 4] {
     [q[0]/l, q[1]/l, q[2]/l, q[3]/l]
 }
 
+/// Attitude hold target mode for RCAH (Rate Command / Attitude Hold).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RcahHoldMode {
+    #[default]
+    Hold,
+    Prograde,
+    Retrograde,
+    Normal,
+    AntiNormal,
+    RadialOut,
+    RadialIn,
+    Target,
+}
+
+impl RcahHoldMode {
+    pub const ALL: [RcahHoldMode; 8] = [
+        RcahHoldMode::Hold,
+        RcahHoldMode::Prograde,
+        RcahHoldMode::Retrograde,
+        RcahHoldMode::Normal,
+        RcahHoldMode::AntiNormal,
+        RcahHoldMode::RadialOut,
+        RcahHoldMode::RadialIn,
+        RcahHoldMode::Target,
+    ];
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            RcahHoldMode::Hold => "HLD",
+            RcahHoldMode::Prograde => "PRO",
+            RcahHoldMode::Retrograde => "RET",
+            RcahHoldMode::Normal => "NRM",
+            RcahHoldMode::AntiNormal => "ANM",
+            RcahHoldMode::RadialOut => "RD+",
+            RcahHoldMode::RadialIn => "RD-",
+            RcahHoldMode::Target => "TGT",
+        }
+    }
+}
+
+/// Velocity reference frame for NavBall and RCAH vector holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VelRefFrame {
+    #[default]
+    Surface,
+    Orbital,
+    Target,
+}
+
+impl VelRefFrame {
+    pub const ALL: [VelRefFrame; 3] = [
+        VelRefFrame::Surface,
+        VelRefFrame::Orbital,
+        VelRefFrame::Target,
+    ];
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            VelRefFrame::Surface => "SRF",
+            VelRefFrame::Orbital => "ORB",
+            VelRefFrame::Target => "TGT",
+        }
+    }
+}
+
 /// Opt-in interactive manual / RCAH flight-control command routed into real 6-DOF physics.
 /// When `active == false` (default), the headless autopilot / benchmark path is 100% bit-identical.
 #[derive(Clone, Copy, Debug)]
 pub struct ManualControlInput {
     /// When true, autopilot guidance is completely disconnected (zero fighting the player).
     pub active: bool,
-    /// Rate Command / Attitude Hold: when stick is zero, actively damps body angular rates using RCS/TVC.
+    /// Rate Command / Attitude Hold: when stick is zero, actively holds attitude / vector target using RCS/TVC.
     pub rcah_enabled: bool,
     /// Enables 16-thruster cold-gas helium RCS firing for attitude torque & translation.
     pub rcs_enabled: bool,
@@ -225,6 +293,12 @@ pub struct ManualControlInput {
     pub trans_body: [f64; 3],
     /// Main engine throttle command in [0, 1] (real VR900 thrust & propellant burn).
     pub throttle: f64,
+    /// Latched RCAH attitude / vector hold target mode.
+    pub rcah_mode: RcahHoldMode,
+    /// Reference frame for orbital/surface/target vector holds.
+    pub vel_frame: VelRefFrame,
+    /// Deadband rate (rad/s) for unpowered RCS hold chatter suppression.
+    pub rcs_deadband_rad_s: f64,
 }
 
 impl Default for ManualControlInput {
@@ -239,6 +313,9 @@ impl Default for ManualControlInput {
             roll_cmd: 0.0,
             trans_body: [0.0; 3],
             throttle: 0.0,
+            rcah_mode: RcahHoldMode::Hold,
+            vel_frame: VelRefFrame::Surface,
+            rcs_deadband_rad_s: 0.006,
         }
     }
 }
@@ -285,6 +362,11 @@ pub struct PdiDescentSim<P: TileHeightProvider> {
     manual_input: ManualControlInput,
     last_rcs_mask: u16,
     last_gimbal_rad: (f64, f64),
+    epoch_jd_utc: f64,
+    rcah_q_hold: Option<BodyAttitude>,
+    rcah_int_err: [f64; 3],
+    rcah_prev_key: (RcahHoldMode, VelRefFrame, bool),
+    manual_gimbal_state: GimbalAngles,
 }
 
 impl<P: TileHeightProvider> PdiDescentSim<P> {
@@ -413,6 +495,11 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             manual_input: ManualControlInput::default(),
             last_rcs_mask: 0,
             last_gimbal_rad: (0.0, 0.0),
+            epoch_jd_utc: DEFAULT_EPOCH_JD_UTC,
+            rcah_q_hold: None,
+            rcah_int_err: [0.0; 3],
+            rcah_prev_key: (RcahHoldMode::Hold, VelRefFrame::Surface, true),
+            manual_gimbal_state: GimbalAngles::default(),
         }
     }
 
@@ -612,6 +699,103 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
         self.manual_input.active = false;
     }
 
+    /// Set the mission UTC epoch (Julian date) used by the ephemeris sun/terminator model.
+    pub fn set_epoch_jd_utc(&mut self, jd_utc: f64) {
+        self.epoch_jd_utc = jd_utc;
+    }
+
+    /// Current simulated UTC Julian date (`epoch_jd_utc + t_s / 86400`).
+    pub fn current_jd_utc(&self) -> f64 {
+        self.epoch_jd_utc + self.state.t_s / 86_400.0
+    }
+
+    /// Unit vector toward the Sun in the Moon body-fixed render/MCI frame at the current epoch.
+    pub fn current_sun_dir(&self) -> [f64; 3] {
+        lunar_sky(self.current_jd_utc()).sun_dir
+    }
+
+    /// Reference velocity vector in MCI for `Surface`, `Orbital`, or `Target` frames.
+    pub fn reference_velocity_mci(&self, frame: VelRefFrame) -> [f64; 3] {
+        let r = self.state.position_mci.0;
+        let v = self.state.velocity_mci.0;
+        match frame {
+            VelRefFrame::Orbital => [v.x, v.y, v.z],
+            VelRefFrame::Surface | VelRefFrame::Target => {
+                // Moon rotates from +X (lon 0) toward +Z (lon 90E) about +Y (north).
+                let v_rot = [
+                    -MOON_SIDEREAL_RATE_RAD_S * r.z,
+                    0.0,
+                    MOON_SIDEREAL_RATE_RAD_S * r.x,
+                ];
+                [v.x - v_rot[0], v.y - v_rot[1], v.z - v_rot[2]]
+            }
+        }
+    }
+
+    /// Analytic on-rails two-body Keplerian propagation for high orbital coast warp (up to 1000x).
+    /// Updates position, velocity, elapsed sim time, and cached telemetry without firing thrusters.
+    pub fn advance_on_rails_s(&mut self, dt_s: f64) -> PdiTelemetry {
+        let r0 = [
+            self.state.position_mci.0.x,
+            self.state.position_mci.0.y,
+            self.state.position_mci.0.z,
+        ];
+        let v0 = [
+            self.state.velocity_mci.0.x,
+            self.state.velocity_mci.0.y,
+            self.state.velocity_mci.0.z,
+        ];
+        let (r1, v1) = propagate_kepler(r0, v0, dt_s, MOON_MU_M3_S2);
+        self.state.position_mci = Position(Vec3::new(r1[0], r1[1], r1[2]));
+        self.state.velocity_mci = Velocity(Vec3::new(v1[0], v1[1], v1[2]));
+        self.state.omega_body = AngularRate(Vec3::ZERO);
+        self.state.t_s += dt_s;
+        self.last_rcs_mask = 0;
+        self.last_gimbal_rad = (0.0, 0.0);
+        self.manual_gimbal_state = GimbalAngles::default();
+
+        let r_norm = norm3(r1).max(1.0);
+        let r_hat = [r1[0] / r_norm, r1[1] / r_norm, r1[2] / r_norm];
+        let local_g = self.terrain_eval.eval_height_only_m(r_hat).0 as f64;
+        self.cached_ground_h_m = local_g;
+        let hat_m = (r_norm - (MOON_RADIUS_M + local_g) - 2.08).max(0.0);
+        let alt_agl_m = (r_norm - (MOON_RADIUS_M + self.site_ground_h_m) - 2.08).max(0.0);
+        let v_vert = dot3(r_hat, v1);
+        let v_horiz = norm3([
+            v1[0] - r_hat[0] * v_vert,
+            v1[1] - r_hat[1] * v_vert,
+            v1[2] - r_hat[2] * v_vert,
+        ]);
+        let cos_ang = dot3(r_hat, self.site_dir).clamp(-1.0, 1.0);
+        let range_m = cos_ang.acos() * MOON_RADIUS_M;
+        let bz_mci = self.state.attitude.rotate(Vec3::new(0.0, 0.0, 1.0));
+        let tilt_deg = (bz_mci.x * r_hat[0] + bz_mci.y * r_hat[1] + bz_mci.z * r_hat[2])
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees();
+        let q = self.state.attitude;
+        let telem = PdiTelemetry {
+            t_s: self.state.t_s,
+            phase: self.phase,
+            alt_agl_m,
+            hat_m,
+            v_vert_mps: v_vert,
+            v_horiz_mps: v_horiz,
+            range_to_site_m: range_m,
+            throttle: 0.0,
+            main_prop_kg: self.state.main_prop_kg,
+            tilt_deg,
+            pos_mci: r1,
+            vel_mci: v1,
+            quat_body_to_mci: [q.w, q.x, q.y, q.z],
+            rcs_firing: 0,
+            max_leg_load_n: 0.0,
+            footpad_contacts: 0,
+        };
+        self.last_telem = telem;
+        telem
+    }
+
     pub fn last_rcs_mask(&self) -> u16 {
         self.last_rcs_mask
     }
@@ -649,41 +833,250 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
         t
     }
 
+    /// Minimum-rotation target quaternion aligning current body `+z_B` with `dir_mci`.
+    fn min_roll_target_quat(&self, q_now: BodyAttitude, dir_mci: [f64; 3]) -> BodyAttitude {
+        let z_cur = q_now.rotate(Vec3::new(0.0, 0.0, 1.0));
+        let z_tgt = normalize3(dir_mci);
+        let d = (z_cur.x * z_tgt[0] + z_cur.y * z_tgt[1] + z_cur.z * z_tgt[2]).clamp(-1.0, 1.0);
+        let qd = if d > 0.999_999_5 {
+            [1.0, 0.0, 0.0, 0.0]
+        } else if d < -0.999_999_5 {
+            let x_cur = q_now.rotate(Vec3::new(1.0, 0.0, 0.0));
+            let ax = normalize3([x_cur.x, x_cur.y, x_cur.z]);
+            [0.0, ax[0], ax[1], ax[2]]
+        } else {
+            let ax = cross3([z_cur.x, z_cur.y, z_cur.z], z_tgt);
+            let w = 1.0 + d;
+            let n = (w * w + ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]).sqrt().max(1e-30);
+            [w / n, ax[0] / n, ax[1] / n, ax[2] / n]
+        };
+        let qt = quat_mul(qd, [q_now.w, q_now.x, q_now.y, q_now.z]);
+        BodyAttitude::from_components(qt[0], qt[1], qt[2], qt[3]).unwrap_or(q_now)
+    }
+
     /// Compute real 16-thruster RCS throttles, 16-bit firing mask, and TVC gimbal angles
-    /// for manual / RCAH inputs.
-    fn compute_manual_actuators(&self, omega_body: [f64; 3], throttle: f64) -> (Vec<f64>, u16, GimbalAngles) {
+    /// for manual / gain-scheduled RCAH inputs, including vector hold modes and servo lag.
+    fn compute_manual_actuators(
+        &mut self,
+        q_now: BodyAttitude,
+        omega_body: [f64; 3],
+        throttle: f64,
+    ) -> (Vec<f64>, u16, GimbalAngles) {
         let inp = self.manual_input;
         let mp = self.state.mass_properties();
         let scale = if inp.precision_mode { 0.30 } else { 1.0 };
-        // Pilot channel mapping (pilot.rs): pitch -> -omega_x, yaw -> +omega_y, roll -> +omega_z
+
+        // Reset integrator and re-latch attitude target whenever mode/frame/enable changes.
+        let key = (inp.rcah_mode, inp.vel_frame, inp.rcah_enabled);
+        if key != self.rcah_prev_key {
+            self.rcah_int_err = [0.0; 3];
+            self.rcah_q_hold = if inp.rcah_enabled && inp.rcah_mode == RcahHoldMode::Hold {
+                Some(q_now)
+            } else {
+                None
+            };
+            self.rcah_prev_key = key;
+        }
+
+        // True plant thrust (respecting VR900 40% minimum floor when firing).
+        let thrust_n = if self.state.main_prop_kg > 0.01 && throttle > 0.0 {
+            main_thrust_n(throttle)
+        } else {
+            0.0
+        };
+        let max_g = 5.5_f64.to_radians();
+        let lever_z = self.vehicle.tvc.lever_arm_from_cg(mp.cg_body).0.z; // negative (~-1.64..-1.20 m)
+        let lever_abs = lever_z.abs().max(0.5);
+
+        // Live control authority per body axis.
+        let rcs_avail = inp.rcs_enabled && self.state.he_kg > 1e-4;
+        let rcs_arm_z = (1.15 - mp.cg_body.0.z).abs();
+        let tau_rcs_xy: f64 = if rcs_avail { 4.0 * 4.45 * rcs_arm_z } else { 0.0 };
+        let tau_rcs_z: f64 = if rcs_avail { 4.0 * 4.45 * 0.95 } else { 0.0 };
+        let tau_tvc_xy: f64 = if thrust_n > 0.0 {
+            thrust_n * lever_abs * max_g.sin()
+        } else {
+            0.0
+        };
+        let inertia = [mp.inertia.ixx, mp.inertia.iyy, mp.inertia.izz];
+        let tau_avail = [
+            (tau_rcs_xy + tau_tvc_xy).max(1e-6),
+            (tau_rcs_xy + tau_tvc_xy).max(1e-6),
+            tau_rcs_z.max(1e-6),
+        ];
+
+        // Gain-schedule natural frequency and critical damping (zeta = 0.95) from live authority.
+        let tvc_active = thrust_n > 0.0;
+        let zeta = 0.95_f64;
+        let mut wn = [0.0_f64; 3];
+        let mut kd = [0.0_f64; 3];
+        let mut kp = [0.0_f64; 3];
+        let mut ki = [0.0_f64; 3];
+        for i in 0..3 {
+            let alpha_max = tau_avail[i] / inertia[i].max(1.0);
+            let cap: f64 = if i < 2 && tvc_active { 1.25 } else { 1.40 };
+            wn[i] = cap.min(0.85 * (alpha_max * 2.5).sqrt().max(0.45));
+            kd[i] = 2.0 * zeta * wn[i] * inertia[i];
+            kp[i] = wn[i] * wn[i] * inertia[i];
+            ki[i] = if tvc_active {
+                0.0
+            } else {
+                0.10 * wn[i] * kp[i]
+            };
+        }
+
+        // Pilot channel mapping (pilot.rs): pitch -> -omega_x, yaw -> +omega_y, roll -> +omega_z.
         let max_rate = 0.55 * scale;
         let stick_rate = [
             -inp.pitch_cmd.clamp(-1.0, 1.0) * max_rate,
             inp.yaw_cmd.clamp(-1.0, 1.0) * max_rate,
             inp.roll_cmd.clamp(-1.0, 1.0) * max_rate,
         ];
-        let stick_active = inp.pitch_cmd.abs() + inp.yaw_cmd.abs() + inp.roll_cmd.abs() > 1e-4;
-        let tau_body = if inp.rcah_enabled {
-            let kp = 3.5;
-            Vec3::new(
-                (stick_rate[0] - omega_body[0]) * mp.inertia.ixx * kp,
-                (stick_rate[1] - omega_body[1]) * mp.inertia.iyy * kp,
-                (stick_rate[2] - omega_body[2]) * mp.inertia.izz * kp,
-            )
-        } else if stick_active {
-            let kp = 3.0;
-            Vec3::new(
-                stick_rate[0] * mp.inertia.ixx * kp,
-                stick_rate[1] * mp.inertia.iyy * kp,
-                stick_rate[2] * mp.inertia.izz * kp,
+        let stick_norm = inp.pitch_cmd.abs() + inp.yaw_cmd.abs() + inp.roll_cmd.abs();
+        let stick_active = stick_norm > 0.02;
+
+        let mut tau_cmd = [0.0_f64; 3];
+        if stick_active {
+            self.rcah_q_hold = None;
+            self.rcah_int_err = [0.0; 3];
+            for i in 0..3 {
+                let err_w = stick_rate[i] - omega_body[i];
+                tau_cmd[i] = if inp.rcah_enabled {
+                    (kd[i] * err_w).clamp(-tau_avail[i], tau_avail[i])
+                } else {
+                    (stick_rate[i] * inertia[i] * 3.0).clamp(-tau_avail[i], tau_avail[i])
+                };
+            }
+        } else if inp.rcah_enabled {
+            let q_target = match inp.rcah_mode {
+                RcahHoldMode::Hold => *self.rcah_q_hold.get_or_insert(q_now),
+                mode => {
+                    let r = [
+                        self.state.position_mci.0.x,
+                        self.state.position_mci.0.y,
+                        self.state.position_mci.0.z,
+                    ];
+                    let v_ref = self.reference_velocity_mci(inp.vel_frame);
+                    let v_mag = norm3(v_ref);
+                    let d_opt = match mode {
+                        RcahHoldMode::Prograde if v_mag >= 0.5 => Some(normalize3(v_ref)),
+                        RcahHoldMode::Retrograde if v_mag >= 0.5 => {
+                            Some(normalize3([-v_ref[0], -v_ref[1], -v_ref[2]]))
+                        }
+                        RcahHoldMode::Normal if v_mag >= 0.5 => {
+                            let h = cross3(r, v_ref);
+                            if norm3(h) > 1e-3 {
+                                Some(normalize3(h))
+                            } else {
+                                None
+                            }
+                        }
+                        RcahHoldMode::AntiNormal if v_mag >= 0.5 => {
+                            let h = cross3(r, v_ref);
+                            if norm3(h) > 1e-3 {
+                                Some(normalize3([-h[0], -h[1], -h[2]]))
+                            } else {
+                                None
+                            }
+                        }
+                        RcahHoldMode::RadialOut => Some(normalize3(r)),
+                        RcahHoldMode::RadialIn => Some(normalize3([-r[0], -r[1], -r[2]])),
+                        RcahHoldMode::Target => {
+                            let to_tgt = [
+                                self.site_surface_mci[0] - r[0],
+                                self.site_surface_mci[1] - r[1],
+                                self.site_surface_mci[2] - r[2],
+                            ];
+                            if norm3(to_tgt) > 1.0 {
+                                Some(normalize3(to_tgt))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(d_tgt) = d_opt {
+                        let qt = self.min_roll_target_quat(q_now, d_tgt);
+                        self.rcah_q_hold = Some(qt);
+                        qt
+                    } else {
+                        *self.rcah_q_hold.get_or_insert(q_now)
+                    }
+                }
+            };
+
+            let qe = quat_error_body(q_now, q_target);
+            // Multiply vector part by 2 to recover small-angle rotation vector (rad);
+            // use exact axis-angle magnitude so large slews (90..180 deg) don't under-report.
+            let qv_norm = (qe.x * qe.x + qe.y * qe.y + qe.z * qe.z).sqrt().min(1.0);
+            let qw_abs = (1.0 - qv_norm * qv_norm).max(0.0).sqrt();
+            let ang = 2.0 * qv_norm.atan2(qw_abs);
+            let e_att = if qv_norm > 1e-9 {
+                let s = ang / qv_norm;
+                [qe.x * s, qe.y * s, qe.z * s]
+            } else {
+                [0.0; 3]
+            };
+            let w_norm = norm3(omega_body);
+            let db = inp.rcs_deadband_rad_s.clamp(0.0, 0.05);
+            let in_deadband = !tvc_active && ang < 0.0015 && w_norm < db;
+            let w_slew_max = if tvc_active { 0.40 } else { 0.35 };
+            for i in 0..3 {
+                if in_deadband {
+                    tau_cmd[i] = 0.0;
+                    continue;
+                }
+                let alpha_max = tau_avail[i] / inertia[i].max(1.0);
+                // Critically damped cascade: outer angle rate kp, inner rate gain kv = 4.2 * kp
+                // (zeta = sqrt(kv / (4*kp)) = 1.025 -> zero overshoot, fast monotonic decay).
+                let decel_frac = if tvc_active { 0.65 } else { 0.90 };
+                let w_stop = (2.0 * alpha_max * decel_frac * e_att[i].abs()).sqrt();
+                let kp_tvc = (1.15_f64).min(2.2 * alpha_max.sqrt().max(0.45));
+                let w_pd = if tvc_active {
+                    kp_tvc * e_att[i].abs()
+                } else {
+                    2.5 * e_att[i].abs()
+                };
+                let w_mag = w_pd.min(w_stop).min(w_slew_max);
+                let w_des = w_mag.copysign(e_att[i]);
+                let k_rate_eff = if tvc_active {
+                    4.2 * kp_tvc * inertia[i]
+                } else {
+                    // Stiff enough to saturate RCS cleanly during slews, smooth inside capture.
+                    (tau_avail[i] / 0.012).max(kd[i])
+                };
+                let tau_raw = k_rate_eff * (w_des - omega_body[i]) + ki[i] * self.rcah_int_err[i];
+                if e_att[i].abs() < 0.08 && tau_raw.abs() < 0.80 * tau_avail[i] {
+                    self.rcah_int_err[i] =
+                        (self.rcah_int_err[i] + e_att[i] * PHYSICS_DT_S).clamp(-0.08, 0.08);
+                } else if e_att[i].abs() >= 0.08 {
+                    self.rcah_int_err[i] *= 0.90;
+                }
+                tau_cmd[i] = (k_rate_eff * (w_des - omega_body[i]) + ki[i] * self.rcah_int_err[i])
+                    .clamp(-tau_avail[i], tau_avail[i]);
+            }
+        } else {
+            self.rcah_q_hold = None;
+            self.rcah_int_err = [0.0; 3];
+        }
+
+        // Split torque allocation (avoid double-commanding RCS + TVC on pitch/yaw).
+        let (tau_tvc_req, tau_rcs_req) = if tvc_active {
+            let tx_tvc = tau_cmd[0].clamp(-tau_tvc_xy, tau_tvc_xy);
+            let ty_tvc = tau_cmd[1].clamp(-tau_tvc_xy, tau_tvc_xy);
+            let tx_res = tau_cmd[0] - tx_tvc;
+            let ty_res = tau_cmd[1] - ty_tvc;
+            (
+                [tx_tvc, ty_tvc],
+                Vec3::new(tx_res, ty_res, tau_cmd[2]),
             )
         } else {
-            Vec3::ZERO
+            ([0.0, 0.0], Vec3::new(tau_cmd[0], tau_cmd[1], tau_cmd[2]))
         };
 
         let mut rcs_throttle = vec![0.0_f64; self.vehicle.rcs.thrusters.len()];
-        if inp.rcs_enabled && self.state.he_kg > 1e-4 {
-            let rot_rcs = allocate_rcs_torque(&self.vehicle.rcs, tau_body, mp.cg_body);
+        if rcs_avail {
+            let rot_rcs = allocate_rcs_torque(&self.vehicle.rcs, tau_rcs_req, mp.cg_body);
             for (i, &v) in rot_rcs.iter().enumerate() {
                 if i < rcs_throttle.len() {
                     rcs_throttle[i] = v;
@@ -707,18 +1100,39 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                 mask |= 1u16 << i;
             }
         }
-        // TVC gimbal when main engine is firing: delta_p torques about y_B, delta_y torques about x_B
-        let gimbal = if throttle > 0.02 {
-            let max_g = 5.5_f64.to_radians();
-            let lever = (mp.cg_body.0.z - self.vehicle.tvc.pivot_body.0.z).abs().max(0.5);
-            let thrust = (throttle * VR900_MAX_THRUST_N).max(100.0);
-            let dp = (tau_body.y / (thrust * lever)).clamp(-max_g, max_g);
-            let dy = (-tau_body.x / (thrust * lever)).clamp(-max_g, max_g);
-            GimbalAngles { delta_p_rad: dp, delta_y_rad: dy }
+
+        // Exact sign-consistent inversion of actuators::tvc_torque_body:
+        //   tau_x = +lever_z * T * sin(delta_y)
+        //   tau_y = +lever_z * T * sin(delta_p) * cos(delta_y)
+        // where lever_z = pivot_z - cg_z < 0.
+        let target_gimbal = if tvc_active {
+            let sin_max = max_g.sin();
+            let dy_cmd = (tau_tvc_req[0] / (lever_z * thrust_n))
+                .clamp(-sin_max, sin_max)
+                .asin();
+            let dp_cmd = (tau_tvc_req[1] / (lever_z * thrust_n * dy_cmd.cos().max(0.5)))
+                .clamp(-sin_max, sin_max)
+                .asin();
+            GimbalAngles {
+                delta_p_rad: dp_cmd,
+                delta_y_rad: dy_cmd,
+            }
         } else {
             GimbalAngles::default()
         };
-        (rcs_throttle, mask, gimbal)
+
+        // 1st-order TVC servo lag (45 ms) + 30 deg/s slew limit in manual mode.
+        let alpha_lag = (PHYSICS_DT_S / TVC_SERVO_TIME_CONSTANT_S.max(PHYSICS_DT_S)).clamp(0.0, 1.0);
+        let max_slew = 30.0_f64.to_radians() * PHYSICS_DT_S;
+        let step_axis = |cur: f64, tgt: f64| -> f64 {
+            let d = ((tgt - cur) * alpha_lag).clamp(-max_slew, max_slew);
+            (cur + d).clamp(-max_g, max_g)
+        };
+        self.manual_gimbal_state = GimbalAngles {
+            delta_p_rad: step_axis(self.manual_gimbal_state.delta_p_rad, target_gimbal.delta_p_rad),
+            delta_y_rad: step_axis(self.manual_gimbal_state.delta_y_rad, target_gimbal.delta_y_rad),
+        };
+        (rcs_throttle, mask, self.manual_gimbal_state)
     }
 
     fn step_flight_200hz(&mut self) -> PdiTelemetry {
@@ -775,7 +1189,9 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                 0.0
             };
             let omega = self.state_omega_body();
-            let (rcs_throttle, rcs_mask, gimbal) = self.compute_manual_actuators(omega, throttle);
+            let q_now = self.state.attitude;
+            let (rcs_throttle, rcs_mask, gimbal) =
+                self.compute_manual_actuators(q_now, omega, throttle);
             self.last_rcs_mask = rcs_mask;
             self.last_gimbal_rad = (gimbal.delta_p_rad, gimbal.delta_y_rad);
             let rcs_firing = rcs_mask.count_ones() as usize;
@@ -1080,11 +1496,6 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
     }
 
     fn step_contact_200hz(&mut self) -> PdiTelemetry {
-        let surface = TerrainEvalEnuSurface::new(
-            &&self.terrain_eval,
-            self.site_lat_deg,
-            self.site_lon_east_deg,
-        );
         if self.manual_input.active {
             let throttle = if self.state.main_prop_kg > 0.01 {
                 self.manual_input.throttle.clamp(0.0, 1.0)
@@ -1096,28 +1507,37 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                 .as_ref()
                 .map(|c| c.omega_body)
                 .unwrap_or([0.0; 3]);
-            let (rcs_throttle, rcs_mask, gimbal) = self.compute_manual_actuators(omega_cur, throttle);
+            let q_b2e_cur = self
+                .contact_state
+                .as_ref()
+                .map(|c| c.quat)
+                .unwrap_or([1.0, 0.0, 0.0, 0.0]);
+            let q_mci_arr = quat_mul(self.q_enu_to_mci, q_b2e_cur);
+            let q_now = BodyAttitude::from_components(
+                q_mci_arr[0],
+                q_mci_arr[1],
+                q_mci_arr[2],
+                q_mci_arr[3],
+            )
+            .unwrap_or(self.state.attitude);
+            let (rcs_throttle, rcs_mask, gimbal) =
+                self.compute_manual_actuators(q_now, omega_cur, throttle);
             self.last_rcs_mask = rcs_mask;
             self.last_gimbal_rad = (gimbal.delta_p_rad, gimbal.delta_y_rad);
             let rcs_firing = rcs_mask.count_ones() as usize;
 
-            // Real main engine force, TVC torque, and propellant depletion
+            // Real main engine force, TVC torque, and propellant depletion (shared plant helpers).
             let mp = self.state.mass_properties();
-            let thrust_n = throttle * VR900_MAX_THRUST_N;
+            let thrust_n = main_thrust_n(throttle);
             if thrust_n > 0.0 {
                 let mdot = thrust_n / (VR900_ISP_S * G0_M_S2);
                 self.state.main_prop_kg = (self.state.main_prop_kg - mdot * PHYSICS_DT_S).max(0.0);
             }
-            let (sp, cp) = gimbal.delta_p_rad.sin_cos();
-            let (sy, cy) = gimbal.delta_y_rad.sin_cos();
-            let f_main_body = [thrust_n * sp * cy, thrust_n * sy, thrust_n * cp * cy];
-            let r_gimbal = [
-                self.vehicle.tvc.pivot_body.0.x - mp.cg_body.0.x,
-                self.vehicle.tvc.pivot_body.0.y - mp.cg_body.0.y,
-                self.vehicle.tvc.pivot_body.0.z - mp.cg_body.0.z,
-            ];
-            let mut f_ext_body = f_main_body;
-            let mut tau_ext_body = cross3(r_gimbal, f_main_body);
+            let f_main_v = tvc_thrust_body(thrust_n, gimbal);
+            let r_gimbal_v = self.vehicle.tvc.lever_arm_from_cg(mp.cg_body);
+            let tau_main_v = tvc_torque_body(r_gimbal_v, f_main_v);
+            let mut f_ext_body = [f_main_v.0.x, f_main_v.0.y, f_main_v.0.z];
+            let mut tau_ext_body = [tau_main_v.0.x, tau_main_v.0.y, tau_main_v.0.z];
 
             // Real 16-thruster RCS force, torque, and helium depletion
             let mut rcs_thrust_sum = 0.0_f64;
@@ -1149,6 +1569,11 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             }
 
             let mp2 = self.state.mass_properties();
+            let surface = TerrainEvalEnuSurface::new(
+                &&self.terrain_eval,
+                self.site_lat_deg,
+                self.site_lon_east_deg,
+            );
             let cs = self.contact_state.as_mut().expect("contact state initialized");
             cs.mass_kg = mp2.mass_kg;
             cs.inertia_body = [mp2.inertia.ixx, mp2.inertia.iyy, mp2.inertia.izz];
@@ -1242,6 +1667,11 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             self.last_telem = telem;
             return telem;
         }
+        let surface = TerrainEvalEnuSurface::new(
+            &&self.terrain_eval,
+            self.site_lat_deg,
+            self.site_lon_east_deg,
+        );
         let cs = self.contact_state.as_mut().expect("contact state initialized");
         let st = step_200hz_with_400hz_contact(
             cs,
@@ -1461,6 +1891,7 @@ mod tests {
             roll_cmd: 0.0,
             trans_body: [0.0; 3],
             throttle: 0.0,
+            ..Default::default()
         });
         for _ in 0..400 {
             let last = sim.step_200hz();
@@ -1497,6 +1928,7 @@ mod tests {
             roll_cmd: 0.0,
             trans_body: [0.0; 3],
             throttle: 1.0,
+            ..Default::default()
         });
         let telem = sim.advance_sim_s(2.0);
         assert!(telem.v_vert_mps > 2.0, "100% throttle must accelerate spacecraft upward, got vv={}", telem.v_vert_mps);
@@ -1533,6 +1965,7 @@ mod tests {
             roll_cmd: 1.0,
             trans_body: [1.0, 0.0, 0.0],
             throttle: 0.0,
+            ..Default::default()
         });
         let te_check = TerrainEval::new(
             AnalyticHeightProvider { base_height_m: -1760.0 },
@@ -1557,6 +1990,246 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn manual_pitch_and_yaw_sign_parity_between_rcs_and_tvc() {
+        let make_sim = || {
+            PdiDescentSim::new_with_situation(
+                7.5,
+                -58.9,
+                SimStartSituation::Orbit {
+                    apolune_alt_m: 120_000.0,
+                    perilune_alt_m: 100_000.0,
+                    inclination_deg: 28.5,
+                },
+                TerrainEval::new(AnalyticHeightProvider { base_height_m: 0.0 }, 7.5, -58.9, 8),
+                vec![],
+            )
+        };
+        for &(pitch, yaw) in &[(1.0, 0.0), (0.0, 1.0)] {
+            // (a) RCS alone
+            let mut s_rcs = make_sim();
+            s_rcs.set_manual_control(ManualControlInput {
+                active: true,
+                rcah_enabled: true,
+                rcs_enabled: true,
+                pitch_cmd: pitch,
+                yaw_cmd: yaw,
+                throttle: 0.0,
+                ..Default::default()
+            });
+            s_rcs.advance_sim_s(0.5);
+            let w_rcs = s_rcs.state_omega_body();
+
+            // (b) VR900 TVC alone (RCS disabled)
+            let mut s_tvc = make_sim();
+            s_tvc.set_manual_control(ManualControlInput {
+                active: true,
+                rcah_enabled: true,
+                rcs_enabled: false,
+                pitch_cmd: pitch,
+                yaw_cmd: yaw,
+                throttle: 1.0,
+                ..Default::default()
+            });
+            s_tvc.advance_sim_s(0.5);
+            let w_tvc = s_tvc.state_omega_body();
+
+            if pitch > 0.0 {
+                assert!(w_rcs[0] < -1e-4 && w_tvc[0] < -1e-4, "pitch sign mismatch rcs={w_rcs:?} tvc={w_tvc:?}");
+            }
+            if yaw > 0.0 {
+                assert!(w_rcs[1] > 1e-4 && w_tvc[1] > 1e-4, "yaw sign mismatch rcs={w_rcs:?} tvc={w_tvc:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn vr900_tvc_rcah_converges_monotonically_at_100pct_throttle() {
+        for &rcs_on in &[false, true] {
+            let mut sim = PdiDescentSim::new_with_situation(
+                7.5,
+                -58.9,
+                SimStartSituation::Orbit {
+                    apolune_alt_m: 120_000.0,
+                    perilune_alt_m: 100_000.0,
+                    inclination_deg: 28.5,
+                },
+                TerrainEval::new(AnalyticHeightProvider { base_height_m: 0.0 }, 7.5, -58.9, 8),
+                vec![],
+            );
+            // Latch Hold at current orientation, then perturb pitch +10 deg and yaw +10 deg.
+            sim.set_manual_control(ManualControlInput {
+                active: true,
+                rcah_enabled: true,
+                rcs_enabled: rcs_on,
+                rcah_mode: RcahHoldMode::Hold,
+                throttle: 1.0,
+                ..Default::default()
+            });
+            let q_target = sim.state.attitude;
+            let z_target = q_target.rotate(Vec3::new(0.0, 0.0, 1.0));
+            let _ = sim.step_200hz();
+            let half = (10.0_f64.to_radians()) * 0.5;
+            let qt = [q_target.w, q_target.x, q_target.y, q_target.z];
+            let dq_p = [half.cos(), half.sin(), 0.0, 0.0];
+            let dq_y = [half.cos(), 0.0, half.sin(), 0.0];
+            let q_pert = quat_mul(qt, quat_mul(dq_p, dq_y));
+            sim.state.attitude =
+                BodyAttitude::from_components(q_pert[0], q_pert[1], q_pert[2], q_pert[3]).unwrap();
+            sim.state.omega_body = AngularRate(Vec3::ZERO);
+
+            // Centerline TVC has pitch/yaw authority (pointing error); full 3-axis includes roll via RCS.
+            let err_deg = |s: &PdiDescentSim<AnalyticHeightProvider>| -> f64 {
+                if rcs_on {
+                    let qe = quat_error_body(s.state.attitude, q_target);
+                    (2.0 * (qe.x * qe.x + qe.y * qe.y + qe.z * qe.z).sqrt().min(1.0).asin()).to_degrees()
+                } else {
+                    let z_now = s.state.attitude.rotate(Vec3::new(0.0, 0.0, 1.0));
+                    (z_now.x * z_target.x + z_now.y * z_target.y + z_now.z * z_target.z)
+                        .clamp(-1.0, 1.0)
+                        .acos()
+                        .to_degrees()
+                }
+            };
+            let e0 = err_deg(&sim);
+            assert!(e0 > 12.0, "expected ~14 deg combined initial offset, got {e0:.2}");
+            let mut prev_e = e0;
+            for step_idx in 0..16 {
+                sim.advance_sim_s(0.5);
+                let e = err_deg(&sim);
+                assert!(
+                    e <= prev_e + 0.15,
+                    "TVC+RCAH (rcs={rcs_on}) must converge monotonically at 100% throttle (step {step_idx}: {prev_e:.2} -> {e:.2} deg)"
+                );
+                prev_e = e;
+            }
+            assert!(
+                prev_e < 0.25,
+                "expected convergence < 0.25 deg after 8 s (rcs={rcs_on}), got {prev_e:.3} deg"
+            );
+        }
+    }
+
+    #[test]
+    fn rcah_prograde_and_retrograde_slew_within_2_deg() {
+        let mut sim = PdiDescentSim::new_with_situation(
+            7.5,
+            -58.9,
+            SimStartSituation::Orbit {
+                apolune_alt_m: 120_000.0,
+                perilune_alt_m: 100_000.0,
+                inclination_deg: 28.5,
+            },
+            TerrainEval::new(AnalyticHeightProvider { base_height_m: 0.0 }, 7.5, -58.9, 8),
+            vec![],
+        );
+        // Test PRO slew from 40 deg off prograde (< 2 deg within 25 s).
+        let v0 = sim.reference_velocity_mci(VelRefFrame::Orbital);
+        let vn0 = normalize3(v0);
+        let r0 = normalize3([
+            sim.state.position_mci.0.x,
+            sim.state.position_mci.0.y,
+            sim.state.position_mci.0.z,
+        ]);
+        let x0 = normalize3(cross3(r0, vn0));
+        let q_pro = attitude_from_body_z_x(
+            Vec3::new(vn0[0], vn0[1], vn0[2]),
+            Vec3::new(x0[0], x0[1], x0[2]),
+        );
+        let half = (40.0_f64.to_radians()) * 0.5;
+        let q_pert_pro = quat_mul([q_pro.w, q_pro.x, q_pro.y, q_pro.z], [half.cos(), half.sin(), 0.0, 0.0]);
+        sim.state.attitude =
+            BodyAttitude::from_components(q_pert_pro[0], q_pert_pro[1], q_pert_pro[2], q_pert_pro[3]).unwrap();
+
+        let angle_to = |s: &PdiDescentSim<AnalyticHeightProvider>, sign: f64| -> f64 {
+            let z_b = s.state.attitude.rotate(Vec3::new(0.0, 0.0, 1.0));
+            let v = s.reference_velocity_mci(VelRefFrame::Orbital);
+            let vn = normalize3([v[0] * sign, v[1] * sign, v[2] * sign]);
+            (z_b.x * vn[0] + z_b.y * vn[1] + z_b.z * vn[2])
+                .clamp(-1.0, 1.0)
+                .acos()
+                .to_degrees()
+        };
+        assert!((angle_to(&sim, 1.0) - 40.0).abs() < 1.0);
+
+        sim.set_manual_control(ManualControlInput {
+            active: true,
+            rcah_enabled: true,
+            rcs_enabled: true,
+            rcah_mode: RcahHoldMode::Prograde,
+            vel_frame: VelRefFrame::Orbital,
+            throttle: 0.0,
+            ..Default::default()
+        });
+        sim.advance_sim_s(25.0);
+        let err_pro = angle_to(&sim, 1.0);
+        assert!(err_pro < 2.0, "PRO slew did not reach < 2 deg: got {err_pro:.2} deg");
+
+        // Test RET slew from PRO (~180 deg flip) within 45 s.
+        sim.set_manual_control(ManualControlInput {
+            active: true,
+            rcah_enabled: true,
+            rcs_enabled: true,
+            rcah_mode: RcahHoldMode::Retrograde,
+            vel_frame: VelRefFrame::Orbital,
+            throttle: 0.0,
+            ..Default::default()
+        });
+        sim.advance_sim_s(45.0);
+        let err_ret = angle_to(&sim, -1.0);
+        assert!(err_ret < 2.0, "RET 180 deg slew did not reach < 2 deg: got {err_ret:.2} deg");
+    }
+
+    #[test]
+    fn mission_epoch_changes_sun_dir_and_utc_clock() {
+        let mut sim = PdiDescentSim::new(
+            7.5,
+            -58.9,
+            TerrainEval::new(AnalyticHeightProvider { base_height_m: 0.0 }, 7.5, -58.9, 8),
+            vec![],
+        );
+        let ep_a = crate::ephemeris::SimEpoch::parse_utc_iso("2026-03-14 04:12:00 UTC").unwrap();
+        let ep_b = crate::ephemeris::SimEpoch::parse_utc_iso("2026-03-21 16:45:00 UTC").unwrap();
+        sim.set_epoch_jd_utc(ep_a.epoch_jd_utc);
+        let s_a = sim.current_sun_dir();
+        assert_eq!(crate::ephemeris::format_jd_utc(sim.current_jd_utc()), "2026-03-14 04:12:00 UTC");
+        sim.set_epoch_jd_utc(ep_b.epoch_jd_utc);
+        let s_b = sim.current_sun_dir();
+        assert_eq!(crate::ephemeris::format_jd_utc(sim.current_jd_utc()), "2026-03-21 16:45:00 UTC");
+        let sep_deg = dot3(s_a, s_b).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(sep_deg > 60.0, "expected > 60 deg Sun shift over 7.5 days, got {sep_deg:.2} deg");
+    }
+
+    #[test]
+    fn on_rails_kepler_1000x_orbit_accuracy() {
+        let mut sim = PdiDescentSim::new_with_situation(
+            7.5,
+            -58.9,
+            SimStartSituation::Orbit {
+                apolune_alt_m: 120_000.0,
+                perilune_alt_m: 100_000.0,
+                inclination_deg: 28.5,
+            },
+            TerrainEval::new(AnalyticHeightProvider { base_height_m: 0.0 }, 7.5, -58.9, 8),
+            vec![],
+        );
+        let rp = MOON_RADIUS_M + 100_000.0;
+        let ra = MOON_RADIUS_M + 120_000.0;
+        let a = 0.5 * (rp + ra);
+        let period = std::f64::consts::TAU * (a * a * a / MOON_MU_M3_S2).sqrt();
+        let r0 = [sim.state.position_mci.0.x, sim.state.position_mci.0.y, sim.state.position_mci.0.z];
+        let mut t = 0.0;
+        while t < period {
+            let dt = (period - t).min(50.0); // 1000x at 20 fps
+            sim.advance_on_rails_s(dt);
+            t += dt;
+        }
+        let r1 = [sim.state.position_mci.0.x, sim.state.position_mci.0.y, sim.state.position_mci.0.z];
+        let dr = norm3([r1[0] - r0[0], r1[1] - r0[1], r1[2] - r0[2]]);
+        assert!(dr < 1.0, "on-rails 1000x period closure dr={dr:.4} m");
+        assert!((sim.state.t_s - period).abs() < 1e-6);
     }
 }
 

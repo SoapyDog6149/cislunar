@@ -56,7 +56,8 @@ pub use guidance::{
 pub use log::BurnLog;
 pub use mekf::Mekf;
 pub use mission::{evaluate_gates, GateStatus, GncMode, MissionMode};
-pub use orbit::{doi_delta_v_analytic, osculating, OsculatingElements};
+pub use orbit::{doi_delta_v_analytic, osculating, propagate_kepler, OsculatingElements};
+pub use pdi_sim::{RcahHoldMode, VelRefFrame};
 pub use pilot::{BodyAxis, PilotChannel};
 pub use rcs_layout::{
     approximate_nova_c_rcs_layout, RCS_QUAD_ARM_M, RCS_QUAD_Z_M, RCS_THRUSTER_THRUST_N,

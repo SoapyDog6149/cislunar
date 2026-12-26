@@ -79,6 +79,36 @@ pub fn julian_day_utc(year: i32, month: u32, day: u32, hour: u32, min: u32, sec:
         - 1524.5
 }
 
+/// Exact inverse Julian date to proleptic Gregorian UTC timestamp:
+/// `"YYYY-MM-DD HH:MM:SS UTC"` (Meeus, Astronomical Algorithms, Ch. 7).
+pub fn format_jd_utc(jd_utc: f64) -> String {
+    // Round to nearest whole second first so 59.6 s carries cleanly to :00.
+    let total_half_jd = jd_utc + 0.5;
+    let total_sec_from_day = ((total_half_jd - total_half_jd.floor()) * 86_400.0).round() as i64;
+    let (z_base, sec_of_day) = if total_sec_from_day >= 86_400 {
+        (total_half_jd.floor() as i64 + 1, total_sec_from_day - 86_400)
+    } else {
+        (total_half_jd.floor() as i64, total_sec_from_day.max(0))
+    };
+    let a = if z_base < 2_299_161 {
+        z_base
+    } else {
+        let alpha = ((z_base as f64 - 1_867_216.25) / 36_524.25).floor() as i64;
+        z_base + 1 + alpha - alpha.div_euclid(4)
+    };
+    let b = a + 1524;
+    let c = ((b as f64 - 122.1) / 365.25).floor() as i64;
+    let d = (365.25 * c as f64).floor() as i64;
+    let e = ((b - d) as f64 / 30.6001).floor() as i64;
+    let day = b - d - (30.6001 * e as f64).floor() as i64;
+    let month = if e < 14 { e - 1 } else { e - 13 };
+    let year = if month > 2 { c - 4716 } else { c - 4715 };
+    let hour = sec_of_day / 3600;
+    let min = (sec_of_day % 3600) / 60;
+    let sec = sec_of_day % 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} UTC")
+}
+
 /// Simulation clock: epoch plus elapsed simulation seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SimEpoch {
@@ -848,4 +878,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn format_jd_utc_round_trips_and_carries_cleanly() {
+        let cases = [
+            "2026-03-14 04:12:00 UTC",
+            "2026-03-21 16:45:00 UTC",
+            "2024-02-29 23:59:59 UTC",
+            "2026-12-31 23:59:59 UTC",
+            "2000-01-01 12:00:00 UTC",
+        ];
+        for s in cases {
+            let ep = SimEpoch::parse_utc_iso(s).expect("parse");
+            assert_eq!(format_jd_utc(ep.epoch_jd_utc), s);
+        }
+        // Carry test: 2026-12-31 23:59:59.7 -> 2027-01-01 00:00:00 UTC
+        let jd = julian_day_utc(2026, 12, 31, 23, 59, 59.7);
+        assert_eq!(format_jd_utc(jd), "2027-01-01 00:00:00 UTC");
+    }
 }

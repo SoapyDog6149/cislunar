@@ -15,6 +15,10 @@ path = "src/main.rs"
 name = "phase4b_walkthrough"
 path = "src/bin/phase4b_walkthrough.rs"
 
+[[bin]]
+name = "phase4f_hud_captures"
+path = "src/bin/phase4f_hud_captures.rs"
+
 [dependencies]
 eframe = "0.31"
 egui = "0.31"

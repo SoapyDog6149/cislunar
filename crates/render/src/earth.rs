@@ -305,6 +305,7 @@ fn downsample_linear(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
 
 pub struct EarthPass {
     pub pipeline: wgpu::RenderPipeline,
+    pub pipeline_hdr: wgpu::RenderPipeline,
     pub bind_group: wgpu::BindGroup,
     pub mesh: GpuMesh,
     pub _uniform: wgpu::Buffer,
@@ -335,6 +336,29 @@ pub fn build_earth_pass_msaa(
     depth_format: wgpu::TextureFormat,
     uniforms: &EarthUniforms,
     sample_count: u32,
+) -> Result<EarthPass, String> {
+    build_earth_pass_msaa_hdr(
+        device,
+        queue,
+        assets_root,
+        color_format,
+        depth_format,
+        uniforms,
+        sample_count,
+        sample_count,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_earth_pass_msaa_hdr(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    assets_root: &std::path::Path,
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+    uniforms: &EarthUniforms,
+    sample_count: u32,
+    hdr_sample_count: u32,
 ) -> Result<EarthPass, String> {
     let surface = load_mips(device, queue, assets_root, &std::env::var("NOVA_EARTH_TEX").unwrap_or_else(|_| BMNG_REL.to_string()), true)?;
     let clouds = load_mips(device, queue, assets_root, &std::env::var("NOVA_EARTH_CLOUDS").unwrap_or_else(|_| CLOUDS_REL.to_string()), false)?;
@@ -466,10 +490,50 @@ pub fn build_earth_pass_msaa(
         multiview: None,
         cache: None,
     });
+    let pipeline_hdr = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("earth-pipeline-hdr"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_earth"),
+            buffers: &[Vertex::layout()],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_earth"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_format,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::GreaterEqual,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: hdr_sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        multiview: None,
+        cache: None,
+    });
     let (verts, idx) = billboard_quad();
     let mesh = GpuMesh::upload(device, &verts, &idx);
     Ok(EarthPass {
         pipeline,
+        pipeline_hdr,
         bind_group,
         mesh,
         _uniform: ubuf,

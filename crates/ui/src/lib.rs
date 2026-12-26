@@ -92,15 +92,22 @@ impl CislunarUiApp {
         // Start decoding LRO WAC global mosaic & vehicle renders immediately during BootLoading.
         config_state.kick_off_preload();
 
+        let live_settings = live_settings::LiveSimSettings::load_from_disk();
+        let mut settings = Settings::default();
+        settings.quality_tier = live_settings.quality_tier;
+        let mut settings_state = SettingsState::new();
+        settings_state.sync_from_live(&live_settings);
+        let borderless_fullscreen = live_settings.borderless_fullscreen;
+
         Self {
             state: AppState::BootLoading,
-            settings: Settings::default(),
+            settings,
             vehicle: default_vehicle(),
             scenario: default_scenario(),
             boot_splash: BootSplashState::new(curated_apollo_slides()),
             menu_state: MainMenuState::default(),
             config_state,
-            settings_state: SettingsState::default(),
+            settings_state,
             loading_state: ScenarioLoadingState::default(),
             boot_loader: MockLoader::boot_default(),
             scenario_loader: MockLoader::scenario_default(),
@@ -108,8 +115,8 @@ impl CislunarUiApp {
             live_flight: None,
             viewport_tex: None,
             hud_state: screens::hud::HudState::default(),
-            live_settings: live_settings::LiveSimSettings::load_from_disk(),
-            borderless_fullscreen: true,
+            live_settings,
+            borderless_fullscreen,
             boot_finish_dwell_s: 0.0_f32,
             demo_tour_active: false,
             demo_tour_start: None,
@@ -358,11 +365,19 @@ impl eframe::App for CislunarUiApp {
         });
         if toggle_fs {
             self.borderless_fullscreen = !self.borderless_fullscreen;
+            self.live_settings.borderless_fullscreen = self.borderless_fullscreen;
+            let _ = self.live_settings.save_to_disk();
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.borderless_fullscreen));
             if !self.borderless_fullscreen {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 720.0)));
             }
+        }
+
+        // Apply wired HUD scale factor globally.
+        let desired_zoom = self.live_settings.hud_scale.clamp(0.80, 1.25);
+        if (ctx.zoom_factor() - desired_zoom).abs() > 0.005 {
+            ctx.set_zoom_factor(desired_zoom);
         }
 
         // Physical viewport pixel dimensions (native DPI, zero fixed 1280x720 upscale blur).
@@ -386,7 +401,12 @@ impl eframe::App for CislunarUiApp {
 
         let boot_dt_s = self.update_demo_tour(now, raw_dt_s);
 
-        ctx.request_repaint();
+        if self.live_settings.fps_cap > 0 {
+            let period_s = 1.0 / (self.live_settings.fps_cap.max(15) as f64);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(period_s));
+        } else {
+            ctx.request_repaint();
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -427,7 +447,8 @@ impl eframe::App for CislunarUiApp {
                     ) {
                         MenuAction::ResumeLastMission => {
                             self.shutdown_flight();
-                            self.real_loader.start(&self.scenario, self.settings.quality_tier, phys_w, phys_h);
+                            self.settings.quality_tier = self.live_settings.quality_tier;
+                            self.real_loader.start(&self.scenario, self.live_settings.quality_tier, phys_w, phys_h);
                             self.state = AppState::ScenarioLoading;
                         }
                         MenuAction::NewMission => {
@@ -437,6 +458,7 @@ impl eframe::App for CislunarUiApp {
                             self.state = AppState::MissionConfig;
                         }
                         MenuAction::Settings => {
+                            self.settings_state.sync_from_live(&self.live_settings);
                             self.state = AppState::Settings;
                         }
                         MenuAction::Quit => {
@@ -452,7 +474,8 @@ impl eframe::App for CislunarUiApp {
                     ConfigAction::LaunchMission => {
                         self.sync_from_config();
                         self.shutdown_flight();
-                        self.real_loader.start(&self.scenario, self.settings.quality_tier, phys_w, phys_h);
+                        self.settings.quality_tier = self.live_settings.quality_tier;
+                        self.real_loader.start(&self.scenario, self.live_settings.quality_tier, phys_w, phys_h);
                         self.state = AppState::ScenarioLoading;
                     }
                     ConfigAction::None => {}
@@ -461,7 +484,21 @@ impl eframe::App for CislunarUiApp {
                     SettingsAction::BackToMenu => {
                         self.state = AppState::MainMenu;
                     }
-                    SettingsAction::Applied | SettingsAction::None => {}
+                    SettingsAction::Applied => {
+                        let prev_fs = self.live_settings.borderless_fullscreen;
+                        self.settings_state.apply_to_live(&mut self.live_settings);
+                        self.settings.quality_tier = self.live_settings.quality_tier;
+                        let _ = self.live_settings.save_to_disk();
+                        if self.live_settings.borderless_fullscreen != prev_fs {
+                            self.borderless_fullscreen = self.live_settings.borderless_fullscreen;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.borderless_fullscreen));
+                            if !self.borderless_fullscreen {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 720.0)));
+                            }
+                        }
+                    }
+                    SettingsAction::None => {}
                 },
                 AppState::ScenarioLoading => {
                     let progress = if self.demo_tour_active {
@@ -511,6 +548,7 @@ impl eframe::App for CislunarUiApp {
                             &mut self.live_settings,
                             &mut self.viewport_tex,
                         );
+                        self.settings.quality_tier = self.live_settings.quality_tier;
                         if self.live_settings.borderless_fullscreen != prev_fs {
                             self.borderless_fullscreen = self.live_settings.borderless_fullscreen;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.borderless_fullscreen));
@@ -522,7 +560,7 @@ impl eframe::App for CislunarUiApp {
                         match hud_act {
                             HudAction::Restart => {
                                 self.shutdown_flight();
-                                self.real_loader.start(&self.scenario, self.settings.quality_tier, phys_w, phys_h);
+                                self.real_loader.start(&self.scenario, self.live_settings.quality_tier, phys_w, phys_h);
                                 self.state = AppState::ScenarioLoading;
                             }
                             HudAction::OpenSiteSelector | HudAction::ReturnToSiteSelect => {

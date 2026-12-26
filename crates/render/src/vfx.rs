@@ -374,7 +374,7 @@ fn vs_dust(in: VsIn) -> VsOut {
     let scatter = in.params.y;
     let base_regolith = vec3<f32>(0.135, 0.132, 0.128);
     let hdr = base_regolith * (u.params.y + (1.0 - u.params.y) * (0.45 + 0.95 * sun_elev) * scatter) * 1.65;
-    let col = tonemap_filmic_dust(hdr * u.params.x);
+    let col = select(tonemap_filmic_dust(hdr * u.params.x), hdr * (-u.params.x), u.params.x < 0.0);
 
     var out: VsOut;
     out.clip = u.view_proj * vec4<f32>(world_p, 1.0);

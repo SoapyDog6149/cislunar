@@ -933,8 +933,25 @@ impl MissionConfigState {
             StartPhase::TerminalHover => "hover",
         };
         let start_alt_km = match self.start_phase {
-            StartPhase::SpawnInOrbit => self.orbital.perilune_alt_km,
+            StartPhase::SpawnInOrbit => self.orbital.periapsis_alt_km,
             other => other.altitude_km(),
+        };
+        let base_jd = utc_to_julian_date(
+            self.epoch_year,
+            self.epoch_month,
+            self.epoch_day,
+            self.epoch_hour,
+            self.epoch_minute,
+        );
+        let resolved_jd = if self.illum_manual_override {
+            sim::ephemeris::find_epoch_for_site_sun_elev_deg(
+                base_jd,
+                self.manual_lat_deg,
+                self.manual_lon_deg.rem_euclid(360.0),
+                self.solar_elevation_deg as f64,
+            )
+        } else {
+            base_jd
         };
         ScenarioManifest {
             id: format!("{id_prefix}-{phase_id}"),
@@ -942,12 +959,15 @@ impl MissionConfigState {
             target_site,
             latitude_deg: self.manual_lat_deg,
             longitude_deg: self.manual_lon_deg,
-            epoch_utc: self.epoch_utc_string(),
+            epoch_utc: sim::ephemeris::format_jd_utc(resolved_jd),
+            epoch_jd_utc: Some(resolved_jd),
+            illum_manual_override: self.illum_manual_override,
+            solar_elevation_deg: self.solar_elevation_deg as f64,
             starting_altitude_km: start_alt_km,
             lighting_summary: self.lighting_summary(),
             start_phase_id: phase_id.to_owned(),
-            apolune_alt_km: self.orbital.apolune_alt_km,
-            perilune_alt_km: self.orbital.perilune_alt_km,
+            apoapsis_alt_km: self.orbital.apoapsis_alt_km,
+            periapsis_alt_km: self.orbital.periapsis_alt_km,
             inclination_deg: self.orbital.inclination_deg,
         }
     }
@@ -2589,7 +2609,7 @@ fn orbital_point_cam(
 
     let inc = orb.inclination_deg.to_radians();
     let raan = orb.raan_deg.to_radians();
-    let argp = orb.arg_perilune_deg.to_radians();
+    let argp = orb.arg_periapsis_deg.to_radians();
     let u = argp + nu_rad;
 
     let (s_raan, c_raan) = raan.sin_cos();
@@ -2940,11 +2960,11 @@ fn draw_situation_card(ui: &mut Ui, state: &mut MissionConfigState) {
                 .num_columns(2)
                 .spacing([14.0_f32, 5.0_f32])
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new("Apolune altitude (km)").size(10.5_f32).color(TEXT_MUTED));
+                    ui.label(egui::RichText::new("Apoapsis altitude (km)").size(10.5_f32).color(TEXT_MUTED));
                     apsides_changed |= ui
                         .add_sized(
                             [124.0_f32, 20.0_f32],
-                            DragValue::new(&mut state.orbital.apolune_alt_km)
+                            DragValue::new(&mut state.orbital.apoapsis_alt_km)
                                 .speed(1.0)
                                 .range(0.0..=50_000.0)
                                 .suffix(" km")
@@ -2953,11 +2973,11 @@ fn draw_situation_card(ui: &mut Ui, state: &mut MissionConfigState) {
                         .changed();
                     ui.end_row();
 
-                    ui.label(egui::RichText::new("Perilune altitude (km)").size(10.5_f32).color(TEXT_MUTED));
+                    ui.label(egui::RichText::new("Periapsis altitude (km)").size(10.5_f32).color(TEXT_MUTED));
                     apsides_changed |= ui
                         .add_sized(
                             [124.0_f32, 20.0_f32],
-                            DragValue::new(&mut state.orbital.perilune_alt_km)
+                            DragValue::new(&mut state.orbital.periapsis_alt_km)
                                 .speed(1.0)
                                 .range(0.0..=50_000.0)
                                 .suffix(" km")
@@ -3046,7 +3066,7 @@ fn draw_situation_card(ui: &mut Ui, state: &mut MissionConfigState) {
                         ui.label(egui::RichText::new("Argument of periapsis (°)").size(10.5_f32).color(TEXT_MUTED));
                         ui.add_sized(
                             [124.0_f32, 20.0_f32],
-                            DragValue::new(&mut state.orbital.arg_perilune_deg)
+                            DragValue::new(&mut state.orbital.arg_periapsis_deg)
                                 .speed(0.5)
                                 .range(0.0..=360.0)
                                 .suffix("°")
@@ -3070,11 +3090,11 @@ fn draw_situation_card(ui: &mut Ui, state: &mut MissionConfigState) {
                 }
             }
 
-            // Non-blocking orbital reachability & subsurface perilune warnings.
+            // Non-blocking orbital reachability & subsurface periapsis warnings.
             let warn_stroke = Stroke::new(1.0_f32, Color32::from_rgb(201, 138, 58));
             let warn_fill = Color32::from_rgba_unmultiplied(110, 68, 22, 46);
             let warn_fg = Color32::from_rgb(232, 198, 122);
-            if state.orbital.perilune_alt_km < 0.0 {
+            if state.orbital.periapsis_alt_km < 0.0 {
                 ui.add_space(6.0_f32);
                 egui::Frame::NONE
                     .fill(warn_fill)
@@ -3084,8 +3104,8 @@ fn draw_situation_card(ui: &mut Ui, state: &mut MissionConfigState) {
                     .show(ui, |ui| {
                         ui.label(
                             egui::RichText::new(format!(
-                                "[!] Subsurface perilune ({:.1} km): impacting trajectory",
-                                state.orbital.perilune_alt_km
+                                "[!] Subsurface periapsis ({:.1} km): impacting trajectory",
+                                state.orbital.periapsis_alt_km
                             ))
                             .monospace()
                             .size(9.5_f32)

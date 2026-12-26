@@ -565,21 +565,38 @@ pub fn volumetric_bounds_cone(n: &NozzleAssumptions) -> CpuMesh {
     volumetric_bounds_cone_gimbaled(n, &TvcState::default())
 }
 
-/// Inner-bell / exit-lip radiative emissive glow anchored strictly inside the gimbaled bell
-/// (r <= 0.194 m < r_exit_inner 0.204 m) so it never clips the outer bell skirt.
+/// Inner-bell / exit-lip radiative emissive glow anchored strictly inside the gimbaled CAD bell
+/// (>= 8 mm inside the outer niobium shell along the curved axis z = lerp(-0.02472, -0.0296, t))
+/// so zero additive glow ever leaks onto the outer bell wall or stacks flat white at the throat.
 pub fn engine_glow_quads_gimbaled(tvc: &TvcState) -> CpuMesh {
     let mut vertices = Vec::with_capacity(240);
-    let mut indices = Vec::with_capacity(640);
+    let mut indices = Vec::with_capacity(512);
     let c = BELL_EXIT_MODEL;
     let rot = tvc.rotation_mat3();
     let segs = 24u32;
 
-    // 1. Deep throat / combustion chamber hot core cap (y = 0.734 m, r = 0.068 m, tag = 1.0).
-    let y_throat = c[1] + 0.52;
-    let r_throat = 0.068_f32;
+    // CAD bell centerline shifts slightly from exit (-0.02472) toward throat (-0.0296).
+    let y_exit = c[1] + 0.008;
+    let y_throat = 0.702_f32;
+    let z_at_y = |y: f32| -> f32 {
+        let t = ((y - c[1]) / (y_throat - c[1])).clamp(0.0, 1.0);
+        c[2] + t * (-0.0296 - c[2])
+    };
+    // Measured conservative inner radius profile (>= 10 mm strictly inside CAD outer shell at every y).
+    let r_inner_at_t = |t_from_throat: f32| -> f32 {
+        // t=0 at throat y=0.702 (CAD outer r>=0.068 -> glow r=0.044, >=24 mm clear),
+        // t=1 at exit y=0.222 (CAD outer r>=0.220 -> glow r=0.186, >=34 mm clear),
+        // mid-bell y=0.339 (t=0.756, CAD outer r=0.1834 -> glow r=0.159, >=24 mm clear).
+        0.044 + (0.186 - 0.044) * t_from_throat.powf(0.76)
+    };
+
+    // 1. Deep throat hot core cap (y = 0.685..0.705 m, r = 0.044 m, tag = 1.0), downward-facing.
+    let y_cap_rim = 0.682_f32;
+    let r_cap = r_inner_at_t(0.04);
+    let z_cap = z_at_y(y_cap_rim);
     let core_center = vertices.len() as u32;
     vertices.push(Vertex {
-        position: TvcState::transform_point_with_rot(rot, [c[0], y_throat + 0.05, c[2]]),
+        position: TvcState::transform_point_with_rot(rot, [c[0], 0.704, z_at_y(0.704)]),
         normal: [1.0, 0.0, 0.0],
         uv: [0.5, 0.5],
     });
@@ -588,9 +605,9 @@ pub fn engine_glow_quads_gimbaled(tvc: &TvcState) -> CpuMesh {
         let phi = (s as f32 / segs as f32) * std::f32::consts::TAU;
         vertices.push(Vertex {
             position: TvcState::transform_point_with_rot(rot, [
-                c[0] + r_throat * phi.cos(),
-                y_throat,
-                c[2] + r_throat * phi.sin(),
+                c[0] + r_cap * phi.cos(),
+                y_cap_rim,
+                z_cap + r_cap * phi.sin(),
             ]),
             normal: [1.0, 0.0, 0.0],
             uv: [0.5 + 0.5 * phi.cos(), 0.5 + 0.5 * phi.sin()],
@@ -600,14 +617,15 @@ pub fn engine_glow_quads_gimbaled(tvc: &TvcState) -> CpuMesh {
         indices.extend_from_slice(&[core_center, core_ring + s, core_ring + s + 1]);
     }
 
-    // 2. Tapered parabolic inner-bell incandescent thermal wall (throat -> exit lip, tag = 2.0).
-    // Strictly inside CAD inner wall (r_exit = 0.193 m < 0.204 m CAD inner lip).
-    let rings = 6u32;
+    // 2. Single-sided inward-facing parabolic inner-bell thermal liner (throat -> exit lip, tag = 2.0).
+    // No duplicated back-faces and no overlapping exit-plane disk!
+    let rings = 8u32;
     let wall_base = vertices.len() as u32;
     for r_idx in 0..=rings {
         let v = r_idx as f32 / rings as f32; // 0 = hot throat, 1 = exit lip
-        let y_row = y_throat + v * ((c[1] + 0.002) - y_throat);
-        let r_row = r_throat + (0.200_f32 - r_throat) * v.powf(0.72);
+        let y_row = y_throat + v * (y_exit - y_throat);
+        let r_row = r_inner_at_t(v);
+        let z_row = z_at_y(y_row);
         for s in 0..=segs {
             let u = s as f32 / segs as f32;
             let phi = u * std::f32::consts::TAU;
@@ -615,7 +633,7 @@ pub fn engine_glow_quads_gimbaled(tvc: &TvcState) -> CpuMesh {
                 position: TvcState::transform_point_with_rot(rot, [
                     c[0] + r_row * phi.cos(),
                     y_row,
-                    c[2] + r_row * phi.sin(),
+                    z_row + r_row * phi.sin(),
                 ]),
                 normal: [2.0, 0.0, 0.0],
                 uv: [u, v],
@@ -629,42 +647,18 @@ pub fn engine_glow_quads_gimbaled(tvc: &TvcState) -> CpuMesh {
             let b = a + 1;
             let d = a + stride;
             let e = d + 1;
-            indices.extend_from_slice(&[a, d, b, b, d, e, a, b, d, b, e, d]);
+            // Single-sided inward winding (visible only when looking into the bore).
+            indices.extend_from_slice(&[a, b, d, b, e, d]);
         }
     }
 
-    // 3. Recessed exit-plane volumetric glow disk so combustion radiance reads clearly from side/below (tag = 1.0).
-    let y_disk = c[1] + 0.014;
-    let r_disk = 0.188_f32;
-    let disk_center = vertices.len() as u32;
-    vertices.push(Vertex {
-        position: TvcState::transform_point_with_rot(rot, [c[0], y_disk + 0.11, c[2]]),
-        normal: [1.0, 0.0, 0.0],
-        uv: [0.5, 0.5],
-    });
-    let disk_ring = vertices.len() as u32;
-    for s in 0..=segs {
-        let phi = (s as f32 / segs as f32) * std::f32::consts::TAU;
-        vertices.push(Vertex {
-            position: TvcState::transform_point_with_rot(rot, [
-                c[0] + r_disk * phi.cos(),
-                y_disk,
-                c[2] + r_disk * phi.sin(),
-            ]),
-            normal: [1.0, 0.0, 0.0],
-            uv: [0.5 + 0.5 * phi.cos(), 0.5 + 0.5 * phi.sin()],
-        });
-    }
-    for s in 0..segs {
-        indices.extend_from_slice(&[disk_center, disk_ring + s, disk_ring + s + 1]);
-    }
-
-    // 4. Inner exit-lip emissive rim band (cherry-orange rim glow, tag = 3.0).
-    let r_lip = 0.195_f32;
+    // 3. Restrained inner exit-lip radiative cherry-orange rim band (tag = 3.0), single-sided inward.
     let lip_base = vertices.len() as u32;
     for row in 0..2u32 {
-        let y_row = if row == 0 { c[1] + 0.003 } else { c[1] + 0.042 };
-        let rr = if row == 0 { r_lip } else { r_lip - 0.008 };
+        let y_row = if row == 0 { y_exit } else { y_exit + 0.036 };
+        let t_row = ((y_throat - y_row) / (y_throat - y_exit)).clamp(0.0, 1.0);
+        let rr = (r_inner_at_t(t_row) + 0.002).min(0.194);
+        let z_row = z_at_y(y_row);
         for s in 0..=segs {
             let u = s as f32 / segs as f32;
             let phi = u * std::f32::consts::TAU;
@@ -672,7 +666,7 @@ pub fn engine_glow_quads_gimbaled(tvc: &TvcState) -> CpuMesh {
                 position: TvcState::transform_point_with_rot(rot, [
                     c[0] + rr * phi.cos(),
                     y_row,
-                    c[2] + rr * phi.sin(),
+                    z_row + rr * phi.sin(),
                 ]),
                 normal: [3.0, 0.0, 0.0],
                 uv: [u, row as f32],
@@ -684,7 +678,7 @@ pub fn engine_glow_quads_gimbaled(tvc: &TvcState) -> CpuMesh {
         let b = lip_base + s + 1;
         let d = lip_base + stride + s;
         let e = lip_base + stride + s + 1;
-        indices.extend_from_slice(&[a, d, b, b, d, e, a, b, d, b, e, d]);
+        indices.extend_from_slice(&[a, d, b, b, d, e]);
     }
 
     CpuMesh {
@@ -706,6 +700,49 @@ mod tests {
     fn prandtl_meyer_nu_inf_gamma_1_4_matches_plan_18_13() {
         let deg = prandtl_meyer_nu_inf(1.4).to_degrees();
         assert!((deg - 130.454).abs() < 0.05, "nu_inf = {deg} deg");
+    }
+
+    #[test]
+    fn engine_glow_mesh_stays_strictly_inside_cad_outer_bell() {
+        let asset_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/lander");
+        let lander = crate::lander::load_lander(&asset_dir).expect("lander assets");
+        let (_, bell_opt) = lander.split_main_engine_bell();
+        let bell = bell_opt.expect("bell mesh");
+        let [cx, cz] = BELL_AXIS_XZ;
+
+        // Collect outer bell shell radii & centroids binned by y.
+        let glow = engine_glow_quads_gimbaled(&TvcState::default());
+        assert!(!glow.vertices.is_empty());
+        for v in &glow.vertices {
+            let y = v.position[1];
+            assert!(y <= 0.706, "glow vertex y={y:.4} exceeds 0.705 m throat ceiling");
+            let mut min_outer_r = f32::INFINITY;
+            let mut z_sum = 0.0f32;
+            let mut z_cnt = 0u32;
+            for bv in &bell.vertices {
+                if (bv.position[1] - y).abs() < 0.025 {
+                    z_sum += bv.position[2];
+                    z_cnt += 1;
+                }
+            }
+            let z_center = if z_cnt > 0 { z_sum / z_cnt as f32 } else { cz };
+            let gr = (v.position[0] - cx).hypot(v.position[2] - z_center);
+            for bv in &bell.vertices {
+                if (bv.position[1] - y).abs() < 0.030 {
+                    let br = (bv.position[0] - cx).hypot(bv.position[2] - z_center);
+                    let rad_dot = bv.normal[0] * (bv.position[0] - cx) + bv.normal[2] * (bv.position[2] - z_center);
+                    if rad_dot > 0.0 {
+                        min_outer_r = min_outer_r.min(br);
+                    }
+                }
+            }
+            if min_outer_r.is_finite() {
+                assert!(
+                    gr <= min_outer_r - 0.008,
+                    "glow vertex y={y:.4} r={gr:.4} too close to/outside CAD outer r={min_outer_r:.4}"
+                );
+            }
+        }
     }
 
     #[test]

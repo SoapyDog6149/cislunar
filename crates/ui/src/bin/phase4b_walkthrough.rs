@@ -90,7 +90,7 @@ fn main() {
     nom.increase_warp(); // 4x
     nom.increase_warp(); // 8x
     assert_eq!(nom.manual_warp, 8.0);
-    nom.adaptive_warp = true;
+    nom.manual_warp = 10.0;
     nom.camera.set_preset(CameraPreset::CrossLightHero, nom.current_telem().hat_m);
     nom.step_and_render(1.0 / 30.0);
     assert!(nom.current_telem().t_s > t_paused);

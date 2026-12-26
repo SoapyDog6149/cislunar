@@ -543,29 +543,29 @@ pub fn epoch_presets() -> Vec<EpochPreset> {
     ]
 }
 
-/// Keplerian orbital elements synced with apolune/perilune altitudes.
+/// Keplerian orbital elements synced with apoapsis/periapsis altitudes.
 #[derive(Debug, Clone, Copy)]
 pub struct OrbitalElements {
-    pub apolune_alt_km: f64,
-    pub perilune_alt_km: f64,
+    pub apoapsis_alt_km: f64,
+    pub periapsis_alt_km: f64,
     pub semi_major_axis_km: f64,
     pub eccentricity: f64,
     pub inclination_deg: f64,
     pub raan_deg: f64,
-    pub arg_perilune_deg: f64,
+    pub arg_periapsis_deg: f64,
     pub true_anomaly_deg: f64,
 }
 
 impl Default for OrbitalElements {
     fn default() -> Self {
         let mut el = Self {
-            apolune_alt_km: 120.0,
-            perilune_alt_km: 100.0,
+            apoapsis_alt_km: 120.0,
+            periapsis_alt_km: 100.0,
             semi_major_axis_km: 0.0,
             eccentricity: 0.0,
             inclination_deg: 90.0,
             raan_deg: 0.0,
-            arg_perilune_deg: 0.0,
+            arg_periapsis_deg: 0.0,
             true_anomaly_deg: 0.0,
         };
         el.sync_from_apsides();
@@ -574,14 +574,14 @@ impl Default for OrbitalElements {
 }
 
 impl OrbitalElements {
-    /// Update `(a, e)` from `(apolune_alt_km, perilune_alt_km)`.
+    /// Update `(a, e)` from `(apoapsis_alt_km, periapsis_alt_km)`.
     pub fn sync_from_apsides(&mut self) {
-        self.perilune_alt_km = self.perilune_alt_km.max(0.0);
-        if self.apolune_alt_km < self.perilune_alt_km {
-            self.apolune_alt_km = self.perilune_alt_km;
+        self.periapsis_alt_km = self.periapsis_alt_km.max(0.0);
+        if self.apoapsis_alt_km < self.periapsis_alt_km {
+            self.apoapsis_alt_km = self.periapsis_alt_km;
         }
-        let rp = LUNAR_RADIUS_KM + self.perilune_alt_km;
-        let ra = LUNAR_RADIUS_KM + self.apolune_alt_km;
+        let rp = LUNAR_RADIUS_KM + self.periapsis_alt_km;
+        let ra = LUNAR_RADIUS_KM + self.apoapsis_alt_km;
         self.semi_major_axis_km = 0.5 * (ra + rp);
         self.eccentricity = if ra + rp > 0.0 {
             ((ra - rp) / (ra + rp)).clamp(0.0, 0.99)
@@ -590,7 +590,7 @@ impl OrbitalElements {
         };
     }
 
-    /// Update `(apolune_alt_km, perilune_alt_km)` from `(a, e)`.
+    /// Update `(apoapsis_alt_km, periapsis_alt_km)` from `(a, e)`.
     pub fn sync_from_ae(&mut self) {
         self.eccentricity = self.eccentricity.clamp(0.0, 0.95);
         let min_a = LUNAR_RADIUS_KM / (1.0 - self.eccentricity).max(0.05);
@@ -599,8 +599,8 @@ impl OrbitalElements {
         }
         let rp = self.semi_major_axis_km * (1.0 - self.eccentricity);
         let ra = self.semi_major_axis_km * (1.0 + self.eccentricity);
-        self.perilune_alt_km = (rp - LUNAR_RADIUS_KM).max(0.0);
-        self.apolune_alt_km = (ra - LUNAR_RADIUS_KM).max(self.perilune_alt_km);
+        self.periapsis_alt_km = (rp - LUNAR_RADIUS_KM).max(0.0);
+        self.apoapsis_alt_km = (ra - LUNAR_RADIUS_KM).max(self.periapsis_alt_km);
     }
 }
 
@@ -665,11 +665,11 @@ pub fn default_vehicle() -> VehicleManifest {
         id: "nova-c-im3".to_owned(),
         display_name: "Nova-C IM-3".to_owned(),
         agency_or_operator: "Intuitive Machines".to_owned(),
-        dry_mass_kg: 675.0,
+        dry_mass_kg: 940.0,
         propellant_mass_kg: 860.0,
         payload_mass_kg: 92.0,
-        main_engine_thrust_n: 3100.0,
-        nozzle_isp_s: 360.0,
+        main_engine_thrust_n: 4000.0,
+        nozzle_isp_s: 335.0,
         summary: "Methalox lunar lander configured for powered descent to Reiner Gamma.".to_owned(),
     }
 }
@@ -683,11 +683,15 @@ pub fn default_scenario() -> ScenarioManifest {
         latitude_deg: 7.50,
         longitude_deg: -58.90,
         epoch_utc: "2026-03-14 04:12 UTC".to_owned(),
+        epoch_jd_utc: sim::ephemeris::SimEpoch::parse_utc_iso("2026-03-14 04:12 UTC")
+            .map(|e| e.epoch_jd_utc),
+        illum_manual_override: false,
+        solar_elevation_deg: 8.4,
         starting_altitude_km: 15.0,
         lighting_summary: "Low Sun · 8.4° Grazing".to_owned(),
         start_phase_id: "pdi".to_owned(),
-        apolune_alt_km: 120.0,
-        perilune_alt_km: 100.0,
+        apoapsis_alt_km: 120.0,
+        periapsis_alt_km: 100.0,
         inclination_deg: 28.5,
     }
 }

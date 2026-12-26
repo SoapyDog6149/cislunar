@@ -397,6 +397,37 @@ pub struct LookdevFrame {
     pub backend_name: String,
 }
 
+/// Runtime render settings applied live by `LookdevSession` (wired from UI Settings / CLI flags).
+#[derive(Clone, Copy, Debug)]
+pub struct LookdevRuntimeSettings {
+    pub fx_shadows: bool,
+    pub fx_bloom: bool,
+    pub fx_psi_dust: bool,
+    pub auto_ev: bool,
+    pub ev_trim: f32,
+    pub terrain_lod_scale: f32,
+    pub epoch_jd_utc: Option<f64>,
+    pub sun_glare_strength: f32,
+    /// When true, Auto-EV adapts immediately in 1 frame (ideal for single-shot lookdev captures).
+    pub instant_ev: bool,
+}
+
+impl Default for LookdevRuntimeSettings {
+    fn default() -> Self {
+        Self {
+            fx_shadows: true,
+            fx_bloom: true,
+            fx_psi_dust: true,
+            auto_ev: true,
+            ev_trim: 0.0,
+            terrain_lod_scale: 1.0,
+            epoch_jd_utc: None,
+            sun_glare_strength: 1.0,
+            instant_ev: false,
+        }
+    }
+}
+
 
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1469,6 +1500,7 @@ struct OffscreenTargets {
     width: u32,
     height: u32,
     sample_count: u32,
+    hdr_sample_count: u32,
     color_tex: wgpu::Texture,
     color_view: wgpu::TextureView,
     blit_bg: wgpu::BindGroup,
@@ -1478,6 +1510,8 @@ struct OffscreenTargets {
     msaa_color_view: Option<wgpu::TextureView>,
     depth_tex: wgpu::Texture,
     depth_view: wgpu::TextureView,
+    hdr_depth_tex: wgpu::Texture,
+    hdr_depth_view: wgpu::TextureView,
     post_aa_bg: wgpu::BindGroup,
     readback_ring: Vec<ReadbackSlot>,
     ring_cursor: usize,
@@ -1493,6 +1527,7 @@ impl OffscreenTargets {
         width: u32,
         height: u32,
         sample_count: u32,
+        hdr_sample_count: u32,
         color_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
     ) -> Self {
@@ -1547,6 +1582,17 @@ impl OffscreenTargets {
             view_formats: &[],
         });
         let depth_view = depth_tex.create_view(&Default::default());
+        let hdr_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lookdev-hdr-depth-cached"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: hdr_sample_count,
+            dimension: wgpu::TextureDimension::D2,
+            format: depth_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let hdr_depth_view = hdr_depth_tex.create_view(&Default::default());
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let unpadded = width * 4;
         let padded = (unpadded + align - 1) / align * align;
@@ -1564,6 +1610,7 @@ impl OffscreenTargets {
             width,
             height,
             sample_count,
+            hdr_sample_count,
             color_tex,
             color_view,
             blit_bg,
@@ -1573,6 +1620,8 @@ impl OffscreenTargets {
             msaa_color_view,
             depth_tex,
             depth_view,
+            hdr_depth_tex,
+            hdr_depth_view,
             post_aa_bg,
             readback_ring,
             ring_cursor: 0,
@@ -1669,6 +1718,7 @@ pub struct LookdevSession {
     pub gpu: GpuContext,
     pub aniso_active: u16,
     pub sample_count: u32,
+    pub hdr_sample_count: u32,
     lander: lander::LanderCpu,
     uniform_buffer: wgpu::Buffer,
     frame_bgl: wgpu::BindGroupLayout,
@@ -1701,9 +1751,18 @@ pub struct LookdevSession {
     stencil_mask_pipeline: wgpu::RenderPipeline,
     underlay_pipeline: wgpu::RenderPipeline,
     plume_pipeline: wgpu::RenderPipeline,
+    pipeline_hdr: wgpu::RenderPipeline,
+    stencil_mask_pipeline_hdr: wgpu::RenderPipeline,
+    underlay_pipeline_hdr: wgpu::RenderPipeline,
+    plume_pipeline_hdr: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
+    geo_detail: crate::geo_detail::GeoDetailGpu,
+    sun_renderer: crate::sun::SunRenderer,
+    post_hdr: crate::post_hdr::PostHdrRenderer,
     earth_pass: Option<crate::earth::EarthPass>,
     star_renderer: Option<crate::stars::StarRenderer>,
+    star_catalog: Option<Vec<crate::stars::CatalogStar>>,
+    last_star_jd_utc: f64,
     rock_renderer: crate::rocks::RockRenderer,
     pri_dust_renderer: crate::pri_dust::PriDustRenderer,
     post_aa_renderer: crate::vfx::PostAaRenderer,
@@ -1735,6 +1794,8 @@ pub struct LookdevSession {
     collar_cache_skipped: u64,
     /// Cached 5760x2880 WAC albedo GPU view (decode+upload once, not every frame).
     wac_global_albedo_view: Option<wgpu::TextureView>,
+    /// De-shaded global WAC albedo with 180/270-deg baked-shadow meridian seams removed (HDR mode).
+    wac_global_albedo_deshaded_view: Option<wgpu::TextureView>,
     /// Cached 1x1 flat-gray albedo for DIAG paths.
     flat_gray_albedo_view: Option<wgpu::TextureView>,
     /// Cached surround albedo (path + view) for Near-band collar detail.
@@ -1764,6 +1825,7 @@ pub struct LookdevSession {
     bell_mat_bg: wgpu::BindGroup,
     active_collar_tier: Option<moon_globe::CollarTier>,
     active_globe_band: Option<GlobeLodBand>,
+    pub runtime_settings: LookdevRuntimeSettings,
 }
 
 struct RockWorldCache {
@@ -2142,16 +2204,12 @@ impl LookdevSession {
 
         let shadow_res: u32 = match settings.tier {
             crate::QualityTier::Low => 1024,
-            _ => 2048,
+            crate::QualityTier::Medium => 2048,
+            crate::QualityTier::High => 2048,
+            crate::QualityTier::Ultra => 3072,
         };
-        let shadow_res_csm: u32 = match settings.tier {
-            crate::QualityTier::Low => 1024,
-            _ => 3072,
-        };
-        let shadow_res_high_alt: u32 = match settings.tier {
-            crate::QualityTier::Low => 1024,
-            _ => 4096,
-        };
+        let shadow_res_csm: u32 = settings.shadow_res_csm;
+        let shadow_res_high_alt: u32 = settings.shadow_res_macro;
         let shadow_tex_single = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("lookdev-shadow-single"),
             size: wgpu::Extent3d { width: shadow_res, height: shadow_res, depth_or_array_layers: 1 },
@@ -2494,19 +2552,32 @@ impl LookdevSession {
         let (plume_mat_ubuf, plume_mat_bg) = make_persistent_mat(MaterialUniforms::plume(), "vacuum_plume_persistent");
         base_material_bgs.insert("vacuum_plume".into(), plume_mat_bg.clone());
 
+        let geo_detail = crate::geo_detail::GeoDetailGpu::build(
+            device,
+            queue,
+            settings.detail_tex_res,
+            gpu.bc_supported,
+            aniso_u16,
+        );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("lookdev"),
             source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("shader.wgsl"))),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("lookdev-pl"),
-            bind_group_layouts: &[&frame_bgl, &tex_bgl],
+            bind_group_layouts: &[&frame_bgl, &tex_bgl, &geo_detail.bgl],
             push_constant_ranges: &[],
         });
         let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let hdr_format = wgpu::TextureFormat::Rgba16Float;
         let color_msaa4 = gpu
             .adapter
             .get_texture_format_features(color_format)
+            .flags
+            .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4);
+        let hdr_msaa4 = gpu
+            .adapter
+            .get_texture_format_features(hdr_format)
             .flags
             .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4);
         let depth_msaa4 = gpu
@@ -2519,161 +2590,150 @@ impl LookdevSession {
         } else {
             1
         };
+        let hdr_sample_count = if sample_count == 4 && hdr_msaa4 {
+            4
+        } else {
+            1
+        };
         // True reversed-Z floating-point depth eliminates far-zoom Z-fighting at 1,000-5,000 km.
         let depth_format = wgpu::TextureFormat::Depth32Float;
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("lookdev-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Vertex::layout()],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                front_face: wgpu::FrontFace::Ccw,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::GreaterEqual,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState { count: sample_count, mask: !0, alpha_to_coverage_enabled: false },
-            multiview: None,
-            cache: None,
-        });
-        let stencil_mask_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("lookdev-nac-stencil"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Vertex::layout()],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_nac_stencil"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::empty(),
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                front_face: wgpu::FrontFace::Ccw,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::Always,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState { count: sample_count, mask: !0, alpha_to_coverage_enabled: false },
-            multiview: None,
-            cache: None,
-        });
-        let underlay_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("lookdev-underlay"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Vertex::layout()],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                front_face: wgpu::FrontFace::Ccw,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::GreaterEqual,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState { count: sample_count, mask: !0, alpha_to_coverage_enabled: false },
-            multiview: None,
-            cache: None,
-        });
-        let plume_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("lookdev-plume"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Vertex::layout()],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            // Mode 3/4 output pre-multiplied emissive RGB with alpha=0.0; One+One preserves full emission.
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent::OVER,
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                front_face: wgpu::FrontFace::Ccw,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::GreaterEqual,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState { count: sample_count, mask: !0, alpha_to_coverage_enabled: false },
-            multiview: None,
-            cache: None,
-        });
+        let make_main_pl = |label: &str, fmt: wgpu::TextureFormat, msaa: u32| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Vertex::layout()],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: fmt,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::GreaterEqual,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: msaa, mask: !0, alpha_to_coverage_enabled: false },
+                multiview: None,
+                cache: None,
+            })
+        };
+        let make_stencil_pl = |label: &str, fmt: wgpu::TextureFormat, msaa: u32| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Vertex::layout()],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_nac_stencil"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: fmt,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::empty(),
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: false,
+                    depth_compare: wgpu::CompareFunction::Always,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: msaa, mask: !0, alpha_to_coverage_enabled: false },
+                multiview: None,
+                cache: None,
+            })
+        };
+        let make_plume_pl = |label: &str, fmt: wgpu::TextureFormat, msaa: u32| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Vertex::layout()],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: fmt,
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                // Mode 3/4 output pre-multiplied emissive RGB with alpha=0.0; One+One preserves full emission.
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent::OVER,
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: false,
+                    depth_compare: wgpu::CompareFunction::GreaterEqual,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: msaa, mask: !0, alpha_to_coverage_enabled: false },
+                multiview: None,
+                cache: None,
+            })
+        };
+
+        let pipeline = make_main_pl("lookdev-pipeline", color_format, sample_count);
+        let stencil_mask_pipeline = make_stencil_pl("lookdev-nac-stencil", color_format, sample_count);
+        let underlay_pipeline = make_main_pl("lookdev-underlay", color_format, sample_count);
+        let plume_pipeline = make_plume_pl("lookdev-plume", color_format, sample_count);
+
+        let pipeline_hdr = make_main_pl("lookdev-pipeline-hdr", hdr_format, hdr_sample_count);
+        let stencil_mask_pipeline_hdr = make_stencil_pl("lookdev-nac-stencil-hdr", hdr_format, hdr_sample_count);
+        let underlay_pipeline_hdr = make_main_pl("lookdev-underlay-hdr", hdr_format, hdr_sample_count);
+        let plume_pipeline_hdr = make_plume_pl("lookdev-plume-hdr", hdr_format, hdr_sample_count);
+
+        let sun_renderer = crate::sun::SunRenderer::new(device, hdr_format, depth_format, hdr_sample_count);
+        let post_hdr = crate::post_hdr::PostHdrRenderer::new(device, queue, 1280, 720, hdr_sample_count, color_format);
+
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("lookdev-shadow"),
             layout: Some(&pipeline_layout),
@@ -2711,9 +2771,9 @@ impl LookdevSession {
         );
         let earth_pass = if earth_path.is_file() && cloud_path.is_file() {
             let (dummy_sky, _) = crate::earth::lookdev_sky_from_env();
-            let shell_steps = if matches!(settings.tier, crate::QualityTier::Low) { 4 } else { 8 };
+            let shell_steps = settings.earth_shell_steps;
             let eu = crate::earth::EarthUniforms::build(&dummy_sky, Mat4::IDENTITY, DVec3::Z * MOON_RADIUS_M, 1.0, shell_steps);
-            match crate::earth::build_earth_pass_msaa(device, queue, assets_root, color_format, depth_format, &eu, sample_count) {
+            match crate::earth::build_earth_pass_msaa_hdr(device, queue, assets_root, color_format, depth_format, &eu, sample_count, hdr_sample_count) {
                 Ok(p) => Some(p),
                 Err(e) => return Err(LookdevError::Image(e)),
             }
@@ -2721,30 +2781,37 @@ impl LookdevSession {
             None
         };
 
-        // BSC5 starfield loaded & uploaded once.
-        let star_renderer = {
+        // BSC5 starfield loaded & uploaded once (catalog kept for live UTC epoch star rotation).
+        let (sky_epoch_init, _) = crate::earth::lookdev_sky_from_env();
+        let last_star_jd_utc = sky_epoch_init.jd_utc;
+        let (star_renderer, star_catalog) = {
             let p = assets_root.join(crate::stars::BSC5_REL);
             match crate::stars::load_bsc5(&p) {
                 Ok(c) if !c.is_empty() => {
-                    let (sky_epoch, _) = crate::earth::lookdev_sky_from_env();
-                    let instances = crate::stars::instances_at_jd(&c, sky_epoch.jd_utc);
+                    let instances = crate::stars::instances_at_jd(&c, last_star_jd_utc);
                     eprintln!("stars: cached {} (V <= {}) from {}", c.len(), crate::stars::MAX_VMAG, p.display());
-                    Some(crate::stars::StarRenderer::new_msaa(device, color_format, depth_format, &instances, sample_count))
+                    (
+                        Some(crate::stars::StarRenderer::new_msaa_hdr(device, color_format, depth_format, &instances, sample_count, hdr_sample_count)),
+                        Some(c),
+                    )
                 }
-                _ => None,
+                _ => (None, None),
             }
         };
 
-        let rock_renderer = crate::rocks::RockRenderer::new_msaa(
+        let rock_renderer = crate::rocks::RockRenderer::new_msaa_hdr(
             device,
             &shader,
             &frame_bgl,
+            &tex_bgl,
+            &geo_detail.bgl,
             color_format,
             depth_format,
             wgpu::TextureFormat::Depth32Float,
             sample_count,
+            hdr_sample_count,
         );
-        let pri_dust_renderer = crate::pri_dust::PriDustRenderer::new_msaa(device, color_format, depth_format, sample_count);
+        let pri_dust_renderer = crate::pri_dust::PriDustRenderer::new_msaa_hdr(device, color_format, depth_format, sample_count, hdr_sample_count);
         let post_aa_renderer = crate::vfx::PostAaRenderer::new(device, color_format);
         let blit_hud = BlitHudResources::new(device, color_format);
         let toroidal_cache = crate::toroidal::ToroidalCache::new();
@@ -2761,12 +2828,15 @@ impl LookdevSession {
         let global_sldem = moon_globe::GlobalSldem::load_optional(assets_root).map(std::sync::Arc::new);
 
         eprintln!(
-            "LookdevSession initialized once: adapter={:?} backend={:?} tier={} aniso={}x msaa={}x in {:.1} ms",
+            "LookdevSession initialized once: adapter={:?} backend={:?} tier={} aniso={}x msaa={}x hdr_msaa={}x geo_detail={}² ({:.1} MiB) in {:.1} ms",
             gpu.adapter_info.name,
             gpu.adapter_info.backend,
             settings.tier.as_str(),
             aniso_u16,
             sample_count,
+            hdr_sample_count,
+            geo_detail.size,
+            geo_detail.vram_bytes as f64 / (1024.0 * 1024.0),
             t_init.elapsed().as_secs_f64() * 1e3
         );
 
@@ -2774,6 +2844,7 @@ impl LookdevSession {
             gpu,
             aniso_active: aniso_u16,
             sample_count,
+            hdr_sample_count,
             lander,
             uniform_buffer,
             frame_bgl,
@@ -2806,9 +2877,18 @@ impl LookdevSession {
             stencil_mask_pipeline,
             underlay_pipeline,
             plume_pipeline,
+            pipeline_hdr,
+            stencil_mask_pipeline_hdr,
+            underlay_pipeline_hdr,
+            plume_pipeline_hdr,
             shadow_pipeline,
+            geo_detail,
+            sun_renderer,
+            post_hdr,
             earth_pass,
             star_renderer,
+            star_catalog,
+            last_star_jd_utc,
             rock_renderer,
             pri_dust_renderer,
             post_aa_renderer,
@@ -2833,6 +2913,7 @@ impl LookdevSession {
             collar_cache_misses: 0,
             collar_cache_skipped: 0,
             wac_global_albedo_view: None,
+            wac_global_albedo_deshaded_view: None,
             flat_gray_albedo_view: None,
             surround_albedo_cache: None,
             rock_world_cache: None,
@@ -2854,6 +2935,7 @@ impl LookdevSession {
             bell_mat_bg,
             active_collar_tier: None,
             active_globe_band: None,
+            runtime_settings: LookdevRuntimeSettings::default(),
         })
     }
 
@@ -3070,7 +3152,32 @@ impl LookdevSession {
         let settings = self.gpu.settings.clone();
         if req.width == 0 || req.height == 0 { return Err(LookdevError::Image("invalid zero render target dimensions".into())); }
         let lander = &self.lander;
-        let (sky, _sky_label) = crate::earth::lookdev_sky_from_env();
+        let is_llo_parity = matches!(req.view, LookdevView::LowLunarOrbit)
+            && req.camera_override.is_none()
+            && req.live_sim_pose.is_none();
+        let geo_u = if is_llo_parity {
+            crate::geo_detail::GeoDetailUniforms::legacy_llo_parity()
+        } else {
+            crate::geo_detail::GeoDetailUniforms::hdr_for_settings(&settings)
+        };
+        self.geo_detail.update_uniforms(queue, &geo_u);
+
+        let (sky, _sky_label) = if !is_llo_parity {
+            if let Some(jd) = self.runtime_settings.epoch_jd_utc {
+                (sim::ephemeris::lunar_sky(jd), "runtime-epoch".to_string())
+            } else {
+                crate::earth::lookdev_sky_from_env()
+            }
+        } else {
+            crate::earth::lookdev_sky_from_env()
+        };
+        if !is_llo_parity && (sky.jd_utc - self.last_star_jd_utc).abs() > (60.0 / 86_400.0) {
+            if let (Some(stars), Some(cat)) = (&mut self.star_renderer, &self.star_catalog) {
+                let instances = crate::stars::instances_at_jd(cat, sky.jd_utc);
+                stars.update_instances(queue, &instances);
+                self.last_star_jd_utc = sky.jd_utc;
+            }
+        }
 
     let (eye, target, z_near, fovy_deg, sun_dir, ambient, exposure) = match req.view {
         LookdevView::EarthLimb => {
@@ -3442,10 +3549,12 @@ impl LookdevSession {
     // Ray-check camera -> target line-of-sight against L8 .pak DEM + sparse crater bowls
     // in low-altitude / touchdown / footpad views so intervening terrain ridges never occlude
     // the lander or footpads at any arbitrary lunar landing site.
-    let eye = if matches!(
-        req.view,
-        LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup | LookdevView::DescentPri2m
-    ) {
+    let eye = if req.live_sim_pose.is_none()
+        && matches!(
+            req.view,
+            LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup | LookdevView::DescentPri2m
+        )
+    {
         if let Some(te) = self.pak_terrain_eval.as_ref() {
             let min_clear_m = if matches!(req.view, LookdevView::FootpadCloseup) {
                 0.35_f64
@@ -3708,7 +3817,11 @@ impl LookdevSession {
             let site_r_approx = MOON_RADIUS_M - 1_765.0;
             let alt_m = eye.length() - site_r_approx;
             let active_site_deg = if let Some(pose) = req.camera_override {
-                let d = pose.target.normalize();
+                let d = if pose.target.length_squared() > 1.0 {
+                    pose.target.normalize()
+                } else {
+                    pose.eye.normalize()
+                };
                 (
                     d.y.clamp(-1.0, 1.0).asin().to_degrees(),
                     d.z.atan2(d.x).to_degrees().rem_euclid(360.0),
@@ -3993,8 +4106,13 @@ impl LookdevSession {
                                 let (tx, rx) = std::sync::mpsc::channel();
                                 self.collar_worker_rx = Some(rx);
                                 self.collar_worker_in_flight_key = Some(key);
+                                let collar_density = if is_llo_parity {
+                                    1.0
+                                } else {
+                                    settings.collar_density_scale * self.runtime_settings.terrain_lod_scale
+                                };
                                 std::thread::spawn(move || {
-                                    let levels = tier.levels();
+                                    let levels = tier.scaled_levels(collar_density);
                                     if let Ok((mut collar_mesh, mut pos64, tj)) =
                                         moon_globe::build_dyadic_collar_with_tjunctions(
                                             &ldem_arc,
@@ -4002,7 +4120,7 @@ impl LookdevSession {
                                             None,
                                             c_lat,
                                             c_lon,
-                                            levels,
+                                            &levels,
                                         )
                                     {
                                         if let Some(pak_reader) = pak_opt {
@@ -4047,7 +4165,12 @@ impl LookdevSession {
                         } else {
                             self.collar_cache_misses += 1;
                             let t_build = std::time::Instant::now();
-                            let levels = tier.levels();
+                            let collar_density = if is_llo_parity {
+                                1.0
+                            } else {
+                                settings.collar_density_scale * self.runtime_settings.terrain_lod_scale
+                            };
+                            let levels = tier.scaled_levels(collar_density);
                             let (mut collar_mesh, mut pos64, tj) =
                                 if let Some(ref ldem) = self.global_ldem {
                                     moon_globe::build_dyadic_collar_with_tjunctions(
@@ -4056,7 +4179,7 @@ impl LookdevSession {
                                         None,
                                         c_lat,
                                         c_lon,
-                                        levels,
+                                        &levels,
                                     )
                                     .map_err(LookdevError::Globe)?
                                 } else {
@@ -4069,7 +4192,7 @@ impl LookdevSession {
                                         None,
                                         c_lat,
                                         c_lon,
-                                        levels,
+                                        &levels,
                                     )
                                     .map_err(LookdevError::Globe)?
                                 };
@@ -4201,7 +4324,7 @@ impl LookdevSession {
                 .expect("coarse globe cache filled");
             let t_wac = std::time::Instant::now();
             if self.wac_global_albedo_view.is_none() {
-                let (w, h, pix) = load_rgba8(&wac_path)?;
+                let (w, h, mut pix) = load_rgba8(&wac_path)?;
                 let view = upload_rgba_texture_srgb_mipmapped(
                     device,
                     queue,
@@ -4210,13 +4333,25 @@ impl LookdevSession {
                     &pix,
                     "wac_global_albedo_cached",
                 )?;
+                self.wac_global_albedo_view = Some(view);
+                if let Some(ref ldem) = self.global_ldem {
+                    moon_globe::deshade_wac_global_albedo(&mut pix, w, h, ldem);
+                }
+                let view_ds = upload_rgba_texture_srgb_mipmapped(
+                    device,
+                    queue,
+                    w,
+                    h,
+                    &pix,
+                    "wac_global_albedo_deshaded_cached",
+                )?;
                 eprintln!(
-                    "cached WAC global albedo {}x{} once in {:.1} ms",
+                    "cached WAC global albedo {}x{} (+ deshaded) once in {:.1} ms",
                     w,
                     h,
                     t_wac.elapsed().as_secs_f64() * 1000.0
                 );
-                self.wac_global_albedo_view = Some(view);
+                self.wac_global_albedo_deshaded_view = Some(view_ds);
             }
             if self.flat_gray_albedo_view.is_none() {
                 let view = upload_rgba_texture(
@@ -4309,9 +4444,18 @@ impl LookdevSession {
             // t201: camera-centered toroidal streaming replaces the static 4096 atlas.
             let mut toroidal_active = false;
             if use_local_sldem_n {
-                let max_faces = match req.view {
-                    LookdevView::LowLunarOrbit | LookdevView::LowSunLimb | LookdevView::NearField | LookdevView::NearFieldLowSun => 2,
-                    _ => 1,
+                let max_faces = if alt_m > 25_000.0
+                    || matches!(
+                        req.view,
+                        LookdevView::LowLunarOrbit
+                            | LookdevView::LowSunLimb
+                            | LookdevView::NearField
+                            | LookdevView::NearFieldLowSun
+                    )
+                {
+                    2
+                } else {
+                    1
                 };
                 // High-speed PDI velocity-lead toroidal prefetch: shift 5x5 window focus forward
                 // along horizontal velocity so horizon tiles decode well before entering the silhouette.
@@ -4333,7 +4477,7 @@ impl LookdevSession {
                     }
                     self.prev_eye_world = Some(eye_out);
                 }
-                let tor_stats = if req.live_sim_pose.is_some() {
+                let tor_stats = if req.live_sim_pose.is_some() && req.out_png.is_none() {
                     let is_cold = self.toroidal_cache.albedo_view().is_none()
                         || self.toroidal_cache.height_view().is_none();
                     let budget_ms = if is_cold { 120.0 } else if tor_lead_active { 3.5 } else { 2.5 };
@@ -4448,6 +4592,11 @@ impl LookdevSession {
                     eprintln!("DIAG flat albedo: globe -> gray 128 (relief lighting, no globe grade)");
                 }
                 self.flat_gray_albedo_view.as_ref().expect("flat gray cached")
+            } else if !is_llo_parity {
+                self.wac_global_albedo_deshaded_view
+                    .as_ref()
+                    .or(self.wac_global_albedo_view.as_ref())
+                    .expect("wac albedo cached")
             } else {
                 self.wac_global_albedo_view.as_ref().expect("wac albedo cached")
             };
@@ -4580,8 +4729,14 @@ impl LookdevSession {
                     }
                     let collar_albedo_view = if toroidal_active {
                         self.toroidal_cache.albedo_view().unwrap().clone()
+                    } else if !is_llo_parity {
+                        self.wac_global_albedo_deshaded_view
+                            .as_ref()
+                            .or(self.wac_global_albedo_view.as_ref())
+                            .expect("wac albedo cached")
+                            .clone()
                     } else {
-                        // Reuse the once-cached WAC view (collar_albedo is the same equirect).
+                        // Reuse the once-cached raw WAC view for bit-exact LLO parity.
                         self.wac_global_albedo_view
                             .as_ref()
                             .expect("wac albedo cached")
@@ -4633,7 +4788,14 @@ impl LookdevSession {
                     .as_ref()
                     .map(|(_, v)| v)
                     .expect("surround albedo must be pre-cached");
-                let wac_view = self.wac_global_albedo_view.as_ref().expect("wac albedo cached");
+                let wac_view = if !is_llo_parity {
+                    self.wac_global_albedo_deshaded_view
+                        .as_ref()
+                        .or(self.wac_global_albedo_view.as_ref())
+                        .expect("wac albedo cached")
+                } else {
+                    self.wac_global_albedo_view.as_ref().expect("wac albedo cached")
+                };
                 let mut m = MaterialUniforms::underlay_with_surround(&settings, surround_half_m);
                 m.detail_strength = surface_detail_strength;
                 m.detail_tiling = 4096.0;
@@ -5594,21 +5756,31 @@ impl LookdevSession {
                     "nasa_lunar_global",
                 )?
             } else {
-                let (w, h, pix) = load_rgba8(&globe.albedo_path)?;
-                let orb_albedo_view = upload_rgba_texture_srgb_mipmapped(
-                    device,
-                    queue,
-                    w,
-                    h,
-                    &pix,
-                    "nasa_lunar_global_mipped",
-                )?;
+                if self.wac_global_albedo_deshaded_view.is_none() {
+                    let (w, h, mut pix) = load_rgba8(&globe.albedo_path)?;
+                    if let Some(ref ldem) = self.global_ldem {
+                        moon_globe::deshade_wac_global_albedo(&mut pix, w, h, ldem);
+                    }
+                    let view_ds = upload_rgba_texture_srgb_mipmapped(
+                        device,
+                        queue,
+                        w,
+                        h,
+                        &pix,
+                        "nasa_lunar_global_deshaded_mipped",
+                    )?;
+                    self.wac_global_albedo_deshaded_view = Some(view_ds);
+                }
+                let orb_albedo_view = self
+                    .wac_global_albedo_deshaded_view
+                    .as_ref()
+                    .expect("deshaded wac albedo cached");
                 make_material_bind_group(
                     device,
                     queue,
                     &tex_bgl,
                     &globe_sampler,
-                    &orb_albedo_view,
+                    orb_albedo_view,
                     &detail_neutral,
                     &micro_regolith_packed_view,
                     &surface_detail_view,
@@ -5650,8 +5822,9 @@ impl LookdevSession {
 
         // Update cached Earth uniforms for this frame's camera.
         if let Some(ref earth) = self.earth_pass {
-            let shell_steps = if matches!(settings.tier, crate::QualityTier::Low) { 4 } else { 8 };
-            let eu = crate::earth::EarthUniforms::build(&sky, view_proj, eye, exposure, shell_steps);
+            let shell_steps = settings.earth_shell_steps;
+            let earth_exp = if is_llo_parity { exposure } else { -1.0_f32 };
+            let eu = crate::earth::EarthUniforms::build(&sky, view_proj, eye, earth_exp, shell_steps);
             earth.update_uniforms(queue, &eu);
         }
         let earth_pass = &self.earth_pass;
@@ -5672,7 +5845,8 @@ impl LookdevSession {
             let nav_override = std::env::var("NOVA_STARS_NAV").as_deref() == Ok("1");
             let up_eye = Vec3::new(eye_out.x as f32, eye_out.y as f32, eye_out.z as f32).normalize();
             let sun_above_horizon = sun_dir.dot(up_eye) > 0.0;
-            let star_gain = if is_surface_view && sun_above_horizon && !nav_override { 0.0_f32 } else { 1.0_f32 };
+            let base_gain = if is_llo_parity { 1.0_f32 } else { 0.56_f32 };
+            let star_gain = if is_surface_view && sun_above_horizon && !nav_override { 0.0_f32 } else { base_gain };
             stars.update_uniforms(queue, view_proj, [req.width as f32, req.height as f32], star_gain);
         }
         let star_pass = &self.star_renderer;
@@ -5943,6 +6117,7 @@ impl LookdevSession {
                         }
                     }
                 }
+                let pri_exp = if is_llo_parity { exposure } else { -1.0_f32 };
                 let state = crate::pri_dust::PriDustState {
                     hat_m: sp.hat_m as f32,
                     throttle: sp.throttle,
@@ -5952,7 +6127,7 @@ impl LookdevSession {
                     hit_point_cam: hit_cam,
                     hit_normal: up_v,
                     sun_dir,
-                    exposure,
+                    exposure: pri_exp,
                     ambient,
                     time_since_cutoff_s: sp.time_since_cutoff_s,
                     pad_contact_load_n: sp.pad_contact_load_n,
@@ -5963,11 +6138,15 @@ impl LookdevSession {
                 };
                 uniforms.pri_glow_params[0] = state.ground_glow_intensity();
                 uniforms.pri_glow_params[1] = state.scour_pressure();
-                self.pri_dust_renderer.prepare_frame(device, queue, view_proj, &state)
+                if self.runtime_settings.fx_psi_dust || sp.rcs_mask != 0 {
+                    self.pri_dust_renderer.prepare_frame(device, queue, view_proj, &state)
+                } else {
+                    None
+                }
             } else {
                 None
             }
-        } else if matches!(req.view, LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m) {
+        } else if self.runtime_settings.fx_psi_dust && matches!(req.view, LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m) {
             let up_v = Vec3::new(eye_out.x as f32, eye_out.y as f32, eye_out.z as f32).normalize();
             let (hat_m, throttle) = match req.view {
                 LookdevView::DescentPri2m => (2.0_f32, 0.60_f32),
@@ -5979,6 +6158,7 @@ impl LookdevSession {
                 uniforms.vfx_origin_cam[2],
             );
             let nozzle_cam = hit_cam + up_v * (hat_m + 0.21);
+            let pri_exp = if is_llo_parity { exposure } else { -1.0_f32 };
             let state = crate::pri_dust::PriDustState {
                 hat_m,
                 throttle,
@@ -5988,7 +6168,7 @@ impl LookdevSession {
                 hit_point_cam: hit_cam,
                 hit_normal: up_v,
                 sun_dir,
-                exposure,
+                exposure: pri_exp,
                 ambient,
                 time_since_cutoff_s: 0.0,
                 pad_contact_load_n: 0.0,
@@ -6016,7 +6196,12 @@ impl LookdevSession {
                 | LookdevView::FootpadCloseup
         );
 
-        let needs_resize = self.offscreen.as_ref().map_or(true, |o| o.width != req.width || o.height != req.height || o.sample_count != self.sample_count);
+        let needs_resize = self.offscreen.as_ref().map_or(true, |o| {
+            o.width != req.width
+                || o.height != req.height
+                || o.sample_count != self.sample_count
+                || o.hdr_sample_count != self.hdr_sample_count
+        });
         if needs_resize {
             if let Some(old_off) = self.offscreen.as_mut() {
                 let _ = old_off.drain_all(device);
@@ -6028,12 +6213,13 @@ impl LookdevSession {
                 req.width,
                 req.height,
                 self.sample_count,
+                self.hdr_sample_count,
                 self.color_format,
                 self.depth_format,
             ));
         }
         if lookdev_verbose() {
-            eprintln!("offscreen ready {}x{} msaa={}x", req.width, req.height, self.sample_count);
+            eprintln!("offscreen ready {}x{} msaa={}x hdr_msaa={}x", req.width, req.height, self.sample_count, self.hdr_sample_count);
         }
 
 
@@ -6063,7 +6249,7 @@ impl LookdevSession {
 
     let shadows_wanted = match std::env::var("NOVA_SHADOWS") {
         Ok(v) => v != "0",
-        Err(_) => true,
+        Err(_) => is_llo_parity || self.runtime_settings.fx_shadows,
     };
     let active_frame_bg = if shadows_wanted {
         if let Some((center, half)) = shadow_volume {
@@ -6135,7 +6321,12 @@ impl LookdevSession {
         label: Some("lookdev-enc"),
     });
 
-    if shadow_volume.is_some() {
+    if !is_llo_parity {
+        self.post_hdr.ensure_size(device, req.width, req.height, self.hdr_sample_count);
+        self.sun_renderer.update(queue, view_proj, sun_dir, 1.0);
+    }
+
+    if shadow_volume.is_some() && shadows_wanted {
         let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("lookdev-shadow-pass"),
             color_attachments: &[],
@@ -6153,6 +6344,7 @@ impl LookdevSession {
         spass.set_pipeline(&shadow_pipeline);
         // Bind the dummy shadow view so this pass does not sample the texture it writes.
         spass.set_bind_group(0, &frame_bg_no_shadow, &[]);
+        spass.set_bind_group(2, &self.geo_detail.bg, &[]);
         // Local NAC (+ lander on pad) cast shadows. Do not feed the coarse globe
         // into the ortho map — that stamped a dark rectangle on the site.
         // NAC + lander on pad (manual depth compare). No coarse globe into the SM.
@@ -6181,6 +6373,8 @@ impl LookdevSession {
         if let Some(rocks) = rock_draws.as_ref() {
             spass.set_pipeline(&self.rock_renderer.shadow_pipeline);
             spass.set_bind_group(0, &frame_bg_no_shadow, &[]);
+            spass.set_bind_group(1, &self.plume_mat_bg, &[]);
+            spass.set_bind_group(2, &self.geo_detail.bg, &[]);
             for (vi, ibuf, icount) in &rocks.draws {
                 let mesh = &self.rock_renderer.meshes[*vi];
                 spass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
@@ -6211,6 +6405,7 @@ impl LookdevSession {
             spass.set_viewport(shadow_res as f32, 0.0, shadow_res as f32, shadow_res as f32, 0.0, 1.0);
             spass.set_pipeline(&shadow_pipeline);
             spass.set_bind_group(0, &bg_c1, &[]);
+            spass.set_bind_group(2, &self.geo_detail.bg, &[]);
             for draw in draws.iter().filter(|d| {
                 d.role == DrawRole::Nac || (lander_casts && d.role == DrawRole::Other)
             }) {
@@ -6222,6 +6417,8 @@ impl LookdevSession {
             if let Some(rocks) = rock_draws.as_ref() {
                 spass.set_pipeline(&self.rock_renderer.shadow_pipeline);
                 spass.set_bind_group(0, &bg_c1, &[]);
+                spass.set_bind_group(1, &self.plume_mat_bg, &[]);
+                spass.set_bind_group(2, &self.geo_detail.bg, &[]);
                 for (vi, ibuf, icount) in &rocks.draws {
                     let mesh = &self.rock_renderer.meshes[*vi];
                     spass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
@@ -6236,11 +6433,24 @@ impl LookdevSession {
     {
         let offscreen = self.offscreen.as_ref().unwrap();
         let resolve_dst = if use_post_aa { &offscreen.scene_view } else { &offscreen.color_view };
-        let (att_view, att_resolve) = if let Some(ref msaa_v) = offscreen.msaa_color_view {
-            (msaa_v, Some(resolve_dst))
+        let (att_view, att_resolve) = if is_llo_parity {
+            if let Some(ref msaa_v) = offscreen.msaa_color_view {
+                (msaa_v, Some(resolve_dst))
+            } else {
+                (resolve_dst, None)
+            }
+        } else if let Some(ref hdr_msaa_v) = self.post_hdr.hdr_msaa_view {
+            (hdr_msaa_v, Some(&self.post_hdr.hdr_view))
         } else {
-            (resolve_dst, None)
+            (&self.post_hdr.hdr_view, None)
         };
+        let active_stencil_pl = if is_llo_parity { &stencil_mask_pipeline } else { &self.stencil_mask_pipeline_hdr };
+        let active_underlay_pl = if is_llo_parity { &underlay_pipeline } else { &self.underlay_pipeline_hdr };
+        let active_main_pl = if is_llo_parity { &pipeline } else { &self.pipeline_hdr };
+        let active_plume_pl = if is_llo_parity { &plume_pipeline } else { &self.plume_pipeline_hdr };
+        let active_rock_pl = if is_llo_parity { &self.rock_renderer.pipeline } else { &self.rock_renderer.pipeline_hdr };
+        let active_pri_pl = if is_llo_parity { &self.pri_dust_renderer.pipeline } else { &self.pri_dust_renderer.pipeline_hdr };
+
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("lookdev-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -6253,7 +6463,7 @@ impl LookdevSession {
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &offscreen.depth_view,
+                view: if is_llo_parity { &offscreen.depth_view } else { &offscreen.hdr_depth_view },
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(0.0), // reversed-Z clear
                     store: wgpu::StoreOp::Store,
@@ -6264,23 +6474,25 @@ impl LookdevSession {
             timestamp_writes: None,
         });
         pass.set_bind_group(0, active_frame_bg, &[]);
+        pass.set_bind_group(2, &self.geo_detail.bg, &[]);
 
         // 0) Starfield at infinity (depth ≈ 0). Opaque Moon / lander / Earth drawn
         //    later with GreaterEqual occlude these pixels.
         if let Some(stars) = star_pass.as_ref() {
-            pass.set_pipeline(&stars.pipeline);
+            pass.set_pipeline(if is_llo_parity { &stars.pipeline } else { &stars.pipeline_hdr });
             pass.set_bind_group(0, &stars.bind_group, &[]);
             pass.set_vertex_buffer(0, stars.mesh.vertex_buffer.slice(..));
             pass.set_vertex_buffer(1, stars.instance_buffer.slice(..));
             pass.set_index_buffer(stars.mesh.index_buffer.slice(..), stars.mesh.index_format);
             pass.draw_indexed(0..stars.mesh.index_count, 0, 0..stars.instance_count);
-            // Restore frame bind group for subsequent pipelines.
+            // Restore frame + geo_detail bind groups for subsequent pipelines.
             pass.set_bind_group(0, active_frame_bg, &[]);
+            pass.set_bind_group(2, &self.geo_detail.bg, &[]);
         }
 
         // 1) NAC opaque coverage -> stencil = 1, ignoring depth so NAC behind
         //    the coarse globe still marks the pixel.
-        pass.set_pipeline(&stencil_mask_pipeline);
+        pass.set_pipeline(active_stencil_pl);
         for draw in draws.iter().filter(|d| d.role == DrawRole::Nac) {
             pass.set_bind_group(1, &draw.bind_group, &[]);
             pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
@@ -6289,7 +6501,7 @@ impl LookdevSession {
         }
 
         // 2) Underlay, discarded where stencil == 1.
-        pass.set_pipeline(&underlay_pipeline);
+        pass.set_pipeline(active_underlay_pl);
         for draw in draws.iter().filter(|d| d.role == DrawRole::Underlay) {
             pass.set_bind_group(1, &draw.bind_group, &[]);
             pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
@@ -6299,7 +6511,7 @@ impl LookdevSession {
 
         // 3) NAC color + lander, normal reversed-Z, stencil ignored.
         //    Plume is drawn afterwards with its own translucent pipeline.
-        pass.set_pipeline(&pipeline);
+        pass.set_pipeline(active_main_pl);
         for draw in draws.iter().filter(|d| d.role != DrawRole::Underlay && d.role != DrawRole::Plume) {
             pass.set_bind_group(1, &draw.bind_group, &[]);
             pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
@@ -6309,8 +6521,10 @@ impl LookdevSession {
 
         // 3b) Step 4: GPU-instanced 3D basalt rocks (single draw per variant).
         if let Some(rocks) = rock_draws.as_ref() {
-            pass.set_pipeline(&self.rock_renderer.pipeline);
+            pass.set_pipeline(active_rock_pl);
             pass.set_bind_group(0, active_frame_bg, &[]);
+            pass.set_bind_group(1, &self.plume_mat_bg, &[]);
+            pass.set_bind_group(2, &self.geo_detail.bg, &[]);
             for (vi, ibuf, icount) in &rocks.draws {
                 let mesh = &self.rock_renderer.meshes[*vi];
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
@@ -6322,7 +6536,9 @@ impl LookdevSession {
 
         // 4) Mesh plume: alpha blended, depth test on, depth write off, so the
         //    cone's back faces are not hidden by its own front faces.
-        pass.set_pipeline(&plume_pipeline);
+        pass.set_pipeline(active_plume_pl);
+        pass.set_bind_group(0, active_frame_bg, &[]);
+        pass.set_bind_group(2, &self.geo_detail.bg, &[]);
         for draw in draws.iter().filter(|d| d.role == DrawRole::Plume) {
             pass.set_bind_group(1, &draw.bind_group, &[]);
             pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
@@ -6332,7 +6548,7 @@ impl LookdevSession {
 
         // 4b) Step 9b: Visual-only PRI dust veil, ballistic streaks & RCS vacuum jets (< 50 m AGL or active RCS).
         if let Some(icount) = pri_dust_draw {
-            pass.set_pipeline(&self.pri_dust_renderer.pipeline);
+            pass.set_pipeline(active_pri_pl);
             pass.set_bind_group(0, &self.pri_dust_renderer.bind_group, &[]);
             pass.set_vertex_buffer(0, self.pri_dust_renderer.mesh.vertex_buffer.slice(..));
             pass.set_vertex_buffer(1, self.pri_dust_renderer.instance_buffer.slice(..));
@@ -6343,12 +6559,50 @@ impl LookdevSession {
 
         // 5) Earth in the sky: depth-tested, so the Moon and terrain occlude it.
         if let Some(earth) = earth_pass.as_ref() {
-            pass.set_pipeline(&earth.pipeline);
+            pass.set_pipeline(if is_llo_parity { &earth.pipeline } else { &earth.pipeline_hdr });
             pass.set_bind_group(0, &earth.bind_group, &[]);
             pass.set_vertex_buffer(0, earth.mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(earth.mesh.index_buffer.slice(..), earth.mesh.index_format);
             pass.draw_indexed(0..earth.mesh.index_count, 0, 0..1);
         }
+
+        // 5b) Visible 0.53-deg HDR Sun disc aligned strictly to sun_dir (reversed-Z depth 0.0 -> occluded by Moon/lander).
+        if !is_llo_parity {
+            pass.set_pipeline(&self.sun_renderer.pipeline);
+            pass.set_bind_group(0, &self.sun_renderer.bind_group, &[]);
+            pass.set_vertex_buffer(0, self.sun_renderer.mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(self.sun_renderer.mesh.index_buffer.slice(..), self.sun_renderer.mesh.index_format);
+            pass.draw_indexed(0..self.sun_renderer.mesh.index_count, 0, 0..1);
+        }
+    }
+
+    // 5c) Phase 4F Run 2 Linear HDR Post-Processing: Auto-EV + 5-mip optical bloom + depth-occluded Sun glare + AgX + IGN dither.
+    if !is_llo_parity {
+        let offscreen = self.offscreen.as_ref().unwrap();
+        let resolve_dst = if use_post_aa { &offscreen.scene_view } else { &offscreen.color_view };
+        let hdr_in = crate::post_hdr::PostHdrInput {
+            width: req.width,
+            height: req.height,
+            auto_ev: self.runtime_settings.auto_ev,
+            ev_trim: self.runtime_settings.ev_trim,
+            manual_exposure: (exposure / 2.40).clamp(0.25, 4.0),
+            instant_ev: self.runtime_settings.instant_ev,
+            bloom_enabled: self.runtime_settings.fx_bloom && settings.bloom_mips > 0,
+            bloom_mips: settings.bloom_mips,
+            bloom_strength: 0.22,
+            view_proj,
+            sun_dir_world: sun_dir,
+            fovy_rad: fovy_deg.to_radians(),
+            sun_glare_strength: self.runtime_settings.sun_glare_strength,
+        };
+        self.post_hdr.execute(
+            device,
+            queue,
+            &mut encoder,
+            &offscreen.hdr_depth_view,
+            resolve_dst,
+            &hdr_in,
+        );
     }
 
     // 6) Step 9: Single-pass edge-aware morphological anti-aliasing (surface views; bypassed on LLO for 0-diff).
@@ -6673,6 +6927,7 @@ pub fn render_lookdev_frame(req: LookdevRequest<'_>) -> Result<LookdevFrame, Loo
         req.tier_selection,
         req.manual_tier,
     )?;
+    session.runtime_settings.instant_ev = true;
     session.render_frame(req)
 }
 

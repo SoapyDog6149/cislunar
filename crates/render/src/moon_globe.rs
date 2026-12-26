@@ -283,13 +283,14 @@ impl GlobalLdem {
         let lat = lat_deg.clamp(-90.0, 90.0);
         let sample = self.spec.sample_offset + (lon - 180.0) * self.spec.ppd + 1.0;
         let line = self.spec.line_offset - lat * self.spec.ppd + 1.0;
-        let x = (sample - 1.0).clamp(0.0, (self.spec.cols - 1) as f64);
+        let cols_f = self.spec.cols as f64;
+        let x = (sample - 1.0).rem_euclid(cols_f);
         let y = (line - 1.0).clamp(0.0, (self.spec.rows - 1) as f64);
-        let x0 = x.floor() as u32;
+        let x0 = (x.floor() as u32) % self.spec.cols;
         let y0 = y.floor() as u32;
-        let x1 = (x0 + 1).min(self.spec.cols - 1);
+        let x1 = (x0 + 1) % self.spec.cols;
         let y1 = (y0 + 1).min(self.spec.rows - 1);
-        let tx = (x - x0 as f64) as f32;
+        let tx = (x - x.floor()) as f32;
         let ty = (y - y0 as f64) as f32;
         let h00 = self.dn_height(x0, y0);
         let h10 = self.dn_height(x1, y0);
@@ -783,10 +784,13 @@ pub fn select_globe_lod(
     use crate::QualityTier;
 
     // Base sphere is always the orbital coarse budget — do not densify the far side.
-    let (orb_lon, orb_lat, near_spacing, des_spacing, near_half, des_half) = match tier {
-        QualityTier::Low => (360, 180, 0.03, 0.04, 3.0, 5.0),
-        QualityTier::Medium => (720, 360, 0.015625, 0.022, 3.5, 6.5),
-        QualityTier::High => (720, 360, 0.015625, 0.018, 4.0, 8.0),
+    let orb_lon = crate::settings::RenderSettings::from_tier(tier).globe_lon_segs;
+    let orb_lat = orb_lon / 2;
+    let (near_spacing, des_spacing, near_half, des_half) = match tier {
+        QualityTier::Low => (0.03, 0.04, 3.0, 5.0),
+        QualityTier::Medium => (0.015625, 0.022, 3.5, 6.5),
+        QualityTier::High => (0.015625, 0.018, 4.0, 8.0),
+        QualityTier::Ultra => (0.0125, 0.015, 4.5, 9.0),
     };
 
     let to_descent = descend_blend(altitude_m, ORBITAL_ALT_M, LOD_BLEND_ALT_M);
@@ -1084,6 +1088,24 @@ impl CollarTier {
             Self::Low => &LOW,
             Self::Touchdown => &TOUCHDOWN,
         }
+    }
+
+    /// Return ring levels scaled by `density_scale` while preserving strict 2:1 dyadic parity
+    /// (constant grid dimension `N` divisible by 4 across all rings, zero T-junction cracks).
+    pub fn scaled_levels(self, density_scale: f32) -> Vec<(f64, f64)> {
+        let base = self.levels();
+        if base.is_empty() {
+            return Vec::new();
+        }
+        let s = density_scale.clamp(0.5, 1.75) as f64;
+        if (s - 1.0).abs() < 0.02 {
+            return base.to_vec();
+        }
+        let n0 = (2.0 * base[0].1 / base[0].0).round();
+        let n_scaled = (((n0 * s) / 4.0).round() as i32 * 4).clamp(32, 144) as f64;
+        base.iter()
+            .map(|&(_sp, outer)| (2.0 * outer / n_scaled, outer))
+            .collect()
     }
 
     /// (snap_quantum_deg, hysteresis_deg) proportional to altitude.
@@ -2492,10 +2514,11 @@ pub fn build_ldem_displaced_sphere_ex(
     for j in 0..=n_lat {
         for i in 0..=n_lon {
             let i0 = idx(i, j) as usize;
-            let il = idx(i.saturating_sub(1), j) as usize;
-            let ir = idx((i + 1).min(n_lon), j) as usize;
-            let jd = idx(i, j.saturating_sub(1)) as usize;
-            let ju = idx(i, (j + 1).min(n_lat)) as usize;
+            let i_wrap = i % n_lon;
+            let il = idx((i_wrap + n_lon - 1) % n_lon, j) as usize;
+            let ir = idx((i_wrap + 1) % n_lon, j) as usize;
+            let jd = idx(i_wrap, j.saturating_sub(1)) as usize;
+            let ju = idx(i_wrap, (j + 1).min(n_lat)) as usize;
             let p = positions[i0];
             let dx = [
                 positions[ir][0] - positions[il][0],
@@ -2914,6 +2937,240 @@ mod tests {
                     "{name} {tier:?} open_edges={open_edges} != outer perimeter {outer_ring_verts}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn wac_deshade_eliminates_180_and_270_meridian_seams() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let wac_path = root.join(WAC_GLOBAL_ALBEDO_REL);
+        if !wac_path.is_file() {
+            return;
+        }
+        let Ok(dem) = GlobalLdem::load_ldem16(&root) else {
+            return;
+        };
+        let img = image::open(&wac_path).expect("open WAC").to_rgba8();
+        let (w, h) = img.dimensions();
+        let mut buf = img.into_raw();
+
+        let seam_corr_and_diff = |data: &[u8], x_seam: u32| -> (f64, f64) {
+            let mut xs = Vec::new();
+            let mut ys = Vec::new();
+            let mut lsum = 0.0_f64;
+            let mut rsum = 0.0_f64;
+            let mut cnt = 0.0_f64;
+            let y0 = (h as f64 * (30.0 / 180.0)) as u32;
+            let y1 = (h as f64 * (150.0 / 180.0)) as u32;
+            let xl = (x_seam + w - 1) % w;
+            let xr = x_seam % w;
+            for y in y0..y1 {
+                let lv = data[((y * w + xl) * 4) as usize] as f64;
+                let rv = data[((y * w + xr) * 4) as usize] as f64;
+                xs.push(lv);
+                ys.push(rv);
+                for dx in 4..36 {
+                    lsum += data[((y * w + (x_seam + w - dx) % w) * 4) as usize] as f64;
+                    rsum += data[((y * w + (x_seam + dx) % w) * 4) as usize] as f64;
+                    cnt += 1.0;
+                }
+            }
+            let mx = xs.iter().sum::<f64>() / xs.len() as f64;
+            let my = ys.iter().sum::<f64>() / ys.len() as f64;
+            let mut num = 0.0_f64;
+            let mut vx = 0.0_f64;
+            let mut vy = 0.0_f64;
+            for (&a, &b) in xs.iter().zip(ys.iter()) {
+                num += (a - mx) * (b - my);
+                vx += (a - mx).powi(2);
+                vy += (b - my).powi(2);
+            }
+            let r = num / (vx * vy).sqrt().max(1e-9);
+            (r, (rsum - lsum) / cnt.max(1.0))
+        };
+
+        let (r270_before, d270_before) = seam_corr_and_diff(&buf, (w * 3) / 4);
+        let (r180_before, d180_before) = seam_corr_and_diff(&buf, w / 2);
+        deshade_wac_global_albedo(&mut buf, w, h, &dem);
+        let (r270_after, d270_after) = seam_corr_and_diff(&buf, (w * 3) / 4);
+        let (r180_after, d180_after) = seam_corr_and_diff(&buf, w / 2);
+        eprintln!(
+            "WAC_DESHADE 270E: r {r270_before:.3} -> {r270_after:.3}, diff {d270_before:+.2} -> {d270_after:+.2} DN | 180E: r {r180_before:.3} -> {r180_after:.3}, diff {d180_before:+.2} -> {d180_after:+.2} DN"
+        );
+        assert!(r270_after > 0.60, "270E seam correlation too low: {r270_after:.3}");
+        assert!(r180_after > 0.60, "180E seam correlation too low: {r180_after:.3}");
+        assert!(d270_after.abs() < 1.5, "270E seam mean step too high: {d270_after:+.2} DN");
+        assert!(d180_after.abs() < 1.5, "180E seam mean step too high: {d180_after:+.2} DN");
+    }
+}
+
+/// Remove the opposing 180-degree baked solar-azimuth shading zones (`[0..180]`, `[180..270]`,
+/// `[270..360]` east longitude) from NASA's LROC WAC 100 m Global Morphology Basemap using
+/// periodic east-west LDEM slope regression plus smooth cross-meridian gain equalization.
+/// Preserves true albedo features (Oceanus Procellarum, maria, crater rays, highlands) while
+/// eliminating the artificial vertical brightness/contrast seam across `lon = 270E (-90W)` and `180E`.
+pub fn deshade_wac_global_albedo(wac_rgba: &mut [u8], w: u32, h: u32, ldem: &GlobalLdem) {
+    let wu = w as usize;
+    let hu = h as usize;
+    if wu < 64 || hu < 32 || wac_rgba.len() < wu * hu * 4 {
+        return;
+    }
+    let x180 = wu / 2;
+    let x270 = (wu * 3) / 4;
+
+    // 1. Precompute periodic east-west terrain slope sx = dh / dx_m from GlobalLdem.
+    let mut sx = vec![0.0_f32; wu * hu];
+    let deg_per_px = 360.0 / wu as f64;
+    for y in 0..hu {
+        let lat = 90.0 - ((y as f64 + 0.5) / hu as f64) * 180.0;
+        let cos_lat = lat.to_radians().cos().abs().max(0.18);
+        let dx_m = (2.0 * deg_per_px).to_radians() * MOON_RADIUS_M * cos_lat;
+        let row_off = y * wu;
+        for x in 0..wu {
+            let lon_l = (((x + wu - 1) % wu) as f64 + 0.5) * deg_per_px;
+            let lon_r = (((x + 1) % wu) as f64 + 0.5) * deg_per_px;
+            let hl = ldem.height_m(lon_l, lat) as f64;
+            let hr = ldem.height_m(lon_r, lat) as f64;
+            sx[row_off + x] = ((hr - hl) / dx_m).clamp(-0.65, 0.65) as f32;
+        }
+    }
+
+    // 2. Regress log(linear_lum) against sx independently per solar-azimuth zone over mid-latitudes.
+    let zones = [(0usize, x180), (x180, x270), (x270, wu)];
+    let mut k_zone = [0.0_f64; 3];
+    let y_lo = (hu as f64 * (25.0 / 180.0)) as usize;
+    let y_hi = (hu as f64 * (155.0 / 180.0)) as usize;
+    for (zi, &(xa, xb)) in zones.iter().enumerate() {
+        let mut s_sum = 0.0_f64;
+        let mut y_sum = 0.0_f64;
+        let mut ss_sum = 0.0_f64;
+        let mut sy_sum = 0.0_f64;
+        let mut n = 0.0_f64;
+        for y in (y_lo..y_hi).step_by(2) {
+            let row_off = y * wu;
+            for x in (xa..xb).step_by(2) {
+                let s = sx[row_off + x] as f64;
+                if s.abs() > 0.35 {
+                    continue;
+                }
+                let p = (row_off + x) * 4;
+                let lum_srgb = (0.2126 * wac_rgba[p] as f64
+                    + 0.7152 * wac_rgba[p + 1] as f64
+                    + 0.0722 * wac_rgba[p + 2] as f64)
+                    / 255.0;
+                if lum_srgb < 0.04 || lum_srgb > 0.92 {
+                    continue;
+                }
+                let ly = (lum_srgb.powf(2.2)).ln();
+                s_sum += s;
+                y_sum += ly;
+                ss_sum += s * s;
+                sy_sum += s * ly;
+                n += 1.0;
+            }
+        }
+        if n > 100.0 {
+            let ms = s_sum / n;
+            let my = y_sum / n;
+            let var_s = (ss_sum / n - ms * ms).max(1e-9);
+            let cov = sy_sum / n - ms * my;
+            k_zone[zi] = (cov / var_s).clamp(-6.5, 6.5);
+        }
+    }
+
+    // 3. Divide out the baked slope shading smoothly across each zone (attenuated near poles).
+    let mut lin_buf = vec![0.0_f32; wu * hu * 3];
+    for y in 0..hu {
+        let lat = 90.0 - ((y as f64 + 0.5) / hu as f64) * 180.0;
+        let polar_fade = ((78.0 - lat.abs()) / 18.0).clamp(0.0, 1.0);
+        let row_off = y * wu;
+        for x in 0..wu {
+            let zi = if x < x180 {
+                0
+            } else if x < x270 {
+                1
+            } else {
+                2
+            };
+            let s = (sx[row_off + x] as f64).clamp(-0.40, 0.40);
+            let inv_shade = (-k_zone[zi] * s * polar_fade).clamp(-1.35, 1.35).exp() as f32;
+            let p4 = (row_off + x) * 4;
+            let p3 = (row_off + x) * 3;
+            for c in 0..3 {
+                let v = (wac_rgba[p4 + c] as f32 / 255.0).powf(2.2) * inv_shade;
+                lin_buf[p3 + c] = v.clamp(0.0, 1.25);
+            }
+        }
+    }
+
+    // 4. Smooth cross-meridian gain equalization across x = 0, x180, and x270 (±48 px band)
+    //    plus tiny ±1 px seam-row blend to suppress residual 1 px morphology mosaic artifacts.
+    let half_band = 48usize;
+    let seam_xs = [0usize, x180, x270];
+    for &xs in &seam_xs {
+        // Compute vertically smoothed per-row left/right linear ratio.
+        let mut raw_log_ratio = vec![0.0_f32; hu];
+        for y in 0..hu {
+            let row_off = y * wu;
+            let mut ls = 0.0_f32;
+            let mut rs = 0.0_f32;
+            for dx in 2..=32 {
+                let xl = (xs + wu - dx) % wu;
+                let xr = (xs + dx - 1) % wu;
+                ls += lin_buf[(row_off + xl) * 3 + 1];
+                rs += lin_buf[(row_off + xr) * 3 + 1];
+            }
+            if ls > 1e-4 && rs > 1e-4 {
+                raw_log_ratio[y] = ((rs / ls).ln()).clamp(-0.55, 0.55);
+            }
+        }
+        // Box-smooth vertically (±12 rows) so craters straddling the seam keep their true contrast.
+        let mut sm_log = vec![0.0_f32; hu];
+        for y in 0..hu {
+            let ya = y.saturating_sub(12);
+            let yb = (y + 12).min(hu - 1);
+            let mut acc = 0.0_f32;
+            for yy in ya..=yb {
+                acc += raw_log_ratio[yy];
+            }
+            sm_log[y] = acc / (yb - ya + 1) as f32;
+        }
+        for y in 0..hu {
+            let row_off = y * wu;
+            let lr = sm_log[y];
+            for dx in 0..half_band {
+                let t = 1.0 - (dx as f32 + 0.5) / half_band as f32;
+                let w_cos = 0.5 * (1.0 - (std::f32::consts::PI * t).cos());
+                let g_left = (0.5 * lr * w_cos).exp();
+                let g_right = (-0.5 * lr * w_cos).exp();
+                let xl = (xs + wu - 1 - dx) % wu;
+                let xr = (xs + dx) % wu;
+                for c in 0..3 {
+                    lin_buf[(row_off + xl) * 3 + c] *= g_left;
+                    lin_buf[(row_off + xr) * 3 + c] *= g_right;
+                }
+            }
+            // Gentle 2-px cross-seam anti-artifact filter right on the mosaic cut line.
+            let xl1 = (xs + wu - 2) % wu;
+            let xl0 = (xs + wu - 1) % wu;
+            let xr0 = xs % wu;
+            let xr1 = (xs + 1) % wu;
+            for c in 0..3 {
+                let a = lin_buf[(row_off + xl1) * 3 + c];
+                let b = lin_buf[(row_off + xl0) * 3 + c];
+                let d = lin_buf[(row_off + xr0) * 3 + c];
+                let e = lin_buf[(row_off + xr1) * 3 + c];
+                lin_buf[(row_off + xl0) * 3 + c] = 0.20 * a + 0.50 * b + 0.30 * d;
+                lin_buf[(row_off + xr0) * 3 + c] = 0.30 * b + 0.50 * d + 0.20 * e;
+            }
+        }
+    }
+
+    // 5. Write back to sRGB RGBA8.
+    for i in 0..(wu * hu) {
+        for c in 0..3 {
+            let srgb = lin_buf[i * 3 + c].clamp(0.0, 1.0).powf(1.0 / 2.2);
+            wac_rgba[i * 4 + c] = (srgb * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
 }

@@ -78,12 +78,35 @@ impl CameraPreset {
     }
 }
 
-/// Interactive camera that defaults to cdf3ae4's ~75° cross-light framing and yields
-/// immediately on user drag/pan/scroll input (never fighting the user back).
+/// Build an ENU camera orientation quaternion from `(yaw_deg, pitch_deg)` where:
+/// - local `+X` = camera right,
+/// - local `+Y` = camera up,
+/// - local `+Z` = offset direction from target to eye (out of screen).
+fn enu_camera_quat(yaw_deg: f64, pitch_deg: f64) -> glam::DQuat {
+    let yaw = yaw_deg.to_radians();
+    let pitch = pitch_deg.to_radians();
+    let cos_p = pitch.cos();
+    let off = DVec3::new(cos_p * yaw.cos(), cos_p * yaw.sin(), pitch.sin()).normalize();
+    let world_up = DVec3::Z;
+    let right_raw = world_up.cross(off);
+    let right = if right_raw.length_squared() > 1e-10 {
+        right_raw.normalize()
+    } else {
+        DVec3::X
+    };
+    let cam_up = off.cross(right).normalize();
+    glam::DQuat::from_mat3(&glam::DMat3::from_cols(right, cam_up, off)).normalize()
+}
+
+/// Interactive KSP-style free-sphere camera (continuous unclamped quaternion orbit around CG,
+/// MMB pan pivot with double-MMB reset, log-scaled zoom).
 #[derive(Debug, Clone)]
 pub struct FlightCamera {
     pub preset: CameraPreset,
     pub user_override: bool,
+    /// Continuous unclamped camera orientation in local ENU frame (+X right, +Y up, +Z eye offset).
+    pub orient: glam::DQuat,
+    /// Diagnostic yaw/pitch mirrors kept in sync for presets & tests.
     pub yaw_deg: f64,
     pub pitch_deg: f64,
     pub distance_m: f64,
@@ -100,6 +123,7 @@ impl Default for FlightCamera {
         Self {
             preset: CameraPreset::CrossLightHero,
             user_override: false,
+            orient: enu_camera_quat(yaw, pitch),
             yaw_deg: yaw,
             pitch_deg: pitch,
             distance_m: dist,
@@ -119,6 +143,7 @@ impl FlightCamera {
         let (yaw, pitch, dist, _) = preset.defaults(hat_m);
         self.yaw_deg = yaw;
         self.pitch_deg = pitch;
+        self.orient = enu_camera_quat(yaw, pitch);
         self.distance_m = dist;
         self.pan_enu = [0.0; 3];
     }
@@ -136,53 +161,90 @@ impl FlightCamera {
         self.set_preset(self.preset, hat_m);
     }
 
+    /// Reset pan pivot back to craft CG (double-MMB) while keeping orbit angle & zoom.
+    pub fn reset_pivot(&mut self) {
+        self.pan_enu = [0.0; 3];
+    }
+
+    /// Continuous unclamped free-sphere orbit around craft CG (RMB drag).
+    /// Zero pitch/horizon/floor clamps: can point straight up under the engine bell or straight down from zenith.
     pub fn orbit(&mut self, dx_px: f32, dy_px: f32) {
         self.user_override = true;
         let sens = self.mouse_sensitivity.clamp(0.3, 2.5) as f64;
         let y_sign = if self.invert_y { -1.0 } else { 1.0 };
-        self.yaw_deg = (self.yaw_deg - dx_px as f64 * 0.35 * sens).rem_euclid(360.0);
-        self.pitch_deg = (self.pitch_deg + dy_px as f64 * 0.30 * sens * y_sign).clamp(-35.0, 86.0);
+        let d_yaw = -(dx_px as f64) * 0.0061 * sens;
+        let d_pitch = (dy_px as f64) * 0.0052 * sens * y_sign;
+        // Incremental rotation around camera's own up & right axes avoids pole gimbal lock.
+        let cam_right = self.orient * DVec3::X;
+        let cam_up = self.orient * DVec3::Y;
+        let q_yaw = glam::DQuat::from_axis_angle(cam_up, d_yaw);
+        let q_pitch = glam::DQuat::from_axis_angle(cam_right, d_pitch);
+        self.orient = (q_yaw * q_pitch * self.orient).normalize();
+
+        let off = self.orient * DVec3::Z;
+        self.yaw_deg = off.y.atan2(off.x).to_degrees().rem_euclid(360.0);
+        self.pitch_deg = off.z.clamp(-1.0, 1.0).asin().to_degrees();
     }
 
+    /// Pan camera pivot in screen plane (MMB drag).
     pub fn pan(&mut self, dx_px: f32, dy_px: f32) {
         self.user_override = true;
-        let scale = (self.distance_m * 0.0025).clamp(0.01, 2.5);
-        let yaw = self.yaw_deg.to_radians();
-        let right_e = -yaw.sin();
-        let right_n = yaw.cos();
-        self.pan_enu[0] -= right_e * dx_px as f64 * scale;
-        self.pan_enu[1] -= right_n * dx_px as f64 * scale;
-        self.pan_enu[2] += dy_px as f64 * scale;
+        let scale = (self.distance_m * 0.0022).clamp(0.008, 4.0);
+        let cam_right = self.orient * DVec3::X;
+        let cam_up = self.orient * DVec3::Y;
+        let delta = -cam_right * (dx_px as f64 * scale) + cam_up * (dy_px as f64 * scale);
+        self.pan_enu[0] += delta.x;
+        self.pan_enu[1] += delta.y;
+        self.pan_enu[2] += delta.z;
     }
 
+    /// Log-scaled zoom (mouse wheel).
     pub fn zoom(&mut self, scroll_delta: f32) {
         self.user_override = true;
         let factor = (-scroll_delta as f64 * 0.0018).exp();
-        self.distance_m = (self.distance_m * factor).clamp(2.2, 450.0);
+        self.distance_m = (self.distance_m * factor).clamp(1.8, 2_500.0);
     }
 
-    pub fn build_pose(&mut self, telem: &PdiTelemetry, lander_origin_mci: [f64; 3]) -> LookdevCameraPose {
+    /// Unit eye-offset direction in local ENU frame (+Z = straight above craft, -Z = straight underneath bell).
+    pub fn eye_offset_dir_enu(&self) -> DVec3 {
+        (self.orient * DVec3::Z).normalize()
+    }
+
+    pub fn build_pose(
+        &mut self,
+        telem: &PdiTelemetry,
+        lander_origin_mci: [f64; 3],
+        jd_utc: f64,
+    ) -> LookdevCameraPose {
         let (def_yaw, def_pitch, def_dist, tgt_u) = self.preset.defaults(telem.hat_m);
         if !self.user_override {
             self.yaw_deg = def_yaw;
             self.pitch_deg = def_pitch;
+            self.orient = enu_camera_quat(def_yaw, def_pitch);
             self.distance_m = def_dist;
         }
         let lo = DVec3::from_array(lander_origin_mci);
         let up = lo.normalize();
-        let east = DVec3::new(-up.z, 0.0, up.x).normalize();
+        let east_raw = DVec3::new(-up.z, 0.0, up.x);
+        let east = if east_raw.length_squared() > 1e-10 {
+            east_raw.normalize()
+        } else {
+            DVec3::X
+        };
         let north = up.cross(east).normalize();
 
-        let yaw = self.yaw_deg.to_radians();
-        let pitch = self.pitch_deg.to_radians();
-        let cos_p = pitch.cos();
-        let off_dir = east * (cos_p * yaw.cos()) + north * (cos_p * yaw.sin()) + up * pitch.sin();
+        let off_enu = (self.orient * DVec3::Z).normalize();
+        let cam_up_enu = (self.orient * DVec3::Y).normalize();
+        let off_dir = (east * off_enu.x + north * off_enu.y + up * off_enu.z).normalize();
+        let cam_up_mci = (east * cam_up_enu.x + north * cam_up_enu.y + up * cam_up_enu.z).normalize();
 
-        let target = lo + east * self.pan_enu[0] + north * self.pan_enu[1] + up * (tgt_u + self.pan_enu[2]);
+        // Orbit around craft CG (~2.08 m above footpad origin) when user orbits freely, or preset target height.
+        let base_u = if self.user_override { 2.08 } else { tgt_u };
+        let target = lo + east * self.pan_enu[0] + north * self.pan_enu[1] + up * (base_u + self.pan_enu[2]);
         let eye = target + off_dir * self.distance_m;
 
-        // True inertial/Moon-fixed ephemeris Sun direction (never locked to spacecraft position).
-        let sky = sim::ephemeris::lunar_sky(self.sim_epoch.jd_utc(telem.t_s));
+        // True inertial/Moon-fixed ephemeris Sun direction from live sim UTC epoch.
+        let sky = sim::ephemeris::lunar_sky(jd_utc);
         let sun_dir = glam::Vec3::new(
             sky.sun_dir[0] as f32,
             sky.sun_dir[1] as f32,
@@ -191,7 +253,7 @@ impl FlightCamera {
         .normalize();
         let local_elev = (sun_dir.dot(up.as_vec3()).clamp(-1.0, 1.0)).asin();
         let z_near = if self.distance_m < 8.0 {
-            0.10
+            0.08
         } else if telem.hat_m > 3_500.0 {
             0.80
         } else {
@@ -200,9 +262,13 @@ impl FlightCamera {
         LookdevCameraPose {
             eye,
             target,
-            up: Some(up),
+            up: Some(cam_up_mci),
             z_near,
-            fovy_deg: if self.preset == CameraPreset::EngineBellTvc { (self.fovy_deg * 0.78).clamp(24.0, 60.0) } else { self.fovy_deg.clamp(30.0, 75.0) },
+            fovy_deg: if self.preset == CameraPreset::EngineBellTvc {
+                (self.fovy_deg * 0.78).clamp(24.0, 60.0)
+            } else {
+                self.fovy_deg.clamp(30.0, 75.0)
+            },
             sun_dir: Some(sun_dir),
             ambient: Some(0.0083),
             exposure: Some(render::vfx::unified_surface_exposure(local_elev.max(0.08))),
@@ -333,55 +399,18 @@ fn build_live_pose(
     }
 }
 
-/// RCAH (Rate Command / Attitude Hold) guidance hold modes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RcahHoldMode {
-    Hold,
-    Prograde,
-    Retrograde,
-    Normal,
-    AntiNormal,
-    RadialIn,
-    RadialOut,
-    Target,
-}
+pub use sim::{RcahHoldMode, VelRefFrame};
 
-impl RcahHoldMode {
-    pub const ALL: [RcahHoldMode; 8] = [
-        RcahHoldMode::Hold,
-        RcahHoldMode::Prograde,
-        RcahHoldMode::Retrograde,
-        RcahHoldMode::Normal,
-        RcahHoldMode::AntiNormal,
-        RcahHoldMode::RadialIn,
-        RcahHoldMode::RadialOut,
-        RcahHoldMode::Target,
-    ];
-
-    pub fn short_label(self) -> &'static str {
-        match self {
-            RcahHoldMode::Hold => "HLD",
-            RcahHoldMode::Prograde => "PRO",
-            RcahHoldMode::Retrograde => "RET",
-            RcahHoldMode::Normal => "NRM",
-            RcahHoldMode::AntiNormal => "ANM",
-            RcahHoldMode::RadialIn => "RD-",
-            RcahHoldMode::RadialOut => "RD+",
-            RcahHoldMode::Target => "TGT",
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            RcahHoldMode::Hold => "Attitude Hold",
-            RcahHoldMode::Prograde => "Prograde",
-            RcahHoldMode::Retrograde => "Retrograde",
-            RcahHoldMode::Normal => "Normal",
-            RcahHoldMode::AntiNormal => "Anti-Normal",
-            RcahHoldMode::RadialIn => "Radial In",
-            RcahHoldMode::RadialOut => "Radial Out",
-            RcahHoldMode::Target => "Target Site",
-        }
+/// Regime-gated time warp tiers (Task 5: zero AUTO warp; analytic on-rails above 4x in coast).
+pub fn regime_warp_tiers(hat_m: f64, powered_or_rcs: bool, landed: bool) -> &'static [f64] {
+    if landed || powered_or_rcs || hat_m < 5_000.0 {
+        &[1.0, 2.0, 4.0]
+    } else if hat_m < 15_000.0 {
+        &[1.0, 2.0, 4.0, 10.0]
+    } else if hat_m <= 50_000.0 {
+        &[1.0, 2.0, 4.0, 10.0, 50.0, 100.0]
+    } else {
+        &[1.0, 5.0, 10.0, 50.0, 100.0, 500.0, 1000.0]
     }
 }
 
@@ -412,6 +441,7 @@ pub struct InteractiveFlightControl {
     pub rcah_enabled: bool,
     pub rcah_temp_invert: bool,
     pub rcah_mode: RcahHoldMode,
+    pub vel_frame: VelRefFrame,
     pub rcs_enabled: bool,
     pub precision_mode: bool,
     pub manual_override: bool,
@@ -437,6 +467,7 @@ impl Default for InteractiveFlightControl {
             rcah_enabled: true,
             rcah_temp_invert: false,
             rcah_mode: RcahHoldMode::Hold,
+            vel_frame: VelRefFrame::Surface,
             rcs_enabled: true,
             precision_mode: false,
             manual_override: false,
@@ -470,6 +501,11 @@ impl InteractiveFlightControl {
         self.rcah_enabled ^ self.rcah_temp_invert
     }
 
+    pub fn has_pilot_control_input(&self) -> bool {
+        self.attitude_cmd.iter().any(|v| v.abs() > 0.01)
+            || self.rcs_translate_cmd.iter().any(|v| v.abs() > 0.01)
+    }
+
     pub fn reset_manual(&mut self, sim_throttle: f32) {
         self.manual_override = false;
         self.manual_throttle = sim_throttle;
@@ -487,21 +523,16 @@ impl InteractiveFlightControl {
         let mut mask = 0u16;
         // 4 quads (Q0..Q3), each has [PX(0), MX(1), PY(2), MY(3)]
         if self.rcs_translate_cmd[1] > 0.1 {
-            // Right (+X)
             for q in 0..4 { mask |= 1u16 << (q * 4); }
         } else if self.rcs_translate_cmd[1] < -0.1 {
-            // Left (-X)
             for q in 0..4 { mask |= 1u16 << (q * 4 + 1); }
         }
         if self.rcs_translate_cmd[0] > 0.1 {
-            // Forward (+Y)
             for q in 0..4 { mask |= 1u16 << (q * 4 + 2); }
         } else if self.rcs_translate_cmd[0] < -0.1 {
-            // Back (-Y)
             for q in 0..4 { mask |= 1u16 << (q * 4 + 3); }
         }
         if self.rcs_translate_cmd[2].abs() > 0.1 {
-            // Up/Down visual pulse across alternating quads
             mask |= (1u16 << 0) | (1u16 << 5) | (1u16 << 10) | (1u16 << 15);
         }
         mask
@@ -515,6 +546,7 @@ pub struct LiveFlightSession {
     pub assets_root: PathBuf,
     pub width: u32,
     pub height: u32,
+    pub render_scale: f32,
     pub quality_tier: RenderQualityTier,
     pub session: LookdevSession,
     pub sim: PdiDescentSim<PakHeightProvider>,
@@ -528,7 +560,6 @@ pub struct LiveFlightSession {
     pub footpad_imprint: f32,
     pub cutoff_t_s: Option<f64>,
     pub paused: bool,
-    pub adaptive_warp: bool,
     pub manual_warp: f64,
     pub active_warp: f64,
     pub show_hud: bool,
@@ -542,31 +573,61 @@ pub struct LiveFlightSession {
 }
 
 impl LiveFlightSession {
-    pub const WARP_STEPS: [f64; 6] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
+    pub fn is_powered_or_rcs(&self) -> bool {
+        let thr = self.effective_throttle();
+        let active_rcs = self.control.has_pilot_control_input()
+            || (!self.control.manual_override && self.sim.last_telem.rcs_firing > 0);
+        thr > 0.005 || active_rcs
+    }
+
+    pub fn is_landed(&self) -> bool {
+        matches!(
+            self.sim.last_telem.phase,
+            sim::pdi_sim::PdiPhase::TouchdownSettle | sim::pdi_sim::PdiPhase::LandedRest
+        ) || self.sim.last_telem.footpad_contacts > 0
+    }
+
+    pub fn current_warp_tiers(&self) -> &'static [f64] {
+        regime_warp_tiers(
+            self.sim.last_telem.hat_m,
+            self.is_powered_or_rcs(),
+            self.is_landed(),
+        )
+    }
+
+    pub fn max_warp_for_state(&self) -> f64 {
+        *self.current_warp_tiers().last().unwrap_or(&1.0)
+    }
 
     pub fn increase_warp(&mut self) {
-        self.adaptive_warp = false;
-        for &w in &Self::WARP_STEPS {
+        let tiers = self.current_warp_tiers();
+        for &w in tiers {
             if w > self.manual_warp + 0.01 {
                 self.manual_warp = w;
                 return;
             }
         }
+        self.manual_warp = *tiers.last().unwrap_or(&1.0);
     }
 
     pub fn decrease_warp(&mut self) {
-        self.adaptive_warp = false;
-        for &w in Self::WARP_STEPS.iter().rev() {
+        let tiers = self.current_warp_tiers();
+        for &w in tiers.iter().rev() {
             if w < self.manual_warp - 0.01 {
                 self.manual_warp = w;
                 return;
             }
         }
+        self.manual_warp = 1.0;
+    }
+
+    /// Immediately stop time warp back to `1x` (bound to `/`).
+    pub fn stop_warp(&mut self) {
+        self.manual_warp = 1.0;
     }
 
     pub fn set_realtime_1x(&mut self) {
-        self.adaptive_warp = false;
-        self.manual_warp = 1.0;
+        self.stop_warp();
     }
 
     pub fn current_telem(&self) -> PdiTelemetry {
@@ -604,33 +665,27 @@ impl LiveFlightSession {
         (p50, p95)
     }
 
-    fn compute_warp(&self, hat_m: f64) -> f64 {
-        if !self.adaptive_warp {
-            return self.manual_warp;
-        }
-        if hat_m > 3_000.0 {
-            16.0
-        } else if hat_m > 500.0 {
-            8.0
-        } else if hat_m > 80.0 {
-            4.0
-        } else if hat_m > 20.0 {
-            2.0
-        } else {
-            1.0
-        }
-    }
-
-    /// Dynamically resize the offscreen 3D render target to match actual physical viewport pixels.
+    /// Apply persisted/live settings to camera, quality tier, render scale, and GPU runtime toggles.
     pub fn apply_live_settings(&mut self, s: &crate::live_settings::LiveSimSettings) {
         self.camera.fovy_deg = s.camera_fov_deg;
         self.camera.mouse_sensitivity = s.mouse_sensitivity;
         self.camera.invert_y = s.invert_y;
+        self.render_scale = s.render_scale.clamp(0.50, 1.25);
+        self.quality_tier = map_quality_tier(s.quality_tier);
+        self.session.runtime_settings.fx_shadows = s.fx_shadows;
+        self.session.runtime_settings.fx_bloom = s.fx_bloom;
+        self.session.runtime_settings.fx_psi_dust = s.fx_psi_dust;
+        self.session.runtime_settings.auto_ev = s.auto_ev;
+        self.session.runtime_settings.ev_trim = s.ev_trim;
+        self.session.runtime_settings.terrain_lod_scale = s.terrain_lod_scale;
     }
 
-    pub fn resize_if_needed(&mut self, width: u32, height: u32) {
-        let w = (width.clamp(320, 3840) / 2) * 2;
-        let h = (height.clamp(200, 2160) / 2) * 2;
+    pub fn resize_if_needed(&mut self, phys_width: u32, phys_height: u32) {
+        let scale = self.render_scale.clamp(0.50, 1.25);
+        let sw = ((phys_width as f32 * scale).round() as u32).clamp(320, 3840);
+        let sh = ((phys_height as f32 * scale).round() as u32).clamp(200, 2160);
+        let w = (sw / 2) * 2;
+        let h = (sh / 2) * 2;
         if w != self.width || h != self.height {
             self.width = w;
             self.height = h;
@@ -639,12 +694,22 @@ impl LiveFlightSession {
 
     pub fn step_and_render(&mut self, wall_dt_s: f32) {
         let mut telem = self.sim.last_telem;
-        let warp = self.compute_warp(telem.hat_m);
+
+        // Regime-gated time warp enforcement: immediately drop on thrust/RCS input or downward crossing.
+        let powered_or_rcs = self.is_powered_or_rcs();
+        let landed = self.is_landed();
+        let max_warp = *regime_warp_tiers(telem.hat_m, powered_or_rcs, landed)
+            .last()
+            .unwrap_or(&1.0);
+        if self.manual_warp > 4.0 && (powered_or_rcs || landed || telem.hat_m < 5_000.0) {
+            self.manual_warp = 1.0;
+        } else if self.manual_warp > max_warp {
+            self.manual_warp = max_warp;
+        }
+        let warp = self.manual_warp.clamp(1.0, max_warp);
         self.active_warp = if self.paused { 0.0 } else { warp };
 
         if !self.paused {
-            // Phase 4D: route manual / RCAH inputs into REAL crates/sim 6-DOF rigid-body physics
-            // (autopilot completely disconnected when manual_override is active; zero cosmetic overrides!).
             self.sim.set_manual_control(sim::pdi_sim::ManualControlInput {
                 active: self.control.manual_override,
                 rcah_enabled: self.control.rcah_effective(),
@@ -659,10 +724,25 @@ impl LiveFlightSession {
                     self.control.rcs_translate_cmd[0] as f64,
                 ],
                 throttle: self.control.manual_throttle.clamp(0.0, 1.0) as f64,
+                rcah_mode: self.control.rcah_mode,
+                vel_frame: self.control.vel_frame,
+                rcs_deadband_rad_s: self.control.rcs_deadband_rad_s as f64,
             });
 
             let sim_dt = (wall_dt_s.clamp(1.0 / 120.0, 0.05) as f64) * warp;
-            telem = self.sim.advance_sim_s(sim_dt);
+            telem = if warp > 4.0 && !powered_or_rcs && !landed && telem.hat_m >= 5_000.0 {
+                // Analytic on-rails Keplerian propagation for high-speed coast warp (5x..1000x).
+                let t = self.sim.advance_on_rails_s(sim_dt);
+                // Auto-drop if crossing below regime ceiling during on-rails step.
+                let new_cap = *regime_warp_tiers(t.hat_m, false, false).last().unwrap_or(&1.0);
+                if self.manual_warp > new_cap {
+                    self.manual_warp = if new_cap <= 4.0 { 1.0 } else { new_cap };
+                }
+                t
+            } else {
+                self.sim.advance_sim_s(sim_dt)
+            };
+
             if telem.throttle <= 0.01 && self.cutoff_t_s.is_none() && telem.hat_m < 25.0 {
                 self.cutoff_t_s = Some(telem.t_s);
             } else if telem.throttle > 0.05 {
@@ -703,7 +783,8 @@ impl LiveFlightSession {
 
             let (cmd_p, cmd_y) = if self.control.manual_override {
                 let (gp, gy) = self.sim.last_gimbal_rad();
-                (gp as f32, gy as f32)
+                // Align sim body-frame gimbal axes with visual nozzle gimbal axes.
+                (gy as f32, -gp as f32)
             } else {
                 TvcState::command_from_omega(omega, alpha, eff_throttle)
             };
@@ -726,6 +807,10 @@ impl LiveFlightSession {
             }
         }
 
+        // Sync live sim UTC epoch into renderer (Sun disc, starfield, Earth phase, terminator).
+        let live_jd_utc = self.sim.current_jd_utc();
+        self.session.runtime_settings.epoch_jd_utc = Some(live_jd_utc);
+
         let since_cutoff = self
             .cutoff_t_s
             .map(|ct| (telem.t_s - ct).max(0.0) as f32)
@@ -740,7 +825,7 @@ impl LiveFlightSession {
             self.rcs_pulse.active_mask,
             &self.session,
         );
-        let cam = self.camera.build_pose(&telem, live_pose.lander_origin_mci);
+        let cam = self.camera.build_pose(&telem, live_pose.lander_origin_mci, live_jd_utc);
         let view = select_view_for_telem(&telem);
 
         let t0 = Instant::now();
@@ -845,11 +930,12 @@ impl Default for RealScenarioLoader {
     }
 }
 
-fn map_quality_tier(qt: QualityTier) -> RenderQualityTier {
+pub fn map_quality_tier(qt: QualityTier) -> RenderQualityTier {
     match qt {
         QualityTier::Low => RenderQualityTier::Low,
         QualityTier::Medium => RenderQualityTier::Medium,
         QualityTier::High => RenderQualityTier::High,
+        QualityTier::Ultra => RenderQualityTier::Ultra,
     }
 }
 
@@ -867,14 +953,14 @@ impl RealScenarioLoader {
         let lon_east = lon.rem_euclid(360.0);
         let situation = match scenario.start_phase_id.as_str() {
             "orbit" | "poi" => {
-                let pe_km = if scenario.perilune_alt_km > 1.0 {
-                    scenario.perilune_alt_km
+                let pe_km = if scenario.periapsis_alt_km > 1.0 {
+                    scenario.periapsis_alt_km
                 } else if scenario.starting_altitude_km > 20.0 {
                     scenario.starting_altitude_km
                 } else {
                     100.0
                 };
-                let ap_km = scenario.apolune_alt_km.max(pe_km);
+                let ap_km = scenario.apoapsis_alt_km.max(pe_km);
                 SimStartSituation::Orbit {
                     apolune_alt_m: ap_km * 1_000.0,
                     perilune_alt_m: pe_km * 1_000.0,
@@ -892,7 +978,7 @@ impl RealScenarioLoader {
             _ => SimStartSituation::Pdi,
         };
         let epoch_utc = scenario.epoch_utc.clone();
-        let is_orbit_start = matches!(scenario.start_phase_id.as_str(), "orbit" | "poi");
+        let scenario_epoch_jd = scenario.epoch_jd_utc;
         let r_tier = map_quality_tier(quality_tier);
         let assets_root = resolve_assets_root();
         let (tx, rx) = mpsc::channel();
@@ -950,39 +1036,26 @@ impl RealScenarioLoader {
                     return;
                 };
                 let boulders = load_site_boulders(lat, lon_east, &te);
-                let sim = PdiDescentSim::new_with_situation(lat, lon_east, situation, te, boulders);
+                let mut sim = PdiDescentSim::new_with_situation(lat, lon_east, situation, te, boulders);
+                // Honor Mission Config's selected UTC epoch verbatim (never silently override illumination!).
+                let chosen_jd = scenario_epoch_jd
+                    .or_else(|| {
+                        sim::ephemeris::SimEpoch::parse_utc_iso(&epoch_utc).map(|e| e.epoch_jd_utc)
+                    })
+                    .unwrap_or_else(|| sim::ephemeris::SimEpoch::default().epoch_jd_utc);
+                sim.set_epoch_jd_utc(chosen_jd);
+                sess.runtime_settings.epoch_jd_utc = Some(sim.current_jd_utc());
+
                 let init_telem = sim.last_telem;
                 let tvc = TvcState::default();
                 let bell_thermal = BellThermalState::default();
                 let rcs_pulse = RcsPulseState::default();
                 let mut camera = FlightCamera::default();
-                let base_epoch = sim::ephemeris::SimEpoch::parse_utc_iso(&epoch_utc).unwrap_or_default();
-                let chosen_jd = if is_orbit_start {
-                    base_epoch.epoch_jd_utc
-                } else {
-                    let sky0 = sim::ephemeris::lunar_sky(base_epoch.epoch_jd_utc);
-                    let lr = lat.to_radians();
-                    let lnr = lon_east.to_radians();
-                    let site_up = [lr.cos() * lnr.cos(), lr.sin(), lr.cos() * lnr.sin()];
-                    let dot0 = sky0.sun_dir[0] * site_up[0]
-                        + sky0.sun_dir[1] * site_up[1]
-                        + sky0.sun_dir[2] * site_up[2];
-                    if dot0 < 0.08 {
-                        sim::ephemeris::find_epoch_for_site_sun_elev_deg(
-                            base_epoch.epoch_jd_utc,
-                            lat,
-                            lon_east,
-                            15.0,
-                        )
-                    } else {
-                        base_epoch.epoch_jd_utc
-                    }
-                };
                 camera.sim_epoch = sim::ephemeris::SimEpoch {
                     epoch_jd_utc: chosen_jd,
                 };
                 let init_pose = build_live_pose(&init_telem, 0.0, 0.0, 0.0, &tvc, 0.0, 0, &sess);
-                let init_cam = camera.build_pose(&init_telem, init_pose.lander_origin_mci);
+                let init_cam = camera.build_pose(&init_telem, init_pose.lander_origin_mci, sim.current_jd_utc());
                 timings[2] = t2.elapsed().as_secs_f64() * 1000.0;
 
                 // Stage 4: Initial async toroidal (ring=8) cache warm-up
@@ -1026,6 +1099,7 @@ impl RealScenarioLoader {
                     assets_root,
                     width,
                     height,
+                    render_scale: 1.0,
                     quality_tier: r_tier,
                     session: sess,
                     sim,
@@ -1039,7 +1113,6 @@ impl RealScenarioLoader {
                     footpad_imprint: 0.0,
                     cutoff_t_s: None,
                     paused: false,
-                    adaptive_warp: false,
                     manual_warp: 1.0,
                     active_warp: 1.0,
                     show_hud: true,
@@ -1139,6 +1212,45 @@ mod tests {
         cam.set_preset(CameraPreset::EngineBellTvc, 10.0);
         assert!(!cam.user_override);
         assert_eq!(cam.preset, CameraPreset::EngineBellTvc);
+    }
+
+    #[test]
+    fn free_camera_unclamped_zenith_nadir_and_double_mmb_reset() {
+        let mut cam = FlightCamera::default();
+        // Drag mouse downward (+dy) past -60 deg to orbit cleanly underneath engine bell.
+        for _ in 0..35 {
+            cam.orbit(0.0, 10.0);
+        }
+        let dir_under = cam.eye_offset_dir_enu();
+        assert!(
+            dir_under.z < -0.5,
+            "free camera must allow orbiting cleanly underneath craft bell, got z={}",
+            dir_under.z
+        );
+        // Drag mouse upward (-dy) past +60 deg to orbit cleanly overhead to zenith.
+        for _ in 0..60 {
+            cam.orbit(0.0, -10.0);
+        }
+        let dir_over = cam.eye_offset_dir_enu();
+        assert!(
+            dir_over.z > 0.5,
+            "free camera must allow orbiting cleanly overhead to zenith, got z={}",
+            dir_over.z
+        );
+        cam.pan(40.0, -25.0);
+        assert!(cam.pan_enu.iter().any(|v| v.abs() > 1e-3));
+        cam.reset_pivot();
+        assert_eq!(cam.pan_enu, [0.0, 0.0, 0.0], "double-MMB reset_pivot must snap back to craft CG");
+    }
+
+    #[test]
+    fn regime_warp_caps_match_altitude_and_powered_gates() {
+        assert_eq!(regime_warp_tiers(120_000.0, false, false), &[1.0, 5.0, 10.0, 50.0, 100.0, 500.0, 1000.0]);
+        assert_eq!(regime_warp_tiers(120_000.0, true, false), &[1.0, 2.0, 4.0]);
+        assert_eq!(regime_warp_tiers(30_000.0, false, false), &[1.0, 2.0, 4.0, 10.0, 50.0, 100.0]);
+        assert_eq!(regime_warp_tiers(10_000.0, false, false), &[1.0, 2.0, 4.0, 10.0]);
+        assert_eq!(regime_warp_tiers(2_000.0, false, false), &[1.0, 2.0, 4.0]);
+        assert_eq!(regime_warp_tiers(100_000.0, false, true), &[1.0, 2.0, 4.0]);
     }
 
     #[test]

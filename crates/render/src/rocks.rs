@@ -836,6 +836,7 @@ pub fn pebble_cap_for_tier(tier: crate::QualityTier) -> usize {
         crate::QualityTier::Low => 1_500,
         crate::QualityTier::Medium => 3_500,
         crate::QualityTier::High => 5_500,
+        crate::QualityTier::Ultra => 8_000,
     }
 }
 
@@ -1143,6 +1144,7 @@ pub struct RockFrameDraws {
 /// and uploads the 6 basalt/pebble `GpuMesh` variants ONCE.
 pub struct RockRenderer {
     pub pipeline: wgpu::RenderPipeline,
+    pub pipeline_hdr: wgpu::RenderPipeline,
     pub shadow_pipeline: wgpu::RenderPipeline,
     pub meshes: Vec<GpuMesh>,
 }
@@ -1152,21 +1154,63 @@ impl RockRenderer {
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
         frame_bgl: &wgpu::BindGroupLayout,
+        tex_bgl: &wgpu::BindGroupLayout,
+        geo_bgl: &wgpu::BindGroupLayout,
         color_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
         shadow_format: wgpu::TextureFormat,
     ) -> Self {
-        Self::new_msaa(device, shader, frame_bgl, color_format, depth_format, shadow_format, 1)
+        Self::new_msaa(
+            device,
+            shader,
+            frame_bgl,
+            tex_bgl,
+            geo_bgl,
+            color_format,
+            depth_format,
+            shadow_format,
+            1,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_msaa(
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
         frame_bgl: &wgpu::BindGroupLayout,
+        tex_bgl: &wgpu::BindGroupLayout,
+        geo_bgl: &wgpu::BindGroupLayout,
         color_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
         shadow_format: wgpu::TextureFormat,
         sample_count: u32,
+    ) -> Self {
+        Self::new_msaa_hdr(
+            device,
+            shader,
+            frame_bgl,
+            tex_bgl,
+            geo_bgl,
+            color_format,
+            depth_format,
+            shadow_format,
+            sample_count,
+            sample_count,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_msaa_hdr(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        frame_bgl: &wgpu::BindGroupLayout,
+        tex_bgl: &wgpu::BindGroupLayout,
+        geo_bgl: &wgpu::BindGroupLayout,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        shadow_format: wgpu::TextureFormat,
+        sample_count: u32,
+        hdr_sample_count: u32,
     ) -> Self {
         let mut cpu_variants = build_basalt_variants();
         cpu_variants.push(build_faceted_rock(4, 0x51A7_0005, [1.05, 0.58, 0.88]));
@@ -1178,54 +1222,63 @@ impl RockRenderer {
 
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("rock-pipeline-layout-cached"),
-            bind_group_layouts: &[frame_bgl],
+            bind_group_layouts: &[frame_bgl, tex_bgl, geo_bgl],
             push_constant_ranges: &[],
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("rock-instanced-pipeline-cached"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some("vs_rock"),
-                buffers: &[Vertex::layout(), RockInstance::layout()],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: Some("fs_rock"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: Some(wgpu::Face::Back),
-                front_face: wgpu::FrontFace::Ccw,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::GreaterEqual,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState {
-                    constant: 2,
-                    slope_scale: 2.0,
-                    clamp: 0.0,
+        let make_color_pl = |label: &str, fmt: wgpu::TextureFormat, msaa: u32| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vs_rock"),
+                    buffers: &[Vertex::layout(), RockInstance::layout()],
+                    compilation_options: Default::default(),
                 },
-            }),
-            multisample: wgpu::MultisampleState {
-                count: sample_count,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview: None,
-            cache: None,
-        });
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("fs_rock"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: fmt,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: Some(wgpu::Face::Back),
+                    front_face: wgpu::FrontFace::Ccw,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::GreaterEqual,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState {
+                        constant: 2,
+                        slope_scale: 2.0,
+                        clamp: 0.0,
+                    },
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: msaa,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview: None,
+                cache: None,
+            })
+        };
+
+        let pipeline = make_color_pl("rock-instanced-pipeline-cached", color_format, sample_count);
+        let pipeline_hdr = make_color_pl(
+            "rock-instanced-pipeline-hdr",
+            wgpu::TextureFormat::Rgba16Float,
+            hdr_sample_count,
+        );
 
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("rock-shadow-pipeline-cached"),
@@ -1262,6 +1315,7 @@ impl RockRenderer {
 
         Self {
             pipeline,
+            pipeline_hdr,
             shadow_pipeline,
             meshes,
         }

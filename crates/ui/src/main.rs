@@ -33,18 +33,20 @@ fn parse_slide_arg(args: &[String]) -> Option<usize> {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let windowed = args.iter().any(|arg| arg == "--windowed");
+    let persisted = ui::live_settings::LiveSimSettings::load_from_disk();
+    let windowed = args.iter().any(|arg| arg == "--windowed") || !persisted.borderless_fullscreen;
     let mut vp = egui::ViewportBuilder::default()
         .with_title("Cislunar")
         .with_min_inner_size([960.0_f32, 540.0_f32]);
     if windowed {
         vp = vp.with_inner_size([1280.0_f32, 720.0_f32]);
     } else {
-        // Phase 4D: true DPI-aware borderless fullscreen covering 100% of the active monitor.
+        // True DPI-aware borderless fullscreen covering 100% of the active monitor.
         vp = vp.with_fullscreen(true);
     }
     let options = eframe::NativeOptions {
         viewport: vp,
+        vsync: persisted.vsync,
         ..Default::default()
     };
     let start_demo_tour = args.iter().any(|arg| arg == "--demo-tour");

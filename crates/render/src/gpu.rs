@@ -30,6 +30,7 @@ pub struct GpuContext {
     pub adapter_info: wgpu::AdapterInfo,
     pub settings: RenderSettings,
     pub backend_used: GraphicsBackend,
+    pub bc_supported: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -195,9 +196,17 @@ impl GpuContext {
         let mut limits = wgpu::Limits::default();
         // Allow up to 16384px 2D atlases (e.g. ring=8 dual-face live toroidal cache) when adapter supports it.
         limits.max_texture_dimension_2d = adapter.limits().max_texture_dimension_2d.min(16384).max(limits.max_texture_dimension_2d);
+        let bc_supported = adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let required_features = if bc_supported {
+            wgpu::Features::TEXTURE_COMPRESSION_BC
+        } else {
+            wgpu::Features::empty()
+        };
         let desc = wgpu::DeviceDescriptor {
             label: Some("nova-c-im3"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: limits.clone(),
             memory_hints: wgpu::MemoryHints::Performance,
         };
@@ -226,6 +235,7 @@ impl GpuContext {
             adapter_info: info,
             settings,
             backend_used,
+            bc_supported,
         })
     }
 }
