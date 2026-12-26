@@ -20,6 +20,7 @@ name = "phase4f_hud_captures"
 path = "src/bin/phase4f_hud_captures.rs"
 
 [dependencies]
+cpal = "0.15"
 eframe = "0.31"
 egui = "0.31"
 glam = "0.29"
@@ -27,4 +28,5 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 render = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 sim = { workspace = true }
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis", "wav", "pcm"] }
 toml = "0.8"

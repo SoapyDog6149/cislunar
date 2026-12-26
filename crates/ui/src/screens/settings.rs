@@ -45,7 +45,7 @@ impl SettingsTab {
         match self {
             SettingsTab::Graphics => "Graphics & Display",
             SettingsTab::CameraHud => "Camera & HUD",
-            SettingsTab::Audio => "Audio (Run 3)",
+            SettingsTab::Audio => "Audio",
             SettingsTab::Controls => "Controls Reference",
         }
     }
@@ -54,7 +54,7 @@ impl SettingsTab {
         match self {
             SettingsTab::Graphics => "Tier, scale, HDR, bloom & shadows",
             SettingsTab::CameraHud => "FOV, sensitivity, scale & clock",
-            SettingsTab::Audio => "Persisted mixer (deferred to Run 3)",
+            SettingsTab::Audio => "Orbital music, RCS & VR900 SFX",
             SettingsTab::Controls => "Live KSP flight & camera keybinds",
         }
     }
@@ -657,9 +657,9 @@ fn draw_camera_hud_tab(ui: &mut Ui, state: &mut SettingsState) {
 }
 
 fn draw_audio_tab(ui: &mut Ui, state: &mut SettingsState) {
-    setting_section(ui, "AUDIO MIXER (PERSISTED — PLAYBACK DEFERRED TO RUN 3)");
+    setting_section(ui, "AUDIO MIXER (LIVE WIRED — ORBITAL MUSIC + VACUUM RCS & VR900 SFX)");
 
-    setting_row(ui, "Mute All Audio", "Persisted mute flag (audio engine lands in Run 3)", |ui| {
+    setting_row(ui, "Mute All Audio", "Immediately mutes orbital soundtrack and spacecraft SFX", |ui| {
         let muted = state.draft.audio_muted;
         if ui
             .checkbox(&mut state.draft.audio_muted, if muted { "Muted" } else { "Active" })
@@ -670,7 +670,7 @@ fn draw_audio_tab(ui: &mut Ui, state: &mut SettingsState) {
     });
 
     ui.add_enabled_ui(!state.draft.audio_muted, |ui| {
-        setting_row(ui, "Master Volume", "Persisted master gain (Run 3)", |ui| {
+        setting_row(ui, "Master Volume", "Live master output gain (persisted in config.toml)", |ui| {
             ui.spacing_mut().slider_width = 160.0_f32;
             if ui
                 .add(
@@ -683,31 +683,41 @@ fn draw_audio_tab(ui: &mut Ui, state: &mut SettingsState) {
             }
         });
 
-        setting_row(ui, "Music Volume", "Persisted orbital soundtrack gain (Run 3)", |ui| {
-            ui.spacing_mut().slider_width = 160.0_f32;
-            if ui
-                .add(
-                    Slider::new(&mut state.draft.audio_music, 0.0_f32..=1.0_f32)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                )
-                .changed()
-            {
-                state.dirty = true;
-            }
-        });
+        setting_row(
+            ui,
+            "Music Volume",
+            "Looping CC-BY orbital music from assets/audio/music/ (crossfades on descent)",
+            |ui| {
+                ui.spacing_mut().slider_width = 160.0_f32;
+                if ui
+                    .add(
+                        Slider::new(&mut state.draft.audio_music, 0.0_f32..=1.0_f32)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    )
+                    .changed()
+                {
+                    state.dirty = true;
+                }
+            },
+        );
 
-        setting_row(ui, "SFX Volume", "Persisted engine, RCS & avionics SFX gain (Run 3)", |ui| {
-            ui.spacing_mut().slider_width = 160.0_f32;
-            if ui
-                .add(
-                    Slider::new(&mut state.draft.audio_sfx, 0.0_f32..=1.0_f32)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                )
-                .changed()
-            {
-                state.dirty = true;
-            }
-        });
+        setting_row(
+            ui,
+            "SFX Volume",
+            "Hull-transmitted RCS solenoid clicks/gas & VR900 chamber rumble/turbopump",
+            |ui| {
+                ui.spacing_mut().slider_width = 160.0_f32;
+                if ui
+                    .add(
+                        Slider::new(&mut state.draft.audio_sfx, 0.0_f32..=1.0_f32)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    )
+                    .changed()
+                {
+                    state.dirty = true;
+                }
+            },
+        );
     });
 }
 
@@ -718,6 +728,7 @@ fn draw_controls_tab(ui: &mut Ui) {
         ("Main Engine Throttle", "Shift Increase · Ctrl Decrease · Z 100% · X Cut 0%"),
         ("Flight Systems", "T Toggle RCAH · F Hold Invert RCAH · R Toggle RCS"),
         ("RCS Translation", "H/N Forward/Back · J/L Left/Right · I/K Down/Up"),
+        ("Orbital Map View", "M Toggle Map View · Tab Focus Moon/Craft · RMB Orbit · Scroll Zoom"),
         ("Free Camera", "RMB Drag Orbit (unclamped) · MMB Drag Pan · Double-MMB Reset CG · Scroll Zoom"),
         ("Camera Presets", "V Cycle · 1–5 Presets · ` Reset Camera · Arrow Keys Orbit"),
         ("Time Warp", ", Decrease · . Increase · / Immediate Stop (1×) · Space/P Pause"),

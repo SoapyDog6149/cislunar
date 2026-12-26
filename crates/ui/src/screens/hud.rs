@@ -77,6 +77,7 @@ pub struct HudState {
     pub win_rcs: bool,
     pub win_gnc: bool,
     pub win_sim_perf: bool,
+    pub win_orbit_info: bool,
     pub col_delta_v: bool,
     pub col_autopilot: bool,
     pub col_flight_loops: bool,
@@ -84,6 +85,7 @@ pub struct HudState {
     pub col_rcs: bool,
     pub col_gnc: bool,
     pub col_sim_perf: bool,
+    pub col_orbit_info: bool,
     pub dv_include_cosine: bool,
     pub pause_modal_open: bool,
     pub pause_subview: PauseSubView,
@@ -92,6 +94,7 @@ pub struct HudState {
     pub navball_tex: Option<TextureHandle>,
     pub vp_drag_active: bool,
     pub last_mmb_click_t: Option<f64>,
+    pub map_view: crate::map_view::MapViewState,
 }
 
 impl Default for HudState {
@@ -108,6 +111,7 @@ impl Default for HudState {
             win_rcs: false,
             win_gnc: false,
             win_sim_perf: false,
+            win_orbit_info: false,
             col_delta_v: false,
             col_autopilot: false,
             col_flight_loops: false,
@@ -115,6 +119,7 @@ impl Default for HudState {
             col_rcs: false,
             col_gnc: false,
             col_sim_perf: false,
+            col_orbit_info: false,
             dv_include_cosine: true,
             pause_modal_open: false,
             pause_subview: PauseSubView::Menu,
@@ -123,6 +128,7 @@ impl Default for HudState {
             navball_tex: None,
             vp_drag_active: false,
             last_mmb_click_t: None,
+            map_view: crate::map_view::MapViewState::default(),
         }
     }
 }
@@ -143,18 +149,21 @@ const NORMAL_MAGENTA: Color32 = Color32::from_rgb(206, 86, 224);
 const RADIAL_CYAN: Color32 = Color32::from_rgb(76, 204, 232);
 
 fn ztheme_body(opacity: f32) -> Color32 {
-    let a = (opacity.clamp(0.45, 0.96) * 246.0).round() as u8;
-    Color32::from_rgba_unmultiplied(0x26, 0x28, 0x27, a)
+    let eff = opacity.clamp(0.55, 0.96);
+    let a = (eff * 255.0).round() as u8;
+    Color32::from_rgba_unmultiplied(0x20, 0x22, 0x1F, a)
 }
 
 fn ztheme_header(opacity: f32) -> Color32 {
-    let a = ((opacity + 0.05).clamp(0.55, 0.98) * 250.0).round() as u8;
-    Color32::from_rgba_unmultiplied(0x31, 0x33, 0x32, a)
+    let eff = (opacity + 0.04).clamp(0.65, 0.98);
+    let a = (eff * 255.0).round() as u8;
+    Color32::from_rgba_unmultiplied(0x2B, 0x2D, 0x2A, a)
 }
 
 fn ztheme_recessed(opacity: f32) -> Color32 {
-    let a = ((opacity + 0.06).clamp(0.60, 0.98) * 252.0).round() as u8;
-    Color32::from_rgba_unmultiplied(0x1C, 0x1E, 0x1D, a)
+    let eff = (opacity + 0.05).clamp(0.70, 0.98);
+    let a = (eff * 255.0).round() as u8;
+    Color32::from_rgba_unmultiplied(0x18, 0x1A, 0x17, a)
 }
 
 fn ztheme_border() -> Color32 {
@@ -249,7 +258,30 @@ pub fn show(
         );
     }
 
-    // 2. KSP-Style Free Camera mouse controls (RMB orbit around CG, MMB pan pivot,
+    // 1b. When Map View (M) is active, paint true-scale 3D Keplerian trajectory, Ap/Pe, AN/DN,
+    //     suborbital impact marker, active landing-site pin & toggleable crater labels right over
+    //     the 1:1 isotropic 3D lunar globe rendered by LookdevView::Orbital.
+    let live_telem = flight.current_telem();
+    let live_jd_utc = flight.sim.current_jd_utc();
+    if hud.map_view.active {
+        if !hud.map_view.initialized {
+            hud.map_view.reset_framing(live_telem.pos_mci, live_telem.vel_mci, live_jd_utc);
+        }
+        let (_map_pose, map_basis) = hud.map_view.build_camera(live_telem.pos_mci, live_jd_utc);
+        let _ = crate::map_view::paint_map_overlay(
+            ui,
+            rect,
+            &map_basis,
+            live_telem.pos_mci,
+            live_telem.vel_mci,
+            flight.site_lat_deg,
+            flight.site_lon_deg,
+            &scenario.target_site,
+            &hud.map_view,
+        );
+    }
+
+    // 2. KSP-Style Free Camera / Map View mouse controls (RMB orbit, MMB pan pivot,
     //    double-MMB reset pivot, Scroll log zoom; strictly ignores drags starting on UI).
     let vp_resp = ui.interact(rect, ui.id().with("live_vp"), Sense::click_and_drag());
     let (ptr_pos, any_cam_down, rmb_pressed, mmb_pressed, rmb_down, mmb_down, scroll_y, now_t) =
@@ -272,7 +304,7 @@ pub fn show(
     if !hud.pause_modal_open {
         if (rmb_pressed || mmb_pressed) && !over_overlay_ui {
             hud.vp_drag_active = true;
-            if mmb_pressed {
+            if mmb_pressed && !hud.map_view.active {
                 if let Some(prev_t) = hud.last_mmb_click_t {
                     if (now_t - prev_t) < 0.35 {
                         flight.camera.reset_pivot();
@@ -291,16 +323,31 @@ pub fn show(
         if hud.vp_drag_active {
             let d = vp_resp.drag_delta();
             if d.length_sq() > 0.0 {
-                if rmb_down {
-                    flight.camera.orbit(d.x, d.y);
-                }
-                if mmb_down {
-                    flight.camera.pan(d.x, d.y);
+                if hud.map_view.active {
+                    if rmb_down {
+                        hud.map_view.orbit(
+                            d.x,
+                            d.y,
+                            live_settings.mouse_sensitivity,
+                            live_settings.invert_y,
+                        );
+                    }
+                } else {
+                    if rmb_down {
+                        flight.camera.orbit(d.x, d.y);
+                    }
+                    if mmb_down {
+                        flight.camera.pan(d.x, d.y);
+                    }
                 }
             }
         }
         if !over_overlay_ui && scroll_y.abs() > 0.1 {
-            flight.camera.zoom(scroll_y);
+            if hud.map_view.active {
+                hud.map_view.zoom(scroll_y);
+            } else {
+                flight.camera.zoom(scroll_y);
+            }
         }
     } else {
         hud.vp_drag_active = false;
@@ -327,12 +374,18 @@ pub fn show(
     if !hud.pause_modal_open && !ctx.wants_keyboard_input() {
         let hat_m = flight.current_telem().hat_m;
         let dt_s = ctx.input(|i| i.unstable_dt.clamp(1.0 / 120.0, 0.05));
+        let mut toggle_map_view = false;
+        let mut toggle_map_focus = false;
+        let mut reset_map_view = false;
         ctx.input(|i| {
             if i.key_pressed(egui::Key::F2) {
                 flight.show_hud = !flight.show_hud;
             }
             if i.key_pressed(egui::Key::M) {
-                action = HudAction::OpenSiteSelector;
+                toggle_map_view = true;
+            }
+            if hud.map_view.active && i.key_pressed(egui::Key::Tab) {
+                toggle_map_focus = true;
             }
             if i.key_pressed(egui::Key::F5) {
                 action = HudAction::Restart;
@@ -356,40 +409,59 @@ pub fn show(
                 flight.control.lights_on = !flight.control.lights_on;
             }
 
-            // Camera controls
-            if i.key_pressed(egui::Key::V) {
-                flight.camera.cycle_preset(hat_m);
-            }
-            if i.key_pressed(egui::Key::Num1) {
-                flight.camera.set_preset(CameraPreset::CrossLightHero, hat_m);
-            }
-            if i.key_pressed(egui::Key::Num2) {
-                flight.camera.set_preset(CameraPreset::ChaseDownrange, hat_m);
-            }
-            if i.key_pressed(egui::Key::Num3) {
-                flight.camera.set_preset(CameraPreset::EngineBellTvc, hat_m);
-            }
-            if i.key_pressed(egui::Key::Num4) {
-                flight.camera.set_preset(CameraPreset::FootpadPsi, hat_m);
-            }
-            if i.key_pressed(egui::Key::Num5) {
-                flight.camera.set_preset(CameraPreset::OverheadNadir, hat_m);
-            }
-            if i.key_pressed(egui::Key::Backtick) {
-                flight.camera.reset(hat_m);
-            }
-            let orb_step = 110.0 * dt_s;
-            if i.key_down(egui::Key::ArrowLeft) {
-                flight.camera.orbit(-orb_step, 0.0);
-            }
-            if i.key_down(egui::Key::ArrowRight) {
-                flight.camera.orbit(orb_step, 0.0);
-            }
-            if i.key_down(egui::Key::ArrowUp) {
-                flight.camera.orbit(0.0, -orb_step);
-            }
-            if i.key_down(egui::Key::ArrowDown) {
-                flight.camera.orbit(0.0, orb_step);
+            // Camera controls (flight camera or Map View arrow-key orbit)
+            if hud.map_view.active {
+                if i.key_pressed(egui::Key::Backtick) {
+                    reset_map_view = true;
+                }
+                let orb_step = 110.0 * dt_s;
+                if i.key_down(egui::Key::ArrowLeft) {
+                    hud.map_view.orbit(-orb_step, 0.0, live_settings.mouse_sensitivity, live_settings.invert_y);
+                }
+                if i.key_down(egui::Key::ArrowRight) {
+                    hud.map_view.orbit(orb_step, 0.0, live_settings.mouse_sensitivity, live_settings.invert_y);
+                }
+                if i.key_down(egui::Key::ArrowUp) {
+                    hud.map_view.orbit(0.0, -orb_step, live_settings.mouse_sensitivity, live_settings.invert_y);
+                }
+                if i.key_down(egui::Key::ArrowDown) {
+                    hud.map_view.orbit(0.0, orb_step, live_settings.mouse_sensitivity, live_settings.invert_y);
+                }
+            } else {
+                if i.key_pressed(egui::Key::V) {
+                    flight.camera.cycle_preset(hat_m);
+                }
+                if i.key_pressed(egui::Key::Num1) {
+                    flight.camera.set_preset(CameraPreset::CrossLightHero, hat_m);
+                }
+                if i.key_pressed(egui::Key::Num2) {
+                    flight.camera.set_preset(CameraPreset::ChaseDownrange, hat_m);
+                }
+                if i.key_pressed(egui::Key::Num3) {
+                    flight.camera.set_preset(CameraPreset::EngineBellTvc, hat_m);
+                }
+                if i.key_pressed(egui::Key::Num4) {
+                    flight.camera.set_preset(CameraPreset::FootpadPsi, hat_m);
+                }
+                if i.key_pressed(egui::Key::Num5) {
+                    flight.camera.set_preset(CameraPreset::OverheadNadir, hat_m);
+                }
+                if i.key_pressed(egui::Key::Backtick) {
+                    flight.camera.reset(hat_m);
+                }
+                let orb_step = 110.0 * dt_s;
+                if i.key_down(egui::Key::ArrowLeft) {
+                    flight.camera.orbit(-orb_step, 0.0);
+                }
+                if i.key_down(egui::Key::ArrowRight) {
+                    flight.camera.orbit(orb_step, 0.0);
+                }
+                if i.key_down(egui::Key::ArrowUp) {
+                    flight.camera.orbit(0.0, -orb_step);
+                }
+                if i.key_down(egui::Key::ArrowDown) {
+                    flight.camera.orbit(0.0, orb_step);
+                }
             }
 
             // Flight Systems: T toggle RCAH, F (hold) temp invert RCAH, R toggle RCS
@@ -440,6 +512,32 @@ pub fn show(
                     (flight.control.manual_throttle - 0.55 * dt_s).clamp(0.0, 1.0);
             }
         });
+        if toggle_map_view {
+            hud.map_view.active = !hud.map_view.active;
+            if hud.map_view.active {
+                if !hud.map_view.initialized {
+                    hud.map_view.reset_framing(live_telem.pos_mci, live_telem.vel_mci, live_jd_utc);
+                }
+                if !hud.map_view.auto_opened_orbit_info && !live_settings.windows.contains_key("orbit_info") {
+                    hud.win_orbit_info = true;
+                    hud.map_view.auto_opened_orbit_info = true;
+                }
+            }
+        }
+        if toggle_map_focus {
+            hud.map_view.toggle_focus();
+        }
+        if reset_map_view {
+            hud.map_view.reset_framing(live_telem.pos_mci, live_telem.vel_mci, live_jd_utc);
+        }
+    }
+
+    // Keep LiveFlightSession synchronized with Map View camera for the next frame.
+    if hud.map_view.active {
+        let (map_pose, _) = hud.map_view.build_camera(live_telem.pos_mci, live_jd_utc);
+        flight.map_camera_override = Some(map_pose);
+    } else {
+        flight.map_camera_override = None;
     }
 
     if !hud.windows_initialized {
@@ -458,12 +556,24 @@ pub fn show(
         (hud.win_rcs, hud.col_rcs) = load_w("rcs");
         (hud.win_gnc, hud.col_gnc) = load_w("gnc_orbital");
         (hud.win_sim_perf, hud.col_sim_perf) = load_w("sim_perf");
+        (hud.win_orbit_info, hud.col_orbit_info) = load_w("orbit_info");
     }
 
     if flight.show_hud {
         draw_top_left_bar(ctx, rect, flight, hud, opacity);
         draw_rolling_altimeter(ctx, rect, scenario, flight, hud, opacity);
         draw_top_right_tools(ctx, rect, hud, opacity);
+        if hud.map_view.active {
+            crate::map_view::draw_map_controls_bar(
+                ctx,
+                rect,
+                &mut hud.map_view,
+                live_telem.pos_mci,
+                live_telem.vel_mci,
+                live_jd_utc,
+                opacity,
+            );
+        }
         draw_navball_cluster(ctx, rect, flight, hud, opacity);
         draw_control_input_bars(ctx, rect, flight, opacity);
         draw_floating_windows(
@@ -645,7 +755,7 @@ fn draw_top_left_bar(
                         }
                         let max_w = flight.max_warp_for_state();
                         let warp_lbl = if flight.paused {
-                            format!("0x/{max_w:.0}x")
+                            "PAUSED".to_owned()
                         } else {
                             format!("{:.0}x/{max_w:.0}x", flight.active_warp.max(1.0))
                         };
@@ -917,19 +1027,30 @@ fn draw_rolling_altimeter(
                         let mut x = housing_rect.left() + 4.0;
                         let y = housing_rect.top() + 2.0;
 
-                        // All 6 integer digits in main full-size drum boxes (`001374 KM` or `001348 [7] M`).
+                        // All 6 integer digits in main full-size drum boxes (`001376 KM` or `001348 [7] M`).
                         for (idx, ch) in main_digits.chars().enumerate() {
                             let digit = ch.to_digit(10).unwrap_or(0);
                             let pow10 = 10u64.pow((5 - idx) as u32);
                             let roll_frac = if idx == 5 {
-                                if use_km { frac_low } else if (v_base.fract() * 10.0) >= 9.0 {
+                                if use_km {
+                                    // Hold digit crisply centered at full size until final 10% roll transition.
+                                    if frac_low >= 0.90 {
+                                        ((frac_low - 0.90) / 0.10).clamp(0.0, 1.0)
+                                    } else {
+                                        0.0
+                                    }
+                                } else if (v_base.fract() * 10.0) >= 9.0 {
                                     ((v_base.fract() * 10.0) - 9.0) as f32
                                 } else {
                                     0.0
                                 }
                             } else {
                                 let lower = int_val % pow10;
-                                if lower == pow10 - 1 { frac_low } else { 0.0 }
+                                if lower == pow10 - 1 && frac_low >= 0.90 {
+                                    ((frac_low - 0.90) / 0.10).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                }
                             };
                             let d_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(digit_w, drum_h));
                             paint_cylindrical_drum(p, d_rect, digit, roll_frac, false);
@@ -987,13 +1108,14 @@ fn draw_rolling_altimeter(
     let col_w = 188.0_f32;
     let left_x = (pos.x - col_w - 6.0).max(screen.left() + 8.0);
     let right_x = (pos.x + total_w + 6.0).min(screen.right() - col_w - 8.0);
+    let callout_opacity = opacity.max(0.90);
     if left_x > screen.left() + 260.0 {
         egui::Area::new(egui::Id::new("hud_alt_callout_left"))
             .fixed_pos(Pos2::new(left_x, screen.top() + 8.0))
             .interactable(false)
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(ztheme_body(opacity * 0.92))
+                    .fill(ztheme_body(callout_opacity))
                     .stroke(Stroke::new(1.0_f32, ztheme_border()))
                     .corner_radius(CornerRadius::same(1))
                     .inner_margin(Margin::symmetric(6, 4))
@@ -1015,7 +1137,7 @@ fn draw_rolling_altimeter(
             .interactable(false)
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(ztheme_body(opacity * 0.92))
+                    .fill(ztheme_body(callout_opacity))
                     .stroke(Stroke::new(1.0_f32, ztheme_border()))
                     .corner_radius(CornerRadius::same(1))
                     .inner_margin(Margin::symmetric(6, 4))
@@ -1150,6 +1272,7 @@ fn draw_top_right_tools(ctx: &egui::Context, screen: Rect, hud: &mut HudState, o
                                 .color(TEXT_DIM),
                         );
                         ui.separator();
+                        ui.checkbox(&mut hud.win_orbit_info, "Orbit Info");
                         ui.checkbox(&mut hud.win_delta_v, "Delta-V Stats");
                         ui.checkbox(&mut hud.win_autopilot, "Autopilot Settings");
                         ui.checkbox(&mut hud.win_flight_loops, "Flight Computer Loops");
@@ -1972,12 +2095,13 @@ fn ztheme_window(
         .collapsible(false)
         .resizable(false)
         .default_pos(default_pos)
+        .default_size(Vec2::new(win_w, 160.0))
         .constrain_to(screen)
         .min_width(win_w)
         .max_width(win_w)
         .frame(
             Frame::new()
-                .fill(ztheme_body(opacity))
+                .fill(ztheme_body(opacity.max(0.89)))
                 .stroke(Stroke::new(1.0_f32, ztheme_border()))
                 .corner_radius(CornerRadius::same(1))
                 .inner_margin(Margin::ZERO),
@@ -2226,13 +2350,74 @@ fn draw_floating_windows(
                 if ztheme_btn(ui, "Revert (F5)", false, 88.0, 20.0, opacity).clicked() {
                     *action = HudAction::Restart;
                 }
-                if ztheme_btn(ui, "Site Map (M)", false, 90.0, 20.0, opacity).clicked() {
-                    *action = HudAction::OpenSiteSelector;
+                if ztheme_btn(ui, "Map View (M)", hud.map_view.active, 90.0, 20.0, opacity).clicked() {
+                    hud.map_view.active = !hud.map_view.active;
                 }
             });
         },
     );
     persist_win(live_settings, "sim_perf", hud.win_sim_perf, hud.col_sim_perf, sp_rect, [win_w, 196.0], screen, &mut layout_dirty);
+
+    // 8. Orbit Info (compact KSP zTheme 18 px header, 14.5 px rows, persisted in OS config.toml)
+    let orb_w = 224.0_f32;
+    let orb_h = 224.0_f32;
+    let orb_pos = saved_win_pos(
+        live_settings,
+        "orbit_info",
+        Pos2::new(screen.right() - orb_w - 10.0, screen.top() + 104.0),
+        [orb_w, orb_h],
+        screen,
+    );
+    let elems = sim::orbit::full_orbital_elements(
+        telem.pos_mci,
+        telem.vel_mci,
+        sim::constants::MOON_RADIUS_M,
+    );
+    let orb_rect = ztheme_window(
+        ctx,
+        "orbit_info",
+        "Orbit Info",
+        &mut hud.win_orbit_info,
+        &mut hud.col_orbit_info,
+        orb_pos,
+        orb_w,
+        screen,
+        opacity,
+        |ui| {
+            kv_row(ui, "Orbital Speed", &format!("{:.1} m/s", elems.speed_mps), ACCENT_ICE);
+            kv_row(ui, "Apoapsis", &crate::map_view::fmt_map_alt(elems.apoapsis_alt_m), ACCENT_ICE);
+            kv_row(
+                ui,
+                "Periapsis",
+                &crate::map_view::fmt_map_alt(elems.periapsis_alt_m),
+                if elems.is_suborbital { ACCENT_WARN } else { ACCENT_OK },
+            );
+            kv_row(ui, "Orbital Period", &crate::map_view::fmt_period(elems.period_s), TEXT_HI);
+            kv_row(ui, "T_Ap", &crate::map_view::fmt_map_eta(elems.time_to_ap_s), TEXT_HI);
+            kv_row(ui, "T_Pe", &crate::map_view::fmt_map_eta(elems.time_to_pe_s), TEXT_HI);
+            let sma_str = if elems.sma_m.is_finite() {
+                format!("{:.2} km", elems.sma_m / 1_000.0)
+            } else {
+                "INF".to_owned()
+            };
+            kv_row(ui, "Semi-Major Axis", &sma_str, TEXT_HI);
+            kv_row(ui, "Inclination", &format!("{:.2}°", elems.inclination_deg), TEXT_HI);
+            kv_row(ui, "Eccentricity", &format!("{:.4}", elems.eccentricity), TEXT_HI);
+            kv_row(ui, "Long. Asc. Node", &format!("{:.2}°", elems.lan_deg), TEXT_MID);
+            kv_row(ui, "Arg. Periapsis", &format!("{:.2}°", elems.arg_pe_deg), TEXT_MID);
+            kv_row(ui, "True Anomaly", &format!("{:.2}°", elems.true_anomaly_deg), TEXT_MID);
+        },
+    );
+    persist_win(
+        live_settings,
+        "orbit_info",
+        hud.win_orbit_info,
+        hud.col_orbit_info,
+        orb_rect,
+        [orb_w, orb_h],
+        screen,
+        &mut layout_dirty,
+    );
 
     if layout_dirty {
         let _ = live_settings.save_to_disk();
@@ -2389,7 +2574,7 @@ fn draw_pause_modal(
                         }
                     });
                     ui.separator();
-                    ui.label(egui::RichText::new("Audio (persisted — playback deferred to Run 3)").font(FontId::monospace(9.0)).color(TEXT_DIM));
+                    ui.label(egui::RichText::new("Audio Mixer (live — orbital music + RCS/VR900 SFX)").font(FontId::monospace(9.0)).color(ACCENT_OK));
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut live_settings.audio_muted, "Mute");
                         ui.spacing_mut().slider_width = 82.0;
@@ -2431,10 +2616,11 @@ fn draw_pause_modal(
                     kv_row(ui, "Throttle", "Shift Up · Ctrl Dn · Z 100% · X Cut", TEXT_HI);
                     kv_row(ui, "Systems", "T RCAH · F Hold Inv · R RCS", ACCENT_OK);
                     kv_row(ui, "RCS Translate", "H/N Fwd/Bk · I/K Dn/Up · J/L L/R", TEXT_HI);
+                    kv_row(ui, "Map View", "M Map View · Tab Moon/Craft Focus", ACCENT_ICE);
                     kv_row(ui, "Free Camera", "RMB Orbit · MMB Pan · 2xMMB CG · Scroll", ACCENT_ICE);
                     kv_row(ui, "Camera Presets", "V Cycle · 1-5 Presets · ` Reset · Arrows", TEXT_HI);
                     kv_row(ui, "Time Warp", ", Down · . Up · / Stop (1x) · Space/P Pause", ACCENT_WARN);
-                    kv_row(ui, "UI / Sim", "F2 HUD · M Config · F11 FS · F5 Revert", TEXT_MID);
+                    kv_row(ui, "UI / Sim", "F2 HUD · F11 FS · Esc Pause · F5 Revert", TEXT_MID);
                 }
             }
         });
@@ -2627,6 +2813,83 @@ mod tests {
         assert!(
             (dv_5deg.burn_time_live_s.unwrap() - 2.0 * dv_5deg.burn_time_full_s).abs() < 1e-4,
             "50% throttle live burn time must equal 2x full-thrust burn time"
+        );
+    }
+
+    #[test]
+    fn navball_and_craft_frame_match_upright_and_orbital_retrograde() {
+        use sim::pdi_sim::{PdiDescentSim, SimStartSituation};
+        use sim::terrain_eval::{AnalyticHeightProvider, TerrainEval};
+
+        // 1. Orbital spawn (Tilt = 90.0 deg, NavBall 0 deg pitch on RET horizon):
+        //    3D lander thrust axis (+body_up) must point horizontally retrograde (-vel_hat),
+        //    and the 3D render transform [body_east, body_up, -body_north] must be strictly
+        //    right-handed (det = +1) so hull decals read left-to-right.
+        let te = TerrainEval::new(AnalyticHeightProvider { base_height_m: 0.0 }, 7.5, 301.1, 8);
+        let sim_orb = PdiDescentSim::new_with_situation(
+            7.5,
+            301.1,
+            SimStartSituation::Orbit {
+                apolune_alt_m: 1_380_000.0,
+                perilune_alt_m: 1_374_000.0,
+                inclination_deg: 28.5,
+            },
+            te,
+            vec![],
+        );
+        let t = sim_orb.last_telem;
+        assert!((t.tilt_deg - 90.0).abs() < 0.2, "expected 90 deg orbital tilt, got {}", t.tilt_deg);
+        let (b_east, b_north, b_up) = crate::flight::pose_basis_from_quat(t.quat_body_to_mci);
+        let e = DVec3::from_array(b_east);
+        let n = DVec3::from_array(b_north);
+        let u = DVec3::from_array(b_up);
+        let det_render = glam::DMat3::from_cols(e, u, -n).determinant();
+        assert!(
+            (det_render - 1.0).abs() < 1e-6,
+            "3D craft frame must be right-handed (+1) so decals are never mirrored, got det={det_render}"
+        );
+        let r_hat = DVec3::from_array(t.pos_mci).normalize();
+        let v_hat = DVec3::from_array(t.vel_mci).normalize();
+        assert!(
+            u.dot(-v_hat) > 0.999,
+            "3D lander nose (+body_up) must point retrograde (-v_hat) when Tilt=90 deg, dot={}",
+            u.dot(-v_hat)
+        );
+        assert!(
+            u.dot(r_hat).abs() < 1e-3,
+            "3D lander must be horizontal (perpendicular to local vertical) when Tilt=90 deg, dot={}",
+            u.dot(r_hat)
+        );
+        let basis = compute_navball_basis(t.pos_mci, t.vel_mci, t.quat_body_to_mci);
+        assert!(
+            basis.enu_up.y > 0.999 && basis.enu_up.z.abs() < 1e-3,
+            "NavBall horizon must match 0 deg pitch (sky +Y on top), got {:?}",
+            basis.enu_up
+        );
+        let pg = basis.prograde.expect("orbital prograde");
+        assert!(
+            pg.z < -0.999,
+            "NavBall retrograde marker (-prograde) must sit dead-center on nose (+Z), got prograde={:?}",
+            pg
+        );
+
+        // 2. Upright landed spawn (Tilt = 0 deg): +body_up must point straight along local radial +r_hat.
+        let te2 = TerrainEval::new(AnalyticHeightProvider { base_height_m: 0.0 }, 7.5, 301.1, 8);
+        let sim_land = PdiDescentSim::new_with_situation(7.5, 301.1, SimStartSituation::Landed, te2, vec![]);
+        let tl = sim_land.last_telem;
+        let (le, ln, lu) = crate::flight::pose_basis_from_quat(tl.quat_body_to_mci);
+        let det_land = glam::DMat3::from_cols(DVec3::from_array(le), DVec3::from_array(lu), -DVec3::from_array(ln)).determinant();
+        assert!((det_land - 1.0).abs() < 1e-6, "landed craft frame must be right-handed (+1), got {det_land}");
+        let r_land = DVec3::from_array(tl.pos_mci).normalize();
+        assert!(
+            DVec3::from_array(lu).dot(r_land) > 0.999,
+            "upright lander +body_up must align with local radial up"
+        );
+        let basis_land = compute_navball_basis(tl.pos_mci, [0.0; 3], tl.quat_body_to_mci);
+        assert!(
+            basis_land.enu_up.z > 0.999,
+            "upright NavBall must place zenith (+Z) dead-center, got {:?}",
+            basis_land.enu_up
         );
     }
 }

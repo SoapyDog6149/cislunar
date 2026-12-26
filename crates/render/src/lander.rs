@@ -348,8 +348,9 @@ impl LanderCpu {
                 if b0 && b1 && b2 {
                     any_bell = true;
                     bell_mat = m.material.clone();
-                    // Strip flat CAD exit-cap / closed-mouth triangles (y=0.211..0.245, r_min<0.228).
-                    if y_max <= 0.248 && flat_y && r_min < 0.228 {
+                    // Strip ONLY true interior exit-cap triangles closing the bore (r_min < 0.165),
+                    // preserving the entire rolled toroidal exit lip (r = 0.175..0.261) so no detached hairline loop forms.
+                    if y_max <= 0.248 && flat_y && r_min < 0.165 {
                         stripped_any = true;
                         continue;
                     }
@@ -474,6 +475,7 @@ mod tests {
         let [cx, cz] = crate::plume::BELL_AXIS_XZ;
 
         let mut exit_caps = 0usize;
+        let mut rolled_lip_tris = 0usize;
         let mut upper_caps = 0usize;
         let mut apex_plugs = 0usize;
         for m in body.iter().chain(std::iter::once(&bell)) {
@@ -495,8 +497,11 @@ mod tests {
                 let nz = e1[0] * e2[1] - e1[1] * e2[0];
                 let nlen = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-9);
                 let ny_unit = ny / nlen;
-                if y_min >= 0.185 && y_max <= 0.248 && ny_unit.abs() > 0.68 && r_min < 0.228 {
+                if y_min >= 0.185 && y_max <= 0.248 && ny_unit.abs() > 0.68 && r_min < 0.165 {
                     exit_caps += 1;
+                }
+                if y_min >= 0.205 && y_max <= 0.248 && r_min >= 0.170 && r_max <= 0.268 {
+                    rolled_lip_tris += 1;
                 }
                 if m.material == "M-1_A"
                     && y_min >= 0.70
@@ -513,6 +518,10 @@ mod tests {
             }
         }
         assert_eq!(exit_caps, 0, "remaining flat exit cap tris={exit_caps}");
+        assert!(
+            rolled_lip_tris >= 400,
+            "rolled toroidal exit lip must remain intact (no hairline detachment), got {rolled_lip_tris}"
+        );
         assert_eq!(upper_caps, 0, "remaining upper throat cap tris={upper_caps}");
         assert_eq!(apex_plugs, 0, "remaining apex throat plug tris={apex_plugs}");
         assert!(bell.indices.len() >= 300, "expected intact bell shell");

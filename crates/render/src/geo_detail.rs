@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use bytemuck::{Pod, Zeroable};
 
 pub const GEO_DETAIL_LAYERS: u32 = 3;
-const CACHE_MAGIC: &[u8; 8] = b"CLGDv004";
+const CACHE_MAGIC: &[u8; 8] = b"CLGDv005";
 
 /// Optional regional high-resolution LROC NAC patch (`0.5–5 m/px`) around a curated landing site.
 #[derive(Clone, Debug)]
@@ -65,7 +65,7 @@ impl Default for GeoDetailUniforms {
     fn default() -> Self {
         Self {
             params0: [0.0, 0.0, 0.0, 0.0],
-            params1: [0.0055, 1.0, 1_737_400.0, 1.0],
+            params1: [0.016, 1.0, 1_737_400.0, 1.0],
         }
     }
 }
@@ -95,7 +95,7 @@ impl GeoDetailUniforms {
                 settings.micro_shadow_steps as f32,
                 mip_bias,
             ],
-            params1: [0.0055, 1.0, 1_737_400.0, 1.0],
+            params1: [0.016, 1.0, 1_737_400.0, 1.0],
         }
     }
 }
@@ -428,23 +428,23 @@ fn bake_single_layer(layer_idx: u32, n: usize) -> RawLayer {
             stamp_craters_periodic(&mut h, &mut alb, n, &craters);
         }
         _ => {
-            // Layer 2: Steep-wall talus / scree / fractured rock strata — angular broken ledges
-            // and blocky rubble pockets cross-cut by non-orthogonal fractures (zero parallel combing).
+            // Layer 2: Steep-wall talus / scree / fractured rock strata — strictly periodic
+            // isotropic rocky breccia and broken boulder pockets (zero parallel combing or seams).
             for y in 0..n {
                 let v = (y as f32 + 0.5) / nf;
                 let row = y * n;
                 for x in 0..n {
                     let u = (x as f32 + 0.5) / nf;
-                    let wu = u + 0.045 * periodic_fbm(u, v, 5, 3, 0.55, 2101);
-                    let wv = v + 0.045 * periodic_fbm(u + 0.43, v + 0.71, 5, 3, 0.55, 2202);
-                    // Cross-fractured rocky crags (2 non-orthogonal ridged fields + isotropic blocky talus).
-                    let crag_a = periodic_ridged(wu, wv, 7, 4, 0.58, 2303);
-                    let crag_b = periodic_ridged(wu * 0.75 + wv * 0.50, -wu * 0.50 + wv * 0.75, 10, 4, 0.56, 2404);
-                    let pocket_mask = (periodic_fbm(u, v, 4, 2, 0.5, 2505) + 0.15).clamp(0.0, 1.0);
-                    let talus_blocks = periodic_ridged(wu + 0.19, wv - 0.31, 14, 3, 0.54, 2606) * pocket_mask;
-                    let rubble = periodic_fbm(u, v, 64, 3, 0.55, 2707);
-                    h[row + x] = 0.046 * crag_a + 0.036 * crag_b + 0.016 * talus_blocks + 0.014 * rubble;
-                    alb[row + x] = 0.50 + 0.075 * (crag_a - 0.5) + 0.050 * (crag_b - 0.5) + 0.040 * rubble;
+                    let wu = u + 0.042 * periodic_fbm(u, v, 4, 3, 0.54, 2101);
+                    let wv = v + 0.042 * periodic_fbm(u + 0.43, v + 0.71, 4, 3, 0.54, 2202);
+                    // Strictly integer-periodic isotropic fBm + soft rounded breccia clasts.
+                    let strata_a = periodic_fbm(wu, wv, 6, 4, 0.56, 2303);
+                    let strata_b = periodic_fbm(wu + wv, wu - wv, 8, 4, 0.55, 2404);
+                    let pocket_mask = (0.5 + 0.5 * periodic_fbm(u, v, 4, 2, 0.5, 2505)).clamp(0.0, 1.0);
+                    let talus_blocks = periodic_ridged(wu + 0.19, wv - 0.31, 12, 3, 0.52, 2606) * pocket_mask;
+                    let rubble = periodic_fbm(u, v, 56, 3, 0.54, 2707);
+                    h[row + x] = 0.036 * strata_a + 0.028 * strata_b + 0.014 * talus_blocks + 0.012 * rubble;
+                    alb[row + x] = 0.50 + 0.055 * strata_a + 0.040 * strata_b + 0.032 * rubble;
                 }
             }
             let craters = gen_crater_list(190, 0.004, 0.040, true, 30_003);
@@ -452,7 +452,7 @@ fn bake_single_layer(layer_idx: u32, n: usize) -> RawLayer {
         }
     }
 
-    // Normalize height robustly to [0, 1] using mean ± 3.2 std so all 3 layers share consistent relief dynamic range.
+    // Normalize height robustly to [0, 1] using mean ± 3.0 std so all 3 layers share consistent relief dynamic range.
     let inv_cnt = 1.0 / (n * n) as f64;
     let mean = h.iter().map(|&v| v as f64).sum::<f64>() * inv_cnt;
     let var = h.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() * inv_cnt;
@@ -463,21 +463,23 @@ fn bake_single_layer(layer_idx: u32, n: usize) -> RawLayer {
         *v = ((*v as f64 - lo) / span).clamp(0.0, 1.0) as f32;
     }
 
-    // Periodic multi-scale cavity AO: compare h against local blurred neighborhood (depressions darken).
+    // Smooth continuous periodic multi-scale cavity AO (no hard zero-clamp plateau creating flat blotches).
     let blur_s = periodic_box_blur(&h, n, (n / 128).max(2));
     let blur_l = periodic_box_blur(&h, n, (n / 32).max(6));
     let mut ao = vec![1.0_f32; n * n];
     for i in 0..(n * n) {
-        let cav = 0.60 * (blur_s[i] - h[i]) + 0.40 * (blur_l[i] - h[i]);
-        ao[i] = (1.0 - (cav * 2.2).clamp(0.0, 0.48)).clamp(0.52, 1.0);
-        alb[i] = alb[i].clamp(0.32, 0.68);
+        let cav = 0.58 * (blur_s[i] - h[i]) + 0.42 * (blur_l[i] - h[i]);
+        // Smooth C1 sigmoid mapping so both concave bowls and subtle micro-undulations shade smoothly.
+        let s = 1.0 / (1.0 + (-cav * 7.5).exp());
+        ao[i] = (1.0 - 0.36 * s).clamp(0.64, 1.0);
+        alb[i] = alb[i].clamp(0.35, 0.65);
     }
 
-    // Periodic Scharr normal map.
+    // Periodic Scharr normal map (calibrated so 2048^2 slopes stay sculpted without snapping to binary black/white combs).
     let slope_gain = match layer_idx {
-        0 => 5.4_f32,
-        1 => 4.2_f32,
-        _ => 6.2_f32,
+        0 => 2.7_f32,
+        1 => 2.2_f32,
+        _ => 3.0_f32,
     } * (n as f32 / 1024.0);
     let mut normals = vec![[0.0_f32, 0.0, 1.0]; n * n];
     for y in 0..n {
@@ -659,7 +661,7 @@ fn cache_file_path(size: u32, bc5: bool) -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
     let fmt = if bc5 { "bc5" } else { "rg8" };
-    Some(base.join("cislunar").join(format!("geo_detail_v2_{size}_{fmt}.bin")))
+    Some(base.join("cislunar").join(format!("geo_detail_v3_{size}_{fmt}.bin")))
 }
 
 fn try_load_cache(size: u32, bc5: bool) -> Option<BakedGeoDetail> {

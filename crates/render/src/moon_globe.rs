@@ -2991,24 +2991,58 @@ mod tests {
 
         let (r270_before, d270_before) = seam_corr_and_diff(&buf, (w * 3) / 4);
         let (r180_before, d180_before) = seam_corr_and_diff(&buf, w / 2);
+        let (r300_before, d300_before) = seam_corr_and_diff(&buf, (w * 5) / 6);
         deshade_wac_global_albedo(&mut buf, w, h, &dem);
         let (r270_after, d270_after) = seam_corr_and_diff(&buf, (w * 3) / 4);
         let (r180_after, d180_after) = seam_corr_and_diff(&buf, w / 2);
+        let (r300_after, d300_after) = seam_corr_and_diff(&buf, (w * 5) / 6);
         eprintln!(
-            "WAC_DESHADE 270E: r {r270_before:.3} -> {r270_after:.3}, diff {d270_before:+.2} -> {d270_after:+.2} DN | 180E: r {r180_before:.3} -> {r180_after:.3}, diff {d180_before:+.2} -> {d180_after:+.2} DN"
+            "WAC_DESHADE 270E: r {r270_before:.3} -> {r270_after:.3}, diff {d270_before:+.2} -> {d270_after:+.2} DN | 180E: r {r180_before:.3} -> {r180_after:.3}, diff {d180_before:+.2} -> {d180_after:+.2} DN | 300E: r {r300_before:.3} -> {r300_after:.3}, diff {d300_before:+.2} -> {d300_after:+.2} DN"
         );
         assert!(r270_after > 0.60, "270E seam correlation too low: {r270_after:.3}");
         assert!(r180_after > 0.60, "180E seam correlation too low: {r180_after:.3}");
+        assert!(r300_after > 0.60, "300E seam correlation too low: {r300_after:.3}");
         assert!(d270_after.abs() < 1.5, "270E seam mean step too high: {d270_after:+.2} DN");
         assert!(d180_after.abs() < 1.5, "180E seam mean step too high: {d180_after:+.2} DN");
+        assert!(d300_after.abs() < 1.5, "300E seam mean step too high: {d300_after:+.2} DN");
+
+        // Regression check for 04c (lon=300E): assert consistent < 1.5 DN step across vertical strips
+        // (checks 10 latitude strips across lat +55..-40 matching 04c y=80..1020).
+        let x300 = (w * 5) / 6;
+        let y_top = (h as f64 * (35.0 / 180.0)) as u32;
+        let y_bot = (h as f64 * (130.0 / 180.0)) as u32;
+        let strip_h = ((y_bot - y_top) / 10).max(1);
+        let mut strip_steps = Vec::with_capacity(10);
+        for k in 0..10 {
+            let ya = y_top + k * strip_h;
+            let yb = (ya + strip_h).min(y_bot);
+            let mut lsum = 0.0_f64;
+            let mut rsum = 0.0_f64;
+            let mut cnt = 0.0_f64;
+            for y in ya..yb {
+                for dx in 1..=6u32 {
+                    let xl = (x300 + w - dx) % w;
+                    let xr = (x300 + dx - 1) % w;
+                    lsum += buf[((y * w + xl) * 4) as usize] as f64;
+                    rsum += buf[((y * w + xr) * 4) as usize] as f64;
+                    cnt += 1.0;
+                }
+            }
+            strip_steps.push((rsum - lsum) / cnt.max(1.0));
+        }
+        let mean_strip_step = strip_steps.iter().sum::<f64>() / strip_steps.len() as f64;
+        assert!(
+            mean_strip_step.abs() < 1.5,
+            "04c 300E 10-strip mean step too high: {mean_strip_step:+.2} DN (strips={strip_steps:?})"
+        );
     }
 }
 
 /// Remove the opposing 180-degree baked solar-azimuth shading zones (`[0..180]`, `[180..270]`,
-/// `[270..360]` east longitude) from NASA's LROC WAC 100 m Global Morphology Basemap using
-/// periodic east-west LDEM slope regression plus smooth cross-meridian gain equalization.
-/// Preserves true albedo features (Oceanus Procellarum, maria, crater rays, highlands) while
-/// eliminating the artificial vertical brightness/contrast seam across `lon = 270E (-90W)` and `180E`.
+/// `[270..360]` east longitude) and narrow vertical LROC WAC push-broom / 60-degree mosaic seams
+/// (including `lon = 300E / 60W` visible in `04c`) from NASA's LROC WAC 100 m Global Morphology
+/// Basemap using periodic east-west LDEM slope regression, coherent vertical-swath destriping,
+/// and smooth cross-meridian gain equalization.
 pub fn deshade_wac_global_albedo(wac_rgba: &mut [u8], w: u32, h: u32, ldem: &GlobalLdem) {
     let wu = w as usize;
     let hu = h as usize;
@@ -3103,18 +3137,26 @@ pub fn deshade_wac_global_albedo(wac_rgba: &mut [u8], w: u32, h: u32, ldem: &Glo
         }
     }
 
-    // 4. Smooth cross-meridian gain equalization across x = 0, x180, and x270 (±48 px band)
-    //    plus tiny ±1 px seam-row blend to suppress residual 1 px morphology mosaic artifacts.
-    let half_band = 48usize;
-    let seam_xs = [0usize, x180, x270];
+    // 4. Broad cross-meridian gain equalization across all major 60/90-deg LROC WAC mosaic seams
+    //    (0, 60, 90, 120, 180, 240, 270, 300 E) matching regional tile brightness smoothly across ±96 px.
+    let half_band = 96usize;
+    let seam_xs = [
+        0usize,
+        wu / 6,
+        wu / 4,
+        wu / 3,
+        x180,
+        (wu * 2) / 3,
+        x270,
+        (wu * 5) / 6,
+    ];
     for &xs in &seam_xs {
-        // Compute vertically smoothed per-row left/right linear ratio.
         let mut raw_log_ratio = vec![0.0_f32; hu];
         for y in 0..hu {
             let row_off = y * wu;
             let mut ls = 0.0_f32;
             let mut rs = 0.0_f32;
-            for dx in 2..=32 {
+            for dx in 2..=36 {
                 let xl = (xs + wu - dx) % wu;
                 let xr = (xs + dx - 1) % wu;
                 ls += lin_buf[(row_off + xl) * 3 + 1];
@@ -3124,11 +3166,11 @@ pub fn deshade_wac_global_albedo(wac_rgba: &mut [u8], w: u32, h: u32, ldem: &Glo
                 raw_log_ratio[y] = ((rs / ls).ln()).clamp(-0.55, 0.55);
             }
         }
-        // Box-smooth vertically (±12 rows) so craters straddling the seam keep their true contrast.
+        // Box-smooth vertically (±16 rows) so craters straddling the seam keep their true contrast.
         let mut sm_log = vec![0.0_f32; hu];
         for y in 0..hu {
-            let ya = y.saturating_sub(12);
-            let yb = (y + 12).min(hu - 1);
+            let ya = y.saturating_sub(16);
+            let yb = (y + 16).min(hu - 1);
             let mut acc = 0.0_f32;
             for yy in ya..=yb {
                 acc += raw_log_ratio[yy];
@@ -3166,7 +3208,61 @@ pub fn deshade_wac_global_albedo(wac_rgba: &mut [u8], w: u32, h: u32, ldem: &Glo
         }
     }
 
-    // 5. Write back to sRGB RGBA8.
+    // 5. Two-pass latitude-varying narrow vertical-swath destriping: remove persistent orbital
+    //    push-broom stripes & immediate-seam ridges (such as the ~14 px dark swath + bright ridge
+    //    at lon = 300E / 60W in 04c) without disturbing regional mare/highland contrast or craters.
+    for _pass in 0..2 {
+        let win_h = 36usize;
+        let inv_win_h = 1.0 / (2 * win_h + 1) as f32;
+        let mut h_resid = vec![0.0_f32; wu * hu];
+        let mut row_log = vec![0.0_f32; wu];
+        let mut pref = vec![0.0_f32; wu + 2 * win_h + 2];
+        for y in 0..hu {
+            let row_off = y * wu;
+            for x in 0..wu {
+                row_log[x] = lin_buf[(row_off + x) * 3 + 1].max(1e-4).ln();
+            }
+            pref[0] = 0.0;
+            for i in 0..(wu + 2 * win_h) {
+                let x = (i + wu - win_h) % wu;
+                pref[i + 1] = pref[i] + row_log[x];
+            }
+            for x in 0..wu {
+                let base = (pref[x + 2 * win_h + 1] - pref[x]) * inv_win_h;
+                h_resid[row_off + x] = (row_log[x] - base).clamp(-0.28, 0.28);
+            }
+        }
+        // Smooth h_resid vertically over ±140 rows (~17.5 deg latitude) per column.
+        let win_v = 140usize;
+        let mut col_pref = vec![0.0_f32; hu + 1];
+        for x in 0..wu {
+            col_pref[0] = 0.0;
+            for y in 0..hu {
+                col_pref[y + 1] = col_pref[y] + h_resid[y * wu + x];
+            }
+            for y in 0..hu {
+                let lat = 90.0 - ((y as f64 + 0.5) / hu as f64) * 180.0;
+                let pf = ((78.0 - lat.abs()) / 14.0).clamp(0.0, 1.0) as f32;
+                if pf <= 0.001 {
+                    continue;
+                }
+                let ya = y.saturating_sub(win_v);
+                let yb = (y + win_v + 1).min(hu);
+                let mean_r = (col_pref[yb] - col_pref[ya]) / (yb - ya).max(1) as f32;
+                let mag = (mean_r.abs() - 0.002).max(0.0);
+                let b = (mean_r.signum() * mag).clamp(-0.28, 0.28) * pf;
+                if b.abs() > 1e-4 {
+                    let g = (-b).exp();
+                    let p3 = (y * wu + x) * 3;
+                    lin_buf[p3] = (lin_buf[p3] * g).clamp(0.0, 1.25);
+                    lin_buf[p3 + 1] = (lin_buf[p3 + 1] * g).clamp(0.0, 1.25);
+                    lin_buf[p3 + 2] = (lin_buf[p3 + 2] * g).clamp(0.0, 1.25);
+                }
+            }
+        }
+    }
+
+    // 6. Write back to sRGB RGBA8.
     for i in 0..(wu * hu) {
         for c in 0..3 {
             let srgb = lin_buf[i * 3 + c].clamp(0.0, 1.0).powf(1.0 / 2.2);

@@ -126,17 +126,23 @@ fn fs_bloom_prefilter(in: VsOut) -> @location(0) vec4<f32> {
     let tx = bloom_u.p0.xy;
     let ev_gain = max(bloom_ev.x, 0.05);
     // 4-tap Karis-averaged box prefilter to suppress fireflies on bright limbs.
-    let c0 = textureSampleLevel(bloom_src, bloom_samp, in.uv + vec2<f32>(-0.5, -0.5) * tx, 0.0).rgb * ev_gain;
-    let c1 = textureSampleLevel(bloom_src, bloom_samp, in.uv + vec2<f32>( 0.5, -0.5) * tx, 0.0).rgb * ev_gain;
-    let c2 = textureSampleLevel(bloom_src, bloom_samp, in.uv + vec2<f32>(-0.5,  0.5) * tx, 0.0).rgb * ev_gain;
-    let c3 = textureSampleLevel(bloom_src, bloom_samp, in.uv + vec2<f32>( 0.5,  0.5) * tx, 0.0).rgb * ev_gain;
+    // HDR alpha encodes optical bloom eligibility (1.0 for sky/Sun/terrain/emissives,
+    // ~0.08 for non-emissive metallic spacecraft PBR so sunlit struts/panels stay razor-sharp).
+    let s0 = textureSampleLevel(bloom_src, bloom_samp, in.uv + vec2<f32>(-0.5, -0.5) * tx, 0.0);
+    let s1 = textureSampleLevel(bloom_src, bloom_samp, in.uv + vec2<f32>( 0.5, -0.5) * tx, 0.0);
+    let s2 = textureSampleLevel(bloom_src, bloom_samp, in.uv + vec2<f32>(-0.5,  0.5) * tx, 0.0);
+    let s3 = textureSampleLevel(bloom_src, bloom_samp, in.uv + vec2<f32>( 0.5,  0.5) * tx, 0.0);
+    let c0 = s0.rgb * ev_gain * clamp(s0.a, 0.0, 1.0);
+    let c1 = s1.rgb * ev_gain * clamp(s1.a, 0.0, 1.0);
+    let c2 = s2.rgb * ev_gain * clamp(s2.a, 0.0, 1.0);
+    let c3 = s3.rgb * ev_gain * clamp(s3.a, 0.0, 1.0);
     let w0 = karis_weight(c0);
     let w1 = karis_weight(c1);
     let w2 = karis_weight(c2);
     let w3 = karis_weight(c3);
     let avg = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / max(w0 + w1 + w2 + w3, 1e-5);
     let t = soft_threshold(avg, bloom_u.p0.z, bloom_u.p0.w);
-    return vec4<f32>(min(t, vec3<f32>(24.0)), 1.0);
+    return vec4<f32>(min(t, vec3<f32>(20.0)), 1.0);
 }
 
 @fragment
@@ -314,12 +320,18 @@ fn fs_hdr_composite(in: VsOut) -> @location(0) vec4<f32> {
             let d_px = (in.uv - sun_uv) * vp;
             let dist = length(d_px);
             let ang = atan2(d_px.y, d_px.x);
-            // Clean vacuum camera lens corona + restrained 6-ray aperture diffraction starburst.
-            let corona = exp(-dist / max(r_px * 6.5, 22.0)) * 0.55
-                + exp(-dist / max(r_px * 22.0, 90.0)) * 0.14;
-            let ray6 = pow(abs(cos(ang * 3.0 + 0.25)), 24.0) * exp(-dist / max(r_px * 26.0, 110.0)) * 0.24;
-            let tint = vec3<f32>(1.00, 0.96, 0.90);
-            glare = tint * (corona + ray6) * vis * comp_u.p1.w;
+            // Crisp vacuum camera lens corona + thin, short, warm-cored 6-ray aperture diffraction starburst.
+            let inner_corona = exp(-dist / max(r_px * 4.5, 16.0)) * 0.65;
+            let outer_corona = exp(-dist / max(r_px * 11.0, 42.0)) * 0.075
+                * (1.0 - smoothstep(max(r_px * 30.0, 130.0), max(r_px * 48.0, 210.0), dist));
+            let spike_ang = pow(abs(cos(ang * 3.0 + 0.25)), 110.0);
+            let spike_rad = exp(-dist / max(r_px * 8.5, 38.0))
+                * (1.0 - smoothstep(max(r_px * 36.0, 165.0), max(r_px * 52.0, 240.0), dist));
+            let ray6 = spike_ang * spike_rad * 0.42;
+            let core_warm = vec3<f32>(1.00, 0.92, 0.78);
+            let tail_tint = vec3<f32>(1.00, 0.96, 0.88);
+            let tint = mix(core_warm, tail_tint, smoothstep(0.0, max(r_px * 18.0, 75.0), dist));
+            glare = tint * (inner_corona + outer_corona + ray6) * vis * comp_u.p1.w;
         }
     }
 

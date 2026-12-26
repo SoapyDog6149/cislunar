@@ -1796,6 +1796,8 @@ pub struct LookdevSession {
     wac_global_albedo_view: Option<wgpu::TextureView>,
     /// De-shaded global WAC albedo with 180/270-deg baked-shadow meridian seams removed (HDR mode).
     wac_global_albedo_deshaded_view: Option<wgpu::TextureView>,
+    /// Cached displaced orbital Moon globe mesh for instant interactive Map View (`M`) orbiting.
+    orbital_globe_cache: Option<(u32, u32, moon_globe::MoonGlobe)>,
     /// Cached 1x1 flat-gray albedo for DIAG paths.
     flat_gray_albedo_view: Option<wgpu::TextureView>,
     /// Cached surround albedo (path + view) for Near-band collar detail.
@@ -2914,6 +2916,7 @@ impl LookdevSession {
             collar_cache_skipped: 0,
             wac_global_albedo_view: None,
             wac_global_albedo_deshaded_view: None,
+            orbital_globe_cache: None,
             flat_gray_albedo_view: None,
             surround_albedo_cache: None,
             rock_world_cache: None,
@@ -5720,16 +5723,25 @@ impl LookdevSession {
             } else {
                 SphereMeshOptions::default()
             };
-            let globe = moon_globe::load_moon_globe(req.assets_root, segments)
-                .map_err(LookdevError::Globe)?;
-            eprintln!(
-                "globe: {:?} displaced sphere verts={} relief_m={:.1}..{:.1} dem={}",
-                globe.dem_kind,
-                globe.mesh.vertices.len(),
-                globe.height_min_m,
-                globe.height_max_m,
-                globe.dem_path.display()
-            );
+            let need_reload = self
+                .orbital_globe_cache
+                .as_ref()
+                .map(|(lo, la, _)| *lo != segments.lon_segments || *la != segments.lat_segments)
+                .unwrap_or(true);
+            if need_reload {
+                let loaded = moon_globe::load_moon_globe(req.assets_root, segments)
+                    .map_err(LookdevError::Globe)?;
+                eprintln!(
+                    "globe: {:?} displaced sphere verts={} relief_m={:.1}..{:.1} dem={}",
+                    loaded.dem_kind,
+                    loaded.mesh.vertices.len(),
+                    loaded.height_min_m,
+                    loaded.height_max_m,
+                    loaded.dem_path.display()
+                );
+                self.orbital_globe_cache = Some((segments.lon_segments, segments.lat_segments, loaded));
+            }
+            let globe = &self.orbital_globe_cache.as_ref().expect("orbital globe cached").2;
             let diag_flat = std::env::var("NOVA_DIAG_FLAT_ALBEDO").as_deref() == Ok("1");
             let globe_bg = if diag_flat {
                 eprintln!("DIAG flat albedo: orbital globe -> gray 128 (DEM normals)");
@@ -6589,7 +6601,7 @@ impl LookdevSession {
             instant_ev: self.runtime_settings.instant_ev,
             bloom_enabled: self.runtime_settings.fx_bloom && settings.bloom_mips > 0,
             bloom_mips: settings.bloom_mips,
-            bloom_strength: 0.22,
+            bloom_strength: 0.11,
             view_proj,
             sun_dir_world: sun_dir,
             fovy_rad: fovy_deg.to_radians(),

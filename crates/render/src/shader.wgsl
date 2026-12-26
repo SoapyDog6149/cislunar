@@ -718,7 +718,9 @@ fn sample_shadow(cam_rel: vec3<f32>, ndotl: f32) -> f32 {
         }
         raw = sum / 9.0;
     } else {
-        let bias = frame.shadow_bias + 0.0018 * tan_theta;
+        // High-altitude terrain shadow map (e.g. 2048² over 18 km = 8.8 m/texel): scale slope bias
+        // cleanly at grazing sun angles (e.g. 6.8° on Nobile ridges) to eliminate diagonal acne combs.
+        let bias = max(frame.shadow_bias, 0.0045) + 0.0055 * min(tan_theta, 8.0);
         let recv = max(saturate(ndc.z) - bias, 0.0);
         var sum = 0.0;
         for (var yi = -2; yi <= 2; yi++) {
@@ -1053,11 +1055,12 @@ fn sample_near_heightfield_shadow(world_p: vec3<f32>, sun: vec3<f32>, dist_m: f3
             // Account for lunar curvature drop along tangent step d.
             let curv_drop = (d * d) / (2.0 * MOON_RADIUS_M);
             let dh = (h_s - curv_drop) - h0;
-            let elev_rad = atan2(dh, d);
+            let self_clear = select(0.0, 0.0045, i == 0);
+            let elev_rad = atan2(dh, d) - self_clear;
             max_block_rad = max(max_block_rad, elev_rad);
         }
     }
-    let penumbra = 0.00465 + 0.0014 * smoothstep(2000.0, 35000.0, dist_m);
+    let penumbra = 0.0095 + 0.0032 * smoothstep(2000.0, 35000.0, dist_m);
     let vis = 1.0 - smoothstep(sun_elev - penumbra, sun_elev + penumbra, max_block_rad);
     let fade = (1.0 - smoothstep(32000.0, 45000.0, cam_alt_m)) * (1.0 - smoothstep(45000.0, 65000.0, dist_m));
     return mix(1.0, vis, fade);
@@ -1108,11 +1111,13 @@ fn lit_lunar(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<
         photo = mix(on_orb, hapke_ls * 1.15, 0.62);
         let opp_t = tan(min(phase * 0.5, 1.2));
         let opp = 1.0 + clamp(0.45 / max(1.0 + opp_t / 0.08, 1e-3), 0.0, 0.45) * (1.0 - smoothstep(0.05, 0.35, phase));
-        // Sunlit orbital limb grazing catch pushes the bright sunlit horizon above the HDR bloom threshold
-        // (>1.85 linear post-EV) so bright backlit limbs produce ~15-25 px optical halation onto black space
-        // while dark-side limbs stay razor sharp (zero atmosphere shader).
-        let limb_graze = (1.0 - smoothstep(0.04, 0.24, ndotv)) * smoothstep(0.08, 0.42, ndotl) * smoothstep(25000.0, 75000.0, cam_alt_m);
-        photo = photo * opp * mix(0.84, 1.0, pow(max(ndotl, 0.0), 0.14)) * (1.0 + 1.45 * limb_graze);
+        // Smooth macro-sphere sunlit orbital limb grazing catch so bright sunlit limbs produce
+        // a silky continuous optical halation onto black space (zero lumpy local bumps on 04d).
+        let up_orb = safe_normalize3(cam_rel + frame.camera_pos_world_f32, n);
+        let ndotv_orb = max(dot(up_orb, view_dir), 0.001);
+        let ndotl_orb = max(dot(up_orb, sun), 0.0);
+        let limb_graze = (1.0 - smoothstep(0.03, 0.22, ndotv_orb)) * smoothstep(0.10, 0.48, ndotl_orb) * smoothstep(25000.0, 75000.0, cam_alt_m);
+        photo = photo * opp * mix(0.84, 1.0, pow(max(ndotl, 0.0), 0.14)) * (1.0 + 0.95 * limb_graze);
     } else {
         photo = photo * lunar_opposition_surge(phase);
         // Soft limb darkening at grazing incidence (dusty regolith, not plastic).
@@ -1326,7 +1331,7 @@ fn crinkle_foil_grad(p: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(fx - f0, fy - f0, fz - f0) / eps;
 }
 
-fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f32>, cam_rel: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f32>, cam_rel: vec3<f32>, uv: vec2<f32>) -> vec4<f32> {
     let metallic_s = textureSample(metallic_tex, albedo_samp, uv).r;
     var roughness = clamp(textureSample(roughness_tex, albedo_samp, uv).r, 0.06, 1.0);
     let albedo_lum_in = dot(albedo_in, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -1505,16 +1510,16 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
     let toe_mul = mix(0.20, 0.72, lift);
     lit *= mix(1.0, toe_mul, dark_d);
     if (geo.params0.x > 0.5) {
-        // Compress non-emissive metallic/MLI highlights cleanly below the 1.85 post-EV bloom
-        // threshold (even under high orbital Auto-EV gain) so white panels & silver struts
-        // stay razor-sharp with zero milky bloom halo, while true HDR emitters bloom cleanly.
+        // Compress non-emissive metallic/MLI highlights cleanly so white panels, struts, & footpads
+        // stay crisp without white bloom clouds while true HDR emitters (bell bore) bloom cleanly.
         let lit_max = max(lit.r, max(lit.g, lit.b));
-        if (lit_max > 0.24) {
-            let compressed = 0.24 + 0.22 * (lit_max - 0.24) / (0.35 + (lit_max - 0.24));
+        if (lit_max > 0.22) {
+            let compressed = 0.22 + 0.14 * (lit_max - 0.22) / (0.32 + (lit_max - 0.22));
             lit = lit * (compressed / lit_max);
         }
     }
 
+    var bloom_weight = 0.08;
     // Phase 4F: Real throttle-driven radiative combustion glow inside the engine bell throat & liner.
     // Strictly inactive on all non-bell lander meshes (where plume_throttle == plume_tan_theta == 0).
     if (material.plume_throttle > 0.002 || material.plume_tan_theta > 0.002) {
@@ -1551,7 +1556,10 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
             // Restrained dull cherry-orange radiative lip glow on the very bottom rim exterior only.
             let ext_lip = (1.0 - inner_w) * in_cyl * (1.0 - smoothstep(0.02, 0.20, h_frac));
             let ext_emit = vec3<f32>(0.38, 0.055, 0.008) * (0.24 * pow(heat, 1.8) * ext_lip);
-            lit += inner_emit + ext_emit;
+            let emit_tot = inner_emit + ext_emit;
+            lit += emit_tot;
+            let emit_l = dot(emit_tot, vec3<f32>(0.2126, 0.7152, 0.0722));
+            bloom_weight = clamp(0.08 + emit_l * 2.8, 0.08, 1.0);
         } else {
             let inward_n = smoothstep(0.04, -0.26, dot(n, r_hat));
             let inner_w = inward_n * in_cyl;
@@ -1570,7 +1578,7 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
             lit += inner_emit + ext_emit;
         }
     }
-    return lit;
+    return vec4<f32>(lit, bloom_weight);
 }
 
 // Raymarched volumetric plume inside the bounding cone (Medium/High).
@@ -2713,8 +2721,9 @@ fn eval_geo_detail_micro_shadow(
     let step0 = max(px_m * 1.4, tile_m * 0.008);
     var max_occ = 0.0;
     var dist = step0;
-    // Solar disc half-angle tan(0.266 deg) ≈ 0.00465
-    let penumbra_tan = 0.00465 + 0.032;
+    // Solar disc half-angle tan(0.266 deg) ≈ 0.00465 plus generous grazing softness so
+    // broad height undulations never snap into flat two-tone camouflage blotches.
+    let penumbra_tan = 0.00465 + 0.068;
     for (var i = 0; i < 6; i++) {
         if (i >= steps_i) {
             break;
@@ -2722,11 +2731,12 @@ fn eval_geo_detail_micro_shadow(
         let hs = sample_geo_height_hex(uv_m + sun_t_dir * dist, tile_m, px_m, layer);
         let dh = (hs - h0_norm) * relief_m;
         let ray_h = dist * sun_elev_tan;
-        let diff = (dh - ray_h) / max(dist * penumbra_tan + relief_m * 0.04, 0.02);
-        max_occ = max(max_occ, clamp(diff, 0.0, 1.0));
+        let diff = max((dh - ray_h) / max(dist * penumbra_tan + relief_m * 0.14, 0.04), 0.0);
+        max_occ = max(max_occ, diff);
         dist *= 1.85;
     }
-    return 1.0 - max_occ * 0.52;
+    let soft_occ = 1.0 - exp(-max_occ * 0.85);
+    return 1.0 - soft_occ * 0.24;
 }
 
 @fragment
@@ -3319,67 +3329,70 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         var acc_n = vec2<f32>(0.0, 0.0);
         var acc_alb = 0.0;
-        var acc_ao = 1.0;
+        var acc_ao = 0.0;
         var acc_toksvig = 0.0;
         var acc_w = 0.0;
         var dom_h = 0.5;
         var dom_tile = 2800.0;
-        var dom_relief = 14.0;
+        var dom_relief = 6.5;
         var dom_w = 0.0;
 
         if (w_oct0 > 0.01) {
-            let s0 = sample_geo_blended_octave(g_uv_m, 24000.0, g_duv_dx, g_duv_dy, mare_w, talus_w * 0.4, mip_scale);
-            let k = w_oct0 * 0.58;
+            let s0 = sample_geo_blended_octave(g_uv_m, 24000.0, g_duv_dx, g_duv_dy, mare_w, talus_w * 0.35, mip_scale);
+            let k = w_oct0 * 0.56;
             acc_n += s0.n_xy * k;
-            acc_alb += s0.albedo_mod * k * 0.65;
-            acc_ao = min(acc_ao, mix(1.0, s0.cavity_ao, k * 0.55));
+            acc_alb += s0.albedo_mod * k * 0.62;
+            acc_ao += s0.cavity_ao * k;
             acc_toksvig += s0.toksvig_rough * k;
             acc_w += k;
-            if (k > dom_w) { dom_w = k; dom_h = s0.height; dom_tile = 24000.0; dom_relief = 110.0; }
+            if (k > dom_w) { dom_w = k; dom_h = s0.height; dom_tile = 24000.0; dom_relief = 30.0; }
         }
         if (w_oct1 > 0.01) {
-            let s1 = sample_geo_blended_octave(g_uv_m + vec2<f32>(713.0, -419.0), 2800.0, g_duv_dx, g_duv_dy, mare_w, talus_w * 0.85, mip_scale);
-            let k = w_oct1 * 0.72;
+            let s1 = sample_geo_blended_octave(g_uv_m + vec2<f32>(713.0, -419.0), 2800.0, g_duv_dx, g_duv_dy, mare_w, talus_w * 0.65, mip_scale);
+            let k = w_oct1 * 0.70;
             acc_n += s1.n_xy * k;
-            acc_alb += s1.albedo_mod * k * 0.78;
-            acc_ao = min(acc_ao, mix(1.0, s1.cavity_ao, k * 0.68));
+            acc_alb += s1.albedo_mod * k * 0.72;
+            acc_ao += s1.cavity_ao * k;
             acc_toksvig += s1.toksvig_rough * k;
             acc_w += k;
-            if (k > dom_w) { dom_w = k; dom_h = s1.height; dom_tile = 2800.0; dom_relief = 28.0; }
+            if (k > dom_w) { dom_w = k; dom_h = s1.height; dom_tile = 2800.0; dom_relief = 8.0; }
         }
         if (w_oct2 > 0.01) {
-            let s2 = sample_geo_blended_octave(g_uv_m + vec2<f32>(-193.0, 277.0), 280.0, g_duv_dx, g_duv_dy, mare_w, talus_w, mip_scale);
-            let k = w_oct2 * 0.66;
+            let s2 = sample_geo_blended_octave(g_uv_m + vec2<f32>(-193.0, 277.0), 280.0, g_duv_dx, g_duv_dy, mare_w, talus_w * 0.80, mip_scale);
+            let k = w_oct2 * 0.64;
             acc_n += s2.n_xy * k;
-            acc_alb += s2.albedo_mod * k * 0.72;
-            acc_ao = min(acc_ao, mix(1.0, s2.cavity_ao, k * 0.72));
+            acc_alb += s2.albedo_mod * k * 0.68;
+            acc_ao += s2.cavity_ao * k;
             acc_toksvig += s2.toksvig_rough * k;
             acc_w += k;
-            if (k > dom_w) { dom_w = k; dom_h = s2.height; dom_tile = 280.0; dom_relief = 4.5; }
+            if (k > dom_w) { dom_w = k; dom_h = s2.height; dom_tile = 280.0; dom_relief = 2.4; }
         }
         if (w_oct3 > 0.01) {
-            let s3 = sample_geo_blended_octave(g_uv_m + vec2<f32>(37.0, -53.0), 22.0, g_duv_dx, g_duv_dy, mare_w, talus_w, mip_scale);
+            let s3 = sample_geo_blended_octave(g_uv_m + vec2<f32>(37.0, -53.0), 22.0, g_duv_dx, g_duv_dy, mare_w, talus_w * 0.80, mip_scale);
             let k = w_oct3 * 0.50;
             acc_n += s3.n_xy * k;
-            acc_alb += s3.albedo_mod * k * 0.58;
-            acc_ao = min(acc_ao, mix(1.0, s3.cavity_ao, k * 0.62));
+            acc_alb += s3.albedo_mod * k * 0.55;
+            acc_ao += s3.cavity_ao * k;
             acc_toksvig += s3.toksvig_rough * k;
             acc_w += k;
-            if (k > dom_w) { dom_w = k; dom_h = s3.height; dom_tile = 22.0; dom_relief = 0.55; }
+            if (k > dom_w) { dom_w = k; dom_h = s3.height; dom_tile = 22.0; dom_relief = 0.45; }
         }
 
         if (acc_w > 0.005) {
             let avg_toksvig = acc_toksvig / acc_w;
+            let avg_ao = acc_ao / acc_w;
             // Toksvig variance stabilization: gently damp high-frequency tangent perturbation on foreshortened
             // horizons while keeping crisp oblique silhouette texture shimmer-free.
             let toksvig_damp = clamp(1.0 - avg_toksvig * 0.42, 0.48, 1.0);
-            let rim_boost = 1.0 + clamp(curv_g * 0.45, -0.15, 0.25);
-            let n_xy_eff = acc_n * (0.58 * det_str * toksvig_damp * rim_boost / max(acc_w, 0.65));
+            let rim_boost = 1.0 + clamp(curv_g * 0.32, -0.12, 0.18);
+            // Attenuate perturbation slightly on steep grazing ridges to avoid diagonal comb striping.
+            let steep_calm = 1.0 - 0.30 * smoothstep(0.26, 0.55, slope_g);
+            let n_xy_eff = acc_n * (0.48 * det_str * toksvig_damp * rim_boost * steep_calm / max(acc_w, 0.65));
             let n_tang = g_du * n_xy_eff.x + g_dv * n_xy_eff.y;
             let n_proj = n_tang - lunar_n * dot(n_tang, lunar_n);
             lunar_n = safe_normalize3(lunar_n + n_proj, lunar_n);
-            albedo = albedo * (1.0 + clamp(acc_alb * det_str * 0.72 / max(acc_w, 0.65), -0.18, 0.18));
-            geo_cavity_ao = mix(1.0, clamp(acc_ao, 0.62, 1.0), det_str * 0.78);
+            albedo = albedo * (1.0 + clamp(acc_alb * det_str * 0.62 / max(acc_w, 0.65), -0.14, 0.14));
+            geo_cavity_ao = mix(1.0, clamp(avg_ao, 0.76, 1.0), det_str * 0.55);
 
             // Directional micro-shadowing along tangent-projected L_sun over dominant octave heightmap.
             let steps_i = i32(geo.params0.z + 0.5);
@@ -3389,7 +3402,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let sun_h_g = max(length(sun_t_g), 1e-4);
                 let sun_dir_g = sun_t_g / sun_h_g;
                 let sun_tan_g = sun_up_g / sun_h_g;
-                let dom_layer = select(select(0, 1, mare_w > 0.5), 2, talus_w > 0.45);
+                let dom_layer = select(0, 1, mare_w > 0.55);
                 let ms_raw = eval_geo_detail_micro_shadow(
                     g_uv_m,
                     dom_tile,
@@ -3401,7 +3414,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     dom_layer,
                     steps_i,
                 );
-                geo_micro_shadow = mix(1.0, ms_raw, clamp(dom_w * det_str, 0.0, 1.0));
+                geo_micro_shadow = mix(1.0, ms_raw, clamp(dom_w * det_str * 0.72, 0.0, 0.75));
             }
         }
         micro_shadow = micro_shadow * geo_micro_shadow;
@@ -3685,11 +3698,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(color, tex.a);
     } else {
         // Spacecraft PBR (mode 2).
-        let lit = lit_pbr(albedo, geom_n, sun, view_dir, in.cam_rel, in.uv);
+        let lit_p = lit_pbr(albedo, geom_n, sun, view_dir, in.cam_rel, in.uv);
         if (geo.params0.x > 0.5) {
-            return vec4<f32>(max(lit, vec3<f32>(0.0)), tex.a);
+            return vec4<f32>(max(lit_p.rgb, vec3<f32>(0.0)), lit_p.a);
         }
-        let color = tonemap_filmic(lit * frame.exposure);
+        let color = tonemap_filmic(lit_p.rgb * frame.exposure);
         return vec4<f32>(color, tex.a);
     }
 }

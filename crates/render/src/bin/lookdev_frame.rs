@@ -380,10 +380,14 @@ fn build_preset(
             }
             _ => {}
         }
+        // Right-handed lander basis: model_to_camera_relative_pad maps (x, y, z) -> east*x + up*y - body_north*z.
+        // Because (east x up) points north (+Y), setting body_north = up.cross(east) = -(east x up) ensures
+        // det([east, up, -body_north]) = +1.0 so bus decals ("INTUITIVE MACHINES") read left-to-right.
+        let body_north_rh = up.cross(east).normalize();
         live_sim_pose = Some(render::LiveSimLanderPose {
             lander_origin_mci: craft.to_array(),
             body_east_mci: east.to_array(),
-            body_north_mci: north.to_array(),
+            body_north_mci: body_north_rh.to_array(),
             body_up_mci: up.to_array(),
             hat_m: craft_alt,
             throttle,

@@ -205,6 +205,62 @@ fn color32_premul(c: Color32) -> [f32; 4] {
     [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0]
 }
 
+use ui::screens::settings::{self, SettingsState, SettingsTab};
+
+fn run_egui_capture(
+    ctx: &Context,
+    textures: &mut HashMap<TextureId, TexImage>,
+    phys_w: usize,
+    phys_h: usize,
+    ppp: f32,
+    out_path: &std::path::Path,
+    mut draw_fn: impl FnMut(&Context, &mut egui::Ui),
+) {
+    let log_w = phys_w as f32 / ppp;
+    let log_h = phys_h as f32 / ppp;
+    let mut last_prims = Vec::new();
+    for _ in 0..3 {
+        let mut raw = RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(log_w, log_h)));
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(ppp);
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    draw_fn(ctx, ui);
+                });
+        });
+        for (id, delta) in &out.textures_delta.set {
+            let patch = TexImage::from_image_data(&delta.image);
+            if let Some(pos) = delta.pos {
+                if let Some(existing) = textures.get_mut(id) {
+                    existing.apply_patch(pos, &patch);
+                }
+            } else {
+                textures.insert(*id, patch);
+            }
+        }
+        for id in &out.textures_delta.free {
+            textures.remove(id);
+        }
+        last_prims = ctx.tessellate(out.shapes, ppp);
+    }
+
+    let rgba = rasterize_egui(phys_w, phys_h, ppp, &last_prims, textures);
+    image::save_buffer(
+        out_path,
+        &rgba,
+        phys_w as u32,
+        phys_h as u32,
+        image::ColorType::Rgba8,
+    )
+    .expect("save HUD PNG");
+    println!("wrote {}", out_path.display());
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let out_dir = PathBuf::from(args.get(1).map(|s| s.as_str()).unwrap_or("/tmp/phase4f_hud"));
@@ -214,8 +270,6 @@ fn main() {
     let phys_w = 1920usize;
     let phys_h = 1080usize;
     let ppp = 1.25_f32; // Exact Windows 125% DPI (1536x864 logical / 1920x1080 physical)
-    let log_w = phys_w as f32 / ppp;
-    let log_h = phys_h as f32 / ppp;
 
     let vehicle = default_vehicle();
     let mut scenario = default_scenario();
@@ -223,16 +277,17 @@ fn main() {
     scenario.apoapsis_alt_km = 1380.0;
     scenario.periapsis_alt_km = 1374.0;
     scenario.starting_altitude_km = 1374.0;
+    scenario.inclination_deg = 28.5;
     scenario.target_site = "Reiner Gamma (Oceanus Procellarum)".to_owned();
 
     let mut loader = RealScenarioLoader::default();
-    loader.start(&scenario, QualityTier::Medium, 640, 360);
+    loader.start(&scenario, QualityTier::High, phys_w as u32, phys_h as u32);
     while !loader.progress().finished {
         loader.tick(0.05);
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let mut flight = loader.take_ready_flight().expect("ready flight");
-    // Step briefly with RET hold engaged so telemetry and NavBall are live.
+    // Step briefly with RET hold engaged so telemetry, NavBall, and live 3D craft attitude align 1:1.
     flight.control.manual_override = true;
     flight.control.rcah_enabled = true;
     flight.control.rcah_mode = RcahHoldMode::Retrograde;
@@ -242,6 +297,9 @@ fn main() {
     flight.active_warp = 1.0;
     flight.width = phys_w as u32;
     flight.height = phys_h as u32;
+    // Frame the horizontal orbital lander closely enough to inspect hull markings & NavBall attitude match.
+    flight.camera.user_override = true;
+    flight.camera.distance_m = 13.5;
 
     if let Some(bp) = backdrop_opt {
         if bp.is_file() {
@@ -249,7 +307,11 @@ fn main() {
             flight.latest_frame.width = img.width();
             flight.latest_frame.height = img.height();
             flight.latest_frame.rgba = img.into_raw();
+        } else {
+            flight.render_current_frame_now();
         }
+    } else {
+        flight.render_current_frame_now();
     }
 
     let ctx = Context::default();
@@ -269,66 +331,172 @@ fn main() {
     let mut viewport_tex = None;
     let mut textures: HashMap<TextureId, TexImage> = HashMap::new();
 
-    let mut render_shot = |filename: &str, hud_state: &mut HudState, pause: bool| {
-        hud_state.pause_modal_open = pause;
-        hud_state.pause_subview = PauseSubView::Menu;
-        flight.paused = pause;
+    // 1. 07a — Live attitude-aligned zTheme cockpit HUD (Tilt=90° horizontal craft + matte backing + full-size KM drum)
+    hud_state.pause_modal_open = false;
+    hud_state.map_view.active = false;
+    flight.paused = false;
+    run_egui_capture(
+        &ctx,
+        &mut textures,
+        phys_w,
+        phys_h,
+        ppp,
+        &out_dir.join("07a_ztheme_cockpit_1080p.png"),
+        |ctx, ui| {
+            let _ = hud::show(
+                ctx,
+                ui,
+                &vehicle,
+                &scenario,
+                &mut flight,
+                &mut hud_state,
+                &mut live_settings,
+                &mut viewport_tex,
+            );
+        },
+    );
 
-        // Run 3 settle frames so egui window sizes & layout converge cleanly.
-        let mut last_prims = Vec::new();
-        for _ in 0..3 {
-            let mut raw = RawInput::default();
-            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(log_w, log_h)));
-            raw.viewports
-                .entry(egui::ViewportId::ROOT)
-                .or_default()
-                .native_pixels_per_point = Some(ppp);
-            let out = ctx.run(raw, |ctx| {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| {
-                        let _ = hud::show(
-                            ctx,
-                            ui,
-                            &vehicle,
-                            &scenario,
-                            &mut flight,
-                            hud_state,
-                            &mut live_settings,
-                            &mut viewport_tex,
-                        );
-                    });
-            });
-            for (id, delta) in &out.textures_delta.set {
-                let patch = TexImage::from_image_data(&delta.image);
-                if let Some(pos) = delta.pos {
-                    if let Some(existing) = textures.get_mut(id) {
-                        existing.apply_patch(pos, &patch);
-                    }
-                } else {
-                    textures.insert(*id, patch);
-                }
-            }
-            for id in &out.textures_delta.free {
-                textures.remove(id);
-            }
-            last_prims = ctx.tessellate(out.shapes, ppp);
-        }
+    // 2. 07b — Pause modal showing PAUSED warp readout (never 0x/1000x) and Revert Flight
+    hud_state.pause_modal_open = true;
+    hud_state.pause_subview = PauseSubView::Menu;
+    flight.paused = true;
+    run_egui_capture(
+        &ctx,
+        &mut textures,
+        phys_w,
+        phys_h,
+        ppp,
+        &out_dir.join("07b_pause_revert_flight_1080p.png"),
+        |ctx, ui| {
+            let _ = hud::show(
+                ctx,
+                ui,
+                &vehicle,
+                &scenario,
+                &mut flight,
+                &mut hud_state,
+                &mut live_settings,
+                &mut viewport_tex,
+            );
+        },
+    );
 
-        let rgba = rasterize_egui(phys_w, phys_h, ppp, &last_prims, &textures);
-        let out_path = out_dir.join(filename);
-        image::save_buffer(
-            &out_path,
-            &rgba,
-            phys_w as u32,
-            phys_h as u32,
-            image::ColorType::Rgba8,
-        )
-        .expect("save HUD PNG");
-        println!("wrote {}", out_path.display());
-    };
+    // 3. 08a — Map View (M) in lunar orbit: 1:1 3D Moon, true-scale occluded Keplerian orbit,
+    //    Ap/Pe/AN/DN markers, toggleable crater labels, and compact zTheme Orbit Info window.
+    hud_state.pause_modal_open = false;
+    flight.paused = false;
+    hud_state.win_delta_v = false;
+    hud_state.win_autopilot = false;
+    hud_state.win_gnc = false;
+    hud_state.win_orbit_info = true;
+    hud_state.map_view.active = true;
+    hud_state.map_view.show_crater_labels = true;
+    let orb_telem = flight.current_telem();
+    let orb_jd = flight.sim.current_jd_utc();
+    hud_state.map_view.reset_framing(orb_telem.pos_mci, orb_telem.vel_mci, orb_jd);
+    let (map_pose, _) = hud_state.map_view.build_camera(orb_telem.pos_mci, orb_jd);
+    flight.map_camera_override = Some(map_pose);
+    flight.render_current_frame_now();
 
-    render_shot("07a_ztheme_cockpit_1080p.png", &mut hud_state, false);
-    render_shot("07b_pause_revert_flight_1080p.png", &mut hud_state, true);
+    run_egui_capture(
+        &ctx,
+        &mut textures,
+        phys_w,
+        phys_h,
+        ppp,
+        &out_dir.join("08a_map_view_orbit_1080p.png"),
+        |ctx, ui| {
+            let _ = hud::show(
+                ctx,
+                ui,
+                &vehicle,
+                &scenario,
+                &mut flight,
+                &mut hud_state,
+                &mut live_settings,
+                &mut viewport_tex,
+            );
+        },
+    );
+
+    // 4. 08b — Map View (M) suborbital / PDI trajectory showing the red-orange surface IMPACT marker!
+    let mut sub_scenario = default_scenario();
+    sub_scenario.start_phase_id = "pdi".to_owned();
+    sub_scenario.target_site = "Nobile Crater Rim (South Pole)".to_owned();
+    sub_scenario.latitude_deg = -85.2;
+    sub_scenario.longitude_deg = 53.5;
+
+    let mut sub_loader = RealScenarioLoader::default();
+    sub_loader.start(&sub_scenario, QualityTier::High, phys_w as u32, phys_h as u32);
+    while !sub_loader.progress().finished {
+        sub_loader.tick(0.05);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let mut sub_flight = sub_loader.take_ready_flight().expect("ready suborbital flight");
+    sub_flight.control.vel_frame = VelRefFrame::Orbital;
+    sub_flight.width = phys_w as u32;
+    sub_flight.height = phys_h as u32;
+    // Advance briefly through PDI so the vehicle is clearly on a suborbital descending arc to surface impact.
+    for _ in 0..30 {
+        sub_flight.sim.advance_sim_s(2.0);
+    }
+    let sub_telem = sub_flight.current_telem();
+    let sub_jd = sub_flight.sim.current_jd_utc();
+    let mut sub_hud = HudState::default();
+    sub_hud.windows_initialized = true;
+    sub_hud.clock_initialized = true;
+    sub_hud.show_utc = true;
+    sub_hud.win_orbit_info = true;
+    sub_hud.map_view.active = true;
+    sub_hud.map_view.show_crater_labels = true;
+    sub_hud.map_view.reset_framing(sub_telem.pos_mci, sub_telem.vel_mci, sub_jd);
+    // Use Craft focus mode to showcase south-polar Nobile / de Gerlache craters & suborbital IMPACT marker
+    // cleanly above the NavBall.
+    sub_hud.map_view.focus = ui::map_view::MapFocus::Craft;
+    sub_hud.map_view.pitch_deg = -72.0;
+    sub_hud.map_view.distance_m = 2_400_000.0;
+    let (sub_pose, _) = sub_hud.map_view.build_camera(sub_telem.pos_mci, sub_jd);
+    sub_flight.map_camera_override = Some(sub_pose);
+    sub_flight.render_current_frame_now();
+
+    let mut sub_vp_tex = None;
+    run_egui_capture(
+        &ctx,
+        &mut textures,
+        phys_w,
+        phys_h,
+        ppp,
+        &out_dir.join("08b_map_view_suborbital_impact_1080p.png"),
+        |ctx, ui| {
+            let _ = hud::show(
+                ctx,
+                ui,
+                &vehicle,
+                &sub_scenario,
+                &mut sub_flight,
+                &mut sub_hud,
+                &mut live_settings,
+                &mut sub_vp_tex,
+            );
+        },
+    );
+
+    // 5. 09 — Settings Audio tab showing Audio LIVE / WIRED (zero Deferred labels)
+    let mut settings_state = SettingsState::new();
+    settings_state.sync_from_live(&live_settings);
+    settings_state.active_tab = SettingsTab::Audio;
+    run_egui_capture(
+        &ctx,
+        &mut textures,
+        phys_w,
+        phys_h,
+        ppp,
+        &out_dir.join("09_settings_audio_wired_1080p.png"),
+        |_ctx, ui| {
+            let _ = settings::show(ui, &mut settings_state);
+        },
+    );
+
     flight.shutdown();
+    sub_flight.shutdown();
 }

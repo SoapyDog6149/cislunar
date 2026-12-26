@@ -4,15 +4,19 @@
 //! `MissionConfig`, `ScenarioLoading`, `InGame`) with an X-Plane 12-inspired
 //! utilitarian aerospace design system.
 
+pub mod audio;
 pub mod contracts;
 pub mod flight;
 pub mod live_settings;
+pub mod map_view;
 pub mod mock;
 pub mod screens;
 pub mod theme;
 
+use std::path::PathBuf;
 use std::time::Instant;
 
+use audio::{AudioEngine, AudioMixerConfig, FlightAudioTelemetry};
 use contracts::{LoaderHandle, ScenarioManifest, Settings, VehicleManifest};
 use flight::{LiveFlightSession, RealScenarioLoader};
 use mock::{MockLoader, StartPhase, curated_apollo_slides, default_scenario, default_vehicle};
@@ -61,6 +65,7 @@ pub struct CislunarUiApp {
     viewport_tex: Option<egui::TextureHandle>,
     pub hud_state: screens::hud::HudState,
     pub live_settings: live_settings::LiveSimSettings,
+    pub audio_engine: AudioEngine,
     pub borderless_fullscreen: bool,
     boot_finish_dwell_s: f32,
     demo_tour_active: bool,
@@ -98,6 +103,7 @@ impl CislunarUiApp {
         let mut settings_state = SettingsState::new();
         settings_state.sync_from_live(&live_settings);
         let borderless_fullscreen = live_settings.borderless_fullscreen;
+        let audio_engine = AudioEngine::try_init(&PathBuf::from("assets"));
 
         Self {
             state: AppState::BootLoading,
@@ -116,6 +122,7 @@ impl CislunarUiApp {
             viewport_tex: None,
             hud_state: screens::hud::HudState::default(),
             live_settings,
+            audio_engine,
             borderless_fullscreen,
             boot_finish_dwell_s: 0.0_f32,
             demo_tour_active: false,
@@ -578,6 +585,31 @@ impl eframe::App for CislunarUiApp {
                     }
                 }
             });
+
+        // Push live mixer gains & spacecraft propulsion telemetry to fail-safe audio engine.
+        let audio_mixer = AudioMixerConfig {
+            master: self.live_settings.audio_master,
+            music: self.live_settings.audio_music,
+            sfx: self.live_settings.audio_sfx,
+            muted: self.live_settings.audio_muted,
+        };
+        let audio_telem = if self.state == AppState::InGame {
+            if let Some(ref fl) = self.live_flight {
+                let t = fl.current_telem();
+                FlightAudioTelemetry::from_flight(
+                    fl.effective_throttle(),
+                    fl.rcs_pulse.active_mask,
+                    t.hat_m,
+                    t.phase,
+                    fl.paused,
+                )
+            } else {
+                FlightAudioTelemetry::default()
+            }
+        } else {
+            FlightAudioTelemetry::default()
+        };
+        self.audio_engine.update(audio_mixer, audio_telem);
     }
 }
 

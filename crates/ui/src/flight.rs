@@ -353,6 +353,15 @@ fn select_view_for_telem(telem: &PdiTelemetry) -> LookdevView {
     }
 }
 
+/// Convert `quat_body_to_mci` `[w, x, y, z]` into the right-handed 3D craft basis
+/// `(body_east, body_north, body_up)` passed to `LiveSimLanderPose`.
+pub fn pose_basis_from_quat(q: [f64; 4]) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let body_east = quat_rot(q, [1.0, 0.0, 0.0]);
+    let body_north = quat_rot(q, [0.0, 1.0, 0.0]);
+    let body_up = quat_rot(q, [0.0, 0.0, 1.0]);
+    (body_east, body_north, body_up)
+}
+
 fn build_live_pose(
     telem: &PdiTelemetry,
     scour_accum: f32,
@@ -363,10 +372,7 @@ fn build_live_pose(
     rcs_mask: u16,
     sess: &LookdevSession,
 ) -> LiveSimLanderPose {
-    let q = telem.quat_body_to_mci;
-    let body_east = quat_rot(q, [1.0, 0.0, 0.0]);
-    let body_north = quat_rot(q, [0.0, 1.0, 0.0]);
-    let body_up = quat_rot(q, [0.0, 0.0, 1.0]);
+    let (body_east, body_north, body_up) = pose_basis_from_quat(telem.quat_body_to_mci);
     let lander_origin = [
         telem.pos_mci[0] - body_up[0] * 2.08,
         telem.pos_mci[1] - body_up[1] * 2.08,
@@ -570,6 +576,8 @@ pub struct LiveFlightSession {
     pub stage_timings_ms: [f64; 5],
     pub last_render_ms: f64,
     pub frame_count: u64,
+    /// When `Some`, renders the 1:1 isotropic 3D Moon (`LookdevView::Orbital`) for Map View (`M`).
+    pub map_camera_override: Option<LookdevCameraPose>,
 }
 
 impl LiveFlightSession {
@@ -829,19 +837,36 @@ impl LiveFlightSession {
         let view = select_view_for_telem(&telem);
 
         let t0 = Instant::now();
-        if let Ok(frame) = self.session.render_frame(LookdevRequest {
-            assets_root: &self.assets_root,
-            out_png: None,
-            width: self.width,
-            height: self.height,
-            backend: GraphicsBackend::default(),
-            tier_selection: TierSelection::Manual,
-            manual_tier: self.quality_tier,
-            terrain_stride: 1,
-            view,
-            camera_override: Some(cam),
-            live_sim_pose: Some(live_pose),
-        }) {
+        let req = if let Some(map_cam) = self.map_camera_override {
+            LookdevRequest {
+                assets_root: &self.assets_root,
+                out_png: None,
+                width: self.width,
+                height: self.height,
+                backend: GraphicsBackend::default(),
+                tier_selection: TierSelection::Manual,
+                manual_tier: self.quality_tier,
+                terrain_stride: 1,
+                view: LookdevView::Orbital,
+                camera_override: Some(map_cam),
+                live_sim_pose: None,
+            }
+        } else {
+            LookdevRequest {
+                assets_root: &self.assets_root,
+                out_png: None,
+                width: self.width,
+                height: self.height,
+                backend: GraphicsBackend::default(),
+                tier_selection: TierSelection::Manual,
+                manual_tier: self.quality_tier,
+                terrain_stride: 1,
+                view,
+                camera_override: Some(cam),
+                live_sim_pose: Some(live_pose),
+            }
+        };
+        if let Ok(frame) = self.session.render_frame(req) {
             self.latest_frame = frame;
             self.frame_count += 1;
         }
@@ -850,6 +875,14 @@ impl LiveFlightSession {
             self.frame_times_ms.pop_front();
         }
         self.frame_times_ms.push_back(self.last_render_ms as f32);
+    }
+
+    /// Immediately re-render the current frame (flight or Map View) without advancing physics.
+    pub fn render_current_frame_now(&mut self) {
+        let was_paused = self.paused;
+        self.paused = true;
+        self.step_and_render(1.0 / 60.0);
+        self.paused = was_paused;
     }
 
     pub fn shutdown(self) {
@@ -1123,6 +1156,7 @@ impl RealScenarioLoader {
                     stage_timings_ms: timings,
                     last_render_ms: timings[4],
                     frame_count: 1,
+                    map_camera_override: None,
                 };
                 let _ = tx.send(LoadMsg::Done(Box::new(live)));
             })

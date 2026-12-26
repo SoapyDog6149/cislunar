@@ -714,7 +714,7 @@ impl PostHdrRenderer {
         inp: &PostHdrInput,
     ) {
         // 1. Update Auto-EV compute pass.
-        // Target key calibrated so sunlit lunar midtones land around sRGB p50 ~ 162-174 after AgX.
+        // Target key calibrated so sunlit lunar hills land cleanly around sRGB p50 ~ 165-180 after AgX.
         let ev_params = AutoEvParams {
             p0: [
                 inp.width as f32,
@@ -723,10 +723,10 @@ impl PostHdrRenderer {
                 inp.ev_trim,
             ],
             p1: [
-                0.78,
+                0.42,
                 if inp.instant_ev { 1.0 } else { 0.14 },
                 0.35, // 2^-1.5
-                8.00, // 2^+3.0
+                3.60, // 2^+1.85 (prevents sky-dominated frames from blowing out craft metal)
             ],
             p2: [inp.manual_exposure.max(0.05), 0.0, 0.0, 0.0],
         };
@@ -773,8 +773,9 @@ impl PostHdrRenderer {
                 })
             };
 
-            // Prefilter HDR -> bloom[0] (strict threshold 1.85 linear post-EV so sunlit white
-            // struts/MLI stay crisp while bright backlit limb, Sun disc, and engine throat bloom).
+            // Prefilter HDR -> bloom[0] (strict threshold 2.35 linear post-EV, soft knee 0.24,
+            // plus alpha-gated non-emissive spacecraft PBR so sunlit struts/panels stay crisp
+            // while bright sunlit lunar limb, Sun disc, and incandescent bell bore bloom cleanly).
             queue.write_buffer(
                 &self.bloom_u_bufs[0],
                 0,
@@ -782,8 +783,8 @@ impl PostHdrRenderer {
                     p0: [
                         1.0 / inp.width.max(1) as f32,
                         1.0 / inp.height.max(1) as f32,
-                        1.85,
-                        0.35,
+                        2.35,
+                        0.24,
                     ],
                     p1: [1.0, 0.0, 0.0, 0.0],
                 }),
@@ -1043,5 +1044,20 @@ mod tests {
         let avg = (log_sum / lit).exp2();
         let gain = (0.38 / avg).clamp(0.35, 4.60);
         assert!((gain - 1.0).abs() < 0.01, "black space distorted Auto-EV gain={gain}");
+    }
+
+    #[test]
+    fn bloom_metallic_specular_clamped_below_threshold_while_emissives_bloom() {
+        // Non-emissive sunlit spacecraft metal (compressed <= 0.36 linear, alpha bloom gate = 0.08)
+        // must produce strictly 0.0 bloom even at peak Auto-EV gain (5.0x).
+        let metal_post_ev = 0.36 * 5.0 * 0.08;
+        let metal_bloom = bloom_prefilter_cpu([metal_post_ev, metal_post_ev, metal_post_ev], 2.35, 0.24);
+        assert_eq!(metal_bloom, [0.0, 0.0, 0.0], "sunlit craft metal must not bloom: {metal_bloom:?}");
+
+        // Bright sunlit lunar limb & incandescent bell bore (alpha = 1.0, post-EV ~ 3.2..5.0) bloom cleanly.
+        let bell_bloom = bloom_prefilter_cpu([4.2, 2.4, 0.7], 2.35, 0.24);
+        assert!(bell_bloom[0] > 1.5, "incandescent bell throat must bloom cleanly: {bell_bloom:?}");
+        let limb_bloom = bloom_prefilter_cpu([2.9, 2.8, 2.6], 2.35, 0.24);
+        assert!(limb_bloom[0] > 0.3 && limb_bloom[0] < 1.0, "bright lunar limb optical bloom out of range: {limb_bloom:?}");
     }
 }
