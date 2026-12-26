@@ -208,6 +208,106 @@ fn ztheme_btn(ui: &mut Ui, label: &str, active: bool, w: f32, h: f32, opacity: f
     resp
 }
 
+/// Process viewport mouse orbit, pan, double-MMB reset, and scroll log-zoom for both
+/// Flight View and Map View while strictly ignoring drags/scrolls starting on overlay HUD panels.
+fn process_viewport_pointer_input(
+    ctx: &egui::Context,
+    viewport_layer: egui::LayerId,
+    camera: &mut crate::flight::FlightCamera,
+    hud: &mut HudState,
+    live_settings: &LiveSimSettings,
+) {
+    // NOTE: Do NOT register a full-screen `Sense::click_and_drag()` widget or gate on
+    // `ctx.wants_pointer_input()`, because an interactive full-screen widget makes
+    // `wants_pointer_input()` return true everywhere over the 3D viewport.
+    let (
+        ptr_pos,
+        ptr_delta,
+        lmb_pressed,
+        rmb_pressed,
+        mmb_pressed,
+        lmb_down,
+        rmb_down,
+        mmb_down,
+        scroll_y,
+        now_t,
+    ) = ctx.input(|i| {
+        let sy = if i.raw_scroll_delta.y.abs() > 0.01 {
+            i.raw_scroll_delta.y
+        } else {
+            i.smooth_scroll_delta.y
+        };
+        (
+            i.pointer.hover_pos().or(i.pointer.interact_pos()),
+            i.pointer.delta(),
+            i.pointer.button_pressed(egui::PointerButton::Primary),
+            i.pointer.button_pressed(egui::PointerButton::Secondary),
+            i.pointer.button_pressed(egui::PointerButton::Middle),
+            i.pointer.button_down(egui::PointerButton::Primary),
+            i.pointer.button_down(egui::PointerButton::Secondary),
+            i.pointer.button_down(egui::PointerButton::Middle),
+            sy,
+            i.time,
+        )
+    });
+    let any_cam_pressed = rmb_pressed || mmb_pressed || (hud.map_view.active && lmb_pressed);
+    let any_cam_down = rmb_down || mmb_down || (hud.map_view.active && lmb_down);
+    let over_overlay_ui = ctx.is_using_pointer()
+        || ptr_pos.is_some_and(|p| {
+            ctx.layer_id_at(p)
+                .is_some_and(|layer| layer != viewport_layer)
+        });
+
+    if !hud.pause_modal_open {
+        if any_cam_pressed && !over_overlay_ui {
+            hud.vp_drag_active = true;
+            if mmb_pressed && !hud.map_view.active {
+                if let Some(prev_t) = hud.last_mmb_click_t {
+                    if (now_t - prev_t) < 0.35 {
+                        camera.reset_pivot();
+                        hud.last_mmb_click_t = None;
+                    } else {
+                        hud.last_mmb_click_t = Some(now_t);
+                    }
+                } else {
+                    hud.last_mmb_click_t = Some(now_t);
+                }
+            }
+        }
+        if !any_cam_down {
+            hud.vp_drag_active = false;
+        }
+        if hud.vp_drag_active && ptr_delta.length_sq() > 0.0 {
+            if hud.map_view.active {
+                if rmb_down || lmb_down {
+                    hud.map_view.orbit(
+                        ptr_delta.x,
+                        ptr_delta.y,
+                        live_settings.mouse_sensitivity,
+                        live_settings.invert_y,
+                    );
+                }
+            } else {
+                if rmb_down {
+                    camera.orbit(ptr_delta.x, ptr_delta.y);
+                }
+                if mmb_down {
+                    camera.pan(ptr_delta.x, ptr_delta.y);
+                }
+            }
+        }
+        if !over_overlay_ui && scroll_y.abs() > 0.05 {
+            if hud.map_view.active {
+                hud.map_view.zoom(scroll_y);
+            } else {
+                camera.zoom(scroll_y);
+            }
+        }
+    } else {
+        hud.vp_drag_active = false;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ctx: &egui::Context,
@@ -282,76 +382,15 @@ pub fn show(
     }
 
     // 2. KSP-Style Free Camera / Map View mouse controls (RMB orbit, MMB pan pivot,
-    //    double-MMB reset pivot, Scroll log zoom; strictly ignores drags starting on UI).
-    let vp_resp = ui.interact(rect, ui.id().with("live_vp"), Sense::click_and_drag());
-    let (ptr_pos, any_cam_down, rmb_pressed, mmb_pressed, rmb_down, mmb_down, scroll_y, now_t) =
-        ctx.input(|i| {
-            (
-                i.pointer.hover_pos().or(i.pointer.interact_pos()),
-                i.pointer.button_down(egui::PointerButton::Secondary)
-                    || i.pointer.button_down(egui::PointerButton::Middle),
-                i.pointer.button_pressed(egui::PointerButton::Secondary),
-                i.pointer.button_pressed(egui::PointerButton::Middle),
-                i.pointer.button_down(egui::PointerButton::Secondary),
-                i.pointer.button_down(egui::PointerButton::Middle),
-                i.raw_scroll_delta.y,
-                i.time,
-            )
-        });
-    let over_overlay_ui = ctx.wants_pointer_input()
-        || ptr_pos.is_some_and(|p| ctx.layer_id_at(p) != Some(ui.layer_id()));
-
-    if !hud.pause_modal_open {
-        if (rmb_pressed || mmb_pressed) && !over_overlay_ui {
-            hud.vp_drag_active = true;
-            if mmb_pressed && !hud.map_view.active {
-                if let Some(prev_t) = hud.last_mmb_click_t {
-                    if (now_t - prev_t) < 0.35 {
-                        flight.camera.reset_pivot();
-                        hud.last_mmb_click_t = None;
-                    } else {
-                        hud.last_mmb_click_t = Some(now_t);
-                    }
-                } else {
-                    hud.last_mmb_click_t = Some(now_t);
-                }
-            }
-        }
-        if !any_cam_down {
-            hud.vp_drag_active = false;
-        }
-        if hud.vp_drag_active {
-            let d = vp_resp.drag_delta();
-            if d.length_sq() > 0.0 {
-                if hud.map_view.active {
-                    if rmb_down {
-                        hud.map_view.orbit(
-                            d.x,
-                            d.y,
-                            live_settings.mouse_sensitivity,
-                            live_settings.invert_y,
-                        );
-                    }
-                } else {
-                    if rmb_down {
-                        flight.camera.orbit(d.x, d.y);
-                    }
-                    if mmb_down {
-                        flight.camera.pan(d.x, d.y);
-                    }
-                }
-            }
-        }
-        if !over_overlay_ui && scroll_y.abs() > 0.1 {
-            if hud.map_view.active {
-                hud.map_view.zoom(scroll_y);
-            } else {
-                flight.camera.zoom(scroll_y);
-            }
-        }
-    } else {
-        hud.vp_drag_active = false;
-    }
+    //    double-MMB reset pivot, Scroll log zoom; in Map View LMB-drag on empty space also orbits;
+    //    strictly ignores drags/scrolls starting on any overlay HUD panel or floating window).
+    process_viewport_pointer_input(
+        ctx,
+        ui.layer_id(),
+        &mut flight.camera,
+        hud,
+        live_settings,
+    );
 
     // 3. Esc toggles SIM PAUSED modal (freezes physics clock; NEVER exits or jumps to Site Selector!).
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -2890,6 +2929,209 @@ mod tests {
             basis_land.enu_up.z > 0.999,
             "upright NavBall must place zenith (+Z) dead-center, got {:?}",
             basis_land.enu_up
+        );
+    }
+
+    #[test]
+    fn viewport_mouse_orbit_pan_zoom_works_in_flight_and_map_view_and_ignores_overlay_windows() {
+        let ctx = egui::Context::default();
+        let mut cam = crate::flight::FlightCamera::default();
+        let mut hud = HudState::default();
+        let settings = LiveSimSettings::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1536.0, 864.0));
+
+        let step = |cam: &mut crate::flight::FlightCamera,
+                    hud: &mut HudState,
+                    time: f64,
+                    events: Vec<egui::Event>| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(screen);
+            raw.time = Some(time);
+            raw.events = events;
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        process_viewport_pointer_input(ctx, ui.layer_id(), cam, hud, &settings);
+                    });
+                // Overlay window occupying top-left (10..210, 10..150)
+                egui::Window::new("Overlay")
+                    .fixed_pos(Pos2::new(10.0, 10.0))
+                    .show(ctx, |ui| {
+                        ui.allocate_exact_size(Vec2::new(180.0, 120.0), Sense::hover());
+                    });
+            });
+        };
+
+        // Frame 0: settle overlay window layer bounds.
+        step(&mut cam, &mut hud, 0.0, vec![]);
+
+        // 1. Flight View RMB drag on empty viewport (800, 400 -> 860, 430) must orbit camera.
+        let orient0 = cam.orient;
+        step(
+            &mut cam,
+            &mut hud,
+            0.05,
+            vec![
+                egui::Event::PointerMoved(Pos2::new(800.0, 400.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(800.0, 400.0),
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        step(&mut cam, &mut hud, 0.10, vec![egui::Event::PointerMoved(Pos2::new(860.0, 430.0))]);
+        step(
+            &mut cam,
+            &mut hud,
+            0.15,
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(860.0, 430.0),
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(cam.user_override, "RMB orbit must engage user_override");
+        assert!(
+            cam.orient.angle_between(orient0) > 0.05,
+            "RMB drag on viewport must orbit FlightCamera"
+        );
+
+        // 2. Flight View MMB drag on empty viewport must pan camera pivot.
+        step(
+            &mut cam,
+            &mut hud,
+            0.20,
+            vec![
+                egui::Event::PointerMoved(Pos2::new(800.0, 400.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(800.0, 400.0),
+                    button: egui::PointerButton::Middle,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        step(&mut cam, &mut hud, 0.25, vec![egui::Event::PointerMoved(Pos2::new(850.0, 370.0))]);
+        step(
+            &mut cam,
+            &mut hud,
+            0.30,
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(850.0, 370.0),
+                button: egui::PointerButton::Middle,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let pan_len = (cam.pan_enu[0].powi(2) + cam.pan_enu[1].powi(2) + cam.pan_enu[2].powi(2)).sqrt();
+        assert!(pan_len > 0.1, "MMB drag on viewport must pan FlightCamera, pan_len={pan_len}");
+
+        // 3. Flight View scroll wheel on empty viewport must zoom.
+        let dist0 = cam.distance_m;
+        step(
+            &mut cam,
+            &mut hud,
+            0.35,
+            vec![
+                egui::Event::PointerMoved(Pos2::new(800.0, 400.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, 120.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            (cam.distance_m - dist0).abs() > 0.5,
+            "Scroll wheel on viewport must zoom FlightCamera ({dist0} -> {})",
+            cam.distance_m
+        );
+
+        // 4. RMB drag starting on top of overlay window (80, 60) must NOT orbit camera!
+        let orient_before_ui = cam.orient;
+        step(
+            &mut cam,
+            &mut hud,
+            0.40,
+            vec![
+                egui::Event::PointerMoved(Pos2::new(80.0, 60.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(80.0, 60.0),
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        step(&mut cam, &mut hud, 0.45, vec![egui::Event::PointerMoved(Pos2::new(140.0, 100.0))]);
+        step(
+            &mut cam,
+            &mut hud,
+            0.50,
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(140.0, 100.0),
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            cam.orient.angle_between(orient_before_ui) < 1e-6,
+            "RMB drag starting on overlay HUD window must not move camera"
+        );
+
+        // 5. Map View RMB drag & scroll wheel on empty viewport must orbit and zoom MapViewState!
+        hud.map_view.active = true;
+        let yaw0 = hud.map_view.yaw_deg;
+        let pitch0 = hud.map_view.pitch_deg;
+        let mdist0 = hud.map_view.distance_m;
+        step(
+            &mut cam,
+            &mut hud,
+            0.55,
+            vec![
+                egui::Event::PointerMoved(Pos2::new(800.0, 400.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(800.0, 400.0),
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        step(&mut cam, &mut hud, 0.60, vec![egui::Event::PointerMoved(Pos2::new(880.0, 440.0))]);
+        step(
+            &mut cam,
+            &mut hud,
+            0.65,
+            vec![
+                egui::Event::PointerButton {
+                    pos: Pos2::new(880.0, 440.0),
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, 120.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            (hud.map_view.yaw_deg - yaw0).abs() > 1.0 && (hud.map_view.pitch_deg - pitch0).abs() > 1.0,
+            "Map View RMB drag must orbit (yaw {yaw0}->{}, pitch {pitch0}->{})",
+            hud.map_view.yaw_deg,
+            hud.map_view.pitch_deg
+        );
+        assert!(
+            (hud.map_view.distance_m - mdist0).abs() > 100_000.0,
+            "Map View scroll must zoom ({mdist0} -> {})",
+            hud.map_view.distance_m
         );
     }
 }
