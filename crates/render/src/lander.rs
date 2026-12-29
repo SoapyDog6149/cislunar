@@ -282,14 +282,14 @@ impl LanderCpu {
         }
     }
 
-    /// Split the CAD main-engine bell (node[1] M-1_A, below throat y <= 0.805 m around
-    /// `BELL_AXIS_XZ`) out of the static lander body meshes so it can gimbal cleanly around
-    /// `BELL_PIVOT_MODEL` without detached gaps or clipping.
+    /// Split the CAD main-engine bell + throat + combustion chamber (node[1] M-1_A, around
+    /// `BELL_AXIS_XZ`) out of the static lander body meshes so the entire continuous bell-throat-chamber
+    /// assembly pivots cleanly around `BELL_PIVOT_MODEL` with zero annular gap across ±5.5° TVC.
     pub fn split_main_engine_bell(&self) -> (Vec<CpuMesh>, Option<CpuMesh>) {
         let [cx, cz] = crate::plume::BELL_AXIS_XZ;
         let is_bell_vert = |p: [f32; 3]| -> bool {
             let r = (p[0] - cx).hypot(p[2] - cz);
-            p[1] >= 0.185 && p[1] <= 0.805 && r < 0.268
+            p[1] >= 0.185 && ((p[1] <= 0.805 && r < 0.268) || (p[1] <= 1.090 && r < 0.088))
         };
         let mut body_meshes = Vec::with_capacity(self.meshes.len());
         let mut bell_verts: Vec<Vertex> = Vec::new();
@@ -326,18 +326,10 @@ impl LanderCpu {
                 let r_min = r0.min(r1).min(r2);
                 let r_max = r0.max(r1).max(r2);
 
-                // Phase 4F Run 2: strip ONLY the Node 1 M-1_A flat downward chamber/injector cap
-                // above the throat (r_min < 0.12 && r_max < 0.45) and closed upper throat apex
-                // plug triangles, while preserving all 128 baseplate annulus triangles (mesh 2,
-                // r_min ~ 0.206..0.220, r_max ~ 0.623..0.636) to eliminate the pie-slice hole!
-                if (m.material == "M-1_A"
-                    && y_min >= 0.70
-                    && y_max <= 0.94
-                    && ny_unit < -0.55
-                    && r_min < 0.12
-                    && r_max < 0.45)
-                    || (y_min >= 0.72 && y_max <= 0.85 && r_max < 0.048)
-                {
+                // Phase 7: Preserve the entire continuous VR900 throat neck and combustion chamber
+                // (removing only the flat horizontal inner throat bore plug cap at r_max < 0.024)
+                // and preserve all 128 baseplate annulus triangles (r_min ~ 0.206..0.220).
+                if flat_y && ny_unit < -0.75 && r_max < 0.024 && y_min >= 0.78 && y_max <= 0.84 {
                     stripped_any = true;
                     continue;
                 }
@@ -504,11 +496,10 @@ mod tests {
                     rolled_lip_tris += 1;
                 }
                 if m.material == "M-1_A"
-                    && y_min >= 0.70
-                    && y_max <= 0.94
-                    && ny_unit < -0.55
-                    && r_min < 0.12
-                    && r_max < 0.45
+                    && y_min >= 0.78
+                    && y_max <= 0.84
+                    && ny_unit < -0.75
+                    && r_max < 0.024
                 {
                     upper_caps += 1;
                 }
@@ -522,9 +513,27 @@ mod tests {
             rolled_lip_tris >= 400,
             "rolled toroidal exit lip must remain intact (no hairline detachment), got {rolled_lip_tris}"
         );
-        assert_eq!(upper_caps, 0, "remaining upper throat cap tris={upper_caps}");
-        assert_eq!(apex_plugs, 0, "remaining apex throat plug tris={apex_plugs}");
+        assert_eq!(upper_caps, 0, "remaining flat inner bore plug tris={upper_caps}");
+        // Phase 7 keeps the continuous curved throat neck shell (previously stripped by Phase 4F).
+        assert!(
+            apex_plugs >= 64,
+            "expected continuous VR900 throat neck shell triangles intact, got {apex_plugs}"
+        );
         assert!(bell.indices.len() >= 300, "expected intact bell shell");
+        let bell_throat_bridge = bell
+            .indices
+            .chunks_exact(3)
+            .filter(|tri| {
+                let y0 = bell.vertices[tri[0] as usize].position[1];
+                let y1 = bell.vertices[tri[1] as usize].position[1];
+                let y2 = bell.vertices[tri[2] as usize].position[1];
+                y0.min(y1).min(y2) <= 0.815 && y0.max(y1).max(y2) >= 0.800
+            })
+            .count();
+        assert!(
+            bell_throat_bridge >= 32,
+            "bell mesh must bridge continuously across throat y=0.805 (got {bell_throat_bridge} tris)"
+        );
     }
 
     #[test]

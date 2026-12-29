@@ -10,12 +10,21 @@ throttle_min = 0.40
 throttle_max = 1.00
 nominal_of_ratio = 3.5
 igniters_initial = 12
-pivot_body_m = [0.000, 0.025, -1.285]
+pivot_body_m = [0.000, 0.025, -1.170]
 exit_body_m = [0.000, 0.025, -1.870]
 gimbal_limit_deg = 8.0
 gimbal_slew_deg_s = 18.0
+mixture_id = "lox_lch4"
+nozzle_expansion_ratio = 80.0
+nominal_pc_bar = 45.0
+chamber_l_star_tau_s = 0.035
 
-# Reconciled to constants.rs: 940 kg dry + 960 kg methalox (O/F 3.5) + 4.0 kg pressurant He + 14.0 kg RCS He = 1918.0 kg wet.
+[rcs_propulsion]
+species = "GHe"
+regulator_bar = 12.0
+nozzle_expansion_ratio = 50.0
+
+# Reconciled to constants.rs: 940 kg dry + 960 kg methalox (O/F 3.5) + 4.0 kg pressurant He + 14.0 kg GHe RCS = 1918.0 kg wet.
 [[tanks]]
 id = "lox_main"
 hardpoint_id = "tank_lox"
@@ -58,7 +67,7 @@ initial_temp_k = 280.0
 [[tanks]]
 id = "rcs_he"
 hardpoint_id = "tank_rcs_he"
-resource = "RcsProp"
+resource = "GHe"
 role = "rcs"
 initial_mass_kg = 14.0
 volume_m3 = 0.280
@@ -142,7 +151,7 @@ id = "rcs_xfeed"
 from_node = "rcs_manifold_a"
 to_node = "rcs_manifold_b"
 kind = "crossfeed"
-resource = "RcsProp"
+resource = "GHe"
 initially_open = false
 flow_resistance_bar_per_kg_s = 0.80
 
@@ -151,7 +160,7 @@ id = "rcs_latch_q0"
 from_node = "rcs_he"
 to_node = "rcs_q0"
 kind = "latch_valve"
-resource = "RcsProp"
+resource = "GHe"
 initially_open = true
 flow_resistance_bar_per_kg_s = 0.35
 
@@ -160,7 +169,7 @@ id = "rcs_latch_q1"
 from_node = "rcs_he"
 to_node = "rcs_q1"
 kind = "latch_valve"
-resource = "RcsProp"
+resource = "GHe"
 initially_open = true
 flow_resistance_bar_per_kg_s = 0.35
 
@@ -169,7 +178,7 @@ id = "rcs_latch_q2"
 from_node = "rcs_he"
 to_node = "rcs_q2"
 kind = "latch_valve"
-resource = "RcsProp"
+resource = "GHe"
 initially_open = true
 flow_resistance_bar_per_kg_s = 0.35
 
@@ -178,7 +187,7 @@ id = "rcs_latch_q3"
 from_node = "rcs_he"
 to_node = "rcs_q3"
 kind = "latch_valve"
-resource = "RcsProp"
+resource = "GHe"
 initially_open = true
 flow_resistance_bar_per_kg_s = 0.35
 
@@ -200,31 +209,14 @@ resource = "Lch4"
 initially_open = false
 flow_resistance_bar_per_kg_s = 0.60
 
-# --- 16 Cold-Gas He RCS Nozzles anchored to extracted glTF wing pods ---
-[[rcs_thrusters]]
-id = "Q0_PX"
-quad_index = 0
-hardpoint_id = "rcs_q0"
-pos_body_m = [1.120, 0.417, 1.666]
-thrust_dir_body = [1.0, 0.0, 0.0]
-max_thrust_n = 4.45
-isp_s = 165.0
-
+# --- 16 Strictly Outward-Only Cold-Gas GHe RCS Nozzles (0 mesh hits across 12° cone) ---
+# Culled inward/sibling-pod impinging nozzles: Q0_PX, Q1_PX, Q2_MX, Q3_MX (hit bus), Q0_PY, Q1_MY, Q2_PY, Q3_MY (hit sibling pod).
 [[rcs_thrusters]]
 id = "Q0_MX"
 quad_index = 0
 hardpoint_id = "rcs_q0"
 pos_body_m = [1.120, 0.417, 1.666]
 thrust_dir_body = [-1.0, 0.0, 0.0]
-max_thrust_n = 4.45
-isp_s = 165.0
-
-[[rcs_thrusters]]
-id = "Q0_PY"
-quad_index = 0
-hardpoint_id = "rcs_q0"
-pos_body_m = [1.120, 0.417, 1.666]
-thrust_dir_body = [0.0, 1.0, 0.0]
 max_thrust_n = 4.45
 isp_s = 165.0
 
@@ -238,11 +230,20 @@ max_thrust_n = 4.45
 isp_s = 165.0
 
 [[rcs_thrusters]]
-id = "Q1_PX"
-quad_index = 1
-hardpoint_id = "rcs_q1"
-pos_body_m = [1.113, -0.380, 1.666]
-thrust_dir_body = [1.0, 0.0, 0.0]
+id = "Q0_PZ"
+quad_index = 0
+hardpoint_id = "rcs_q0"
+pos_body_m = [1.120, 0.417, 1.666]
+thrust_dir_body = [-0.1736, -0.0500, 0.9835]
+max_thrust_n = 4.45
+isp_s = 165.0
+
+[[rcs_thrusters]]
+id = "Q0_MZ"
+quad_index = 0
+hardpoint_id = "rcs_q0"
+pos_body_m = [1.120, 0.417, 1.666]
+thrust_dir_body = [0.0, 0.0, -1.0]
 max_thrust_n = 4.45
 isp_s = 165.0
 
@@ -265,11 +266,20 @@ max_thrust_n = 4.45
 isp_s = 165.0
 
 [[rcs_thrusters]]
-id = "Q1_MY"
+id = "Q1_PZ"
 quad_index = 1
 hardpoint_id = "rcs_q1"
 pos_body_m = [1.113, -0.380, 1.666]
-thrust_dir_body = [0.0, -1.0, 0.0]
+thrust_dir_body = [-0.1736, 0.0500, 0.9835]
+max_thrust_n = 4.45
+isp_s = 165.0
+
+[[rcs_thrusters]]
+id = "Q1_MZ"
+quad_index = 1
+hardpoint_id = "rcs_q1"
+pos_body_m = [1.113, -0.380, 1.666]
+thrust_dir_body = [0.0, 0.0, -1.0]
 max_thrust_n = 4.45
 isp_s = 165.0
 
@@ -283,29 +293,29 @@ max_thrust_n = 4.45
 isp_s = 165.0
 
 [[rcs_thrusters]]
-id = "Q2_MX"
-quad_index = 2
-hardpoint_id = "rcs_q2"
-pos_body_m = [-1.113, 0.443, 1.666]
-thrust_dir_body = [-1.0, 0.0, 0.0]
-max_thrust_n = 4.45
-isp_s = 165.0
-
-[[rcs_thrusters]]
-id = "Q2_PY"
-quad_index = 2
-hardpoint_id = "rcs_q2"
-pos_body_m = [-1.113, 0.443, 1.666]
-thrust_dir_body = [0.0, 1.0, 0.0]
-max_thrust_n = 4.45
-isp_s = 165.0
-
-[[rcs_thrusters]]
 id = "Q2_MY"
 quad_index = 2
 hardpoint_id = "rcs_q2"
 pos_body_m = [-1.113, 0.443, 1.666]
 thrust_dir_body = [0.0, -1.0, 0.0]
+max_thrust_n = 4.45
+isp_s = 165.0
+
+[[rcs_thrusters]]
+id = "Q2_PZ"
+quad_index = 2
+hardpoint_id = "rcs_q2"
+pos_body_m = [-1.113, 0.443, 1.666]
+thrust_dir_body = [0.1736, -0.0500, 0.9835]
+max_thrust_n = 4.45
+isp_s = 165.0
+
+[[rcs_thrusters]]
+id = "Q2_MZ"
+quad_index = 2
+hardpoint_id = "rcs_q2"
+pos_body_m = [-1.113, 0.443, 1.666]
+thrust_dir_body = [0.0, 0.0, -1.0]
 max_thrust_n = 4.45
 isp_s = 165.0
 
@@ -319,15 +329,6 @@ max_thrust_n = 4.45
 isp_s = 165.0
 
 [[rcs_thrusters]]
-id = "Q3_MX"
-quad_index = 3
-hardpoint_id = "rcs_q3"
-pos_body_m = [-1.120, -0.354, 1.666]
-thrust_dir_body = [-1.0, 0.0, 0.0]
-max_thrust_n = 4.45
-isp_s = 165.0
-
-[[rcs_thrusters]]
 id = "Q3_PY"
 quad_index = 3
 hardpoint_id = "rcs_q3"
@@ -337,11 +338,20 @@ max_thrust_n = 4.45
 isp_s = 165.0
 
 [[rcs_thrusters]]
-id = "Q3_MY"
+id = "Q3_PZ"
 quad_index = 3
 hardpoint_id = "rcs_q3"
 pos_body_m = [-1.120, -0.354, 1.666]
-thrust_dir_body = [0.0, -1.0, 0.0]
+thrust_dir_body = [0.1736, 0.0500, 0.9835]
+max_thrust_n = 4.45
+isp_s = 165.0
+
+[[rcs_thrusters]]
+id = "Q3_MZ"
+quad_index = 3
+hardpoint_id = "rcs_q3"
+pos_body_m = [-1.120, -0.354, 1.666]
+thrust_dir_body = [0.0, 0.0, -1.0]
 max_thrust_n = 4.45
 isp_s = 165.0
 

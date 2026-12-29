@@ -543,27 +543,32 @@ impl InteractiveFlightControl {
         self.manual_omega_body = [0.0; 3];
     }
 
-    /// Compute 16-bit RCS translation thruster firing mask from H/N/I/K/J/L commands.
-    pub fn translation_rcs_mask(&self) -> u16 {
+    /// Compute bitmask of active RCS thrusters aligned with translation commands using craft layout.
+    pub fn translation_rcs_mask_for(&self, thrusters: &[sim::actuators::RcsThruster]) -> u16 {
         if !self.rcs_enabled {
             return 0;
         }
+        let tx = self.rcs_translate_cmd[0] as f64;
+        let ty = self.rcs_translate_cmd[1] as f64;
+        let tz = self.rcs_translate_cmd[2] as f64;
+        if tx.abs() <= 0.1 && ty.abs() <= 0.1 && tz.abs() <= 0.1 {
+            return 0;
+        }
         let mut mask = 0u16;
-        // 4 quads (Q0..Q3), each has [PX(0), MX(1), PY(2), MY(3)]
-        if self.rcs_translate_cmd[1] > 0.1 {
-            for q in 0..4 { mask |= 1u16 << (q * 4); }
-        } else if self.rcs_translate_cmd[1] < -0.1 {
-            for q in 0..4 { mask |= 1u16 << (q * 4 + 1); }
-        }
-        if self.rcs_translate_cmd[0] > 0.1 {
-            for q in 0..4 { mask |= 1u16 << (q * 4 + 2); }
-        } else if self.rcs_translate_cmd[0] < -0.1 {
-            for q in 0..4 { mask |= 1u16 << (q * 4 + 3); }
-        }
-        if self.rcs_translate_cmd[2].abs() > 0.1 {
-            mask |= (1u16 << 0) | (1u16 << 5) | (1u16 << 10) | (1u16 << 15);
+        for (i, t) in thrusters.iter().enumerate().take(16) {
+            let align = t.thrust_direction_body.x * tx
+                + t.thrust_direction_body.y * ty
+                + t.thrust_direction_body.z * tz;
+            if align > 0.1 {
+                mask |= 1u16 << i;
+            }
         }
         mask
+    }
+
+    /// Compute 16-bit RCS translation thruster firing mask from H/N/I/K/J/L commands.
+    pub fn translation_rcs_mask(&self) -> u16 {
+        self.translation_rcs_mask_for(&sim::rcs_layout::approximate_nova_c_rcs_layout().thrusters)
     }
 }
 

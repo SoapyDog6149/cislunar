@@ -125,6 +125,12 @@ pub struct CommsState {
     pub hull_z_min_m: f64,
     #[serde(default = "default_comms_hull_zmax")]
     pub hull_z_max_m: f64,
+    #[serde(default)]
+    pub band: crate::systems::dsn::CommBand,
+    #[serde(default)]
+    pub dsn: crate::systems::dsn::DsnLinkSnapshot,
+    #[serde(default)]
+    pub last_handover_jd_utc: f64,
 }
 
 fn default_hga_pos() -> [f64; 3] {
@@ -198,6 +204,9 @@ impl Default for CommsState {
             hull_center_xy_m: default_comms_hull_xy(),
             hull_z_min_m: default_comms_hull_zmin(),
             hull_z_max_m: default_comms_hull_zmax(),
+            band: crate::systems::dsn::CommBand::X,
+            dsn: crate::systems::dsn::DsnLinkSnapshot::default(),
+            last_handover_jd_utc: 0.0,
         }
     }
 }
@@ -397,15 +406,32 @@ impl CommsState {
             (self.lga_gain_dbi, body_pen, LinkState::OmniLock)
         };
 
-        // DSN 34 m ground G/T ~= +54.0 dB/K, Boltzmann +228.6, 500 kHz ref noise BW
-        let snr_db = (tx_dbw + ant_gain_dbi - pointing_loss_db - fspl + 54.0 + 228.6
-            - 10.0 * (500_000.0_f64).log10())
-            .clamp(-20.0, 42.0);
+        // Real Earth-rotation DSN ground station evaluation (Goldstone / Madrid / Canberra).
+        let prev_id = self.dsn.active_station_id.clone();
+        let best_sta = crate::systems::dsn::select_best_station_with_sky(
+            &sky,
+            pos_mci,
+            self.band,
+            tx_dbw,
+            ant_gain_dbi,
+            pointing_loss_db,
+            self.earth_occulted,
+            &prev_id,
+        );
+        let (snr_db, link_margin_db) = if let Some(ref sta) = best_sta {
+            self.fspl_db = sta.fspl_db;
+            self.earth_range_m = sta.slant_range_m;
+            self.one_way_light_time_s = sta.slant_range_m / SPEED_OF_LIGHT_M_S;
+            self.rtt_s = 2.0 * self.one_way_light_time_s;
+            (sta.snr_db, sta.link_margin_db)
+        } else {
+            (-40.0, -40.0)
+        };
         self.snr_db = snr_db;
 
         let kbps = if eff_tx == CommsTxMode::Rx {
-            2.0
-        } else if snr_db < 0.0 {
+            if link_margin_db >= 0.0 { 2.0 } else { 0.0 }
+        } else if link_margin_db < 0.0 || best_sta.is_none() {
             0.0
         } else {
             match (mode_link, eff_tx) {
@@ -418,22 +444,66 @@ impl CommsState {
                 (_, _) => (4.0 * (snr_db / 6.0).clamp(0.25, 8.0)).min(32.0),
             }
         };
+        let uplink_kbps = if best_sta.is_some() && link_margin_db >= 0.0 {
+            if mode_link == LinkState::HgaLock { 64.0 } else { 2.0 }
+        } else {
+            0.0
+        };
         self.downlink_kbps = kbps;
         self.link_state = if kbps <= 0.1 {
-            LinkState::NoPower
+            if self.earth_occulted { LinkState::Occulted } else { LinkState::NoPower }
         } else {
             mode_link
         };
-        self.signal_bars = if kbps <= 0.1 {
-            0
-        } else if snr_db >= 18.0 {
-            4
-        } else if snr_db >= 10.0 {
-            3
-        } else if snr_db >= 4.0 {
-            2
+        self.signal_bars = crate::systems::dsn::signal_bars_from_margin(link_margin_db, kbps > 0.1);
+
+        // Refresh upcoming 12-hour complex rise/set handovers every ~5 minutes of sim time.
+        let upcoming = if (jd_utc - self.last_handover_jd_utc).abs() > (300.0 / 86_400.0)
+            || self.dsn.upcoming_handovers.is_empty()
+        {
+            self.last_handover_jd_utc = jd_utc;
+            crate::systems::dsn::predict_handovers(jd_utc, pos_mci, self.band, 4)
         } else {
-            1
+            self.dsn.upcoming_handovers.clone()
+        };
+        self.dsn = if let Some(sta) = best_sta {
+            crate::systems::dsn::DsnLinkSnapshot {
+                active_station_id: sta.id,
+                active_station_name: sta.name,
+                active_complex: sta.complex,
+                dish_diameter_m: sta.dish_diameter_m,
+                band: self.band,
+                elevation_deg: sta.elevation_deg,
+                slant_range_m: sta.slant_range_m,
+                fspl_db: sta.fspl_db,
+                atm_loss_db: sta.atm_loss_db,
+                snr_db: sta.snr_db,
+                link_margin_db: sta.link_margin_db,
+                uplink_kbps,
+                downlink_kbps: kbps,
+                rtt_s: self.rtt_s,
+                any_station_visible: true,
+                upcoming_handovers: upcoming,
+            }
+        } else {
+            crate::systems::dsn::DsnLinkSnapshot {
+                active_station_id: if self.earth_occulted { "OCC".into() } else { "LOS".into() },
+                active_station_name: if self.earth_occulted { "Lunar Occultation".into() } else { "No Station Visible".into() },
+                active_complex: "NONE".into(),
+                dish_diameter_m: 0.0,
+                band: self.band,
+                elevation_deg: -90.0,
+                slant_range_m: self.earth_range_m,
+                fspl_db: self.fspl_db,
+                atm_loss_db: 0.0,
+                snr_db: -40.0,
+                link_margin_db: -40.0,
+                uplink_kbps: 0.0,
+                downlink_kbps: 0.0,
+                rtt_s: self.rtt_s,
+                any_station_visible: false,
+                upcoming_handovers: upcoming,
+            }
         };
 
         ssr.drain(dt_s, kbps);

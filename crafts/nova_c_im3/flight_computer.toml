@@ -1,0 +1,38 @@
+schema_version = 1
+backend = "native_autopilot"
+name = "Nova-C Dual FCC (IM-3)"
+vm_labels = ["P00 IDLE", "P63 BRAKING", "P64 APPROACH", "P66 LANDING", "P68 LANDED"]
+
+[virtual_bus]
+packet_rate_hz = 200.0
+base_latency_ms = 2.4
+bandwidth_kbps = 1024.0
+seu_crc_prob_per_s = 0.0
+
+[[situations]]
+label = "VEHICLE DESTROYED"
+match_phase = "crashed"
+
+[[situations]]
+label = "SURFACE REST"
+match_phase = "landed"
+
+[[situations]]
+label = "TOUCHDOWN SETTLE"
+match_phase = "touchdown"
+
+[[situations]]
+label = "TERMINAL DESCENT"
+match_phase = "terminal"
+
+[[situations]]
+label = "APPROACH"
+match_phase = "approach"
+
+[[situations]]
+label = "POWERED BRAKING"
+match_phase = "pdi_braking"
+
+[[situations]]
+label = "ORBITAL COAST"
+match_phase = "orbit"

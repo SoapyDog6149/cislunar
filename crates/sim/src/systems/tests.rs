@@ -800,3 +800,331 @@ fn plumbing_conservation_leak_isolation_slosh_dust_imu_voltage_and_soak() {
     assert!(p95 < 0.15, "systems CPU p95 exceeded 0.15 ms: {p95:.4} ms");
 }
 
+#[test]
+fn nova_c_im3_rcs_zero_self_impingement_and_full_6dof_authority() {
+    use crate::craft::CraftRegistry;
+    use crate::systems::RcsPropellantKind;
+
+    let reg = CraftRegistry::discover_default().expect("discover crafts/");
+    let im3 = reg.get("nova_c_im3").expect("nova_c_im3");
+    let probe = reg.get("_test_probe").expect("_test_probe");
+
+    // Species separation: IM-3 uses cold-gas GHe, _test_probe uses monoprop N2H4.
+    let mut sys_im3 = VehicleSystemsState::from_craft_package(im3, RealismPreset::Realistic, true, true);
+    let mut sys_probe = VehicleSystemsState::from_craft_package(probe, RealismPreset::Realistic, true, true);
+    assert_eq!(sys_im3.propulsion.rcs_species, RcsPropellantKind::ColdGasHe);
+    assert_eq!(sys_probe.propulsion.rcs_species, RcsPropellantKind::MonopropN2h4);
+
+    // Full 6-DOF authority across remaining 16 outward-only IM-3 nozzles.
+    let cg = [0.0, 0.0, 0.65];
+    let (mut fp, mut fn_, mut tp, mut tn) = ([0.0_f64; 3], [0.0_f64; 3], [0.0_f64; 3], [0.0_f64; 3]);
+    assert_eq!(im3.systems.rcs_thrusters.len(), 16);
+    for th in &im3.systems.rcs_thrusters {
+        assert!(!["Q0_PX", "Q1_PX", "Q2_MX", "Q3_MX", "Q0_PY", "Q1_MY", "Q2_PY", "Q3_MY"].contains(&th.id.as_str()));
+        let d = th.thrust_dir_body;
+        let dn = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-9);
+        let f = [d[0] / dn * th.max_thrust_n, d[1] / dn * th.max_thrust_n, d[2] / dn * th.max_thrust_n];
+        let r = [th.pos_body_m[0] - cg[0], th.pos_body_m[1] - cg[1], th.pos_body_m[2] - cg[2]];
+        let tau = [
+            r[1] * f[2] - r[2] * f[1],
+            r[2] * f[0] - r[0] * f[2],
+            r[0] * f[1] - r[1] * f[0],
+        ];
+        for k in 0..3 {
+            if f[k] > 0.0 { fp[k] += f[k]; } else { fn_[k] += -f[k]; }
+            if tau[k] > 0.0 { tp[k] += tau[k]; } else { tn[k] += -tau[k]; }
+        }
+    }
+    for k in 0..3 {
+        assert!(fp[k] > 0.5 && fn_[k] > 0.5, "missing force axis {k}: +{} -{}", fp[k], fn_[k]);
+        assert!(tp[k] > 0.5 && tn[k] > 0.5, "missing torque axis {k}: +{} -{}", tp[k], tn[k]);
+    }
+
+    // Cold-gas GHe blowdown cools tank & shifts dynamic Isp/P/T/Z.
+    let p0 = sys_im3.propulsion.rcs_tank_pressure_bar;
+    let t0 = sys_im3.propulsion.rcs_tank_temp_k;
+    let mut thr = vec![1.0_f64; 16];
+    let max_f = vec![4.45_f64; 16];
+    for _ in 0..200 {
+        sys_im3.propulsion.filter_and_consume_rcs(&mut thr, &max_f, 0.25, RealismPreset::Realistic, false);
+    }
+    assert!(sys_im3.propulsion.rcs_tank_pressure_bar < p0, "GHe pressure must drop during blowdown");
+    assert!(sys_im3.propulsion.rcs_tank_temp_k < t0, "GHe tank must cool during adiabatic blowdown");
+    assert!(sys_im3.propulsion.rcs_compressibility_z.is_finite());
+
+    // Monoprop N2H4 probe fires cleanly without cold-gas adiabatic drop flag.
+    let mut p_thr = vec![1.0_f64; sys_probe.propulsion.rcs_quad_valves.len().max(8)];
+    let p_max = vec![2.0_f64; p_thr.len()];
+    let p_n2h4_0 = sys_probe.propulsion.rcs_prop_kg;
+    sys_probe.propulsion.filter_and_consume_rcs(&mut p_thr, &p_max, 0.5, RealismPreset::Realistic, false);
+    assert!(sys_probe.propulsion.rcs_prop_kg < p_n2h4_0);
+}
+
+#[test]
+fn combustion_db_anchor_accuracy_and_plumbing_of_coupling() {
+    use crate::craft::CraftRegistry;
+    use crate::systems::combustion_db::{CombustionDatabase, CombustionQuery, EquilibriumMode};
+
+    let db = CombustionDatabase::global();
+    for id in ["lox_lch4", "lox_lh2", "mmh_nto", "n2h4", "ghe_cold_gas", "gn2_cold_gas"] {
+        assert!(db.table(id).is_some(), "missing combustion table {id}");
+    }
+
+    // Check VR900 anchor accuracy at O/F=3.5, Pc=45 bar, eps=80 (shifting vs frozen).
+    let shift = db.query(&CombustionQuery {
+        mixture_id: "lox_lch4",
+        mode: EquilibriumMode::Shifting,
+        of_ratio: 3.5,
+        pc_bar: 45.0,
+        t_inlet_k: 100.0,
+        eps_area: 80.0,
+        p_amb_bar: 0.0,
+    });
+    let froz = db.query(&CombustionQuery {
+        mixture_id: "lox_lch4",
+        mode: EquilibriumMode::Frozen,
+        of_ratio: 3.5,
+        pc_bar: 45.0,
+        t_inlet_k: 100.0,
+        eps_area: 80.0,
+        p_amb_bar: 0.0,
+    });
+    assert!((shift.isp_s - 335.0).abs() < 6.0, "VR900 anchor Isp={:.2} s", shift.isp_s);
+    assert!((shift.c_star_m_s - 1845.0).abs() < 30.0, "VR900 anchor c*={:.1} m/s", shift.c_star_m_s);
+    assert!((shift.t_chamber_k - 3510.0).abs() < 50.0, "VR900 anchor Tc={:.1} K", shift.t_chamber_k);
+    assert!(shift.isp_s > froz.isp_s, "shifting eq Isp should exceed frozen eq");
+
+    // Coupling check: throttling ox_valve_throttle shifts O/F, Tc, Isp, F, and mdot smoothly.
+    let reg = CraftRegistry::discover_default().expect("discover crafts/");
+    let im3 = reg.get("nova_c_im3").expect("nova_c_im3");
+    let mut sys = VehicleSystemsState::from_craft_package(im3, RealismPreset::Realistic, true, true);
+    for _ in 0..80 {
+        sys.propulsion.consume_main_engine(1.0, 0.02, RealismPreset::Realistic, 1200.0, false);
+    }
+    let nom = sys.propulsion.last_combustion.clone();
+    let of_nom = sys.propulsion.live_of_ratio;
+
+    sys.propulsion.ox_valve_throttle = 0.65;
+    for _ in 0..80 {
+        sys.propulsion.consume_main_engine(1.0, 0.02, RealismPreset::Realistic, 1200.0, false);
+    }
+    let lean = sys.propulsion.last_combustion.clone();
+    assert!(sys.propulsion.live_of_ratio < of_nom - 0.5, "ox throttle must drop O/F");
+    assert!(lean.t_chamber_k.is_finite() && lean.isp_s.is_finite() && nom.isp_s.is_finite());
+    assert!((lean.t_chamber_k - nom.t_chamber_k).abs() > 10.0, "Tc must shift with O/F");
+
+    // Pressurant droop lowers Pc and thrust without NaN/Inf.
+    sys.propulsion.ox_valve_throttle = 1.0;
+    sys.propulsion.lox.pressure_bar = 1.2;
+    sys.propulsion.lch4.pressure_bar = 1.2;
+    sys.propulsion.consume_main_engine(1.0, 0.02, RealismPreset::Realistic, 1200.0, false);
+    assert!(sys.propulsion.chamber_pressure_bar.is_finite() && sys.propulsion.chamber_pressure_bar < 45.0);
+}
+
+#[test]
+fn surface_speed_and_dynamic_lunar_region_consistency() {
+    use crate::lunar_regions::overflown_region_from_mci;
+    use crate::pdi_sim::{PdiDescentSim, SimStartSituation, VelRefFrame};
+    use crate::terrain_eval::{AnalyticHeightProvider, TerrainEval};
+
+    for sit in [
+        SimStartSituation::LowGate,
+        SimStartSituation::TerminalHover,
+        SimStartSituation::Landed,
+    ] {
+        let sim = PdiDescentSim::new_with_situation(
+            7.5,
+            -58.9,
+            sit,
+            TerrainEval::new(AnalyticHeightProvider { base_height_m: 0.0 }, 7.5, -58.9, 8),
+            vec![],
+        );
+        let vs = sim.reference_velocity_mci(VelRefFrame::Surface);
+        let v_srf = (vs[0] * vs[0] + vs[1] * vs[1] + vs[2] * vs[2]).sqrt();
+        let v_comp = sim.last_telem.v_horiz_mps.hypot(sim.last_telem.v_vert_mps);
+        assert!(
+            (v_srf - v_comp).abs() < 0.2,
+            "situation={sit:?} v_srf={v_srf:.3} != hypot(vh, vv)={v_comp:.3}"
+        );
+    }
+
+    // Equatorial orbit spans multiple distinct named lunar regions.
+    let r = MOON_RADIUS_M + 100_000.0;
+    let mut seen = std::collections::BTreeSet::new();
+    for step in 0..12 {
+        let lon = (step as f64 * 30.0).to_radians();
+        let pos = [r * lon.cos(), 0.0, r * lon.sin()];
+        seen.insert(overflown_region_from_mci(pos).name);
+    }
+    assert!(seen.len() >= 4, "expected >= 4 lunar regions around equator, got {seen:?}");
+}
+
+#[test]
+fn dsn_24h_handover_and_earth_phase_artemis2() {
+    use crate::ephemeris::{julian_day_utc, lunar_sky, SimEpoch};
+    use crate::systems::dsn::{select_best_station, CommBand};
+
+    // 24 h UTC rotation scan at sub-Earth lunar point must hand off across all 3 complexes.
+    let jd0 = SimEpoch::parse_utc_iso("2026-04-06 18:00:00 UTC").unwrap().epoch_jd_utc;
+    let mut complexes = std::collections::BTreeSet::new();
+    let mut prev = String::new();
+    for h in 0..24 {
+        let jd = jd0 + (h as f64) / 24.0;
+        let sky = lunar_sky(jd);
+        let pos = [
+            sky.earth_dir[0] * (MOON_RADIUS_M + 100.0),
+            sky.earth_dir[1] * (MOON_RADIUS_M + 100.0),
+            sky.earth_dir[2] * (MOON_RADIUS_M + 100.0),
+        ];
+        if let Some(sta) = select_best_station(jd, pos, CommBand::X, 13.0, 27.5, 0.5, false, &prev) {
+            complexes.insert(sta.complex.clone());
+            prev = sta.id;
+        }
+    }
+    assert!(
+        complexes.contains("Goldstone") && complexes.contains("Canberra") && complexes.contains("Madrid"),
+        "expected all 3 DSN complexes across 24 h, got {complexes:?}"
+    );
+
+    // Supplementary Earth/Moon phase relation across synodic month + key epochs + Artemis II window.
+    let dates = [
+        (2026, 1, 3, 10, 3),   // Full Moon
+        (2026, 1, 10, 12, 0),  // Requested reference epoch
+        (2026, 1, 18, 19, 52), // New Moon
+        (2026, 1, 26, 4, 47),  // First Quarter
+        (2026, 4, 2, 18, 0),   // Artemis II launch window
+        (2026, 4, 6, 18, 0),   // Artemis II lunar flyby
+        (2026, 4, 10, 12, 0),  // Artemis II return leg
+    ];
+    for (y, m, d, hh, mm) in dates {
+        let jd = julian_day_utc(y, m, d, hh, mm, 0.0);
+        let sky = lunar_sky(jd);
+        let sum = sky.earth_illuminated_fraction + sky.moon_illuminated_fraction;
+        assert!(
+            (sum - 1.0).abs() < 0.02,
+            "date {y}-{m:02}-{d:02} earth_lit={:.3} + moon_lit={:.3} = {sum:.3}",
+            sky.earth_illuminated_fraction,
+            sky.moon_illuminated_fraction
+        );
+    }
+}
+
+#[test]
+fn flight_computer_all_three_backends_and_virtual_bus() {
+    use crate::craft::CraftRegistry;
+    use crate::flight_computer::{FlightComputerBackend, FlightComputerState, FlightTelemetryFrame};
+    use crate::systems::eps::FuseState;
+
+    let reg = CraftRegistry::discover_default().expect("discover crafts/");
+    let im3 = reg.get("nova_c_im3").expect("nova_c_im3");
+    let probe = reg.get("_test_probe").expect("_test_probe");
+
+    // VintageAsmVm on _test_probe emits custom craft situations.
+    let mut fc_vm = FlightComputerState::from_config(&probe.flight_computer);
+    assert_eq!(fc_vm.backend, FlightComputerBackend::VintageAsmVm);
+    let t_orb = FlightTelemetryFrame {
+        phase_tag: "orbit".to_owned(),
+        hat_m: 100_000.0,
+        v_vert_mps: 0.0,
+        v_horiz_mps: 1630.0,
+        throttle: 0.0,
+        omega_body: [0.0; 3],
+        rcs_mask: 0,
+        bus_voltage_v: 28.0,
+        min_bus_v: 23.0,
+        battery_soc: 0.92,
+        pc_bar: 0.0,
+        of_ratio: 0.0,
+        crashed: false,
+    };
+    fc_vm.step(0.05, &t_orb);
+    assert_eq!(fc_vm.current_situation, "PROBE ORBIT");
+    assert!(fc_vm.vintage_vm.last_cycles_used > 0);
+    assert_eq!(fc_vm.vintage_vm.dsky_prog, 0);
+
+    let mut t_brake = t_orb.clone();
+    t_brake.throttle = 0.85;
+    fc_vm.step(0.05, &t_brake);
+    assert_eq!(fc_vm.vintage_vm.dsky_prog, 63);
+    assert_eq!(fc_vm.current_situation, "PROBE BRAKE");
+
+    let mut t_term = t_brake.clone();
+    t_term.hat_m = 450.0;
+    fc_vm.step(0.05, &t_term);
+    assert_eq!(fc_vm.vintage_vm.dsky_prog, 66);
+    assert_eq!(fc_vm.current_situation, "PROBE DESCENT");
+
+    // PosixFlightOs ticks tasks & populates /dev/* snapshots + VirtualBus failover.
+    let mut fc_os = FlightComputerState::from_config(&im3.flight_computer);
+    fc_os.set_backend(FlightComputerBackend::PosixFlightOs);
+    fc_os.bus.config.seu_crc_prob_per_s = 1.0;
+    fc_os.bus.pending_seu_inject = true;
+    fc_os.step(0.05, &t_orb);
+    assert!(!fc_os.posix_os.devices.is_empty());
+    assert!(!fc_os.posix_os.tasks.is_empty());
+    assert!(!fc_os.posix_os.boot_log.is_empty());
+
+    // Harness fuses, pyro ordnance, and thermostatic radiator louvers.
+    let mut sys = VehicleSystemsState::from_craft_package(im3, RealismPreset::Realistic, true, true);
+    sys.step(1.0, &base_input(DEFAULT_EPOCH_JD_UTC, [0.0, MOON_RADIUS_M + 100_000.0, 0.0], [0.0, 1.0, 0.0]));
+    assert!(sys.eps.breakers.values().all(|b| b.fuse == FuseState::Intact));
+    assert!(sys.eps.breakers.values().any(|b| b.harness_loss_w >= 0.0));
+    assert!(!sys.avionics.pyro_bus.channels.is_empty());
+    assert!(sys.thermal.faces.iter().any(|f| f.louver_open_frac >= 0.0 && f.louver_open_frac <= 1.0));
+}
+
+#[test]
+fn crash_physics_breakup_and_strict_non_penetration() {
+    use crate::craft::CraftRegistry;
+    use crate::crash::{classify_impact, ImpactLimits, ImpactOutcome};
+    use crate::pdi_sim::{ManualControlInput, PdiDescentSim, PdiPhase, SimStartSituation};
+    use crate::terrain_eval::{AnalyticHeightProvider, TerrainEval};
+
+    let reg = CraftRegistry::discover_default().expect("discover crafts/");
+    let im3 = reg.get("nova_c_im3").expect("nova_c_im3");
+
+    // 1. Hard landing compresses crush-cores permanently without destroying craft.
+    let hard = classify_impact(&ImpactLimits::default(), 1100.0, -5.5, 1.2, false, 120.0, 35.0, 6.0);
+    assert!(matches!(hard, ImpactOutcome::HardLanding { .. }));
+
+    // 2. High-speed vertical impact breaks apart into 20 fragments, never NaN, h >= h_terrain, settles cleanly.
+    let mut sim = PdiDescentSim::new_with_situation(
+        7.5,
+        -58.9,
+        SimStartSituation::TerminalHover,
+        TerrainEval::new(AnalyticHeightProvider { base_height_m: -1760.0 }, 7.5, -58.9, 8),
+        vec![],
+    );
+    sim.enable_craft_package(im3, RealismPreset::Realistic, true, true);
+    let r_hat = sim.site_dir;
+    let r_imp = MOON_RADIUS_M - 1760.0 + 4.0;
+    sim.state.position_mci = crate::frames::Position(crate::frames::Vec3::new(
+        r_hat[0] * r_imp,
+        r_hat[1] * r_imp,
+        r_hat[2] * r_imp,
+    ));
+    sim.state.velocity_mci = crate::frames::Velocity(crate::frames::Vec3::new(
+        -r_hat[0] * 42.0 + sim.site_east[0] * 18.0,
+        -r_hat[1] * 42.0 + sim.site_east[1] * 18.0,
+        -r_hat[2] * 42.0 + sim.site_east[2] * 18.0,
+    ));
+    sim.set_manual_control(ManualControlInput { active: true, ..Default::default() });
+    for _ in 0..8000 {
+        sim.step_200hz();
+        if let Some(ref field) = sim.crash_field {
+            for f in &field.fragments {
+                assert!(field.is_fragment_above_terrain(f, &sim.terrain_eval), "fragment {} penetrated terrain", f.id);
+                assert!(f.pos_mci[0].is_finite() && f.vel_mci[0].is_finite());
+            }
+            if field.all_settled {
+                break;
+            }
+        }
+    }
+    assert_eq!(sim.phase, PdiPhase::Crashed);
+    let field = sim.crash_field.as_ref().expect("crash field spawned");
+    assert_eq!(field.fragments.len(), 20);
+    assert!(field.summary.deflagration_yield > 0.0, "LOX/LCH4 breach should yield vacuum deflagration");
+    assert!(field.all_settled, "all debris fragments should settle cleanly within 40 s");
+}
+

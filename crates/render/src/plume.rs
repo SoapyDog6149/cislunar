@@ -9,8 +9,8 @@ use glam::{Mat3, Vec3};
 
 /// Exact CAD main-engine bell axis center in model space (from assets/lander/model.gltf node[1]).
 pub const BELL_AXIS_XZ: [f32; 2] = [0.0, -0.02472];
-/// Throat / TVC gimbal pivot point in model space (narrowest bell ring, r ≈ 0.023 m).
-pub const BELL_PIVOT_MODEL: [f32; 3] = [0.0, 0.795, -0.02472];
+/// Gimbal pivot plane in model space (matches `pivot_body_m = [0.000, 0.025, -1.170]` via 0.910 - 2.08).
+pub const BELL_PIVOT_MODEL: [f32; 3] = [0.0, 0.910, -0.02472];
 /// Nozzle exit plane center in model space (rolled exit lip sits at y = 0.210..0.240 m).
 pub const BELL_EXIT_MODEL: [f32; 3] = [0.0, 0.210, -0.02472];
 /// Legacy constant kept for backwards compatibility; anchored at the true inner exit plane.
@@ -493,6 +493,67 @@ pub fn tvc_actuator_struts_mesh(tvc: &TvcState) -> CpuMesh {
         }
     }
 
+    CpuMesh {
+        vertices,
+        indices,
+        material: "M-1_A".into(),
+    }
+}
+
+/// Overlapping dark-titanium gimbal shroud/collar bridging the baseplate cutout
+/// (`y = 0.86..0.96 m`, `r = 0.095..0.125 m` tapered flange up to `r = 0.212 m` deck seat)
+/// around `BELL_AXIS_XZ` so zero annular daylight gap is ever visible at 0° or ±5.5° TVC.
+pub fn gimbal_collar_mesh() -> CpuMesh {
+    let [cx, cz] = BELL_AXIS_XZ;
+    let segs = 32u32;
+    // (y, r): inner throat sleeve -> flanged spherical collar -> baseplate seat lip.
+    let profile: &[(f32, f32)] = &[
+        (0.840, 0.062),
+        (0.848, 0.078),
+        (0.862, 0.098),
+        (0.884, 0.125),
+        (0.908, 0.162),
+        (0.922, 0.214),
+        (0.942, 0.216),
+        (0.958, 0.165),
+        (0.958, 0.062),
+        (0.840, 0.062),
+    ];
+    let mut vertices = Vec::with_capacity(profile.len() * (segs as usize + 1));
+    let mut indices = Vec::with_capacity((profile.len() - 1) * segs as usize * 6);
+    for (ri, &(y, r)) in profile.iter().enumerate() {
+        let ny = if ri <= 1 {
+            -0.9
+        } else if ri <= 5 {
+            -0.55
+        } else if ri == 6 {
+            0.2
+        } else {
+            0.8
+        };
+        for s in 0..=segs {
+            let u = s as f32 / segs as f32;
+            let phi = u * std::f32::consts::TAU;
+            let c = phi.cos();
+            let si = phi.sin();
+            let nl = (c * c + si * si + ny * ny).sqrt().max(1e-6);
+            vertices.push(Vertex {
+                position: [cx + r * c, y, cz + r * si],
+                normal: [c / nl, ny / nl, si / nl],
+                uv: [0.12, 0.12],
+            });
+        }
+    }
+    let ring = segs + 1;
+    for ri in 0..(profile.len() as u32 - 1) {
+        for s in 0..segs {
+            let a = ri * ring + s;
+            let b = a + 1;
+            let c = a + ring;
+            let d = c + 1;
+            indices.extend_from_slice(&[a, c, b, b, c, d]);
+        }
+    }
     CpuMesh {
         vertices,
         indices,

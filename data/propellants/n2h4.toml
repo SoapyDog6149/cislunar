@@ -1,0 +1,54 @@
+# Precomputed catalytic decomposition lookup table: N2H4 (Hydrazine monopropellant)
+id = "n2h4"
+display_name = "N2H4 (Hydrazine Monoprop)"
+is_monoprop = true
+is_cold_gas = false
+nominal_of_ratio = 1.0
+nominal_pc_bar = 18.0
+nominal_t_inlet_k = 295.0
+eta_c_star = 0.970
+c_star_t_inlet_coeff = 0.00050
+
+of_grid = [0.8, 1.0, 1.2]
+pc_grid_bar = [5.0, 15.0, 30.0]
+eps_grid = [20.0, 50.0, 100.0]
+
+[shifting]
+c_star_by_of = [1310.0, 1345.0, 1345.0]
+t_chamber_by_of = [1190.0, 1240.0, 1240.0]
+gamma_by_of = [1.310, 1.298, 1.298]
+m_mol_by_of = [10.7, 11.4, 11.4]
+cf_vac_by_of = [1.71, 1.74, 1.74]
+pc_cstar_exp = 0.008
+pc_tc_exp = 0.015
+eps_cf_slope = 0.070
+
+co2_by_of = [0.0, 0.0, 0.0]
+co_by_of = [0.0, 0.0, 0.0]
+h2o_by_of = [0.0, 0.0, 0.0]
+h2_by_of = [0.64, 0.66, 0.66]
+oh_by_of = [0.0, 0.0, 0.0]
+o2_by_of = [0.0, 0.0, 0.0]
+n2_by_of = [0.36, 0.34, 0.34]
+he_by_of = [0.0, 0.0, 0.0]
+soot_by_of = [0.0, 0.0, 0.0]
+
+[frozen]
+c_star_by_of = [1305.0, 1338.0, 1338.0]
+t_chamber_by_of = [1190.0, 1240.0, 1240.0]
+gamma_by_of = [1.320, 1.310, 1.310]
+m_mol_by_of = [10.7, 11.4, 11.4]
+cf_vac_by_of = [1.68, 1.71, 1.71]
+pc_cstar_exp = 0.007
+pc_tc_exp = 0.014
+eps_cf_slope = 0.064
+
+co2_by_of = [0.0, 0.0, 0.0]
+co_by_of = [0.0, 0.0, 0.0]
+h2o_by_of = [0.0, 0.0, 0.0]
+h2_by_of = [0.64, 0.66, 0.66]
+oh_by_of = [0.0, 0.0, 0.0]
+o2_by_of = [0.0, 0.0, 0.0]
+n2_by_of = [0.36, 0.34, 0.34]
+he_by_of = [0.0, 0.0, 0.0]
+soot_by_of = [0.0, 0.0, 0.0]

@@ -326,12 +326,15 @@ impl PlumbingGraph {
                 continue;
             }
 
-            let src_p = match s.resource {
-                ResourceId::Lox => inp.lox_tank_bar,
-                ResourceId::Lch4 => inp.lch4_tank_bar,
-                ResourceId::Helium => inp.copv_bar,
-                ResourceId::RcsProp => inp.rcs_tank_bar,
-                _ => 2.5,
+            let src_p = if s.resource.is_rcs_species() {
+                inp.rcs_tank_bar
+            } else {
+                match s.resource {
+                    ResourceId::Lox => inp.lox_tank_bar,
+                    ResourceId::Lch4 => inp.lch4_tank_bar,
+                    ResourceId::Helium => inp.copv_bar,
+                    _ => 2.5,
+                }
             };
             s.upstream_bar = src_p;
 
@@ -343,22 +346,25 @@ impl PlumbingGraph {
                 continue;
             }
 
-            let nom_mdot = match (s.kind, s.resource) {
-                (PlumbingEdgeKind::Purge, ResourceId::Helium) => {
-                    if src_p > 0.5 { 0.002 } else { 0.0 }
-                }
-                (_, ResourceId::Lox) => inp.mdot_lox_kg_s,
-                (_, ResourceId::Lch4) => inp.mdot_lch4_kg_s,
-                (_, ResourceId::RcsProp) => inp.mdot_rcs_kg_s,
-                (PlumbingEdgeKind::Regulator, ResourceId::Helium) => {
-                    let target = s.regulated_bar.unwrap_or(3.2);
-                    if src_p > target && (inp.lox_tank_bar < target || inp.lch4_tank_bar < target) {
-                        0.008
-                    } else {
-                        0.0
+            let nom_mdot = if s.resource.is_rcs_species() && s.kind != PlumbingEdgeKind::Purge {
+                inp.mdot_rcs_kg_s
+            } else {
+                match (s.kind, s.resource) {
+                    (PlumbingEdgeKind::Purge, ResourceId::Helium) => {
+                        if src_p > 0.5 { 0.002 } else { 0.0 }
                     }
+                    (_, ResourceId::Lox) => inp.mdot_lox_kg_s,
+                    (_, ResourceId::Lch4) => inp.mdot_lch4_kg_s,
+                    (PlumbingEdgeKind::Regulator, ResourceId::Helium) => {
+                        let target = s.regulated_bar.unwrap_or(3.2);
+                        if src_p > target && (inp.lox_tank_bar < target || inp.lch4_tank_bar < target) {
+                            0.008
+                        } else {
+                            0.0
+                        }
+                    }
+                    _ => 0.0,
                 }
-                _ => 0.0,
             };
 
             let dp = if nom_mdot > 1e-8 {
@@ -391,12 +397,15 @@ impl PlumbingGraph {
                 let dm = s.leak_rate_kg_s * dt;
                 s.cumulative_leaked_kg += dm;
                 self.total_leaked_kg += dm;
-                match s.resource {
-                    ResourceId::Lox => out.leaked_lox_kg += dm,
-                    ResourceId::Lch4 => out.leaked_lch4_kg += dm,
-                    ResourceId::Helium => out.leaked_he_kg += dm,
-                    ResourceId::RcsProp => out.leaked_rcs_kg += dm,
-                    _ => {}
+                if s.resource.is_rcs_species() {
+                    out.leaked_rcs_kg += dm;
+                } else {
+                    match s.resource {
+                        ResourceId::Lox => out.leaked_lox_kg += dm,
+                        ResourceId::Lch4 => out.leaked_lch4_kg += dm,
+                        ResourceId::Helium => out.leaked_he_kg += dm,
+                        _ => {}
+                    }
                 }
             }
         }

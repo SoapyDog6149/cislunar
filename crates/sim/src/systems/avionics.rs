@@ -92,6 +92,55 @@ impl DeployableState {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PyroChannel {
+    pub id: String,
+    pub label: String,
+    pub fired: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PyroOrdnanceBus {
+    pub armed: bool,
+    pub capacitor_charge_pct: f64,
+    pub channels: Vec<PyroChannel>,
+}
+
+impl Default for PyroOrdnanceBus {
+    fn default() -> Self {
+        Self {
+            armed: false,
+            capacitor_charge_pct: 100.0,
+            channels: vec![
+                PyroChannel { id: "pyro_leg_release".into(), label: "Landing Leg Pin Puller".into(), fired: true },
+                PyroChannel { id: "pyro_he_iso".into(), label: "COPV He Pyro Valve".into(), fired: false },
+                PyroChannel { id: "pyro_hga_release".into(), label: "HGA Frangibolt".into(), fired: true },
+                PyroChannel { id: "pyro_sep_ring".into(), label: "Stage Sep Ring".into(), fired: true },
+            ],
+        }
+    }
+}
+
+impl PyroOrdnanceBus {
+    pub fn fire_channel(&mut self, id: &str) -> bool {
+        if !self.armed || self.capacitor_charge_pct < 60.0 {
+            return false;
+        }
+        if let Some(ch) = self.channels.iter_mut().find(|c| c.id == id) {
+            if !ch.fired {
+                ch.fired = true;
+                self.capacitor_charge_pct = (self.capacitor_charge_pct - 45.0).max(0.0);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn remaining_count(&self) -> usize {
+        self.channels.iter().filter(|c| !c.fired).count()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AvionicsState {
     pub fcc_strings: Vec<FccStringState>,
     pub base_power_w: f64,
@@ -103,6 +152,8 @@ pub struct AvionicsState {
     pub deployable_power_w: f64,
     pub spe_dose_rad: f64,
     pub micrometeoroid_hits: u32,
+    #[serde(default)]
+    pub pyro_bus: PyroOrdnanceBus,
 }
 
 impl Default for AvionicsState {
@@ -137,6 +188,7 @@ impl Default for AvionicsState {
             deployable_power_w: 0.0,
             spe_dose_rad: 0.0,
             micrometeoroid_hits: 0,
+            pyro_bus: PyroOrdnanceBus::default(),
         }
     }
 }
@@ -171,6 +223,7 @@ impl AvionicsState {
             deployable_power_w: 0.0,
             spe_dose_rad: 0.0,
             micrometeoroid_hits: 0,
+            pyro_bus: PyroOrdnanceBus::default(),
         }
     }
 

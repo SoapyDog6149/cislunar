@@ -1666,7 +1666,12 @@ fn draw_customize_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState)
                         );
                         ui.end_row();
 
-                        ui.label(egui::RichText::new("RCS Propellant").size(11.5_f32).color(TEXT_MUTED));
+                        let rcs_cfg_lbl = state
+                            .vehicles
+                            .get(state.selected_vehicle_idx)
+                            .map(|v| format!("{} RCS", v.rcs_species))
+                            .unwrap_or_else(|| "GHe RCS".to_owned());
+                        ui.label(egui::RichText::new(rcs_cfg_lbl).size(11.5_f32).color(TEXT_MUTED));
                         ui.add(
                             Slider::new(&mut state.rcs_prop_pct, 0.0_f32..=100.0_f32)
                                 .suffix("%")

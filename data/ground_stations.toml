@@ -1,0 +1,174 @@
+# NASA Deep Space Network (DSN) Earth Ground Station Catalog
+# Coordinates: WGS84 geodetic latitude/longitude (deg, East positive).
+schema_version = 1
+
+# --- Goldstone Deep Space Communications Complex (California, USA) ---
+[[stations]]
+id = "DSS-14"
+name = "Goldstone DSS-14"
+complex = "Goldstone"
+lat_deg = 35.4267
+lon_deg = -116.8900
+dish_diameter_m = 70.0
+bands = ["S", "X"]
+g_over_t_s_db_k = 50.5
+g_over_t_x_db_k = 61.5
+g_over_t_ka_db_k = 55.0
+eirp_dbw = 148.0
+min_elevation_deg = 6.0
+
+[[stations]]
+id = "DSS-24"
+name = "Goldstone DSS-24"
+complex = "Goldstone"
+lat_deg = 35.3399
+lon_deg = -116.8742
+dish_diameter_m = 34.0
+bands = ["S", "X", "Ka"]
+g_over_t_s_db_k = 43.8
+g_over_t_x_db_k = 54.0
+g_over_t_ka_db_k = 59.5
+eirp_dbw = 136.0
+min_elevation_deg = 6.0
+
+[[stations]]
+id = "DSS-25"
+name = "Goldstone DSS-25"
+complex = "Goldstone"
+lat_deg = 35.3374
+lon_deg = -116.8753
+dish_diameter_m = 34.0
+bands = ["X", "Ka"]
+g_over_t_s_db_k = 0.0
+g_over_t_x_db_k = 54.2
+g_over_t_ka_db_k = 60.0
+eirp_dbw = 137.0
+min_elevation_deg = 6.0
+
+[[stations]]
+id = "DSS-26"
+name = "Goldstone DSS-26"
+complex = "Goldstone"
+lat_deg = 35.3359
+lon_deg = -116.8731
+dish_diameter_m = 34.0
+bands = ["X", "Ka"]
+g_over_t_s_db_k = 0.0
+g_over_t_x_db_k = 54.1
+g_over_t_ka_db_k = 59.8
+eirp_dbw = 136.5
+min_elevation_deg = 6.0
+
+# --- Madrid Deep Space Communications Complex (Robledo de Chavela, Spain) ---
+[[stations]]
+id = "DSS-63"
+name = "Madrid DSS-63"
+complex = "Madrid"
+lat_deg = 40.4314
+lon_deg = -4.2481
+dish_diameter_m = 70.0
+bands = ["S", "X"]
+g_over_t_s_db_k = 50.4
+g_over_t_x_db_k = 61.3
+g_over_t_ka_db_k = 55.0
+eirp_dbw = 148.0
+min_elevation_deg = 7.0
+
+[[stations]]
+id = "DSS-54"
+name = "Madrid DSS-54"
+complex = "Madrid"
+lat_deg = 40.4256
+lon_deg = -4.2541
+dish_diameter_m = 34.0
+bands = ["X", "Ka"]
+g_over_t_s_db_k = 0.0
+g_over_t_x_db_k = 54.0
+g_over_t_ka_db_k = 59.7
+eirp_dbw = 136.0
+min_elevation_deg = 7.0
+
+[[stations]]
+id = "DSS-55"
+name = "Madrid DSS-55"
+complex = "Madrid"
+lat_deg = 40.4244
+lon_deg = -4.2533
+dish_diameter_m = 34.0
+bands = ["X", "Ka"]
+g_over_t_s_db_k = 0.0
+g_over_t_x_db_k = 54.1
+g_over_t_ka_db_k = 59.8
+eirp_dbw = 136.0
+min_elevation_deg = 7.0
+
+[[stations]]
+id = "DSS-56"
+name = "Madrid DSS-56"
+complex = "Madrid"
+lat_deg = 40.4238
+lon_deg = -4.2512
+dish_diameter_m = 34.0
+bands = ["S", "X", "Ka"]
+g_over_t_s_db_k = 44.0
+g_over_t_x_db_k = 54.3
+g_over_t_ka_db_k = 60.0
+eirp_dbw = 136.5
+min_elevation_deg = 7.0
+
+# --- Canberra Deep Space Communications Complex (Tidbinbilla, Australia) ---
+[[stations]]
+id = "DSS-43"
+name = "Canberra DSS-43"
+complex = "Canberra"
+lat_deg = -35.4024
+lon_deg = 148.9813
+dish_diameter_m = 70.0
+bands = ["S", "X"]
+g_over_t_s_db_k = 50.6
+g_over_t_x_db_k = 61.6
+g_over_t_ka_db_k = 55.0
+eirp_dbw = 148.0
+min_elevation_deg = 8.0
+
+[[stations]]
+id = "DSS-34"
+name = "Canberra DSS-34"
+complex = "Canberra"
+lat_deg = -35.3985
+lon_deg = 148.9819
+dish_diameter_m = 34.0
+bands = ["S", "X", "Ka"]
+g_over_t_s_db_k = 43.9
+g_over_t_x_db_k = 54.0
+g_over_t_ka_db_k = 59.6
+eirp_dbw = 136.0
+min_elevation_deg = 8.0
+
+[[stations]]
+id = "DSS-35"
+name = "Canberra DSS-35"
+complex = "Canberra"
+lat_deg = -35.3971
+lon_deg = 148.9806
+dish_diameter_m = 34.0
+bands = ["X", "Ka"]
+g_over_t_s_db_k = 0.0
+g_over_t_x_db_k = 54.2
+g_over_t_ka_db_k = 59.9
+eirp_dbw = 136.5
+min_elevation_deg = 8.0
+
+[[stations]]
+id = "DSS-36"
+name = "Canberra DSS-36"
+complex = "Canberra"
+lat_deg = -35.3960
+lon_deg = 148.9792
+dish_diameter_m = 34.0
+bands = ["X", "Ka"]
+g_over_t_s_db_k = 0.0
+g_over_t_x_db_k = 54.2
+g_over_t_ka_db_k = 59.9
+eirp_dbw = 136.5
+min_elevation_deg = 8.0

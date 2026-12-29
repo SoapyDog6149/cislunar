@@ -271,6 +271,7 @@ pub struct VehicleCatalogEntry {
     pub rcs_count: usize,
     pub power_comms_summary: String,
     pub realism_default: String,
+    pub rcs_species: String,
 }
 
 impl VehicleCatalogEntry {
@@ -360,6 +361,7 @@ impl VehicleCatalogEntry {
             rcs_count: s.rcs_thrusters.len(),
             power_comms_summary,
             realism_default: m.default_realism.clone(),
+            rcs_species: pkg.systems.rcs_propulsion.species.clone(),
         }
     }
 
@@ -387,6 +389,7 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
             rcs_count: 16,
             power_comms_summary: "2.0m² Solar · 4200Wh · HGA 29dBi".to_owned(),
             realism_default: "Realistic".to_owned(),
+            rcs_species: "GHe".to_owned(),
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -410,6 +413,7 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
             rcs_count: 16,
             power_comms_summary: "AgZn Batteries · S-Band Steerable".to_owned(),
             realism_default: "Realistic".to_owned(),
+            rcs_species: "MMH/NTO".to_owned(),
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -433,6 +437,7 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
             rcs_count: 16,
             power_comms_summary: "Fuel Cell + Solar · X/Ka-Band".to_owned(),
             realism_default: "Realistic".to_owned(),
+            rcs_species: "GOX/GH2".to_owned(),
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -456,6 +461,7 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
             rcs_count: 12,
             power_comms_summary: "Body Solar · X-Band HGA".to_owned(),
             realism_default: "Realistic".to_owned(),
+            rcs_species: "MMH/NTO".to_owned(),
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -479,6 +485,7 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
             rcs_count: 6,
             power_comms_summary: "Wrap Solar · X-Band MGA".to_owned(),
             realism_default: "Realistic".to_owned(),
+            rcs_species: "N2H4".to_owned(),
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -502,6 +509,7 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
             rcs_count: 12,
             power_comms_summary: "Thin-Film Solar · S-Band".to_owned(),
             realism_default: "Realistic".to_owned(),
+            rcs_species: "N2H4".to_owned(),
         },
     ]
 }

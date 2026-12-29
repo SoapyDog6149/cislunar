@@ -60,11 +60,15 @@ fn parse_utc(s: &str) -> Option<f64> {
 }
 
 
-/// Elapsed simulated days for the Earth cloud layer.
-/// Same clock as look-dev: NOVA_SIM_TIME_S, default 0.
-fn cloud_time_days_from_env() -> f32 {
+/// Elapsed simulated days for the Earth cloud layer relative to `DEFAULT_EPOCH_JD_UTC`
+/// (plus `NOVA_SIM_TIME_S` if set). Returns 0.0 at default epoch or when `NOVA_CLOUD_EVOLVE=0`.
+fn cloud_time_days_for_jd(jd_utc: f64) -> f32 {
     if std::env::var("NOVA_CLOUD_EVOLVE").as_deref() == Ok("0") {
         return 0.0;
+    }
+    let dt_jd = jd_utc - sim::ephemeris::DEFAULT_EPOCH_JD_UTC;
+    if dt_jd.abs() > 1e-9 {
+        return dt_jd as f32;
     }
     let t: f64 = std::env::var("NOVA_SIM_TIME_S")
         .ok()
@@ -123,7 +127,7 @@ impl EarthUniforms {
                 centre.x as f32,
                 centre.y as f32,
                 centre.z as f32,
-                cloud_time_days_from_env(),
+                cloud_time_days_for_jd(sky.jd_utc),
             ],
             axis_x: v4(sky.earth_axis_x),
             axis_y: v4(sky.earth_axis_y),

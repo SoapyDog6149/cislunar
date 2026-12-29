@@ -98,6 +98,14 @@ pub struct ThermalFaceState {
     pub q_earthshine_w: f64,
     pub q_rad_w: f64,
     pub net_q_w: f64,
+    #[serde(default = "default_louver_open")]
+    pub louver_open_frac: f64,
+    #[serde(default)]
+    pub louver_stuck: bool,
+}
+
+fn default_louver_open() -> f64 {
+    0.50
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -232,6 +240,8 @@ impl ThermalState {
                     q_earthshine_w: 0.0,
                     q_rad_w: 0.0,
                     net_q_w: 0.0,
+                    louver_open_frac: 0.50,
+                    louver_stuck: false,
                 }
             })
             .collect();
@@ -441,18 +451,26 @@ impl ThermalState {
                     * SIGMA_SB
                     * (t_moon.powi(4) - f.temp_k.powi(4)).clamp(-800.0, 800.0);
                 let q_earth = alpha_eff * f.area_m2 * 0.14 * cos_earth;
-                let q_rad_k = eps_eff * f.area_m2 * (1.0 - f_moon_face) * SIGMA_SB;
-                let q_rad = q_rad_k * (f.temp_k.powi(4) - T_SPACE_K.powi(4));
-
                 let is_rad = f.surface_kind == "radiator";
+                if is_rad && !f.louver_stuck {
+                    f.louver_open_frac = ((t_avn - 285.0) / 20.0).clamp(0.10, 1.0);
+                }
+                let eps_louver = if is_rad {
+                    (eps_eff * (0.35 + 0.65 * f.louver_open_frac)).max(0.04)
+                } else {
+                    eps_eff
+                };
+                let q_rad_k_l = eps_louver * f.area_m2 * (1.0 - f_moon_face) * SIGMA_SB;
+                let q_rad = q_rad_k_l * (f.temp_k.powi(4) - T_SPACE_K.powi(4));
+
                 let (t_bus, eff_g) = if is_rad {
-                    (t_avn, f.bus_conductance_w_k * louver * rad_eff)
+                    (t_avn, f.bus_conductance_w_k * f.louver_open_frac * rad_eff)
                 } else {
                     (t_hull, f.bus_conductance_w_k)
                 };
                 let q_cond = eff_g * (t_bus - f.temp_k);
                 let q_net = q_sun + q_alb + q_ir + q_earth - q_rad + q_cond;
-                let j_face = 4.0 * q_rad_k * f.temp_k.powi(3) + eff_g;
+                let j_face = 4.0 * q_rad_k_l * f.temp_k.powi(3) + eff_g;
 
                 f.q_solar_w = q_sun;
                 f.q_lunar_albedo_w = q_alb;

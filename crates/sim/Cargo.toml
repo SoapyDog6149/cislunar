@@ -8,5 +8,9 @@ publish.workspace = true
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 
+[features]
+default = []
+flight-os-ipc = []
+
 [dev-dependencies]
 serde_json = { version = "1", features = ["float_roundtrip"] }

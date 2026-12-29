@@ -1302,7 +1302,12 @@ fn draw_category_telemetry(
                 &format!("{:.0} K · {}", temp_k, pulses),
                 TEXT_HI,
             );
-            kv_row(ui, "RCS Prop Left", &format!("{:.2} kg", rcs_kg), TEXT_HI);
+            let rcs_spec_lbl = flight
+                .sim
+                .vehicle_systems()
+                .map(|s| format!("{} Left", s.propulsion.rcs_species.label()))
+                .unwrap_or_else(|| "GHe Left".to_owned());
+            kv_row(ui, &rcs_spec_lbl, &format!("{:.2} kg", rcs_kg), TEXT_HI);
             ui.horizontal(|ui| {
                 if mini_btn(
                     ui,

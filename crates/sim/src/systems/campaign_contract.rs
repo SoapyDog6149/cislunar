@@ -16,7 +16,8 @@ pub enum ResourceId {
     Lox,
     Lch4,
     Helium,
-    RcsProp,
+    GHe,
+    GN2,
     ElectricityWh,
     IgniterCharge,
     DataBufferMb,
@@ -27,6 +28,10 @@ pub enum ResourceId {
     Xenon,
     Hydrazine,
     N2O4,
+    Mmh,
+    Gox,
+    Gch4,
+    Htp,
 }
 
 impl ResourceId {
@@ -35,7 +40,8 @@ impl ResourceId {
             ResourceId::Lox => "LOX",
             ResourceId::Lch4 => "LCH4",
             ResourceId::Helium => "He (COPV)",
-            ResourceId::RcsProp => "RCS He",
+            ResourceId::GHe => "GHe",
+            ResourceId::GN2 => "GN2",
             ResourceId::ElectricityWh => "EPS (Wh)",
             ResourceId::IgniterCharge => "Igniters",
             ResourceId::DataBufferMb => "SSR (MB)",
@@ -45,7 +51,25 @@ impl ResourceId {
             ResourceId::Xenon => "Xe",
             ResourceId::Hydrazine => "N2H4",
             ResourceId::N2O4 => "N2O4",
+            ResourceId::Mmh => "MMH",
+            ResourceId::Gox => "GOX",
+            ResourceId::Gch4 => "GCH4",
+            ResourceId::Htp => "HTP",
         }
+    }
+
+    pub const fn is_rcs_species(self) -> bool {
+        matches!(
+            self,
+            ResourceId::GHe
+                | ResourceId::GN2
+                | ResourceId::Hydrazine
+                | ResourceId::Mmh
+                | ResourceId::N2O4
+                | ResourceId::Gox
+                | ResourceId::Gch4
+                | ResourceId::Htp
+        )
     }
 }
 
@@ -313,7 +337,9 @@ impl VehicleSpec {
                     ResourceId::Lox,
                     ResourceId::Lch4,
                     ResourceId::Helium,
-                    ResourceId::RcsProp,
+                    ResourceId::GHe,
+                    ResourceId::GN2,
+                    ResourceId::Hydrazine,
                     ResourceId::Lh2,
                 ],
                 max_flow_kg_s: 0.85,

@@ -7,7 +7,9 @@
 
 pub mod avionics;
 pub mod campaign_contract;
+pub mod combustion_db;
 pub mod comms;
+pub mod dsn;
 pub mod eps;
 pub mod health;
 pub mod plumbing;
@@ -19,14 +21,21 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub use avionics::{AvionicsState, DeployableState, FccStringState, ReactionWheelState};
+pub use avionics::{
+    AvionicsState, DeployableState, FccStringState, PyroChannel, PyroOrdnanceBus,
+    ReactionWheelState,
+};
 pub use campaign_contract::{
     AnomalyCategory, AnomalyEvent, AnomalySeverity, MissionClockEpoch, ResourceId,
     ResourceSnapshot, ResourceTransferPort, ScienceBuffer, VehicleSpec,
 };
+pub use combustion_db::{
+    CombustionDatabase, CombustionEval, CombustionQuery, EquilibriumMode, ExhaustSpecies,
+};
 pub use comms::{AntennaMode, CommsState, CommsTxMode, LinkState};
+pub use dsn::{CommBand, DsnLinkSnapshot, GroundStationCatalogFile, StationHandoverEvent};
 pub use eps::{
-    BatteryPack, BreakerState, EpsState, EpsStepInput, PowerBranchId, PowerGenerator,
+    BatteryPack, BreakerState, EpsState, EpsStepInput, FuseState, PowerBranchId, PowerGenerator,
     PowerGeneratorKind, SolarPanelSpec, SolarPanelTelemetry,
 };
 pub use health::{
@@ -35,7 +44,7 @@ pub use health::{
 pub use plumbing::{PlumbingFlowInput, PlumbingFlowOutput, PlumbingGraph, PlumbingSegmentState};
 pub use propulsion_sys::{
     CryoSpecies, CryoTank, GenericTank, MainBurnResult, PressurizationSystem,
-    PropellantSloshState, PropulsionSystem, Valve, ValveState,
+    PropellantSloshState, PropulsionSystem, RcsPropellantKind, Valve, ValveState,
 };
 pub use sensors::{
     AltimeterTrnState, ImuState, OpticalCameraUnit, RangefinderUnit, SensorKind, SensorsState,
@@ -238,6 +247,8 @@ pub struct VehicleSystemsState {
     pub plumbing: PlumbingGraph,
     #[serde(default)]
     pub avionics: AvionicsState,
+    #[serde(default)]
+    pub flight_computer: crate::flight_computer::FlightComputerState,
 }
 
 fn default_craft_id() -> String {
@@ -291,6 +302,7 @@ impl VehicleSystemsState {
             prev_ullage_warn: false,
             plumbing: PlumbingGraph::nova_c_default(),
             avionics: AvionicsState::default(),
+            flight_computer: crate::flight_computer::FlightComputerState::default(),
         };
         s.recompute_mass_ledger();
         s
@@ -321,6 +333,7 @@ impl VehicleSystemsState {
             &pkg.systems.reaction_wheels,
             &pkg.systems.deployables,
         );
+        let flight_computer = crate::flight_computer::FlightComputerState::from_config(&pkg.flight_computer);
         let mut health = HealthState::default();
         health.crush_core = CrushCoreState::from_legs(&pkg.systems.landing_legs);
         let mut ssr = ScienceBuffer::default();
@@ -363,6 +376,7 @@ impl VehicleSystemsState {
             prev_ullage_warn: false,
             plumbing,
             avionics,
+            flight_computer,
         };
         s.recompute_mass_ledger();
         s
@@ -459,7 +473,7 @@ impl VehicleSystemsState {
         resources.insert(ResourceId::Lox, self.propulsion.lox.total_prop_kg());
         resources.insert(ResourceId::Lch4, self.propulsion.lch4.total_prop_kg());
         resources.insert(ResourceId::Helium, self.propulsion.total_he_budget_kg());
-        resources.insert(ResourceId::RcsProp, self.propulsion.rcs_prop_kg);
+        *resources.entry(self.propulsion.rcs_species.resource_id()).or_insert(0.0) += self.propulsion.rcs_prop_kg;
         for t in &self.propulsion.extra_tanks {
             *resources.entry(t.resource).or_insert(0.0) += t.total_mass_kg();
         }
@@ -499,7 +513,7 @@ impl VehicleSystemsState {
         (caut, warn)
     }
 
-    fn log_anomaly(
+    pub(crate) fn log_anomaly(
         &mut self,
         severity: AnomalySeverity,
         category: AnomalyCategory,
@@ -685,7 +699,7 @@ impl VehicleSystemsState {
                 lox_tank_bar: self.propulsion.lox.pressure_bar,
                 lch4_tank_bar: self.propulsion.lch4.pressure_bar,
                 copv_bar: self.propulsion.pressurization.copv_pressure_bar,
-                rcs_tank_bar: 18.0,
+                rcs_tank_bar: self.propulsion.rcs_tank_pressure_bar,
                 mdot_lox_kg_s: mdot_lox,
                 mdot_lch4_kg_s: mdot_lch4,
                 mdot_rcs_kg_s: self.propulsion.last_rcs_mdot_kg_s,

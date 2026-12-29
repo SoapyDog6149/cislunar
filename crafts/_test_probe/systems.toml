@@ -14,6 +14,15 @@ pivot_body_m = [0.0, 0.0, -0.60]
 exit_body_m = [0.0, 0.0, -0.78]
 gimbal_limit_deg = 5.0
 gimbal_slew_deg_s = 12.0
+mixture_id = "n2h4"
+nozzle_expansion_ratio = 50.0
+nominal_pc_bar = 18.0
+chamber_l_star_tau_s = 0.025
+
+[rcs_propulsion]
+species = "N2H4"
+regulator_bar = 16.0
+nozzle_expansion_ratio = 40.0
 
 [[tanks]]
 id = "hydrazine_main"
@@ -27,6 +36,16 @@ initial_temp_k = 290.0
 prv_crack_bar = 24.0
 prv_reseat_bar = 22.0
 vent_dir_body = [1.0, 0.0, 0.0]
+
+[[tanks]]
+id = "rcs_n2h4"
+hardpoint_id = "tank_n2h4"
+resource = "Hydrazine"
+role = "rcs"
+initial_mass_kg = 18.0
+residual_fraction = 0.01
+volume_m3 = 0.022
+initial_temp_k = 292.0
 
 [[tanks]]
 id = "lh2_aux"

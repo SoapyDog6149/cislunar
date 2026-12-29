@@ -555,6 +555,8 @@ pub struct LunarSky {
     pub earth_angular_diameter_rad: f64,
     /// Fraction of Earth's disk illuminated as seen from the Moon, 0..1.
     pub earth_illuminated_fraction: f64,
+    /// Fraction of Moon's disk illuminated as seen from Earth, 0..1 (= 1 - earth_illuminated_fraction).
+    pub moon_illuminated_fraction: f64,
     /// Earth's body axes in the render frame: prime meridian, 90E, north pole.
     pub earth_axis_x: V3,
     pub earth_axis_y: V3,
@@ -562,6 +564,38 @@ pub struct LunarSky {
     /// Selenographic lon/lat (deg) of the sub-Earth point.
     pub sub_earth_lon_deg: f64,
     pub sub_earth_lat_deg: f64,
+}
+
+impl LunarSky {
+    pub fn earth_phase_name(&self) -> &'static str {
+        let f = self.earth_illuminated_fraction;
+        if f < 0.04 {
+            "New Earth"
+        } else if f < 0.42 {
+            "Crescent Earth"
+        } else if f < 0.58 {
+            "Quarter Earth"
+        } else if f < 0.96 {
+            "Gibbous Earth"
+        } else {
+            "Full Earth"
+        }
+    }
+
+    pub fn moon_phase_name(&self) -> &'static str {
+        let f = self.moon_illuminated_fraction;
+        if f < 0.04 {
+            "New Moon"
+        } else if f < 0.42 {
+            "Crescent Moon"
+        } else if f < 0.58 {
+            "Quarter Moon"
+        } else if f < 0.96 {
+            "Gibbous Moon"
+        } else {
+            "Full Moon"
+        }
+    }
 }
 
 pub fn lunar_sky(jd_utc: f64) -> LunarSky {
@@ -590,13 +624,16 @@ pub fn lunar_sky(jd_utc: f64) -> LunarSky {
     let dist = norm(moon_geo);
     // Phase angle at Earth between Sun and Moon.
     let cos_phase = dot(unit(sun_geo), unit(moon_geo));
+    let earth_lit = 0.5 * (1.0 + cos_phase);
+    let moon_lit = 0.5 * (1.0 - dot(unit(sun_mci), unit(moon_geo)));
     LunarSky {
         jd_utc,
         earth_dir: earth_fixed,
         sun_dir: sun_fixed,
         earth_distance_m: dist,
         earth_angular_diameter_rad: 2.0 * (EARTH_RADIUS_M / dist).asin(),
-        earth_illuminated_fraction: 0.5 * (1.0 + cos_phase),
+        earth_illuminated_fraction: earth_lit,
+        moon_illuminated_fraction: moon_lit,
         earth_axis_x: ex,
         earth_axis_y: ey,
         earth_axis_z: ez,

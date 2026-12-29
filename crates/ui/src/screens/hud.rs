@@ -2685,7 +2685,12 @@ fn draw_floating_windows(
         |ui| {
             let mask = flight.rcs_pulse.active_mask;
             kv_row(ui, "Active Nozzles", &format!("{} / {rcs_total_nozzles}", mask.count_ones()), ACCENT_ICE);
-            kv_row(ui, "RCS Prop", &format!("{:.2} kg", flight.sim.state_rcs_prop_kg()), TEXT_HI);
+            let rcs_lbl = flight
+                .sim
+                .vehicle_systems()
+                .map(|s| format!("{} RCS", s.propulsion.rcs_species.label()))
+                .unwrap_or_else(|| "GHe RCS".to_owned());
+            kv_row(ui, &rcs_lbl, &format!("{:.2} kg", flight.sim.state_rcs_prop_kg()), TEXT_HI);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 for q in 0..4usize {
@@ -2877,7 +2882,7 @@ fn draw_floating_windows(
                 ui,
                 (rcs_kg / rcs_init) as f32,
                 ACCENT_WARN,
-                &format!("RCS Prop {rcs_kg:.2} / {rcs_init:.0} kg"),
+                &format!("{} RCS {rcs_kg:.2} / {rcs_init:.0} kg", sys.propulsion.rcs_species.label()),
             );
             let boil_kgh = (sys.propulsion.lox.boiloff_rate_kg_s
                 + sys.propulsion.lch4.boiloff_rate_kg_s)

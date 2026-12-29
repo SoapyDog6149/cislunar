@@ -312,6 +312,57 @@ pub struct EngineDef {
     pub exit_body_m: [f64; 3],
     pub gimbal_limit_deg: f64,
     pub gimbal_slew_deg_s: f64,
+    #[serde(default = "default_mixture_id")]
+    pub mixture_id: String,
+    #[serde(default = "default_nozzle_eps")]
+    pub nozzle_expansion_ratio: f64,
+    #[serde(default = "default_nominal_pc_bar")]
+    pub nominal_pc_bar: f64,
+    #[serde(default = "default_lstar_tau")]
+    pub chamber_l_star_tau_s: f64,
+}
+
+fn default_mixture_id() -> String {
+    "lox_lch4".to_owned()
+}
+fn default_nozzle_eps() -> f64 {
+    80.0
+}
+fn default_nominal_pc_bar() -> f64 {
+    45.0
+}
+fn default_lstar_tau() -> f64 {
+    0.035
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RcsPropulsionDef {
+    #[serde(default = "default_rcs_species")]
+    pub species: String,
+    #[serde(default = "default_rcs_reg_bar")]
+    pub regulator_bar: f64,
+    #[serde(default = "default_rcs_eps")]
+    pub nozzle_expansion_ratio: f64,
+}
+
+fn default_rcs_species() -> String {
+    "GHe".to_owned()
+}
+fn default_rcs_reg_bar() -> f64 {
+    12.0
+}
+fn default_rcs_eps() -> f64 {
+    50.0
+}
+
+impl Default for RcsPropulsionDef {
+    fn default() -> Self {
+        Self {
+            species: default_rcs_species(),
+            regulator_bar: default_rcs_reg_bar(),
+            nozzle_expansion_ratio: default_rcs_eps(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -522,6 +573,8 @@ pub struct SystemsFile {
     pub deployables: Vec<DeployableDef>,
     #[serde(default)]
     pub landing_legs: Vec<LandingLegDef>,
+    #[serde(default)]
+    pub rcs_propulsion: RcsPropulsionDef,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -565,6 +618,7 @@ pub struct CraftPackage {
     pub hardpoints: HardpointsFile,
     pub systems: SystemsFile,
     pub audio: AudioProfile,
+    pub flight_computer: crate::flight_computer::FlightComputerFile,
     pub model_abs: PathBuf,
     pub thumbnail_abs: Option<PathBuf>,
 }
@@ -591,6 +645,12 @@ impl CraftPackage {
         } else {
             AudioProfile::default()
         };
+        let fc_path = dir.join("flight_computer.toml");
+        let flight_computer = if fc_path.is_file() {
+            read_toml(&fc_path)?
+        } else {
+            crate::flight_computer::FlightComputerFile::default()
+        };
 
         let model_candidate = dir.join(&manifest.model_path);
         let model_abs = if model_candidate.is_file() {
@@ -614,6 +674,7 @@ impl CraftPackage {
             hardpoints,
             systems,
             audio,
+            flight_computer,
             model_abs,
             thumbnail_abs,
         };

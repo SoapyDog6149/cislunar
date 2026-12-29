@@ -1,0 +1,54 @@
+# Precomputed cold-gas Nitrogen (GN2) expansion table
+id = "gn2_cold_gas"
+display_name = "GN2 (Cold-Gas Nitrogen)"
+is_monoprop = true
+is_cold_gas = true
+nominal_of_ratio = 1.0
+nominal_pc_bar = 12.0
+nominal_t_inlet_k = 280.0
+eta_c_star = 0.980
+c_star_t_inlet_coeff = 0.50
+
+of_grid = [0.8, 1.0, 1.2]
+pc_grid_bar = [2.0, 10.0, 25.0, 60.0]
+eps_grid = [10.0, 50.0, 100.0]
+
+[shifting]
+c_star_by_of = [421.0, 421.0, 421.0]
+t_chamber_by_of = [280.0, 280.0, 280.0]
+gamma_by_of = [1.400, 1.400, 1.400]
+m_mol_by_of = [28.0134, 28.0134, 28.0134]
+cf_vac_by_of = [1.710, 1.710, 1.710]
+pc_cstar_exp = 0.002
+pc_tc_exp = 0.0
+eps_cf_slope = 0.052
+
+co2_by_of = [0.0, 0.0, 0.0]
+co_by_of = [0.0, 0.0, 0.0]
+h2o_by_of = [0.0, 0.0, 0.0]
+h2_by_of = [0.0, 0.0, 0.0]
+oh_by_of = [0.0, 0.0, 0.0]
+o2_by_of = [0.0, 0.0, 0.0]
+n2_by_of = [1.0, 1.0, 1.0]
+he_by_of = [0.0, 0.0, 0.0]
+soot_by_of = [0.0, 0.0, 0.0]
+
+[frozen]
+c_star_by_of = [421.0, 421.0, 421.0]
+t_chamber_by_of = [280.0, 280.0, 280.0]
+gamma_by_of = [1.400, 1.400, 1.400]
+m_mol_by_of = [28.0134, 28.0134, 28.0134]
+cf_vac_by_of = [1.710, 1.710, 1.710]
+pc_cstar_exp = 0.002
+pc_tc_exp = 0.0
+eps_cf_slope = 0.052
+
+co2_by_of = [0.0, 0.0, 0.0]
+co_by_of = [0.0, 0.0, 0.0]
+h2o_by_of = [0.0, 0.0, 0.0]
+h2_by_of = [0.0, 0.0, 0.0]
+oh_by_of = [0.0, 0.0, 0.0]
+o2_by_of = [0.0, 0.0, 0.0]
+n2_by_of = [1.0, 1.0, 1.0]
+he_by_of = [0.0, 0.0, 0.0]
+soot_by_of = [0.0, 0.0, 0.0]

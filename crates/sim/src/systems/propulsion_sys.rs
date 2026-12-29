@@ -715,7 +715,122 @@ impl GenericTank {
     }
 }
 
-/// Complete propulsion, cryogenic conditioning, ullage, chilldown, and RCS manifold state.
+/// Real craft-configured RCS propellant species with thermodynamic & compressibility properties.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RcsPropellantKind {
+    #[default]
+    ColdGasHe,
+    ColdGasN2,
+    MonopropN2h4,
+    MonopropHtp,
+    BipropGoxGch4,
+    BipropMmhNto,
+}
+
+impl RcsPropellantKind {
+    pub fn from_tag(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gn2" | "n2" | "cold_gas_n2" => RcsPropellantKind::ColdGasN2,
+            "n2h4" | "hydrazine" | "monoprop_n2h4" => RcsPropellantKind::MonopropN2h4,
+            "htp" | "h2o2" | "monoprop_htp" => RcsPropellantKind::MonopropHtp,
+            "gox/gch4" | "gox_gch4" | "methalox_rcs" => RcsPropellantKind::BipropGoxGch4,
+            "mmh/nto" | "mmh_nto" => RcsPropellantKind::BipropMmhNto,
+            _ => RcsPropellantKind::ColdGasHe,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            RcsPropellantKind::ColdGasHe => "GHe",
+            RcsPropellantKind::ColdGasN2 => "GN2",
+            RcsPropellantKind::MonopropN2h4 => "N2H4",
+            RcsPropellantKind::MonopropHtp => "HTP",
+            RcsPropellantKind::BipropGoxGch4 => "GOX/GCH4",
+            RcsPropellantKind::BipropMmhNto => "MMH/NTO",
+        }
+    }
+
+    pub const fn resource_id(self) -> ResourceId {
+        match self {
+            RcsPropellantKind::ColdGasHe => ResourceId::GHe,
+            RcsPropellantKind::ColdGasN2 => ResourceId::GN2,
+            RcsPropellantKind::MonopropN2h4 => ResourceId::Hydrazine,
+            RcsPropellantKind::MonopropHtp => ResourceId::Htp,
+            RcsPropellantKind::BipropGoxGch4 => ResourceId::Gch4,
+            RcsPropellantKind::BipropMmhNto => ResourceId::Mmh,
+        }
+    }
+
+    pub const fn is_cold_gas(self) -> bool {
+        matches!(self, RcsPropellantKind::ColdGasHe | RcsPropellantKind::ColdGasN2)
+    }
+
+    pub const fn molar_mass_kg_mol(self) -> f64 {
+        match self {
+            RcsPropellantKind::ColdGasHe => 0.004_002_6,
+            RcsPropellantKind::ColdGasN2 => 0.028_013_4,
+            RcsPropellantKind::MonopropN2h4 => 0.032_045,
+            RcsPropellantKind::MonopropHtp => 0.034_015,
+            RcsPropellantKind::BipropGoxGch4 => 0.020_6,
+            RcsPropellantKind::BipropMmhNto => 0.021_8,
+        }
+    }
+
+    pub const fn gamma(self) -> f64 {
+        match self {
+            RcsPropellantKind::ColdGasHe => 1.667,
+            RcsPropellantKind::ColdGasN2 => 1.400,
+            RcsPropellantKind::MonopropN2h4 => 1.298,
+            RcsPropellantKind::MonopropHtp => 1.270,
+            RcsPropellantKind::BipropGoxGch4 => 1.160,
+            RcsPropellantKind::BipropMmhNto => 1.182,
+        }
+    }
+
+    pub const fn r_specific_j_kg_k(self) -> f64 {
+        R_UNIVERSAL / self.molar_mass_kg_mol()
+    }
+
+    /// Second-virial compressibility `Z(P, T)` for cold-gas blowdown tanks.
+    pub fn compressibility_z(self, p_bar: f64, t_k: f64) -> f64 {
+        if !self.is_cold_gas() {
+            return 1.0;
+        }
+        let t = t_k.max(40.0);
+        let b_m3_mol = match self {
+            // He has positive Joule-Thomson inversion (~40 K); B ≈ +11.8 cm³/mol near ambient
+            RcsPropellantKind::ColdGasHe => 11.8e-6,
+            // N2 B(T) ≈ (39 - 14000/T) cm³/mol
+            RcsPropellantKind::ColdGasN2 => (39.0 - 14_000.0 / t) * 1e-6,
+            _ => 0.0,
+        };
+        let z = 1.0 + (b_m3_mol * (p_bar.max(0.0) * PA_PER_BAR)) / (R_UNIVERSAL * t);
+        z.clamp(0.75, 1.35)
+    }
+
+    /// Approximate Joule-Thomson cooling/warming coefficient (K/bar across regulator).
+    pub const fn joule_thomson_k_per_bar(self) -> f64 {
+        match self {
+            // Helium actually slightly warms upon throttling at 280 K (-0.06 K/bar), while tank expands adiabatically & cools!
+            RcsPropellantKind::ColdGasHe => -0.055,
+            RcsPropellantKind::ColdGasN2 => 0.22,
+            _ => 0.0,
+        }
+    }
+
+    pub const fn mixture_id(self) -> &'static str {
+        match self {
+            RcsPropellantKind::ColdGasHe => "ghe_cold_gas",
+            RcsPropellantKind::ColdGasN2 => "gn2_cold_gas",
+            RcsPropellantKind::MonopropN2h4 => "n2h4",
+            RcsPropellantKind::MonopropHtp => "n2h4",
+            RcsPropellantKind::BipropGoxGch4 => "lox_lch4",
+            RcsPropellantKind::BipropMmhNto => "mmh_nto",
+        }
+    }
+}
+
+/// Complete propulsion, cryogenic conditioning, ullage, chilldown, CEA combustion, and RCS manifold state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PropulsionSystem {
     pub lox: CryoTank,
@@ -725,6 +840,22 @@ pub struct PropulsionSystem {
     pub rcs_tank_volume_m3: f64,
     pub rcs_pos_body_m: [f64; 3],
     pub rcs_isp_s: f64,
+    #[serde(default)]
+    pub rcs_species: RcsPropellantKind,
+    #[serde(default = "default_rcs_temp_k")]
+    pub rcs_tank_temp_k: f64,
+    #[serde(default = "default_rcs_p_bar")]
+    pub rcs_tank_pressure_bar: f64,
+    #[serde(default = "default_one_f64")]
+    pub rcs_compressibility_z: f64,
+    #[serde(default = "default_rcs_reg_bar")]
+    pub rcs_regulator_bar: f64,
+    #[serde(default = "default_rcs_isp_s")]
+    pub rcs_live_isp_s: f64,
+    #[serde(default = "default_one_f64")]
+    pub rcs_thrust_scale: f64,
+    #[serde(default = "default_rcs_eps")]
+    pub rcs_nozzle_eps: f64,
     pub rcs_quad_valves: [Valve; 4],
     /// Separate stuck-open thruster solenoid flag so closing the upstream quad latch valve isolates it.
     pub rcs_quad_stuck_open: [bool; 4],
@@ -766,7 +897,40 @@ pub struct PropulsionSystem {
     pub main_feed_open: bool,
     #[serde(default)]
     pub main_feed_drop_bar: f64,
+    #[serde(default = "default_mixture_str")]
+    pub mixture_id: String,
+    #[serde(default)]
+    pub equilibrium_mode: crate::systems::combustion_db::EquilibriumMode,
+    #[serde(default = "default_eps_80")]
+    pub nozzle_expansion_ratio: f64,
+    #[serde(default)]
+    pub chamber_pressure_bar: f64,
+    #[serde(default = "default_pc_45")]
+    pub nominal_pc_bar: f64,
+    #[serde(default = "default_lstar_s")]
+    pub chamber_l_star_tau_s: f64,
+    #[serde(default)]
+    pub last_combustion: crate::systems::combustion_db::CombustionEval,
+    #[serde(default = "default_one_f64")]
+    pub ox_valve_throttle: f64,
+    #[serde(default = "default_one_f64")]
+    pub fuel_valve_throttle: f64,
+    #[serde(default)]
+    pub ox_rich_warning: bool,
+    #[serde(default)]
+    pub fuel_rich_soot_warning: bool,
 }
+
+fn default_rcs_temp_k() -> f64 { 280.0 }
+fn default_rcs_p_bar() -> f64 { 290.0 }
+fn default_one_f64() -> f64 { 1.0 }
+fn default_rcs_reg_bar() -> f64 { 12.0 }
+fn default_rcs_isp_s() -> f64 { 165.0 }
+fn default_rcs_eps() -> f64 { 50.0 }
+fn default_mixture_str() -> String { "lox_lch4".to_owned() }
+fn default_eps_80() -> f64 { 80.0 }
+fn default_pc_45() -> f64 { 45.0 }
+fn default_lstar_s() -> f64 { 0.035 }
 
 fn default_throttle_min() -> f64 {
     crate::constants::VR900_THROTTLE_MIN
@@ -815,7 +979,7 @@ impl PropulsionSystem {
             spec.lch4_tank_pos_body_m,
             [-1.0, 0.0, 0.0],
         );
-        Self {
+        let mut p = Self {
             lox,
             lch4,
             pressurization: PressurizationSystem::from_spec(spec),
@@ -823,6 +987,14 @@ impl PropulsionSystem {
             rcs_tank_volume_m3: spec.rcs_tank_volume_m3,
             rcs_pos_body_m: spec.rcs_pos_body_m,
             rcs_isp_s: spec.rcs_isp_s,
+            rcs_species: RcsPropellantKind::ColdGasHe,
+            rcs_tank_temp_k: 280.0,
+            rcs_tank_pressure_bar: 290.0,
+            rcs_compressibility_z: 1.0,
+            rcs_regulator_bar: 12.0,
+            rcs_live_isp_s: spec.rcs_isp_s,
+            rcs_thrust_scale: 1.0,
+            rcs_nozzle_eps: 50.0,
             rcs_quad_valves: [
                 Valve::open("rcs_q0"),
                 Valve::open("rcs_q1"),
@@ -860,7 +1032,20 @@ impl PropulsionSystem {
             thruster_test_fire_timer_s: vec![0.0; 16],
             main_feed_open: true,
             main_feed_drop_bar: 0.0,
-        }
+            mixture_id: "lox_lch4".to_owned(),
+            equilibrium_mode: crate::systems::combustion_db::EquilibriumMode::Shifting,
+            nozzle_expansion_ratio: 80.0,
+            chamber_pressure_bar: 0.0,
+            nominal_pc_bar: 45.0,
+            chamber_l_star_tau_s: 0.035,
+            last_combustion: crate::systems::combustion_db::CombustionEval::default(),
+            ox_valve_throttle: 1.0,
+            fuel_valve_throttle: 1.0,
+            ox_rich_warning: false,
+            fuel_rich_soot_warning: false,
+        };
+        p.recompute_rcs_thermo();
+        p
     }
 
     pub fn from_craft(
@@ -935,7 +1120,86 @@ impl PropulsionSystem {
         p.rcs_quad_indices = s.rcs_thrusters.iter().map(|r| r.quad_index.min(3)).collect();
         p.thruster_pulses = vec![0; s.rcs_thrusters.len()];
         p.thruster_test_fire_timer_s = vec![0.0; s.rcs_thrusters.len()];
+        p.rcs_species = RcsPropellantKind::from_tag(&s.rcs_propulsion.species);
+        p.rcs_regulator_bar = s.rcs_propulsion.regulator_bar.max(1.0);
+        p.rcs_nozzle_eps = s.rcs_propulsion.nozzle_expansion_ratio.max(5.0);
+        if let Some(rt) = s.tanks.iter().find(|t| t.role == "rcs") {
+            p.rcs_tank_temp_k = rt.initial_temp_k.max(50.0);
+            p.rcs_tank_volume_m3 = rt.volume_m3.max(0.01);
+        }
+        p.mixture_id = s.engine.mixture_id.clone();
+        p.nozzle_expansion_ratio = s.engine.nozzle_expansion_ratio.max(5.0);
+        p.nominal_pc_bar = s.engine.nominal_pc_bar.max(1.0);
+        p.chamber_l_star_tau_s = s.engine.chamber_l_star_tau_s.clamp(0.005, 0.25);
+        p.last_combustion = crate::systems::combustion_db::CombustionDatabase::global().query(
+            &crate::systems::combustion_db::CombustionQuery {
+                mixture_id: &p.mixture_id,
+                of_ratio: p.nominal_of_ratio,
+                pc_bar: p.nominal_pc_bar,
+                t_inlet_k: if p.mixture_id == "lox_lch4" { 100.0 } else { 290.0 },
+                eps_area: p.nozzle_expansion_ratio,
+                p_amb_bar: 0.0,
+                mode: p.equilibrium_mode,
+            },
+        );
+        p.recompute_rcs_thermo();
         p
+    }
+
+    /// Recompute real cold-gas / monoprop / biprop RCS tank pressure, compressibility Z(P,T),
+    /// Joule-Thomson nozzle temperature, live Isp, and regulator blowdown thrust scaling.
+    pub fn recompute_rcs_thermo(&mut self) {
+        if self.rcs_species.is_cold_gas() {
+            let n_mol = self.rcs_prop_kg.max(0.0) / self.rcs_species.molar_mass_kg_mol();
+            let v = self.rcs_tank_volume_m3.max(0.01);
+            let t = self.rcs_tank_temp_k.max(50.0);
+            let p_ideal_bar = (n_mol * R_UNIVERSAL * t / v) / PA_PER_BAR;
+            let z = self.rcs_species.compressibility_z(p_ideal_bar, t);
+            self.rcs_compressibility_z = z;
+            self.rcs_tank_pressure_bar = (p_ideal_bar * z).clamp(0.0, 500.0);
+            let dp_reg = (self.rcs_tank_pressure_bar - self.rcs_regulator_bar).max(0.0);
+            let t_nozzle = (t - self.rcs_species.joule_thomson_k_per_bar() * dp_reg).clamp(60.0, 420.0);
+            let p_feed = self.rcs_tank_pressure_bar.min(self.rcs_regulator_bar).max(0.1);
+            let eval = crate::systems::combustion_db::CombustionDatabase::global().query(
+                &crate::systems::combustion_db::CombustionQuery {
+                    mixture_id: self.rcs_species.mixture_id(),
+                    of_ratio: 1.0,
+                    pc_bar: p_feed,
+                    t_inlet_k: t_nozzle,
+                    eps_area: self.rcs_nozzle_eps,
+                    p_amb_bar: 0.0,
+                    mode: self.equilibrium_mode,
+                },
+            );
+            let z_ref = self.rcs_species.compressibility_z(280.0, 280.0).max(0.5);
+            self.rcs_live_isp_s = (eval.isp_s * (z / z_ref).sqrt()).clamp(20.0, 240.0);
+            self.rcs_thrust_scale = if self.rcs_tank_pressure_bar >= self.rcs_regulator_bar {
+                1.0
+            } else {
+                (self.rcs_tank_pressure_bar / self.rcs_regulator_bar.max(1.0)).clamp(0.0, 1.0)
+            };
+        } else {
+            self.rcs_compressibility_z = 1.0;
+            let fill = (self.rcs_prop_kg / 20.0).clamp(0.0, 1.0);
+            self.rcs_tank_pressure_bar = if self.rcs_prop_kg > 1e-4 {
+                self.rcs_regulator_bar * (0.45 + 0.55 * fill)
+            } else {
+                0.0
+            };
+            let eval = crate::systems::combustion_db::CombustionDatabase::global().query(
+                &crate::systems::combustion_db::CombustionQuery {
+                    mixture_id: self.rcs_species.mixture_id(),
+                    of_ratio: 1.0,
+                    pc_bar: self.rcs_tank_pressure_bar.max(1.0),
+                    t_inlet_k: self.rcs_tank_temp_k.max(250.0),
+                    eps_area: self.rcs_nozzle_eps,
+                    p_amb_bar: 0.0,
+                    mode: self.equilibrium_mode,
+                },
+            );
+            self.rcs_live_isp_s = eval.isp_s.max(self.rcs_isp_s * 0.75);
+            self.rcs_thrust_scale = if self.rcs_prop_kg > 1e-4 { 1.0 } else { 0.0 };
+        }
     }
 
     pub fn extra_prop_total_kg(&self) -> f64 {
@@ -1092,7 +1356,15 @@ impl PropulsionSystem {
             self.engine_was_lit = false;
             self.last_main_mdot_kg_s = 0.0;
             self.cavitation_warning = false;
+            self.ox_rich_warning = false;
+            self.fuel_rich_soot_warning = false;
             self.thrust_derate_factor = 1.0;
+            if dt_s > 0.0 && self.chamber_pressure_bar > 0.0 {
+                self.chamber_pressure_bar *= (-dt_s / self.chamber_l_star_tau_s.max(0.01)).exp();
+                if self.chamber_pressure_bar < 0.05 {
+                    self.chamber_pressure_bar = 0.0;
+                }
+            }
             self.last_burn_reason = if self.thermal_lockout {
                 "THERMAL LOCK".to_owned()
             } else {
@@ -1232,9 +1504,58 @@ impl PropulsionSystem {
         self.last_burn_reason = reason.to_owned();
 
         let clamped_cmd = cmd.clamp(self.throttle_min, 1.0);
-        let eff_thrust = clamped_cmd * self.main_max_thrust_n * derate;
-        let mdot_tot = eff_thrust / (self.main_isp_s * G0_M_S2);
-        let of = self.nominal_of_ratio;
+        // Couple delivered O/F to upstream tank pressures, fluid density ρ(T), ΔP, & latch throttles.
+        let dp_ox = (self.lox.pressure_bar - self.main_feed_drop_bar * 0.5).max(0.25);
+        let dp_fu = (self.lch4.pressure_bar - self.main_feed_drop_bar * 0.5).max(0.25);
+        let rho_ox = (CryoSpecies::Lox.rho_liq_kg_m3() * (1.0 - 0.0042 * (self.lox.temp_k - 90.2)))
+            .clamp(850.0, 1250.0);
+        let rho_fu = (CryoSpecies::Lch4.rho_liq_kg_m3() * (1.0 - 0.0033 * (self.lch4.temp_k - 111.7)))
+            .clamp(300.0, 460.0);
+        let ox_cond = self.ox_valve_throttle.clamp(0.05, 1.5) * (dp_ox * rho_ox / (3.1 * 1141.0)).sqrt();
+        let fu_cond = self.fuel_valve_throttle.clamp(0.05, 1.5) * (dp_fu * rho_fu / (3.1 * 422.4)).sqrt();
+        let delivered_of = if matches!(preset, RealismPreset::Simplified) {
+            self.nominal_of_ratio
+        } else {
+            (self.nominal_of_ratio * (ox_cond / fu_cond.max(0.05))).clamp(1.8, 5.5)
+        };
+        let target_pc = self.nominal_pc_bar * clamped_cmd * derate;
+        let alpha_lstar = 1.0 - (-dt_s / self.chamber_l_star_tau_s.max(0.01)).exp();
+        self.chamber_pressure_bar += (target_pc - self.chamber_pressure_bar) * alpha_lstar;
+        let pc_eval = self.chamber_pressure_bar.max(1.0);
+        let t_inlet = 0.5 * (self.lox.temp_k + self.lch4.temp_k);
+        let comb = crate::systems::combustion_db::CombustionDatabase::global().query(
+            &crate::systems::combustion_db::CombustionQuery {
+                mixture_id: &self.mixture_id,
+                of_ratio: delivered_of,
+                pc_bar: pc_eval,
+                t_inlet_k: t_inlet,
+                eps_area: self.nozzle_expansion_ratio,
+                p_amb_bar: 0.0,
+                mode: self.equilibrium_mode,
+            },
+        );
+        self.last_combustion = comb;
+        self.ox_rich_warning = delivered_of > self.nominal_of_ratio * 1.20;
+        self.fuel_rich_soot_warning = delivered_of < self.nominal_of_ratio * 0.78 || comb.exhaust.soot > 0.008;
+        if self.ox_rich_warning {
+            self.last_burn_reason = "OX-RICH THROAT".to_owned();
+        } else if self.fuel_rich_soot_warning {
+            self.last_burn_reason = "FUEL-RICH SOOT".to_owned();
+        }
+
+        let eff_isp = if matches!(preset, RealismPreset::Simplified) {
+            self.main_isp_s
+        } else {
+            comb.isp_s.max(80.0)
+        };
+        let pc_ratio_thrust = (pc_eval / self.nominal_pc_bar.max(1.0)).clamp(0.05, 1.25);
+        let eff_thrust = if matches!(preset, RealismPreset::Simplified) {
+            clamped_cmd * self.main_max_thrust_n * derate
+        } else {
+            self.main_max_thrust_n * pc_ratio_thrust * (comb.cf / 1.849).clamp(0.75, 1.15)
+        };
+        let mdot_tot = eff_thrust / (eff_isp * G0_M_S2);
+        let of = delivered_of;
         let mdot_lox_req = mdot_tot * of / (of + 1.0);
         let mdot_lch4_req = mdot_tot / (of + 1.0);
 
@@ -1259,7 +1580,7 @@ impl PropulsionSystem {
         }
         self.last_main_mdot_kg_s = (dm_lox + dm_lch4) / dt_s;
 
-        res.actual_throttle = clamped_cmd * derate * scale;
+        res.actual_throttle = (eff_thrust / self.main_max_thrust_n.max(1.0) * scale).clamp(0.0, 1.0);
         res.thrust_scale = derate * scale;
         res.mdot_lox_kg_s = dm_lox / dt_s;
         res.mdot_lch4_kg_s = dm_lch4 / dt_s;
@@ -1333,19 +1654,33 @@ impl PropulsionSystem {
         }
 
         let thrust_mdot = if !matches!(preset, RealismPreset::Simplified) && f_sum > 0.0 {
-            f_sum / (self.rcs_isp_s * G0_M_S2)
+            (f_sum * self.rcs_thrust_scale) / (self.rcs_live_isp_s.max(20.0) * G0_M_S2)
         } else {
             0.0
         };
         let total_mdot = thrust_mdot + leak_mdot;
         if dt_s > 0.0 && total_mdot > 0.0 {
+            let old_m = self.rcs_prop_kg.max(1e-6);
             let dm = (total_mdot * dt_s).min(self.rcs_prop_kg);
-            self.rcs_prop_kg = (self.rcs_prop_kg - dm).max(0.0);
+            let new_m = (self.rcs_prop_kg - dm).max(0.0);
+            if self.rcs_species.is_cold_gas() && new_m > 1e-4 {
+                let ratio = (new_m / old_m).clamp(0.5, 1.0);
+                let exp_cool = (self.rcs_species.gamma() - 1.0) * 0.35;
+                self.rcs_tank_temp_k = (self.rcs_tank_temp_k * ratio.powf(exp_cool)).clamp(120.0, 340.0);
+            }
+            self.rcs_prop_kg = new_m;
             self.last_rcs_mdot_kg_s = dm / dt_s;
+            self.recompute_rcs_thermo();
         } else {
+            if dt_s > 0.0 && self.rcs_species.is_cold_gas() {
+                // Slow thermal recovery toward spacecraft bay (~280 K) between RCS firings.
+                let alpha = 1.0 - (-dt_s / 180.0).exp();
+                self.rcs_tank_temp_k += (280.0 - self.rcs_tank_temp_k) * alpha;
+                self.recompute_rcs_thermo();
+            }
             self.last_rcs_mdot_kg_s = 0.0;
         }
-        (mask, f_sum, pulses)
+        (mask, f_sum * self.rcs_thrust_scale, pulses)
     }
 
     pub fn active_cryocooler_power_w(&self, breaker_closed: bool) -> f64 {

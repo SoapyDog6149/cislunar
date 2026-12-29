@@ -43,6 +43,7 @@ pub enum PdiPhase {
     TerminalDescent,
     TouchdownSettle,
     LandedRest,
+    Crashed,
 }
 
 /// Interactive starting flight situation for arbitrary lunar landing sites.
@@ -75,6 +76,7 @@ impl PdiPhase {
             PdiPhase::TerminalDescent => "TERMINAL_DESCENT",
             PdiPhase::TouchdownSettle => "TOUCHDOWN_SETTLE",
             PdiPhase::LandedRest => "LANDED_REST",
+            PdiPhase::Crashed => "CRASHED",
         }
     }
 }
@@ -88,6 +90,7 @@ impl PdiPhase {
             PdiPhase::TerminalDescent => "terminal",
             PdiPhase::TouchdownSettle => "touchdown",
             PdiPhase::LandedRest => "landed_rest",
+            PdiPhase::Crashed => "crashed",
         }
     }
 }
@@ -208,6 +211,20 @@ fn mat3_to_quat(c0: [f64; 3], c1: [f64; 3], c2: [f64; 3]) -> [f64; 4] {
     };
     let l = (q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]).sqrt().max(1e-30);
     [q[0]/l, q[1]/l, q[2]/l, q[3]/l]
+}
+
+fn default_hull_envelope_probes() -> Vec<ContactProbe> {
+    let mut out = Vec::with_capacity(8);
+    for &z in &[-0.95_f64, 1.95_f64] {
+        for &(x, y) in &[(0.82_f64, 0.0_f64), (-0.82, 0.0), (0.0, 0.82), (0.0, -0.82)] {
+            out.push(ContactProbe {
+                pos_body_m: [x, y, z],
+                radius_m: 0.22,
+                is_footpad: false,
+            });
+        }
+    }
+    out
 }
 
 /// Attitude hold target mode for RCAH (Rate Command / Attitude Hold).
@@ -378,6 +395,16 @@ pub struct PdiDescentSim<P: TileHeightProvider> {
     last_parasitic_torque_body_nm: [f64; 3],
     base_footpad_z_m: [f64; 6],
     prev_omega_body: [f64; 3],
+    pub crash_field: Option<crate::crash::CrashDebrisField>,
+    pub impact_limits: crate::crash::ImpactLimits,
+    contact_lat_deg: f64,
+    contact_lon_east_deg: f64,
+    contact_origin_mci: [f64; 3],
+    contact_east: [f64; 3],
+    contact_north: [f64; 3],
+    contact_up: [f64; 3],
+    q_contact_enu_to_mci: [f64; 4],
+    hull_probes: Vec<ContactProbe>,
 }
 
 impl<P: TileHeightProvider> PdiDescentSim<P> {
@@ -524,6 +551,16 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                 FOOTPADS_BODY_M[5][2],
             ],
             prev_omega_body: [0.0; 3],
+            crash_field: None,
+            impact_limits: crate::crash::ImpactLimits::default(),
+            contact_lat_deg: site_lat_deg,
+            contact_lon_east_deg: site_lon_east_deg,
+            contact_origin_mci: site_surface_mci,
+            contact_east: site_east,
+            contact_north: site_north,
+            contact_up: site_dir,
+            q_contact_enu_to_mci: q_enu_to_mci,
+            hull_probes: default_hull_envelope_probes(),
         }
     }
 
@@ -707,6 +744,7 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             | PdiPhase::Approach
             | PdiPhase::TerminalDescent => self.step_flight_200hz(),
             PdiPhase::TouchdownSettle | PdiPhase::LandedRest => self.step_contact_200hz(),
+            PdiPhase::Crashed => self.step_crashed_200hz(),
         }
     }
 
@@ -799,22 +837,68 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
         lunar_sky(self.current_jd_utc()).sun_dir
     }
 
-    /// Reference velocity vector in MCI for `Surface`, `Orbital`, or `Target` frames.
+    /// Reference velocity vector in MCI/Moon-fixed frame for `Surface`, `Orbital`, or `Target` frames.
+    /// Note: `PdiDescentSim`'s `position_mci`/`velocity_mci` are Moon-fixed (terrain & rest state use `r_hat`
+    /// directly), so `Surface`/`Target` is `[v.x, v.y, v.z]` and `Orbital` adds sidereal `ω_moon × r`.
     pub fn reference_velocity_mci(&self, frame: VelRefFrame) -> [f64; 3] {
         let r = self.state.position_mci.0;
         let v = self.state.velocity_mci.0;
         match frame {
-            VelRefFrame::Orbital => [v.x, v.y, v.z],
-            VelRefFrame::Surface | VelRefFrame::Target => {
+            VelRefFrame::Surface | VelRefFrame::Target => [v.x, v.y, v.z],
+            VelRefFrame::Orbital => {
                 // Moon rotates from +X (lon 0) toward +Z (lon 90E) about +Y (north).
                 let v_rot = [
                     -MOON_SIDEREAL_RATE_RAD_S * r.z,
                     0.0,
                     MOON_SIDEREAL_RATE_RAD_S * r.x,
                 ];
-                [v.x - v_rot[0], v.y - v_rot[1], v.z - v_rot[2]]
+                [v.x + v_rot[0], v.y + v_rot[1], v.z + v_rot[2]]
             }
         }
+    }
+
+    /// Recompute `last_telem` immediately from `self.state` and `self.terrain_eval`.
+    pub fn sync_telemetry_from_state(&mut self) {
+        let r = self.state.position_mci.0;
+        let v = self.state.velocity_mci.0;
+        let r_norm = r.norm().max(1.0);
+        let r_hat = [r.x / r_norm, r.y / r_norm, r.z / r_norm];
+        let local_g = self.terrain_eval.eval_height_only_m(r_hat).0 as f64;
+        self.cached_ground_h_m = local_g;
+        let hat_m = (r_norm - (MOON_RADIUS_M + local_g) - 2.08).max(0.0);
+        let alt_agl_m = (r_norm - (MOON_RADIUS_M + self.site_ground_h_m) - 2.08).max(0.0);
+        let v_vert = r_hat[0] * v.x + r_hat[1] * v.y + r_hat[2] * v.z;
+        let v_horiz = norm3([
+            v.x - r_hat[0] * v_vert,
+            v.y - r_hat[1] * v_vert,
+            v.z - r_hat[2] * v_vert,
+        ]);
+        let cos_ang = dot3(r_hat, self.site_dir).clamp(-1.0, 1.0);
+        let range_m = cos_ang.acos() * MOON_RADIUS_M;
+        let bz_mci = self.state.attitude.rotate(Vec3::new(0.0, 0.0, 1.0));
+        let tilt_deg = (bz_mci.x * r_hat[0] + bz_mci.y * r_hat[1] + bz_mci.z * r_hat[2])
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees();
+        let q = self.state.attitude;
+        self.last_telem = PdiTelemetry {
+            t_s: self.state.t_s,
+            phase: self.phase,
+            alt_agl_m,
+            hat_m,
+            v_vert_mps: v_vert,
+            v_horiz_mps: v_horiz,
+            range_to_site_m: range_m,
+            throttle: self.last_telem.throttle,
+            main_prop_kg: self.state.main_prop_kg,
+            tilt_deg,
+            pos_mci: [r.x, r.y, r.z],
+            vel_mci: [v.x, v.y, v.z],
+            quat_body_to_mci: [q.w, q.x, q.y, q.z],
+            rcs_firing: self.last_rcs_mask.count_ones() as usize,
+            max_leg_load_n: self.last_telem.max_leg_load_n,
+            footpad_contacts: self.last_telem.footpad_contacts,
+        };
     }
 
     /// Analytic on-rails two-body Keplerian propagation for high orbital coast warp (up to 1000x).
@@ -953,7 +1037,7 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
         let mut t = self.last_telem;
         for _ in 0..n {
             t = self.step_200hz();
-            if self.phase == PdiPhase::LandedRest && !self.manual_input.active {
+            if self.phase == PdiPhase::Crashed || (self.phase == PdiPhase::LandedRest && !self.manual_input.active) {
                 break;
             }
         }
@@ -1036,9 +1120,34 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             .map(|s| s.propulsion.rcs_prop_kg)
             .unwrap_or(self.state.he_kg);
         let rcs_avail = !blackout_realistic && inp.rcs_enabled && rcs_prop > 1e-4;
-        let rcs_arm_z = (1.15 - mp.cg_body.0.z).abs();
-        let tau_rcs_xy: f64 = if rcs_avail { 4.0 * 4.45 * rcs_arm_z } else { 0.0 };
-        let tau_rcs_z: f64 = if rcs_avail { 4.0 * 4.45 * 0.95 } else { 0.0 };
+        let mut tau_rcs_dyn = [0.0_f64; 3];
+        if rcs_avail {
+            let mut pos_sum = [0.0_f64; 3];
+            let mut neg_sum = [0.0_f64; 3];
+            for t in &self.vehicle.rcs.thrusters {
+                let r = [
+                    t.position_body.0.x - mp.cg_body.0.x,
+                    t.position_body.0.y - mp.cg_body.0.y,
+                    t.position_body.0.z - mp.cg_body.0.z,
+                ];
+                let f = [
+                    t.thrust_direction_body.x * t.max_thrust_n,
+                    t.thrust_direction_body.y * t.max_thrust_n,
+                    t.thrust_direction_body.z * t.max_thrust_n,
+                ];
+                let tau = cross3(r, f);
+                for k in 0..3 {
+                    if tau[k] > 0.0 {
+                        pos_sum[k] += tau[k];
+                    } else {
+                        neg_sum[k] += -tau[k];
+                    }
+                }
+            }
+            for k in 0..3 {
+                tau_rcs_dyn[k] = pos_sum[k].min(neg_sum[k]).max(0.0);
+            }
+        }
         let tau_tvc_xy: f64 = if thrust_n > 0.0 {
             thrust_n * lever_abs * max_g.sin()
         } else {
@@ -1046,9 +1155,9 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
         };
         let inertia = [mp.inertia.ixx, mp.inertia.iyy, mp.inertia.izz];
         let tau_avail = [
-            (tau_rcs_xy + tau_tvc_xy).max(1e-6),
-            (tau_rcs_xy + tau_tvc_xy).max(1e-6),
-            tau_rcs_z.max(1e-6),
+            (tau_rcs_dyn[0] + tau_tvc_xy).max(1e-6),
+            (tau_rcs_dyn[1] + tau_tvc_xy).max(1e-6),
+            tau_rcs_dyn[2].max(1e-6),
         ];
 
         // Gain-schedule natural frequency and critical damping (zeta = 0.95) from live authority.
@@ -1228,12 +1337,15 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                     rcs_throttle[i] = v;
                 }
             }
-            // Add translation thruster allocation along body [x, y, z]
+            // Add translation thruster allocation along body [x, y, z] (including +Z/-Z outward-only nozzles).
             let tx = inp.trans_body[0].clamp(-1.0, 1.0) * scale;
             let ty = inp.trans_body[1].clamp(-1.0, 1.0) * scale;
-            if tx.abs() > 1e-3 || ty.abs() > 1e-3 {
+            let tz = inp.trans_body[2].clamp(-1.0, 1.0) * scale;
+            if tx.abs() > 1e-3 || ty.abs() > 1e-3 || tz.abs() > 1e-3 {
                 for (i, t) in self.vehicle.rcs.thrusters.iter().enumerate() {
-                    let align = t.thrust_direction_body.x * tx + t.thrust_direction_body.y * ty;
+                    let align = t.thrust_direction_body.x * tx
+                        + t.thrust_direction_body.y * ty
+                        + t.thrust_direction_body.z * tz;
                     if align > 0.1 {
                         rcs_throttle[i] = (rcs_throttle[i] + align).clamp(0.0, 1.0);
                     }
@@ -1512,7 +1624,8 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                 .acos()
                 .to_degrees();
 
-            if hat2 <= 0.35 && v_vert2 <= 0.25 {
+            let contact_trig_hat = (0.35_f64).max((-v_vert2) * PHYSICS_DT_S * 1.6);
+            if hat2 <= contact_trig_hat && v_vert2 <= 0.25 {
                 self.enter_contact_phase();
             }
 
@@ -1851,30 +1964,206 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
     }
 
     fn enter_contact_phase(&mut self) {
-        self.phase = PdiPhase::TouchdownSettle;
+        let interactive = self.manual_input.active || self.systems.is_some();
         let r = self.state.position_mci.0;
         let v = self.state.velocity_mci.0;
+        let r_norm = r.norm().max(1.0);
+        let r_hat = [r.x / r_norm, r.y / r_norm, r.z / r_norm];
+
+        // Re-anchor local contact ENU frame beneath craft when landing/crashing >500 m from target site.
+        if interactive && dot3(r_hat, self.site_dir).clamp(-1.0, 1.0).acos() * MOON_RADIUS_M > 500.0 {
+            let local_h = self.terrain_eval.eval_height_only_m(r_hat).0 as f64;
+            let e_raw = [-r_hat[2], 0.0, r_hat[0]];
+            let east = if norm3(e_raw) < 1e-8 { [1.0, 0.0, 0.0] } else { normalize3(e_raw) };
+            let north = normalize3(cross3(r_hat, east));
+            let r_s = MOON_RADIUS_M + local_h;
+            self.contact_lat_deg = r_hat[1].clamp(-1.0, 1.0).asin().to_degrees();
+            self.contact_lon_east_deg = r_hat[2].atan2(r_hat[0]).to_degrees();
+            self.contact_up = r_hat;
+            self.contact_east = east;
+            self.contact_north = north;
+            self.contact_origin_mci = [r_hat[0] * r_s, r_hat[1] * r_s, r_hat[2] * r_s];
+            self.q_contact_enu_to_mci = mat3_to_quat(east, north, r_hat);
+            self.cached_ground_h_m = local_h;
+        } else {
+            self.contact_lat_deg = self.site_lat_deg;
+            self.contact_lon_east_deg = self.site_lon_east_deg;
+            self.contact_up = self.site_dir;
+            self.contact_east = self.site_east;
+            self.contact_north = self.site_north;
+            self.contact_origin_mci = self.site_surface_mci;
+            self.q_contact_enu_to_mci = self.q_enu_to_mci;
+        }
+
+        let mp = self
+            .systems
+            .as_ref()
+            .map(|s| s.mass_ledger.to_mass_properties())
+            .unwrap_or_else(|| self.state.mass_properties());
+
+        if interactive {
+            let v_vert = dot3([v.x, v.y, v.z], self.contact_up);
+            let v_horiz = norm3([
+                v.x - self.contact_up[0] * v_vert,
+                v.y - self.contact_up[1] * v_vert,
+                v.z - self.contact_up[2] * v_vert,
+            ]);
+            let bz_mci = self.state.attitude.rotate(Vec3::new(0.0, 0.0, 1.0));
+            let tilt_deg = dot3([bz_mci.x, bz_mci.y, bz_mci.z], self.contact_up)
+                .clamp(-1.0, 1.0)
+                .acos()
+                .to_degrees();
+            let hull_contact = tilt_deg >= 58.0;
+            let (lox_kg, lch4_kg) = self
+                .systems
+                .as_ref()
+                .map(|s| (s.propulsion.lox.liquid_kg, s.propulsion.lch4.liquid_kg))
+                .unwrap_or((self.state.main_prop_kg * 0.778, self.state.main_prop_kg * 0.222));
+
+            let outcome = crate::crash::classify_impact(
+                &self.impact_limits,
+                mp.mass_kg,
+                v_vert,
+                v_horiz,
+                hull_contact,
+                lox_kg,
+                lch4_kg,
+                tilt_deg,
+            );
+            match outcome {
+                crate::crash::ImpactOutcome::Catastrophic {
+                    vn_mps,
+                    vt_mps,
+                    peak_g,
+                    energy_kj,
+                    deflagration_yield,
+                    breached_tanks,
+                } => {
+                    let ground_h = self.terrain_eval.eval_height_only_m(r_hat).0 as f64;
+                    let anchor_r = MOON_RADIUS_M + ground_h + 0.45;
+                    let anchor_mci = [r_hat[0] * anchor_r, r_hat[1] * anchor_r, r_hat[2] * anchor_r];
+                    let q_b2m = [
+                        self.state.attitude.w,
+                        self.state.attitude.x,
+                        self.state.attitude.y,
+                        self.state.attitude.z,
+                    ];
+                    let field = crate::crash::CrashDebrisField::spawn_from_impact(
+                        anchor_mci,
+                        [v.x, v.y, v.z],
+                        q_b2m,
+                        ground_h,
+                        vn_mps,
+                        vt_mps,
+                        peak_g,
+                        energy_kj,
+                        deflagration_yield,
+                        breached_tanks,
+                    );
+                    let frag_n = field.summary.fragment_count;
+                    self.crash_field = Some(field);
+                    self.phase = PdiPhase::Crashed;
+                    self.state.position_mci = Position(Vec3::new(anchor_mci[0], anchor_mci[1], anchor_mci[2]));
+                    self.state.velocity_mci = Velocity(Vec3::ZERO);
+                    self.state.omega_body = AngularRate(Vec3::ZERO);
+                    self.last_rcs_mask = 0;
+                    self.last_gimbal_rad = (0.0, 0.0);
+                    self.contact_state = None;
+                    if let Some(ref mut sys) = self.systems {
+                        sys.log_anomaly(
+                            crate::systems::AnomalySeverity::Warning,
+                            crate::systems::AnomalyCategory::Structure,
+                            "VEHICLE_DESTROYED",
+                            format!(
+                                "Catastrophic impact (vn={vn_mps:.1} m/s, vt={vt_mps:.1} m/s, {peak_g:.0} g, {frag_n} debris fragments)"
+                            ),
+                        );
+                    }
+                    self.last_telem = PdiTelemetry {
+                        t_s: self.state.t_s,
+                        phase: PdiPhase::Crashed,
+                        alt_agl_m: 0.0,
+                        hat_m: 0.0,
+                        v_vert_mps: 0.0,
+                        v_horiz_mps: 0.0,
+                        range_to_site_m: dot3(r_hat, self.site_dir).clamp(-1.0, 1.0).acos() * MOON_RADIUS_M,
+                        throttle: 0.0,
+                        main_prop_kg: self.state.main_prop_kg,
+                        tilt_deg,
+                        pos_mci: anchor_mci,
+                        vel_mci: [0.0; 3],
+                        quat_body_to_mci: q_b2m,
+                        rcs_firing: 0,
+                        max_leg_load_n: mp.mass_kg * peak_g * G0_M_S2,
+                        footpad_contacts: 0,
+                    };
+                    return;
+                }
+                crate::crash::ImpactOutcome::HardLanding {
+                    collapsed_legs,
+                    cracked_pv,
+                    pipe_leak_segment,
+                    peak_g,
+                    energy_kj,
+                } => {
+                    if let Some(ref mut sys) = self.systems {
+                        for (i, &c) in collapsed_legs.iter().enumerate() {
+                            if c {
+                                sys.health.crush_core.stroke_frac[i] =
+                                    sys.health.crush_core.stroke_frac[i].max(0.85);
+                            }
+                        }
+                        sys.health.crush_core.peak_g_load =
+                            sys.health.crush_core.peak_g_load.max(peak_g);
+                        sys.health.wear.hard_landings += 1;
+                        if cracked_pv {
+                            sys.eps.dust_coating_frac = (sys.eps.dust_coating_frac + 0.35).min(0.95);
+                        }
+                        if pipe_leak_segment.is_some() {
+                            sys.inject_fault(crate::systems::FaultCommand::LatchValveLeak(0));
+                        }
+                        sys.log_anomaly(
+                            crate::systems::AnomalySeverity::Warning,
+                            crate::systems::AnomalyCategory::Structure,
+                            "HARD_LANDING",
+                            format!("Hard touchdown ({peak_g:.1} g, {energy_kj:.1} kJ); crush-cores yielded"),
+                        );
+                    }
+                }
+                crate::crash::ImpactOutcome::Nominal => {}
+            }
+        }
+
+        self.phase = PdiPhase::TouchdownSettle;
         let dr = [
-            r.x - self.site_surface_mci[0],
-            r.y - self.site_surface_mci[1],
-            r.z - self.site_surface_mci[2],
+            r.x - self.contact_origin_mci[0],
+            r.y - self.contact_origin_mci[1],
+            r.z - self.contact_origin_mci[2],
         ];
-        let pos_enu = [
-            dot3(dr, self.site_east),
-            dot3(dr, self.site_north),
-            dot3(dr, self.site_dir),
+        let mut pos_enu = [
+            dot3(dr, self.contact_east),
+            dot3(dr, self.contact_north),
+            dot3(dr, self.contact_up),
         ];
+        if interactive {
+            let local_g = self.terrain_eval.eval_height_only_m(r_hat).0 as f64;
+            let base_g = self.terrain_eval.eval_height_only_m(self.contact_up).0 as f64;
+            let min_z = (local_g - base_g) + 2.08;
+            if pos_enu[2] < min_z {
+                pos_enu[2] = min_z;
+            }
+        }
         let vel_enu = [
-            dot3([v.x, v.y, v.z], self.site_east),
-            dot3([v.x, v.y, v.z], self.site_north),
-            dot3([v.x, v.y, v.z], self.site_dir),
+            dot3([v.x, v.y, v.z], self.contact_east),
+            dot3([v.x, v.y, v.z], self.contact_north),
+            dot3([v.x, v.y, v.z], self.contact_up),
         ];
-        // q_body_to_enu = conj(q_enu_to_mci) * q_body_to_mci
+        // q_body_to_enu = conj(q_contact_enu_to_mci) * q_body_to_mci
         let q_mci_to_enu = [
-            self.q_enu_to_mci[0],
-            -self.q_enu_to_mci[1],
-            -self.q_enu_to_mci[2],
-            -self.q_enu_to_mci[3],
+            self.q_contact_enu_to_mci[0],
+            -self.q_contact_enu_to_mci[1],
+            -self.q_contact_enu_to_mci[2],
+            -self.q_contact_enu_to_mci[3],
         ];
         let q_b2m = [
             self.state.attitude.w,
@@ -1883,11 +2172,6 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             self.state.attitude.z,
         ];
         let q_b2e = quat_mul(q_mci_to_enu, q_b2m);
-        let mp = self
-            .systems
-            .as_ref()
-            .map(|s| s.mass_ledger.to_mass_properties())
-            .unwrap_or_else(|| self.state.mass_properties());
         self.contact_state = Some(LanderContactState {
             pos_m: pos_enu,
             vel_mps: vel_enu,
@@ -1900,6 +2184,27 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             mass_kg: mp.mass_kg,
             inertia_body: [mp.inertia.ixx, mp.inertia.iyy, mp.inertia.izz],
         });
+    }
+
+    fn step_crashed_200hz(&mut self) -> PdiTelemetry {
+        self.state.t_s += PHYSICS_DT_S;
+        if let Some(ref mut field) = self.crash_field {
+            field.step(PHYSICS_DT_S, &self.terrain_eval, &self.boulders);
+            let p = field.summary.impact_pos_mci;
+            self.state.position_mci = Position(Vec3::new(p[0], p[1], p[2]));
+            self.state.velocity_mci = Velocity(Vec3::ZERO);
+            self.last_telem.t_s = self.state.t_s;
+            self.last_telem.phase = PdiPhase::Crashed;
+            self.last_telem.hat_m = 0.0;
+            self.last_telem.alt_agl_m = 0.0;
+            self.last_telem.v_vert_mps = 0.0;
+            self.last_telem.v_horiz_mps = 0.0;
+            self.last_telem.throttle = 0.0;
+            self.last_telem.rcs_firing = 0;
+            self.last_telem.pos_mci = p;
+            self.last_telem.vel_mci = [0.0; 3];
+        }
+        self.last_telem
     }
 
     fn step_contact_200hz(&mut self) -> PdiTelemetry {
@@ -2074,51 +2379,68 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
 
             let surface = TerrainEvalEnuSurface::new(
                 &&self.terrain_eval,
-                self.site_lat_deg,
-                self.site_lon_east_deg,
+                self.contact_lat_deg,
+                self.contact_lon_east_deg,
             );
             let cs = self.contact_state.as_mut().expect("contact state initialized");
             cs.mass_kg = mp2.mass_kg;
             cs.inertia_body = [mp2.inertia.ixx, mp2.inertia.iyy, mp2.inertia.izz];
 
+            let mut probes_buf: Vec<ContactProbe>;
+            let active_probes: &[ContactProbe] = if self.systems.is_some() {
+                probes_buf = Vec::with_capacity(self.contact_probes.len() + self.hull_probes.len());
+                probes_buf.extend_from_slice(&self.contact_probes);
+                probes_buf.extend_from_slice(&self.hull_probes);
+                &probes_buf
+            } else {
+                &self.contact_probes
+            };
             let st = step_200hz_with_400hz_contact_external(
                 cs,
-                &self.contact_probes,
+                active_probes,
                 &surface,
                 &self.boulders,
                 &self.contact_params,
                 f_ext_body,
                 tau_ext_body,
             );
+            let (gz_c, _) = surface.query_enu(cs.pos_m[0], cs.pos_m[1]);
+            // Strict non-penetration floor: prevent intact craft from tunneling or bouncing into the abyss.
+            if cs.pos_m[2] < gz_c + 0.45 {
+                cs.pos_m[2] = gz_c + 0.45;
+                if cs.vel_mps[2] < 0.0 {
+                    cs.vel_mps[2] = (-cs.vel_mps[2] * 0.16).min(1.5);
+                }
+            }
             self.state.t_s += PHYSICS_DT_S;
             let tilt = cs.tilt_deg();
 
             let pos_mci = [
-                self.site_surface_mci[0]
-                    + self.site_east[0] * cs.pos_m[0]
-                    + self.site_north[0] * cs.pos_m[1]
-                    + self.site_dir[0] * cs.pos_m[2],
-                self.site_surface_mci[1]
-                    + self.site_east[1] * cs.pos_m[0]
-                    + self.site_north[1] * cs.pos_m[1]
-                    + self.site_dir[1] * cs.pos_m[2],
-                self.site_surface_mci[2]
-                    + self.site_east[2] * cs.pos_m[0]
-                    + self.site_north[2] * cs.pos_m[1]
-                    + self.site_dir[2] * cs.pos_m[2],
+                self.contact_origin_mci[0]
+                    + self.contact_east[0] * cs.pos_m[0]
+                    + self.contact_north[0] * cs.pos_m[1]
+                    + self.contact_up[0] * cs.pos_m[2],
+                self.contact_origin_mci[1]
+                    + self.contact_east[1] * cs.pos_m[0]
+                    + self.contact_north[1] * cs.pos_m[1]
+                    + self.contact_up[1] * cs.pos_m[2],
+                self.contact_origin_mci[2]
+                    + self.contact_east[2] * cs.pos_m[0]
+                    + self.contact_north[2] * cs.pos_m[1]
+                    + self.contact_up[2] * cs.pos_m[2],
             ];
             let vel_mci = [
-                self.site_east[0] * cs.vel_mps[0]
-                    + self.site_north[0] * cs.vel_mps[1]
-                    + self.site_dir[0] * cs.vel_mps[2],
-                self.site_east[1] * cs.vel_mps[0]
-                    + self.site_north[1] * cs.vel_mps[1]
-                    + self.site_dir[1] * cs.vel_mps[2],
-                self.site_east[2] * cs.vel_mps[0]
-                    + self.site_north[2] * cs.vel_mps[1]
-                    + self.site_dir[2] * cs.vel_mps[2],
+                self.contact_east[0] * cs.vel_mps[0]
+                    + self.contact_north[0] * cs.vel_mps[1]
+                    + self.contact_up[0] * cs.vel_mps[2],
+                self.contact_east[1] * cs.vel_mps[0]
+                    + self.contact_north[1] * cs.vel_mps[1]
+                    + self.contact_up[1] * cs.vel_mps[2],
+                self.contact_east[2] * cs.vel_mps[0]
+                    + self.contact_north[2] * cs.vel_mps[1]
+                    + self.contact_up[2] * cs.vel_mps[2],
             ];
-            let q_b2m = quat_mul(self.q_enu_to_mci, cs.quat);
+            let q_b2m = quat_mul(self.q_contact_enu_to_mci, cs.quat);
 
             // Keep MCI VehicleState synchronized for seamless liftoff back to flight phase
             self.state.position_mci = Position(Vec3::new(pos_mci[0], pos_mci[1], pos_mci[2]));
@@ -2133,7 +2455,6 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                 cs.omega_body[2],
             ));
 
-            let (gz_c, _) = surface.query_enu(cs.pos_m[0], cs.pos_m[1]);
             let hat_m = (cs.pos_m[2] - 2.08 - gz_c).max(0.0);
             let range_m = cs.pos_m[0].hypot(cs.pos_m[1]);
             let v_vert = cs.vel_mps[2];

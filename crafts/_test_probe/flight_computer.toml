@@ -1,0 +1,30 @@
+schema_version = 1
+backend = "vintage_asm_vm"
+name = "Probe AGC-Style VM"
+vm_labels = ["PROBE ORBIT", "PROBE BRAKE", "PROBE ALERT", "PROBE DESCENT", "PROBE SURFACE"]
+
+[virtual_bus]
+packet_rate_hz = 100.0
+base_latency_ms = 4.8
+bandwidth_kbps = 256.0
+seu_crc_prob_per_s = 0.0
+
+[[situations]]
+label = "PROBE DESTROYED"
+match_phase = "crashed"
+
+[[situations]]
+label = "PROBE SURFACE"
+match_phase = "landed"
+
+[[situations]]
+label = "PROBE DESCENT"
+match_phase = "terminal"
+
+[[situations]]
+label = "PROBE BRAKE"
+match_phase = "pdi_braking"
+
+[[situations]]
+label = "PROBE ORBIT"
+match_phase = "orbit"

@@ -261,11 +261,31 @@ impl PowerBranchId {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FuseState {
+    #[default]
+    Intact,
+    Tripped,
+    Blown,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BreakerState {
     pub closed: bool,
     pub auto_shed: bool,
     pub load_w: f64,
+    #[serde(default)]
+    pub fuse: FuseState,
+    #[serde(default = "default_harness_r")]
+    pub harness_resistance_ohm: f64,
+    #[serde(default)]
+    pub harness_loss_w: f64,
+    #[serde(default)]
+    pub harness_v_drop_v: f64,
+}
+
+fn default_harness_r() -> f64 {
+    0.045
 }
 
 impl Default for BreakerState {
@@ -274,6 +294,10 @@ impl Default for BreakerState {
             closed: true,
             auto_shed: false,
             load_w: 0.0,
+            fuse: FuseState::Intact,
+            harness_resistance_ohm: default_harness_r(),
+            harness_loss_w: 0.0,
+            harness_v_drop_v: 0.0,
         }
     }
 }
@@ -377,14 +401,7 @@ impl EpsState {
 
         let mut breakers = BTreeMap::new();
         for b in PowerBranchId::ALL {
-            breakers.insert(
-                b,
-                BreakerState {
-                    closed: true,
-                    auto_shed: false,
-                    load_w: 0.0,
-                },
-            );
+            breakers.insert(b, BreakerState::default());
         }
 
         Self {
@@ -747,12 +764,15 @@ impl EpsState {
         ];
 
         let mut total_load = 0.0;
+        let v_bus_nom = self.battery.bus_voltage_v.max(18.0);
         let solar_thaw = self.generator_w >= 65.0 && self.battery.cold_charge_lockout;
         for (id, w) in loads {
             if let Some(st) = self.breakers.get_mut(&id) {
-                let on = (st.closed && !st.auto_shed && (!self.bus_blackout || id == PowerBranchId::Avionics))
-                    || (solar_thaw && id == PowerBranchId::Heaters && st.closed);
-                st.load_w = if on {
+                let fuse_ok = st.fuse == FuseState::Intact;
+                let on = fuse_ok
+                    && ((st.closed && !st.auto_shed && (!self.bus_blackout || id == PowerBranchId::Avionics))
+                        || (solar_thaw && id == PowerBranchId::Heaters && st.closed));
+                let draw_w = if on {
                     if self.bus_blackout && id == PowerBranchId::Avionics {
                         w.min(18.0)
                     } else {
@@ -761,7 +781,11 @@ impl EpsState {
                 } else {
                     0.0
                 };
-                total_load += st.load_w;
+                let i_branch = draw_w / v_bus_nom;
+                st.harness_v_drop_v = i_branch * st.harness_resistance_ohm;
+                st.harness_loss_w = i_branch * i_branch * st.harness_resistance_ohm;
+                st.load_w = draw_w;
+                total_load += draw_w + st.harness_loss_w;
             }
         }
         self.total_load_w = total_load;

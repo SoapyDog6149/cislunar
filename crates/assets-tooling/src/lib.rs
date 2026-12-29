@@ -611,6 +611,151 @@ pub fn format_diff_table(hp: &HardpointsFile) -> String {
     s
 }
 
+#[derive(Clone, Debug)]
+pub struct RcsPvAuditReport {
+    pub nozzle_count: usize,
+    pub impingement_hits: Vec<String>,
+    pub force_pos_n: [f64; 3],
+    pub force_neg_n: [f64; 3],
+    pub torque_pos_nm: [f64; 3],
+    pub torque_neg_nm: [f64; 3],
+    pub pv_rows: Vec<String>,
+}
+
+impl RcsPvAuditReport {
+    pub fn has_full_6dof(&self) -> bool {
+        (0..3).all(|k| {
+            self.force_pos_n[k] > 0.1
+                && self.force_neg_n[k] > 0.1
+                && self.torque_pos_nm[k] > 0.1
+                && self.torque_neg_nm[k] > 0.1
+        })
+    }
+
+    pub fn is_ok(&self) -> bool {
+        self.impingement_hits.is_empty() && self.has_full_6dof()
+    }
+}
+
+fn ray_triangle_hit(orig: [f64; 3], dir: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> Option<f64> {
+    let e1 = sub3(b, a);
+    let e2 = sub3(c, a);
+    let h = cross3(dir, e2);
+    let det = dot3(e1, h);
+    if det.abs() < 1e-10 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let s = sub3(orig, a);
+    let u = inv_det * dot3(s, h);
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = cross3(s, e1);
+    let v = inv_det * dot3(dir, q);
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = inv_det * dot3(e2, q);
+    if t > 0.0 { Some(t) } else { None }
+}
+
+impl GltfMeshAnalysis {
+    /// Cast a 12° half-angle exhaust cone (axis + 8 perimeter rays, t in [0.06, 4.0] m)
+    /// from every RCS nozzle in `systems` against all triangles in `model.gltf`, compute
+    /// the 6-DOF force/torque authority matrix, and summarize the solar-panel inventory.
+    pub fn audit_rcs_impingement_and_pv(
+        &self,
+        systems: &sim::craft::SystemsFile,
+        hp: &HardpointsFile,
+        body_origin_y_m: f64,
+        cg_body_m: [f64; 3],
+    ) -> RcsPvAuditReport {
+        let mut impingement_hits = Vec::new();
+        let mut force_pos_n = [0.0_f64; 3];
+        let mut force_neg_n = [0.0_f64; 3];
+        let mut torque_pos_nm = [0.0_f64; 3];
+        let mut torque_neg_nm = [0.0_f64; 3];
+        let half_angle = 12.0_f64.to_radians();
+        let sin_a = half_angle.sin();
+        let cos_a = half_angle.cos();
+
+        for th in &systems.rcs_thrusters {
+            let f_dir = normalize3(th.thrust_dir_body);
+            let f_vec = [
+                f_dir[0] * th.max_thrust_n,
+                f_dir[1] * th.max_thrust_n,
+                f_dir[2] * th.max_thrust_n,
+            ];
+            let arm = sub3(th.pos_body_m, cg_body_m);
+            let tau = cross3(arm, f_vec);
+            for k in 0..3 {
+                if f_vec[k] > 0.0 { force_pos_n[k] += f_vec[k]; } else { force_neg_n[k] += -f_vec[k]; }
+                if tau[k] > 0.0 { torque_pos_nm[k] += tau[k]; } else { torque_neg_nm[k] += -tau[k]; }
+            }
+
+            let orig = body_to_model_point(th.pos_body_m, body_origin_y_m);
+            let ex_dir = normalize3(body_to_model_dir([-f_dir[0], -f_dir[1], -f_dir[2]]));
+            let ref_up = if ex_dir[1].abs() > 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let u_ax = normalize3(cross3(ref_up, ex_dir));
+            let v_ax = normalize3(cross3(ex_dir, u_ax));
+
+            let mut rays = Vec::with_capacity(9);
+            rays.push(ex_dir);
+            for k in 0..8 {
+                let phi = (k as f64 / 8.0) * std::f64::consts::TAU;
+                let cp = phi.cos() * sin_a;
+                let sp = phi.sin() * sin_a;
+                rays.push(normalize3([
+                    ex_dir[0] * cos_a + u_ax[0] * cp + v_ax[0] * sp,
+                    ex_dir[1] * cos_a + u_ax[1] * cp + v_ax[1] * sp,
+                    ex_dir[2] * cos_a + u_ax[2] * cp + v_ax[2] * sp,
+                ]));
+            }
+            let mut min_hit: Option<f64> = None;
+            for r_dir in rays {
+                for tri in &self.triangles_model {
+                    if let Some(t) = ray_triangle_hit(orig, r_dir, tri[0], tri[1], tri[2]) {
+                        if (0.06..=4.0).contains(&t) {
+                            min_hit = Some(min_hit.map_or(t, |m| m.min(t)));
+                        }
+                    }
+                }
+            }
+            if let Some(t) = min_hit {
+                impingement_hits.push(format!(
+                    "RCS nozzle '{}' exhaust cone hits model.gltf at t={t:.3} m (orig={orig:?}, ex={ex_dir:?})",
+                    th.id
+                ));
+            }
+        }
+
+        let mut pv_rows = Vec::new();
+        for sp in &systems.solar_panels {
+            let node = hp
+                .components
+                .iter()
+                .find(|c| c.id == sp.hardpoint_id)
+                .map(|c| c.gltf_node.as_str())
+                .unwrap_or("—");
+            pv_rows.push(format!(
+                "| `{}` | {:.3} | ({:+.3}, {:+.3}, {:+.3}) | `{}` |",
+                sp.id, sp.area_m2, sp.normal_body[0], sp.normal_body[1], sp.normal_body[2], node
+            ));
+        }
+
+        RcsPvAuditReport {
+            nozzle_count: systems.rcs_thrusters.len(),
+            impingement_hits,
+            force_pos_n,
+            force_neg_n,
+            torque_pos_nm,
+            torque_neg_nm,
+            pv_rows,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

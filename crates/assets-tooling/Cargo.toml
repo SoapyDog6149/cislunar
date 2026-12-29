@@ -7,9 +7,14 @@ publish.workspace = true
 [dependencies]
 gltf = { version = "1", default-features = true, features = ["utils"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sim = { workspace = true }
 toml = "0.8"
 
 [[bin]]
 name = "inspect_craft"
 path = "src/bin/inspect_craft.rs"
+
+[[bin]]
+name = "import_cea"
+path = "src/bin/import_cea.rs"

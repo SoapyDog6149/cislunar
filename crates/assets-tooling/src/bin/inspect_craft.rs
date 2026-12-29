@@ -7,9 +7,11 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut gltf_path: Option<PathBuf> = None;
     let mut hp_path: Option<PathBuf> = None;
+    let mut sys_path: Option<PathBuf> = None;
     let mut dump_components = false;
     let mut validate = false;
     let mut diff_table = false;
+    let mut audit_rcs_pv = false;
     let mut min_tris = 4usize;
     let mut limit = 80usize;
 
@@ -28,9 +30,16 @@ fn main() {
                     hp_path = Some(PathBuf::from(p));
                 }
             }
+            "--systems" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    sys_path = Some(PathBuf::from(p));
+                }
+            }
             "--dump-components" => dump_components = true,
             "--validate" => validate = true,
             "--diff-table" => diff_table = true,
+            "--audit-rcs-pv" => audit_rcs_pv = true,
             "--min-tris" => {
                 i += 1;
                 if let Some(v) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
@@ -45,7 +54,7 @@ fn main() {
             }
             other => {
                 eprintln!("Unknown argument: {other}");
-                eprintln!("Usage: inspect_craft --gltf <path> [--hardpoints <path>] [--dump-components] [--validate] [--diff-table]");
+                eprintln!("Usage: inspect_craft --gltf <path> [--hardpoints <path>] [--systems <path>] [--dump-components] [--validate] [--diff-table] [--audit-rcs-pv]");
                 std::process::exit(2);
             }
         }
@@ -107,8 +116,8 @@ fn main() {
         }
     }
 
-    if let Some(hp_path) = hp_path {
-        let raw = match std::fs::read_to_string(&hp_path) {
+    if let Some(ref hp_path) = hp_path {
+        let raw = match std::fs::read_to_string(hp_path) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("ERROR reading {}: {e}", hp_path.display());
@@ -145,6 +154,50 @@ fn main() {
 
         if diff_table {
             println!("\n{}", format_diff_table(&hp));
+        }
+
+        if audit_rcs_pv {
+            let sp = sys_path
+                .clone()
+                .or_else(|| hp_path.parent().map(|d| d.join("systems.toml")))
+                .unwrap_or_else(|| PathBuf::from("systems.toml"));
+            let sraw = std::fs::read_to_string(&sp).unwrap_or_else(|e| {
+                eprintln!("ERROR reading {}: {e}", sp.display());
+                std::process::exit(1);
+            });
+            let sys_file: sim::craft::SystemsFile = toml::from_str(&sraw).unwrap_or_else(|e| {
+                eprintln!("ERROR parsing {}: {e}", sp.display());
+                std::process::exit(1);
+            });
+            let rpt = analysis.audit_rcs_impingement_and_pv(&sys_file, &hp, 2.08, [0.0, 0.0, 0.65]);
+            println!(
+                "\nRCS 12° Cone Self-Impingement Audit: nozzles={} hits={} full_6dof={}",
+                rpt.nozzle_count,
+                rpt.impingement_hits.len(),
+                rpt.has_full_6dof()
+            );
+            for h in &rpt.impingement_hits {
+                println!("  HIT: {h}");
+            }
+            println!(
+                "  Force Authority (N):   +F=({:.2}, {:.2}, {:.2})  -F=({:.2}, {:.2}, {:.2})",
+                rpt.force_pos_n[0], rpt.force_pos_n[1], rpt.force_pos_n[2],
+                rpt.force_neg_n[0], rpt.force_neg_n[1], rpt.force_neg_n[2],
+            );
+            println!(
+                "  Torque Authority (Nm): +T=({:.2}, {:.2}, {:.2})  -T=({:.2}, {:.2}, {:.2})",
+                rpt.torque_pos_nm[0], rpt.torque_pos_nm[1], rpt.torque_pos_nm[2],
+                rpt.torque_neg_nm[0], rpt.torque_neg_nm[1], rpt.torque_neg_nm[2],
+            );
+            println!("\nVerified Solar Panel Inventory:");
+            println!("| ID | Area (m²) | Normal (body) | glTF Node |");
+            println!("| --- | --- | --- | --- |");
+            for row in &rpt.pv_rows {
+                println!("{row}");
+            }
+            if !rpt.is_ok() {
+                std::process::exit(1);
+            }
         }
     }
 }
