@@ -72,7 +72,7 @@ pub fn approximate_nova_c_rcs_layout() -> RcsLayout {
                 position_body: Position(Vec3::new(xy[0], xy[1], z)),
                 thrust_direction_body: dir,
                 max_thrust_n: f,
-                id: IDS[i],
+                id: std::borrow::Cow::Borrowed(IDS[i]),
             });
             i += 1;
         }
@@ -80,23 +80,48 @@ pub fn approximate_nova_c_rcs_layout() -> RcsLayout {
     RcsLayout { thrusters }
 }
 
-fn index_of(layout: &RcsLayout, id: &str) -> usize {
-    layout
-        .thrusters
-        .iter()
-        .position(|t| t.id == id)
-        .unwrap_or_else(|| panic!("missing thruster {id}"))
+fn find_index(layout: &RcsLayout, id: &str) -> Option<usize> {
+    layout.thrusters.iter().position(|t| t.id.as_ref() == id)
 }
 
-fn throttle_ids(layout: &RcsLayout, ids: &[&str]) -> Vec<f64> {
+fn throttle_ids_or_axis(layout: &RcsLayout, ids: &[&str], axis: usize, sign: f64) -> Vec<f64> {
     let mut t = vec![0.0; layout.len()];
+    let mut all_found = true;
     for id in ids {
-        t[index_of(layout, id)] = 1.0;
+        if let Some(idx) = find_index(layout, id) {
+            t[idx] = 1.0;
+        } else {
+            all_found = false;
+            break;
+        }
     }
-    t
+    if all_found {
+        return t;
+    }
+    // Generic geometric fallback for non-Nova-C data-driven crafts:
+    // fire thrusters producing positive torque about `sign * axis_hat` around the centroid.
+    let mut out = vec![0.0; layout.len()];
+    if layout.thrusters.is_empty() {
+        return out;
+    }
+    let cg = Vec3::<Body>::new(0.0, 0.0, 0.0);
+    for (i, th) in layout.thrusters.iter().enumerate() {
+        let r = th.position_body.0 - cg;
+        let f = th.thrust_direction_body.scale(th.max_thrust_n);
+        let tau = r.cross(f);
+        let comp = match axis {
+            0 => tau.x,
+            1 => tau.y,
+            _ => tau.z,
+        };
+        if comp * sign > 0.05 {
+            out[i] = 1.0;
+        }
+    }
+    out
 }
 
-/// Couples for ±L / ±M / ±N body-torque sign tests.
+/// Couples for ±L / ±M / ±N body-torque sign tests (exact Nova-C IDs with geometric fallback).
 ///
 /// With deck above CG (`z' = z_quad − z_cg > 0`):
 /// - All MY (F = −ŷ) → +τ_x; all PY → −τ_x.
@@ -106,22 +131,22 @@ pub mod couples {
     use super::*;
 
     pub fn plus_tau_x(layout: &RcsLayout) -> Vec<f64> {
-        throttle_ids(layout, &["Q0_MY", "Q1_MY", "Q2_MY", "Q3_MY"])
+        throttle_ids_or_axis(layout, &["Q0_MY", "Q1_MY", "Q2_MY", "Q3_MY"], 0, 1.0)
     }
     pub fn minus_tau_x(layout: &RcsLayout) -> Vec<f64> {
-        throttle_ids(layout, &["Q0_PY", "Q1_PY", "Q2_PY", "Q3_PY"])
+        throttle_ids_or_axis(layout, &["Q0_PY", "Q1_PY", "Q2_PY", "Q3_PY"], 0, -1.0)
     }
     pub fn plus_tau_y(layout: &RcsLayout) -> Vec<f64> {
-        throttle_ids(layout, &["Q0_PX", "Q1_PX", "Q2_PX", "Q3_PX"])
+        throttle_ids_or_axis(layout, &["Q0_PX", "Q1_PX", "Q2_PX", "Q3_PX"], 1, 1.0)
     }
     pub fn minus_tau_y(layout: &RcsLayout) -> Vec<f64> {
-        throttle_ids(layout, &["Q0_MX", "Q1_MX", "Q2_MX", "Q3_MX"])
+        throttle_ids_or_axis(layout, &["Q0_MX", "Q1_MX", "Q2_MX", "Q3_MX"], 1, -1.0)
     }
     pub fn plus_tau_z(layout: &RcsLayout) -> Vec<f64> {
         // Pure +τ_z: Q0_PY+Q3_MY cancel τ_x; Q1_PX+Q2_MX cancel τ_y.
-        throttle_ids(layout, &["Q0_PY", "Q3_MY", "Q1_PX", "Q2_MX"])
+        throttle_ids_or_axis(layout, &["Q0_PY", "Q3_MY", "Q1_PX", "Q2_MX"], 2, 1.0)
     }
     pub fn minus_tau_z(layout: &RcsLayout) -> Vec<f64> {
-        throttle_ids(layout, &["Q0_MY", "Q3_PY", "Q1_MX", "Q2_PX"])
+        throttle_ids_or_axis(layout, &["Q0_MY", "Q3_PY", "Q1_MX", "Q2_PX"], 2, -1.0)
     }
 }

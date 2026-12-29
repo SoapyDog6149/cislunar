@@ -1,0 +1,24 @@
+id = "nova_c_im3"
+display_name = "Nova-C IM-3"
+agency = "Intuitive Machines"
+vehicle_class = "Lunar Lander"
+program = "CLPS / IM-3"
+propulsion_label = "VR900 LOX/LCH4 (4.0 kN)"
+summary = "Cryogenic methalox lunar lander with 4-quad cold-gas He RCS, body-mounted solar arrays, X-band HGA, and 6 crush-core landing legs."
+hidden_dev_only = false
+
+dry_mass_kg = 940.0
+z_dry_m = -0.32
+payload_mass_kg = 100.0
+inertia_wet_kg_m2 = [2200.0, 2200.0, 800.0]
+inertia_dry_kg_m2 = [1580.0, 1580.0, 620.0]
+
+body_origin_y_m = 2.08
+hull_center_xy_body_m = [0.0, 0.031]
+hull_cylinder_radius_m = 0.72
+hull_z_min_m = -1.10
+hull_z_max_m = 2.05
+
+default_realism = "Realistic"
+model_path = "../../assets/lander/model.gltf"
+thumbnail_path = "thumbnail.png"

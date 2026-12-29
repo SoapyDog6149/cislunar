@@ -1,0 +1,279 @@
+schema_version = 1
+
+[engine]
+id = "eng_mono"
+name = "MR-107 Monoprop"
+hardpoint_id = "main_eng"
+max_thrust_n = 450.0
+isp_s = 232.0
+throttle_min = 0.25
+throttle_max = 1.0
+nominal_of_ratio = 1.0
+igniters_initial = 40
+pivot_body_m = [0.0, 0.0, -0.60]
+exit_body_m = [0.0, 0.0, -0.78]
+gimbal_limit_deg = 5.0
+gimbal_slew_deg_s = 12.0
+
+[[tanks]]
+id = "hydrazine_main"
+hardpoint_id = "tank_n2h4"
+resource = "Hydrazine"
+role = "aux"
+initial_mass_kg = 120.0
+residual_fraction = 0.01
+volume_m3 = 0.14
+initial_temp_k = 290.0
+prv_crack_bar = 24.0
+prv_reseat_bar = 22.0
+vent_dir_body = [1.0, 0.0, 0.0]
+
+[[tanks]]
+id = "lh2_aux"
+hardpoint_id = "tank_lh2"
+resource = "Lh2"
+role = "aux"
+initial_mass_kg = 40.0
+initial_vapor_kg = 0.25
+initial_ullage_he_kg = 0.05
+residual_fraction = 0.02
+volume_m3 = 0.65
+initial_temp_k = 21.0
+prv_crack_bar = 3.8
+prv_reseat_bar = 3.4
+vent_dir_body = [-1.0, 0.0, 0.0]
+
+[[tanks]]
+id = "he_copv"
+hardpoint_id = "tank_he"
+resource = "Helium"
+role = "pressurant"
+initial_mass_kg = 1.8
+volume_m3 = 0.04
+initial_temp_k = 285.0
+
+[[plumbing]]
+id = "p_n2h4_eng"
+from_node = "hydrazine_main"
+to_node = "eng_mono"
+kind = "latch_valve"
+resource = "Hydrazine"
+initially_open = true
+flow_resistance_bar_per_kg_s = 0.12
+nominal_pressure_drop_bar = 0.25
+
+[[plumbing]]
+id = "p_he_purge"
+from_node = "he_copv"
+to_node = "hydrazine_main"
+kind = "regulator"
+resource = "Helium"
+initially_open = true
+regulated_bar = 18.0
+
+[[rcs_thrusters]]
+id = "T0"
+quad_index = 0
+hardpoint_id = "rcs_pod_px"
+pos_body_m = [0.56, 0.0, 0.20]
+thrust_dir_body = [0.0, 1.0, 0.0]
+max_thrust_n = 2.0
+isp_s = 220.0
+
+[[rcs_thrusters]]
+id = "T1"
+quad_index = 0
+hardpoint_id = "rcs_pod_px"
+pos_body_m = [0.56, 0.0, 0.20]
+thrust_dir_body = [0.0, -1.0, 0.0]
+max_thrust_n = 2.0
+isp_s = 220.0
+
+[[rcs_thrusters]]
+id = "T2"
+quad_index = 0
+hardpoint_id = "rcs_pod_px"
+pos_body_m = [0.56, 0.0, 0.20]
+thrust_dir_body = [0.0, 0.0, 1.0]
+max_thrust_n = 2.0
+isp_s = 220.0
+
+[[rcs_thrusters]]
+id = "T3"
+quad_index = 0
+hardpoint_id = "rcs_pod_px"
+pos_body_m = [0.56, 0.0, 0.20]
+thrust_dir_body = [0.0, 0.0, -1.0]
+max_thrust_n = 2.0
+isp_s = 220.0
+
+[[rcs_thrusters]]
+id = "T4"
+quad_index = 1
+hardpoint_id = "rcs_pod_mx"
+pos_body_m = [-0.56, 0.0, 0.20]
+thrust_dir_body = [0.0, 1.0, 0.0]
+max_thrust_n = 2.0
+isp_s = 220.0
+
+[[rcs_thrusters]]
+id = "T5"
+quad_index = 1
+hardpoint_id = "rcs_pod_mx"
+pos_body_m = [-0.56, 0.0, 0.20]
+thrust_dir_body = [0.0, -1.0, 0.0]
+max_thrust_n = 2.0
+isp_s = 220.0
+
+[[rcs_thrusters]]
+id = "T6"
+quad_index = 1
+hardpoint_id = "rcs_pod_mx"
+pos_body_m = [-0.56, 0.0, 0.20]
+thrust_dir_body = [0.0, 0.0, 1.0]
+max_thrust_n = 2.0
+isp_s = 220.0
+
+[[rcs_thrusters]]
+id = "T7"
+quad_index = 1
+hardpoint_id = "rcs_pod_mx"
+pos_body_m = [-0.56, 0.0, 0.20]
+thrust_dir_body = [0.0, 0.0, -1.0]
+max_thrust_n = 2.0
+isp_s = 220.0
+
+[[solar_panels]]
+id = "sp_wing_p"
+hardpoint_id = "sp_wing_p"
+area_m2 = 1.4
+efficiency = 0.30
+pos_body_m = [-1.10, 0.0, 0.05]
+normal_body = [0.0, 1.0, 0.0]
+self_shadow_factor = 1.0
+sun_tracking = true
+
+[[solar_panels]]
+id = "sp_wing_s"
+hardpoint_id = "sp_wing_s"
+area_m2 = 1.4
+efficiency = 0.30
+pos_body_m = [1.10, 0.0, 0.05]
+normal_body = [0.0, 1.0, 0.0]
+self_shadow_factor = 1.0
+sun_tracking = true
+
+[[power_sources]]
+kind = "rtg"
+id = "rtg_aux"
+base_electric_w = 45.0
+thermal_w = 180.0
+half_life_yr = 87.7
+
+[battery]
+nominal_wh = 850.0
+strings = 2
+min_bus_v = 22.0
+nominal_bus_v = 28.0
+
+[cryocooler]
+equipped = true
+cooling_w = 8.0
+power_w = 75.0
+
+[[thermal_faces]]
+id = "rad_dorsal"
+hardpoint_id = "rad_dorsal"
+surface_kind = "radiator"
+area_m2 = 0.65
+alpha_solar = 0.16
+eps_ir = 0.88
+heat_cap_j_k = 6000.0
+normal_body = [0.0, 1.0, 0.0]
+initial_temp_k = 278.0
+bus_conductance_w_k = 0.85
+
+[comms]
+hga_hardpoint_id = "hga_boom"
+lga_hardpoint_id = "lga_omni"
+hga_pos_body_m = [0.0, 0.0, 0.72]
+hga_boresight_body = [0.0, 0.0, 1.0]
+dish_diameter_m = 0.80
+hga_gain_dbi = 34.0
+lga_gain_dbi = 3.0
+beamwidth_3db_deg = 2.6
+gimbal_max_cone_deg = 65.0
+gimbal_slew_deg_s = 15.0
+ssr_capacity_mb = 16384.0
+
+[[sensors]]
+id = "st_1"
+hardpoint_id = "st_1"
+kind = "star_tracker"
+pos_body_m = [0.0, -0.56, 0.25]
+boresight_body = [0.0, -1.0, 0.0]
+fov_deg = 16.0
+sun_keepout_deg = 30.0
+limb_keepout_deg = 18.0
+power_w = 6.0
+
+[[sensors]]
+id = "imu_core"
+hardpoint_id = "imu_core"
+kind = "imu"
+pos_body_m = [-0.10, 0.05, 0.28]
+boresight_body = [0.0, 0.0, 1.0]
+gyro_bias_deg_h = 0.008
+power_w = 10.0
+
+[[sensors]]
+id = "lidar_alt"
+hardpoint_id = "lidar_alt"
+kind = "lidar"
+pos_body_m = [0.18, 0.0, -0.56]
+boresight_body = [0.0, 0.0, -1.0]
+fov_deg = 2.0
+max_range_m = 12000.0
+power_w = 24.0
+data_rate_kbps = 64.0
+
+[avionics]
+fcc_hardpoint_id = "fcc_unit"
+fcc_strings = 2
+base_power_w = 42.0
+payload_default_w = 25.0
+
+[[reaction_wheels]]
+id = "rw_x"
+hardpoint_id = "rw_x"
+axis_body = [1.0, 0.0, 0.0]
+max_torque_nm = 0.20
+max_momentum_nms = 18.0
+power_idle_w = 3.0
+power_max_w = 22.0
+
+[[reaction_wheels]]
+id = "rw_y"
+hardpoint_id = "rw_y"
+axis_body = [0.0, 1.0, 0.0]
+max_torque_nm = 0.20
+max_momentum_nms = 18.0
+power_idle_w = 3.0
+power_max_w = 22.0
+
+[[reaction_wheels]]
+id = "rw_z"
+hardpoint_id = "rw_z"
+axis_body = [0.0, 0.0, 1.0]
+max_torque_nm = 0.20
+max_momentum_nms = 18.0
+power_idle_w = 3.0
+power_max_w = 22.0
+
+[[deployables]]
+id = "dep_hga_boom"
+name = "HGA Deployment Boom"
+hardpoint_id = "hga_boom"
+initially_deployed = false
+deploy_time_s = 12.0
+motor_power_w = 18.0

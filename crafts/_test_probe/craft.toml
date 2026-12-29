@@ -1,0 +1,23 @@
+id = "_test_probe"
+display_name = "Test Probe (Dev)"
+agency = "Synthetic Fixture"
+vehicle_class = "Orbital Probe"
+program = "Phase 6 Zero-Hardcode Test"
+propulsion_label = "Hydrazine Monoprop + RW"
+summary = "Hidden dev-only fixture verifying zero Nova-C hardcoding: distinct mass, Hydrazine/LH2 tanks, 8 custom thrusters, sun-tracking solar wings, deployable HGA, and 3 reaction wheels."
+hidden_dev_only = true
+
+dry_mass_kg = 240.0
+z_dry_m = -0.05
+payload_mass_kg = 35.0
+inertia_wet_kg_m2 = [180.0, 180.0, 110.0]
+inertia_dry_kg_m2 = [130.0, 130.0, 85.0]
+
+body_origin_y_m = 0.0
+hull_center_xy_body_m = [0.0, 0.0]
+hull_cylinder_radius_m = 0.55
+hull_z_min_m = -0.60
+hull_z_max_m = 0.65
+
+default_realism = "Realistic"
+model_path = "../../assets/lander/model.gltf"

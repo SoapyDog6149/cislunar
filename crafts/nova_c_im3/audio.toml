@@ -1,0 +1,4 @@
+main_engine_gain = 1.0
+rcs_gain = 1.0
+main_engine_pitch_hz = 72.0
+rcs_hiss_center_hz = 1850.0

@@ -198,6 +198,8 @@ pub struct CryoTank {
     pub pos_body_m: [f64; 3],
     pub vent_dir_body: [f64; 3],
     pub last_q_net_w: f64,
+    #[serde(default)]
+    pub surface_film_temp_k: f64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -247,6 +249,7 @@ impl CryoTank {
             pos_body_m,
             vent_dir_body,
             last_q_net_w: 0.0,
+            surface_film_temp_k: temp_k,
         };
         tank.recompute_pressure();
         tank
@@ -282,7 +285,13 @@ impl CryoTank {
         let v_u = self.ullage_volume_m3();
         let n_vap = self.vapor_kg.max(0.0) / self.species.molar_mass_kg_mol();
         let n_he = self.ullage_he_kg.max(0.0) / M_HE_KG_MOL;
-        let t_gas = self.temp_k.max(self.species.t_triple_k());
+        let t_avg = if self.surface_film_temp_k > 1.0 {
+            let t_film = self.surface_film_temp_k.max(self.temp_k);
+            0.5 * (self.temp_k + t_film)
+        } else {
+            self.temp_k
+        };
+        let t_gas = t_avg.max(self.species.t_triple_k());
         let p_vap_bar = (n_vap * R_UNIVERSAL * t_gas / v_u) / PA_PER_BAR;
         let p_he_bar = (n_he * R_UNIVERSAL * t_gas / v_u) / PA_PER_BAR;
         let p_sat_floor = if self.liquid_kg > 1e-4 {
@@ -291,6 +300,42 @@ impl CryoTank {
             0.0
         };
         self.pressure_bar = (p_vap_bar + p_he_bar).max(p_sat_floor).clamp(0.0, 60.0);
+    }
+
+    /// 2-zone cryo thermal stratification: surface film warms above bulk in zero-g coast
+    /// and mixes back toward bulk under axial settling acceleration.
+    pub fn step_stratification(
+        &mut self,
+        q_in_w: f64,
+        axial_accel_m_s2: f64,
+        dt_s: f64,
+        allow_boiloff: bool,
+    ) {
+        if dt_s <= 0.0 {
+            return;
+        }
+        if !allow_boiloff {
+            self.surface_film_temp_k = self.temp_k;
+            return;
+        }
+        if self.surface_film_temp_k <= 1.0 {
+            self.surface_film_temp_k = self.temp_k;
+        }
+        let max_t = self.species.t_crit_k() - 1.0;
+        if axial_accel_m_s2 >= 0.05 {
+            // Convective mixing under axial acceleration relaxes film toward bulk temperature.
+            let alpha = 1.0 - (-dt_s / 18.0).exp();
+            self.surface_film_temp_k += (self.temp_k - self.surface_film_temp_k) * alpha;
+        } else {
+            // Zero-g coast stratification drives modest self-pressurization (+2..12 K).
+            let target_delta = (2.0 + 0.08 * q_in_w.max(0.0)).clamp(0.0, 12.0);
+            let target = (self.temp_k + target_delta).min(max_t);
+            let alpha = 1.0 - (-dt_s / 480.0).exp();
+            self.surface_film_temp_k += (target - self.surface_film_temp_k) * alpha;
+        }
+        self.surface_film_temp_k = self
+            .surface_film_temp_k
+            .clamp(self.species.t_triple_k(), max_t);
     }
 
     /// Advance two-phase tank thermodynamics, boiloff, and PRV hysteresis venting conservatively.
@@ -533,6 +578,143 @@ impl PressurizationSystem {
     }
 }
 
+/// Semi-implicit lateral spring-damper propellant slosh oscillator.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PropellantSloshState {
+    pub disp_m: [f64; 2],
+    pub vel_m_s: [f64; 2],
+    pub torque_body_nm: [f64; 3],
+    pub energy_frac: f64,
+}
+
+impl PropellantSloshState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        dt_s: f64,
+        fill_frac: f64,
+        liq_mass_kg: f64,
+        axial_accel_m_s2: f64,
+        omega_body: [f64; 3],
+        alpha_body: [f64; 3],
+        tank_z_rel_m: f64,
+    ) {
+        if dt_s <= 0.0 || liq_mass_kg < 1.0 {
+            self.disp_m = [0.0; 2];
+            self.vel_m_s = [0.0; 2];
+            self.torque_body_nm = [0.0; 3];
+            self.energy_frac = 0.0;
+            return;
+        }
+        // Warp/soak stability: damp smoothly and emit zero disturbance torque for coarse dt.
+        if dt_s > 0.5 {
+            let damp = (-dt_s / 6.0).exp();
+            self.disp_m[0] *= damp;
+            self.disp_m[1] *= damp;
+            self.vel_m_s[0] *= damp;
+            self.vel_m_s[1] *= damp;
+            self.torque_body_nm = [0.0; 3];
+            self.energy_frac =
+                ((self.disp_m[0].hypot(self.disp_m[1])) / 0.18).clamp(0.0, 1.0);
+            return;
+        }
+        let f = fill_frac.clamp(0.0, 1.0);
+        let m_slosh = 0.22 * liq_mass_kg * (4.0 * f * (1.0 - f)).clamp(0.0, 1.0);
+        let omega_n = ((axial_accel_m_s2.max(0.05) + 0.04) / 0.42).sqrt();
+        let zeta = 0.14_f64;
+        let k_s = omega_n * omega_n;
+        let c_s = 2.0 * zeta * omega_n;
+
+        // Lateral forcing from body angular acceleration & cross-coupling slew around tank z lever arm.
+        let force_x = (-alpha_body[1] * tank_z_rel_m + omega_body[0] * omega_body[2] * tank_z_rel_m * 0.25)
+            .clamp(-4.0, 4.0);
+        let force_y = (alpha_body[0] * tank_z_rel_m + omega_body[1] * omega_body[2] * tank_z_rel_m * 0.25)
+            .clamp(-4.0, 4.0);
+
+        let a_x = force_x - k_s * self.disp_m[0] - c_s * self.vel_m_s[0];
+        let a_y = force_y - k_s * self.disp_m[1] - c_s * self.vel_m_s[1];
+
+        self.vel_m_s[0] = (self.vel_m_s[0] + a_x * dt_s).clamp(-1.5, 1.5);
+        self.vel_m_s[1] = (self.vel_m_s[1] + a_y * dt_s).clamp(-1.5, 1.5);
+        self.disp_m[0] = (self.disp_m[0] + self.vel_m_s[0] * dt_s).clamp(-0.18, 0.18);
+        self.disp_m[1] = (self.disp_m[1] + self.vel_m_s[1] * dt_s).clamp(-0.18, 0.18);
+
+        let tau_x = (m_slosh * k_s * self.disp_m[1] * tank_z_rel_m).clamp(-12.0, 12.0);
+        let tau_y = (-m_slosh * k_s * self.disp_m[0] * tank_z_rel_m).clamp(-12.0, 12.0);
+        self.torque_body_nm = [tau_x, tau_y, 0.0];
+        self.energy_frac = (self.disp_m[0].hypot(self.disp_m[1]) / 0.18).clamp(0.0, 1.0);
+    }
+}
+
+/// Generic tank supporting non-methalox resources (`Hydrazine`, `Lh2`, `Xenon`, etc.).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GenericTank {
+    pub id: String,
+    pub hardpoint_id: String,
+    pub resource: ResourceId,
+    pub role: String,
+    pub liquid_kg: f64,
+    pub vapor_kg: f64,
+    pub ullage_he_kg: f64,
+    pub residual_trapped_kg: f64,
+    pub volume_m3: f64,
+    pub temp_k: f64,
+    pub pressure_bar: f64,
+    pub pos_body_m: [f64; 3],
+    pub prv_crack_bar: f64,
+    pub prv_reseat_bar: f64,
+    pub prv_open: bool,
+    pub boiloff_rate_kg_s: f64,
+    pub cumulative_boiloff_kg: f64,
+}
+
+impl GenericTank {
+    pub fn total_mass_kg(&self) -> f64 {
+        self.liquid_kg.max(0.0) + self.vapor_kg.max(0.0) + self.ullage_he_kg.max(0.0)
+    }
+
+    pub fn usable_liquid_kg(&self, enforce_residuals: bool) -> f64 {
+        if enforce_residuals {
+            (self.liquid_kg - self.residual_trapped_kg).max(0.0)
+        } else {
+            self.liquid_kg.max(0.0)
+        }
+    }
+
+    pub fn step_boiloff(&mut self, q_in_w: f64, q_cool_w: f64, dt_s: f64, allow_boiloff: bool) {
+        if !allow_boiloff || dt_s <= 0.0 || self.resource != ResourceId::Lh2 {
+            self.boiloff_rate_kg_s = 0.0;
+            return;
+        }
+        let q_net = q_in_w - q_cool_w;
+        if q_net <= 0.0 || self.liquid_kg <= 1e-6 {
+            self.boiloff_rate_kg_s = 0.0;
+            return;
+        }
+        let h_fg = CryoSpecies::Lh2.h_fg_j_kg(self.temp_k);
+        let dm = (q_net * dt_s / h_fg).min(self.liquid_kg);
+        self.liquid_kg -= dm;
+        self.vapor_kg += dm;
+        self.boiloff_rate_kg_s = dm / dt_s;
+        self.cumulative_boiloff_kg += dm;
+        let v_liq = self.liquid_kg / CryoSpecies::Lh2.rho_liq_kg_m3();
+        let v_u = (self.volume_m3 - v_liq).max(0.02 * self.volume_m3);
+        let n_vap = self.vapor_kg / CryoSpecies::Lh2.molar_mass_kg_mol();
+        self.pressure_bar = ((n_vap * R_UNIVERSAL * self.temp_k.max(15.0) / v_u) / PA_PER_BAR)
+            .clamp(0.1, 40.0);
+        if self.pressure_bar >= self.prv_crack_bar {
+            self.prv_open = true;
+        } else if self.pressure_bar <= self.prv_reseat_bar {
+            self.prv_open = false;
+        }
+        if self.prv_open && self.vapor_kg > 1e-5 {
+            let frac = ((self.pressure_bar - self.prv_reseat_bar) / self.pressure_bar.max(0.1))
+                .clamp(0.0, 0.5);
+            self.vapor_kg = (self.vapor_kg * (1.0 - frac)).max(0.0);
+        }
+    }
+}
+
 /// Complete propulsion, cryogenic conditioning, ullage, chilldown, and RCS manifold state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PropulsionSystem {
@@ -568,6 +750,29 @@ pub struct PropulsionSystem {
     pub last_burn_reason: String,
     pub last_main_mdot_kg_s: f64,
     pub last_rcs_mdot_kg_s: f64,
+    #[serde(default = "default_throttle_min")]
+    pub throttle_min: f64,
+    #[serde(default)]
+    pub slosh: PropellantSloshState,
+    #[serde(default)]
+    pub extra_tanks: Vec<GenericTank>,
+    #[serde(default)]
+    pub rcs_quad_indices: Vec<u8>,
+    #[serde(default)]
+    pub thruster_pulses: Vec<u64>,
+    #[serde(default)]
+    pub thruster_test_fire_timer_s: Vec<f64>,
+    #[serde(default = "default_true_prop")]
+    pub main_feed_open: bool,
+    #[serde(default)]
+    pub main_feed_drop_bar: f64,
+}
+
+fn default_throttle_min() -> f64 {
+    crate::constants::VR900_THROTTLE_MIN
+}
+fn default_true_prop() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -596,7 +801,7 @@ impl PropulsionSystem {
             spec.lox_volume_m3,
             92.0,
             spec.lox_tank_pos_body_m,
-            [1.0, 0.0, 0.0], // vented via opposing starboard/port ports (net torque ~0 unless asymmetric)
+            [1.0, 0.0, 0.0],
         );
         let lch4 = CryoTank::new(
             "lch4_main",
@@ -647,12 +852,107 @@ impl PropulsionSystem {
             last_burn_reason: "READY".to_owned(),
             last_main_mdot_kg_s: 0.0,
             last_rcs_mdot_kg_s: 0.0,
+            throttle_min: crate::constants::VR900_THROTTLE_MIN,
+            slosh: PropellantSloshState::default(),
+            extra_tanks: Vec::new(),
+            rcs_quad_indices: Vec::new(),
+            thruster_pulses: vec![0; 16],
+            thruster_test_fire_timer_s: vec![0.0; 16],
+            main_feed_open: true,
+            main_feed_drop_bar: 0.0,
         }
+    }
+
+    pub fn from_craft(
+        pkg: &crate::craft::CraftPackage,
+        start_chilled: bool,
+        start_settled: bool,
+    ) -> Self {
+        let spec = pkg.to_vehicle_spec();
+        let mut p = Self::from_spec(&spec, start_chilled, start_settled);
+        let s = &pkg.systems;
+        p.throttle_min = s.engine.throttle_min.clamp(0.05, 1.0);
+        if let Some(ox) = s.tanks.iter().find(|t| t.role == "main_ox") {
+            p.lox.id = ox.id.clone();
+            p.lox.prv_crack_bar = ox.prv_crack_bar;
+            p.lox.prv_reseat_bar = ox.prv_reseat_bar;
+            p.lox.vent_dir_body = ox.vent_dir_body;
+            p.lox.temp_k = ox.initial_temp_k;
+            p.lox.surface_film_temp_k = ox.initial_temp_k;
+            p.lox.recompute_pressure();
+        } else {
+            p.lox.liquid_kg = 0.0;
+            p.lox.vapor_kg = 0.0;
+            p.lox.ullage_he_kg = 0.0;
+            p.lox.residual_trapped_kg = 0.0;
+        }
+        if let Some(fu) = s.tanks.iter().find(|t| t.role == "main_fuel") {
+            p.lch4.id = fu.id.clone();
+            p.lch4.prv_crack_bar = fu.prv_crack_bar;
+            p.lch4.prv_reseat_bar = fu.prv_reseat_bar;
+            p.lch4.vent_dir_body = fu.vent_dir_body;
+            p.lch4.temp_k = fu.initial_temp_k;
+            p.lch4.surface_film_temp_k = fu.initial_temp_k;
+            p.lch4.recompute_pressure();
+        } else {
+            p.lch4.liquid_kg = 0.0;
+            p.lch4.vapor_kg = 0.0;
+            p.lch4.ullage_he_kg = 0.0;
+            p.lch4.residual_trapped_kg = 0.0;
+        }
+        p.extra_tanks = s
+            .tanks
+            .iter()
+            .filter(|t| t.role == "aux")
+            .map(|t| {
+                let pos = pkg
+                    .hardpoints
+                    .find(&t.hardpoint_id)
+                    .map(|h| h.pos_body_m)
+                    .unwrap_or([0.0; 3]);
+                let liq = (t.initial_mass_kg - t.initial_vapor_kg).max(0.0);
+                GenericTank {
+                    id: t.id.clone(),
+                    hardpoint_id: t.hardpoint_id.clone(),
+                    resource: t.resource,
+                    role: t.role.clone(),
+                    liquid_kg: liq,
+                    vapor_kg: t.initial_vapor_kg.max(0.0),
+                    ullage_he_kg: t.initial_ullage_he_kg.max(0.0),
+                    residual_trapped_kg: t.initial_mass_kg * t.residual_fraction,
+                    volume_m3: t.volume_m3.max(0.02),
+                    temp_k: t.initial_temp_k,
+                    pressure_bar: if t.resource == ResourceId::Lh2 { 2.0 } else { 18.0 },
+                    pos_body_m: pos,
+                    prv_crack_bar: t.prv_crack_bar,
+                    prv_reseat_bar: t.prv_reseat_bar,
+                    prv_open: false,
+                    boiloff_rate_kg_s: 0.0,
+                    cumulative_boiloff_kg: 0.0,
+                }
+            })
+            .collect();
+        p.rcs_quad_indices = s.rcs_thrusters.iter().map(|r| r.quad_index.min(3)).collect();
+        p.thruster_pulses = vec![0; s.rcs_thrusters.len()];
+        p.thruster_test_fire_timer_s = vec![0.0; s.rcs_thrusters.len()];
+        p
+    }
+
+    pub fn extra_prop_total_kg(&self) -> f64 {
+        self.extra_tanks.iter().map(|t| t.total_mass_kg()).sum()
     }
 
     /// O/F-limited usable main propellant (excludes trapped residuals in Standard/Realistic).
     pub fn usable_main_prop_kg(&self, preset: RealismPreset) -> f64 {
         let enforce_res = !matches!(preset, RealismPreset::Simplified);
+        if self.lox.total_prop_kg() <= 1e-6 && self.lch4.total_prop_kg() <= 1e-6 {
+            return self
+                .extra_tanks
+                .iter()
+                .filter(|t| t.role == "aux")
+                .map(|t| t.usable_liquid_kg(enforce_res))
+                .sum();
+        }
         let lox_u = self.lox.usable_liquid_kg(enforce_res);
         let lch4_u = self.lch4.usable_liquid_kg(enforce_res);
         let of = self.nominal_of_ratio;
@@ -662,7 +962,13 @@ impl PropulsionSystem {
     }
 
     pub fn residual_main_prop_kg(&self) -> f64 {
-        self.lox.residual_trapped_kg + self.lch4.residual_trapped_kg
+        self.lox.residual_trapped_kg
+            + self.lch4.residual_trapped_kg
+            + self
+                .extra_tanks
+                .iter()
+                .map(|t| t.residual_trapped_kg)
+                .sum::<f64>()
     }
 
     pub fn total_ullage_he_kg(&self) -> f64 {
@@ -809,7 +1115,63 @@ impl PropulsionSystem {
             return res;
         }
 
+        if matches!(preset, RealismPreset::Realistic) && !self.main_feed_open {
+            self.engine_was_lit = false;
+            res.flameout = true;
+            self.last_burn_reason = "FEED ISOLATED".to_owned();
+            return res;
+        }
+
         let enforce_res = !matches!(preset, RealismPreset::Simplified);
+        let is_aux_monoprop = self.lox.total_prop_kg() <= 1e-6
+            && self.lch4.total_prop_kg() <= 1e-6
+            && !self.extra_tanks.is_empty();
+        if is_aux_monoprop {
+            let aux_avail = self
+                .extra_tanks
+                .iter()
+                .find(|t| t.role == "aux")
+                .map(|t| t.usable_liquid_kg(enforce_res))
+                .unwrap_or(0.0);
+            if aux_avail <= 1e-4 {
+                self.engine_was_lit = false;
+                res.flameout = true;
+                self.last_burn_reason = "PROP DEPLETED".to_owned();
+                return res;
+            }
+            if !self.engine_was_lit {
+                if matches!(preset, RealismPreset::Realistic) {
+                    if self.igniters_remaining == 0 {
+                        res.flameout = true;
+                        self.last_burn_reason = "NO IGNITERS".to_owned();
+                        return res;
+                    }
+                    self.igniters_remaining -= 1;
+                }
+                res.ignition_event = true;
+                self.engine_was_lit = true;
+            }
+            let clamped_cmd = cmd.clamp(self.throttle_min, 1.0);
+            let eff_thrust = clamped_cmd * self.main_max_thrust_n;
+            let mdot_req = eff_thrust / (self.main_isp_s * G0_M_S2);
+            let scale = if mdot_req * dt_s > aux_avail {
+                (aux_avail / (mdot_req * dt_s)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let dm = mdot_req * dt_s * scale;
+            if let Some(t) = self.extra_tanks.iter_mut().find(|t| t.role == "aux") {
+                t.liquid_kg = (t.liquid_kg - dm).max(0.0);
+            }
+            self.thrust_derate_factor = 1.0;
+            self.last_burn_reason = "NOMINAL".to_owned();
+            self.last_main_mdot_kg_s = dm / dt_s;
+            res.actual_throttle = clamped_cmd * scale;
+            res.thrust_scale = scale;
+            res.flameout = scale < 0.01;
+            return res;
+        }
+
         let lox_avail = self.lox.usable_liquid_kg(enforce_res);
         let lch4_avail = self.lch4.usable_liquid_kg(enforce_res);
         if lox_avail <= 1e-4 || lch4_avail <= 1e-4 {
@@ -846,11 +1208,15 @@ impl PropulsionSystem {
                 self.cavitation_warning = false;
             }
             if !self.is_chilled() {
-                let warm_excess = ((self.feedline_temp_k - self.feedline_chilled_threshold_k) / 100.0).clamp(0.0, 1.0);
+                let warm_excess =
+                    ((self.feedline_temp_k - self.feedline_chilled_threshold_k) / 100.0)
+                        .clamp(0.0, 1.0);
                 derate *= 1.0 - 0.35 * warm_excess;
                 reason = "WARM FEEDLINE";
             }
-            let p_min = self.lox.pressure_bar.min(self.lch4.pressure_bar);
+            let p_min = (self.lox.pressure_bar.min(self.lch4.pressure_bar)
+                - self.main_feed_drop_bar)
+                .max(0.0);
             if p_min < self.pressurization.min_feed_bar {
                 let p_fac = (p_min / self.pressurization.min_feed_bar).clamp(0.35, 1.0);
                 derate *= p_fac;
@@ -865,7 +1231,7 @@ impl PropulsionSystem {
         self.thrust_derate_factor = derate;
         self.last_burn_reason = reason.to_owned();
 
-        let clamped_cmd = cmd.clamp(crate::constants::VR900_THROTTLE_MIN, 1.0);
+        let clamped_cmd = cmd.clamp(self.throttle_min, 1.0);
         let eff_thrust = clamped_cmd * self.main_max_thrust_n * derate;
         let mdot_tot = eff_thrust / (self.main_isp_s * G0_M_S2);
         let of = self.nominal_of_ratio;
@@ -901,8 +1267,8 @@ impl PropulsionSystem {
         res
     }
 
-    /// Filter 16-thruster RCS commands through the 4-quad latch valves (isolation & stuck-open faults)
-    /// and consume cold-gas helium propellant.
+    /// Filter RCS commands through quad latch valves (isolation & stuck-open faults),
+    /// apply momentary test-fire timers, track per-thruster pulses, and consume propellant.
     pub fn filter_and_consume_rcs(
         &mut self,
         rcs_throttle: &mut [f64],
@@ -915,23 +1281,44 @@ impl PropulsionSystem {
         let mut f_sum = 0.0_f64;
         let mut pulses = 0u64;
 
+        if self.thruster_pulses.len() < rcs_throttle.len() {
+            self.thruster_pulses.resize(rcs_throttle.len(), 0);
+        }
+        if self.thruster_test_fire_timer_s.len() < rcs_throttle.len() {
+            self.thruster_test_fire_timer_s.resize(rcs_throttle.len(), 0.0);
+        }
+
         for (i, u) in rcs_throttle.iter_mut().enumerate() {
-            let quad = (i / 4).min(3);
+            let quad = self
+                .rcs_quad_indices
+                .get(i)
+                .copied()
+                .map(|q| (q as usize).min(3))
+                .unwrap_or_else(|| (i / 4).min(3));
             let valve = &self.rcs_quad_valves[quad];
+            if self.thruster_test_fire_timer_s[i] > 0.0 {
+                self.thruster_test_fire_timer_s[i] =
+                    (self.thruster_test_fire_timer_s[i] - dt_s.max(0.0)).max(0.0);
+                if valve.is_passing() && self.rcs_prop_kg > 1e-6 && !bus_blackout {
+                    *u = 1.0;
+                }
+            }
             if !valve.is_passing() || self.rcs_prop_kg <= 1e-6 {
                 *u = 0.0;
                 continue;
             }
             if (valve.is_forced_open() || self.rcs_quad_stuck_open[quad]) && i % 4 == 0 {
-                // Stuck-open thruster keeps firing even through blackout until its quad latch valve is closed.
                 *u = 1.0;
             } else if matches!(preset, RealismPreset::Realistic) && bus_blackout {
                 *u = 0.0;
             }
             *u = u.clamp(0.0, 1.0);
             if *u > 0.01 {
-                mask |= 1u16 << i;
+                if i < 16 {
+                    mask |= 1u16 << i;
+                }
                 pulses += 1;
+                self.thruster_pulses[i] += 1;
                 let f_nozzle = max_thrust_per_nozzle_n.get(i).copied().unwrap_or(4.45);
                 f_sum += *u * f_nozzle;
             }
@@ -941,7 +1328,7 @@ impl PropulsionSystem {
         let mut leak_mdot = 0.0_f64;
         for q in &self.rcs_quad_valves {
             if q.is_leaking() {
-                leak_mdot += 0.008; // 8 g/s leak until isolated
+                leak_mdot += 0.008;
             }
         }
 

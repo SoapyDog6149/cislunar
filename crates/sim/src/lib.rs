@@ -11,6 +11,7 @@ pub mod actuators;
 pub mod attitude_ctrl;
 pub mod config;
 pub mod constants;
+pub mod craft;
 pub mod dynamics;
 pub mod ephemeris;
 pub mod frames;

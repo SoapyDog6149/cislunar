@@ -28,7 +28,10 @@ use crate::frames::{
 };
 use crate::gravity::GravityModel;
 use crate::orbit::propagate_kepler;
-use crate::systems::{RealismPreset, VehicleSystemsConfig, VehicleSystemsInput, VehicleSystemsState};
+use crate::systems::{
+    RealismPreset, VehicleSystemsConfig, VehicleSystemsExtInput, VehicleSystemsInput,
+    VehicleSystemsState,
+};
 use crate::terrain_eval::{TerrainEval, TileHeightProvider};
 
 /// Flight phase of the closed-loop 6-DOF PDI -> Touchdown simulation.
@@ -373,6 +376,8 @@ pub struct PdiDescentSim<P: TileHeightProvider> {
     last_systems_step_ms: f64,
     last_parasitic_force_body_n: [f64; 3],
     last_parasitic_torque_body_nm: [f64; 3],
+    base_footpad_z_m: [f64; 6],
+    prev_omega_body: [f64; 3],
 }
 
 impl<P: TileHeightProvider> PdiDescentSim<P> {
@@ -510,6 +515,15 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             last_systems_step_ms: 0.0,
             last_parasitic_force_body_n: [0.0; 3],
             last_parasitic_torque_body_nm: [0.0; 3],
+            base_footpad_z_m: [
+                FOOTPADS_BODY_M[0][2],
+                FOOTPADS_BODY_M[1][2],
+                FOOTPADS_BODY_M[2][2],
+                FOOTPADS_BODY_M[3][2],
+                FOOTPADS_BODY_M[4][2],
+                FOOTPADS_BODY_M[5][2],
+            ],
+            prev_omega_body: [0.0; 3],
         }
     }
 
@@ -722,6 +736,36 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
         self.last_parasitic_torque_body_nm = [0.0; 3];
     }
 
+    /// Configure vehicle geometry, RCS, TVC, contact probes, and full systems graph from a `CraftPackage`.
+    pub fn enable_craft_package(
+        &mut self,
+        pkg: &crate::craft::CraftPackage,
+        preset: RealismPreset,
+        start_chilled: bool,
+        start_settled: bool,
+    ) {
+        self.vehicle.rcs = pkg.to_rcs_layout();
+        self.vehicle.tvc = pkg.to_tvc_geometry();
+        self.contact_probes = pkg.to_contact_probes();
+        for i in 0..6 {
+            self.base_footpad_z_m[i] = pkg
+                .systems
+                .landing_legs
+                .get(i)
+                .map(|l| l.footpad_body_m[2])
+                .unwrap_or(FOOTPADS_BODY_M[i][2]);
+        }
+        let mut sys = VehicleSystemsState::from_craft_package(pkg, preset, start_chilled, start_settled);
+        sys.last_jd_utc = self.current_jd_utc();
+        self.state.main_prop_kg = sys.mass_ledger.main_prop_total_kg();
+        self.state.he_kg = sys.mass_ledger.he_and_rcs_total_kg();
+        self.systems = Some(sys);
+        self.last_systems_step_ms = 0.0;
+        self.last_parasitic_force_body_n = [0.0; 3];
+        self.last_parasitic_torque_body_nm = [0.0; 3];
+        self.prev_omega_body = [0.0; 3];
+    }
+
     pub fn set_systems_realism(&mut self, preset: RealismPreset) {
         if let Some(ref mut sys) = self.systems {
             sys.config.preset = preset;
@@ -821,7 +865,7 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             let sun_dir_mci = lunar_sky(jd_utc).sun_dir;
             let t0 = std::time::Instant::now();
             let sys = self.systems.as_mut().expect("systems checked Some");
-            let out = sys.step(
+            let out = sys.step_with_ext(
                 dt_s,
                 &VehicleSystemsInput {
                     jd_utc,
@@ -836,6 +880,12 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                     active_rcs_mask: 0,
                     settling_rcs_active: false,
                     footpad_normal_forces_n: [0.0; 6],
+                },
+                &VehicleSystemsExtInput {
+                    alpha_body: [0.0; 3],
+                    terrain_ground_h_m: local_g,
+                    landed_contacts: 0,
+                    rw_torque_req_body_nm: [0.0; 3],
                 },
             );
             self.last_systems_step_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1293,10 +1343,13 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             if self.systems.is_some() {
                 let jd_utc = self.current_jd_utc();
                 let sun_dir_mci = lunar_sky(jd_utc).sun_dir;
-                let mut max_f = [4.45_f64; 16];
-                for (i, t) in self.vehicle.rcs.thrusters.iter().enumerate().take(16) {
-                    max_f[i] = t.max_thrust_n;
-                }
+                let max_f: Vec<f64> = self
+                    .vehicle
+                    .rcs
+                    .thrusters
+                    .iter()
+                    .map(|t| t.max_thrust_n)
+                    .collect();
                 let prev_gimbal = self.last_gimbal_rad;
                 let gimbal_activity = ((gimbal.delta_p_rad - prev_gimbal.0).abs()
                     + (gimbal.delta_y_rad - prev_gimbal.1).abs())
@@ -1386,7 +1439,13 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                     let dm = (0.010 * PHYSICS_DT_S).min(sys.propulsion.rcs_prop_kg);
                     sys.propulsion.rcs_prop_kg = (sys.propulsion.rcs_prop_kg - dm).max(0.0);
                 }
-                let out = sys.step(
+                let alpha_body = [
+                    (w2.x - self.prev_omega_body[0]) / PHYSICS_DT_S,
+                    (w2.y - self.prev_omega_body[1]) / PHYSICS_DT_S,
+                    (w2.z - self.prev_omega_body[2]) / PHYSICS_DT_S,
+                ];
+                self.prev_omega_body = [w2.x, w2.y, w2.z];
+                let out = sys.step_with_ext(
                     PHYSICS_DT_S,
                     &VehicleSystemsInput {
                         jd_utc,
@@ -1401,6 +1460,12 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                         active_rcs_mask: rcs_mask,
                         settling_rcs_active: settling_rcs,
                         footpad_normal_forces_n: [0.0; 6],
+                    },
+                    &VehicleSystemsExtInput {
+                        alpha_body,
+                        terrain_ground_h_m: lg2,
+                        landed_contacts: 0,
+                        rw_torque_req_body_nm: [0.0; 3],
                     },
                 );
                 self.last_systems_step_ms = (sys_elapsed_pre + t1.elapsed()).as_secs_f64() * 1000.0;
@@ -1625,10 +1690,13 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
         let (actual_throttle, rcs_firing) = if self.systems.is_some() {
             let jd_utc = self.current_jd_utc();
             let sun_dir_mci = lunar_sky(jd_utc).sun_dir;
-            let mut max_f = [4.45_f64; 16];
-            for (i, t) in self.vehicle.rcs.thrusters.iter().enumerate().take(16) {
-                max_f[i] = t.max_thrust_n;
-            }
+            let max_f: Vec<f64> = self
+                .vehicle
+                .rcs
+                .thrusters
+                .iter()
+                .map(|t| t.max_thrust_n)
+                .collect();
             let prev_f_ext = self.last_parasitic_force_body_n;
             let prev_tau_ext = self.last_parasitic_torque_body_nm;
 
@@ -1697,7 +1765,13 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             let q2 = self.state.attitude;
             let w2 = self.state.omega_body.0;
             let sys = self.systems.as_mut().expect("systems checked Some");
-            let out = sys.step(
+            let alpha_body = [
+                (w2.x - self.prev_omega_body[0]) / PHYSICS_DT_S,
+                (w2.y - self.prev_omega_body[1]) / PHYSICS_DT_S,
+                (w2.z - self.prev_omega_body[2]) / PHYSICS_DT_S,
+            ];
+            self.prev_omega_body = [w2.x, w2.y, w2.z];
+            let out = sys.step_with_ext(
                 PHYSICS_DT_S,
                 &VehicleSystemsInput {
                     jd_utc,
@@ -1712,6 +1786,12 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                     active_rcs_mask: filt_mask,
                     settling_rcs_active: false,
                     footpad_normal_forces_n: [0.0; 6],
+                },
+                &VehicleSystemsExtInput {
+                    alpha_body,
+                    terrain_ground_h_m: self.cached_ground_h_m,
+                    landed_contacts: 0,
+                    rw_torque_req_body_nm: [0.0; 3],
                 },
             );
             self.last_systems_step_ms = (sys_elapsed_pre + t1.elapsed()).as_secs_f64() * 1000.0;
@@ -1826,7 +1906,7 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
         if let Some(ref sys) = self.systems {
             let shorten = sys.health.crush_core.leg_shortening_m();
             for i in 0..6.min(self.contact_probes.len()) {
-                self.contact_probes[i].pos_body_m[2] = FOOTPADS_BODY_M[i][2] + shorten[i];
+                self.contact_probes[i].pos_body_m[2] = self.base_footpad_z_m[i] + shorten[i];
             }
         }
         if self.manual_input.active {
@@ -1861,10 +1941,13 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                 if self.systems.is_some() {
                     let jd_utc = self.current_jd_utc();
                     let sun_dir_mci = lunar_sky(jd_utc).sun_dir;
-                    let mut max_f = [4.45_f64; 16];
-                    for (i, t) in self.vehicle.rcs.thrusters.iter().enumerate().take(16) {
-                        max_f[i] = t.max_thrust_n;
-                    }
+                    let max_f: Vec<f64> = self
+                        .vehicle
+                        .rcs
+                        .thrusters
+                        .iter()
+                        .map(|t| t.max_thrust_n)
+                        .collect();
                     let prev_gimbal = self.last_gimbal_rad;
                     let gimbal_activity = ((gimbal.delta_p_rad - prev_gimbal.0).abs()
                         + (gimbal.delta_y_rad - prev_gimbal.1).abs())
@@ -2071,7 +2154,13 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                     let dm = (0.010 * PHYSICS_DT_S).min(sys.propulsion.rcs_prop_kg);
                     sys.propulsion.rcs_prop_kg = (sys.propulsion.rcs_prop_kg - dm).max(0.0);
                 }
-                let out = sys.step(
+                let alpha_body = [
+                    (omega_now[0] - self.prev_omega_body[0]) / PHYSICS_DT_S,
+                    (omega_now[1] - self.prev_omega_body[1]) / PHYSICS_DT_S,
+                    (omega_now[2] - self.prev_omega_body[2]) / PHYSICS_DT_S,
+                ];
+                self.prev_omega_body = omega_now;
+                let out = sys.step_with_ext(
                     PHYSICS_DT_S,
                     &VehicleSystemsInput {
                         jd_utc,
@@ -2087,6 +2176,12 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                         settling_rcs_active: settling_rcs,
                         footpad_normal_forces_n: st.footpad_normal_forces_n,
                     },
+                    &VehicleSystemsExtInput {
+                        alpha_body,
+                        terrain_ground_h_m: gz_c,
+                        landed_contacts: st.active_contacts,
+                        rw_torque_req_body_nm: [0.0; 3],
+                    },
                 );
                 self.last_systems_step_ms = (sys_elapsed_pre + t1.elapsed()).as_secs_f64() * 1000.0;
                 self.last_parasitic_force_body_n = out.parasitic_force_body_n;
@@ -2095,7 +2190,7 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                 self.state.he_kg = sys.mass_ledger.he_and_rcs_total_kg();
                 let shorten = sys.health.crush_core.leg_shortening_m();
                 for i in 0..6.min(self.contact_probes.len()) {
-                    self.contact_probes[i].pos_body_m[2] = FOOTPADS_BODY_M[i][2] + shorten[i];
+                    self.contact_probes[i].pos_body_m[2] = self.base_footpad_z_m[i] + shorten[i];
                 }
             }
 
@@ -2212,7 +2307,13 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             let sun_dir_mci = lunar_sky(jd_utc).sun_dir;
             let t0 = std::time::Instant::now();
             let sys = self.systems.as_mut().expect("systems checked Some");
-            let out = sys.step(
+            let alpha_body = [
+                (omega_now[0] - self.prev_omega_body[0]) / PHYSICS_DT_S,
+                (omega_now[1] - self.prev_omega_body[1]) / PHYSICS_DT_S,
+                (omega_now[2] - self.prev_omega_body[2]) / PHYSICS_DT_S,
+            ];
+            self.prev_omega_body = omega_now;
+            let out = sys.step_with_ext(
                 PHYSICS_DT_S,
                 &VehicleSystemsInput {
                     jd_utc,
@@ -2228,6 +2329,12 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                     settling_rcs_active: false,
                     footpad_normal_forces_n: footpad_f,
                 },
+                &VehicleSystemsExtInput {
+                    alpha_body,
+                    terrain_ground_h_m: gz_c,
+                    landed_contacts: st.active_contacts,
+                    rw_torque_req_body_nm: [0.0; 3],
+                },
             );
             self.last_systems_step_ms = t0.elapsed().as_secs_f64() * 1000.0;
             self.last_parasitic_force_body_n = out.parasitic_force_body_n;
@@ -2236,7 +2343,7 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             self.state.he_kg = sys.mass_ledger.he_and_rcs_total_kg();
             let shorten = sys.health.crush_core.leg_shortening_m();
             for i in 0..6.min(self.contact_probes.len()) {
-                self.contact_probes[i].pos_body_m[2] = FOOTPADS_BODY_M[i][2] + shorten[i];
+                self.contact_probes[i].pos_body_m[2] = self.base_footpad_z_m[i] + shorten[i];
             }
         }
 

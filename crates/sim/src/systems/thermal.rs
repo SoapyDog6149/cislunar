@@ -1,6 +1,7 @@
-//! 12-node coupled lumped Thermal Control System (TCS) using semi-implicit stabilized
-//! integration so stiff T^4 radiation & conduction modes remain unconditionally stable
-//! from 200 Hz descent physics through 1000x orbital warp and 28-day lunar day/night soaks.
+//! 12-node coupled lumped Thermal Control System (TCS) plus per-face attitude-coupled
+//! MLI/radiator surfaces using semi-implicit stabilized integration so stiff T^4 radiation
+//! and conduction modes remain unconditionally stable from 200 Hz descent physics through
+//! 1000x orbital warp and 28-day lunar day/night soaks.
 
 use serde::{Deserialize, Serialize};
 
@@ -80,6 +81,26 @@ pub struct ThermalNode {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ThermalFaceState {
+    pub id: String,
+    pub hardpoint_id: String,
+    pub surface_kind: String,
+    pub area_m2: f64,
+    pub alpha_solar: f64,
+    pub eps_ir: f64,
+    pub heat_cap_j_k: f64,
+    pub normal_body: [f64; 3],
+    pub bus_conductance_w_k: f64,
+    pub temp_k: f64,
+    pub q_solar_w: f64,
+    pub q_lunar_ir_w: f64,
+    pub q_lunar_albedo_w: f64,
+    pub q_earthshine_w: f64,
+    pub q_rad_w: f64,
+    pub net_q_w: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ThermalState {
     pub nodes: Vec<ThermalNode>,
     pub radiator_damage_frac: f64,
@@ -91,6 +112,12 @@ pub struct ThermalState {
     pub lunar_view_factor: f64,
     pub thermal_cycles_count: u32,
     prev_hull_hot: bool,
+    #[serde(default)]
+    pub faces: Vec<ThermalFaceState>,
+    #[serde(default)]
+    pub dust_coating_frac: f64,
+    #[serde(default)]
+    pub footpad_cond_q_w: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -106,6 +133,25 @@ pub struct ThermalStepInput {
     pub lox_temp_k: f64,
     pub lch4_temp_k: f64,
     pub cryocooler_w: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ThermalAttitudeExt {
+    pub quat_body_to_mci: [f64; 4],
+    pub earth_dir_mci: [f64; 3],
+    pub dust_coating_frac: f64,
+    pub landed_contacts: usize,
+}
+
+impl Default for ThermalAttitudeExt {
+    fn default() -> Self {
+        Self {
+            quat_body_to_mci: [1.0, 0.0, 0.0, 0.0],
+            earth_dir_mci: [1.0, 0.0, 0.0],
+            dust_coating_frac: 0.0,
+            landed_contacts: 0,
+        }
+    }
 }
 
 impl Default for ThermalState {
@@ -154,7 +200,42 @@ impl ThermalState {
             lunar_view_factor: 0.35,
             thermal_cycles_count: 0,
             prev_hull_hot: true,
+            faces: Vec::new(),
+            dust_coating_frac: 0.0,
+            footpad_cond_q_w: 0.0,
         }
+    }
+
+    pub fn from_craft(pkg: &crate::craft::CraftPackage) -> Self {
+        let mut s = Self::nova_c_nominal();
+        s.faces = pkg
+            .systems
+            .thermal_faces
+            .iter()
+            .map(|f| {
+                let n = f.normal_body;
+                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-9);
+                ThermalFaceState {
+                    id: f.id.clone(),
+                    hardpoint_id: f.hardpoint_id.clone(),
+                    surface_kind: f.surface_kind.clone(),
+                    area_m2: f.area_m2.max(0.01),
+                    alpha_solar: f.alpha_solar.clamp(0.01, 0.99),
+                    eps_ir: f.eps_ir.clamp(0.01, 0.99),
+                    heat_cap_j_k: f.heat_cap_j_k.max(100.0),
+                    normal_body: [n[0] / len, n[1] / len, n[2] / len],
+                    bus_conductance_w_k: f.bus_conductance_w_k.max(0.0),
+                    temp_k: f.initial_temp_k.clamp(55.0, 440.0),
+                    q_solar_w: 0.0,
+                    q_lunar_ir_w: 0.0,
+                    q_lunar_albedo_w: 0.0,
+                    q_earthshine_w: 0.0,
+                    q_rad_w: 0.0,
+                    net_q_w: 0.0,
+                }
+            })
+            .collect();
+        s
     }
 
     pub fn node(&self, id: ThermalNodeId) -> &ThermalNode {
@@ -163,6 +244,10 @@ impl ThermalState {
 
     pub fn temp_k(&self, id: ThermalNodeId) -> f64 {
         self.nodes[id as usize].temp_k
+    }
+
+    pub fn face(&self, id: &str) -> Option<&ThermalFaceState> {
+        self.faces.iter().find(|f| f.id == id)
     }
 
     /// Normalized engine bell radiative glow [0, 1] matching `render::plume::BellThermalState`.
@@ -223,12 +308,25 @@ impl ThermalState {
         sum_w
     }
 
-    /// Semi-implicit stabilized multi-node thermal integration.
-    /// Guarantees bounded, NaN-free temperatures across both 200 Hz physics and 28-day soak steps.
+    /// Backwards-compatible step delegating to `step_attitude` with identity attitude.
     pub fn step(&mut self, dt_s: f64, preset: RealismPreset, inp: ThermalStepInput) {
+        self.step_attitude(dt_s, preset, inp, ThermalAttitudeExt::default());
+    }
+
+    /// Semi-implicit stabilized multi-node + per-face attitude-coupled thermal integration.
+    /// Guarantees bounded, NaN-free temperatures across both 200 Hz physics and 28-day soak steps.
+    pub fn step_attitude(
+        &mut self,
+        dt_s: f64,
+        preset: RealismPreset,
+        inp: ThermalStepInput,
+        ext: ThermalAttitudeExt,
+    ) {
         if dt_s <= 0.0 {
             return;
         }
+        self.dust_coating_frac = ext.dust_coating_frac.clamp(0.0, 0.35);
+
         // Sync bulk cryo tank node temperatures from two-phase propulsion system.
         self.nodes[ThermalNodeId::LoxTank as usize].temp_k = inp.lox_temp_k;
         self.nodes[ThermalNodeId::Lch4Tank as usize].temp_k = inp.lch4_temp_k;
@@ -240,15 +338,28 @@ impl ThermalState {
             .sqrt()
             .max(MOON_RADIUS_M);
         let r_hat = [inp.pos_mci[0] / r, inp.pos_mci[1] / r, inp.pos_mci[2] / r];
+        let nadir_hat = [-r_hat[0], -r_hat[1], -r_hat[2]];
         let sn = (inp.sun_dir_mci[0] * inp.sun_dir_mci[0]
             + inp.sun_dir_mci[1] * inp.sun_dir_mci[1]
             + inp.sun_dir_mci[2] * inp.sun_dir_mci[2])
             .sqrt()
             .max(1e-9);
-        let cos_subsolar = (r_hat[0] * inp.sun_dir_mci[0]
-            + r_hat[1] * inp.sun_dir_mci[1]
-            + r_hat[2] * inp.sun_dir_mci[2])
-            / sn;
+        let sun_hat = [
+            inp.sun_dir_mci[0] / sn,
+            inp.sun_dir_mci[1] / sn,
+            inp.sun_dir_mci[2] / sn,
+        ];
+        let en = (ext.earth_dir_mci[0] * ext.earth_dir_mci[0]
+            + ext.earth_dir_mci[1] * ext.earth_dir_mci[1]
+            + ext.earth_dir_mci[2] * ext.earth_dir_mci[2])
+            .sqrt()
+            .max(1e-9);
+        let earth_hat = [
+            ext.earth_dir_mci[0] / en,
+            ext.earth_dir_mci[1] / en,
+            ext.earth_dir_mci[2] / en,
+        ];
+        let cos_subsolar = r_hat[0] * sun_hat[0] + r_hat[1] * sun_hat[1] + r_hat[2] * sun_hat[2];
         let sin_a = (MOON_RADIUS_M / r).clamp(0.0, 1.0);
         let f_moon = 0.5 * (1.0 - (1.0 - sin_a * sin_a).max(0.0).sqrt());
         let t_moon = 100.0 + 290.0 * cos_subsolar.max(0.0).powf(0.25);
@@ -259,6 +370,7 @@ impl ThermalState {
             self.q_in_lox_w = 0.0;
             self.q_in_lch4_w = 0.0;
             self.total_heater_w = 0.0;
+            self.footpad_cond_q_w = 0.0;
             return;
         }
 
@@ -267,6 +379,12 @@ impl ThermalState {
         let h = dt_s / n_sub as f64;
         let vis = inp.eclipse_vis.clamp(0.0, 1.0);
         let rad_eff = (1.0 - self.radiator_damage_frac.clamp(0.0, 0.95)).max(0.05);
+        let dust = self.dust_coating_frac;
+        let footpad_g = if ext.landed_contacts > 0 {
+            0.65 * (ext.landed_contacts.min(6) as f64 / 6.0)
+        } else {
+            0.0
+        };
 
         let mut q_lox_acc = 0.0;
         let mut q_lch4_acc = 0.0;
@@ -283,80 +401,183 @@ impl ThermalState {
             let t_copv = self.nodes[6].temp_k;
             let t_chm = self.nodes[7].temp_k;
 
-            // Louvered radiator opens smoothly between 275 K and 310 K to regulate avionics & battery.
             let louver = ((t_avn - 268.0) / 36.0).clamp(0.08, 0.92);
             self.radiator_louver_open = louver;
 
-            // Environment fluxes
-            let q_lunar_ir_hull = f_moon * 0.85 * 9.5 * SIGMA_SB * (t_moon.powi(4) - t_hull.powi(4)).max(-1500.0).min(1500.0);
-            let q_lunar_alb_hull = f_moon * 0.24 * 9.5 * SOLAR_FLUX_W_M2 * LUNAR_ALBEDO * cos_subsolar.max(0.0) * vis;
+            // Attitude-coupled per-face exterior MLI/radiator exchange
+            let mut q_faces_to_hull = 0.0;
+            let mut j_faces_to_hull = 0.0;
+            let mut q_faces_to_avn = 0.0;
+            let mut j_faces_to_avn = 0.0;
+            for f in &mut self.faces {
+                let n_world = quat_rotate(ext.quat_body_to_mci, f.normal_body);
+                let cos_sun = (n_world[0] * sun_hat[0]
+                    + n_world[1] * sun_hat[1]
+                    + n_world[2] * sun_hat[2])
+                    .max(0.0);
+                let cos_nadir = n_world[0] * nadir_hat[0]
+                    + n_world[1] * nadir_hat[1]
+                    + n_world[2] * nadir_hat[2];
+                let f_moon_face = (f_moon * 0.5 * (1.0 + cos_nadir)).clamp(0.0, 1.0);
+                let cos_earth = (n_world[0] * earth_hat[0]
+                    + n_world[1] * earth_hat[1]
+                    + n_world[2] * earth_hat[2])
+                    .max(0.0);
 
-            // 1. OuterHullMli (MLI alpha=0.14, eps=0.06, effective exterior area 9.5 m^2)
+                let alpha_eff = (f.alpha_solar + 0.35 * dust).min(0.92);
+                let eps_eff = (f.eps_ir * (1.0 - 0.15 * dust)).max(0.04);
+
+                let q_sun = alpha_eff * f.area_m2 * SOLAR_FLUX_W_M2 * cos_sun * vis;
+                let q_alb = alpha_eff
+                    * f.area_m2
+                    * f_moon_face
+                    * SOLAR_FLUX_W_M2
+                    * LUNAR_ALBEDO
+                    * cos_subsolar.max(0.0)
+                    * vis;
+                let q_ir = eps_eff
+                    * f.area_m2
+                    * f_moon_face
+                    * SIGMA_SB
+                    * (t_moon.powi(4) - f.temp_k.powi(4)).clamp(-800.0, 800.0);
+                let q_earth = alpha_eff * f.area_m2 * 0.14 * cos_earth;
+                let q_rad_k = eps_eff * f.area_m2 * (1.0 - f_moon_face) * SIGMA_SB;
+                let q_rad = q_rad_k * (f.temp_k.powi(4) - T_SPACE_K.powi(4));
+
+                let is_rad = f.surface_kind == "radiator";
+                let (t_bus, eff_g) = if is_rad {
+                    (t_avn, f.bus_conductance_w_k * louver * rad_eff)
+                } else {
+                    (t_hull, f.bus_conductance_w_k)
+                };
+                let q_cond = eff_g * (t_bus - f.temp_k);
+                let q_net = q_sun + q_alb + q_ir + q_earth - q_rad + q_cond;
+                let j_face = 4.0 * q_rad_k * f.temp_k.powi(3) + eff_g;
+
+                f.q_solar_w = q_sun;
+                f.q_lunar_albedo_w = q_alb;
+                f.q_lunar_ir_w = q_ir;
+                f.q_earthshine_w = q_earth;
+                f.q_rad_w = q_rad;
+                f.net_q_w = q_net;
+                let dt_k = (h * q_net) / (f.heat_cap_j_k + h * j_face.max(0.0));
+                f.temp_k = (f.temp_k + dt_k).clamp(55.0, 440.0);
+
+                if is_rad {
+                    q_faces_to_avn -= q_cond;
+                    j_faces_to_avn += eff_g;
+                } else {
+                    q_faces_to_hull -= q_cond;
+                    j_faces_to_hull += eff_g;
+                }
+            }
+
+            // Footpad-to-regolith conduction during LANDED_REST / surface contact
+            let q_footpad = footpad_g * (t_moon - t_hull);
+            self.footpad_cond_q_w = q_footpad;
+
+            // Environment fluxes on lumped bus nodes
+            let q_lunar_ir_hull = f_moon
+                * 0.85
+                * 9.5
+                * SIGMA_SB
+                * (t_moon.powi(4) - t_hull.powi(4)).clamp(-1500.0, 1500.0);
+            let q_lunar_alb_hull =
+                f_moon * 0.24 * 9.5 * SOLAR_FLUX_W_M2 * LUNAR_ALBEDO * cos_subsolar.max(0.0) * vis;
+
             let q_sun_hull = 0.14 * 3.8 * SOLAR_FLUX_W_M2 * vis;
             let q_rad_hull_k = 0.06 * 9.5 * SIGMA_SB;
-            let g_hull_lox = 0.042; // W/K MLI + low-conductivity struts
+            let g_hull_lox = 0.042;
             let g_hull_lch4 = 0.032;
             let g_hull_avn = 0.62;
             let g_hull_copv = 0.24;
             let g_hull_arr = 0.45;
-            let q_hull = q_sun_hull + q_lunar_ir_hull + q_lunar_alb_hull
+            let q_hull = q_sun_hull
+                + q_lunar_ir_hull
+                + q_lunar_alb_hull
+                + q_footpad
+                + q_faces_to_hull
                 - q_rad_hull_k * (t_hull.powi(4) - T_SPACE_K.powi(4))
                 + g_hull_avn * (t_avn - t_hull)
                 + g_hull_copv * (t_copv - t_hull)
                 + g_hull_arr * (t_arr - t_hull)
                 + g_hull_lox * (t_lox - t_hull)
                 + g_hull_lch4 * (t_lch4 - t_hull);
-            let j_hull = 4.0 * q_rad_hull_k * t_hull.powi(3) + g_hull_avn + g_hull_copv + g_hull_arr + g_hull_lox + g_hull_lch4;
+            let j_hull = 4.0 * q_rad_hull_k * t_hull.powi(3)
+                + footpad_g
+                + j_faces_to_hull
+                + g_hull_avn
+                + g_hull_copv
+                + g_hull_arr
+                + g_hull_lox
+                + g_hull_lch4;
 
-            // 2. SolarArrays (alpha=0.82, eps=0.84, area=2.6 m^2 double-sided)
-            let q_sun_arr = 0.82 * 1.45 * SOLAR_FLUX_W_M2 * vis;
-            let q_alb_arr = f_moon * 0.60 * 1.45 * SOLAR_FLUX_W_M2 * LUNAR_ALBEDO * cos_subsolar.max(0.0) * vis;
-            let q_ir_arr = f_moon * 0.45 * 2.6 * SIGMA_SB * (t_moon.powi(4) - t_arr.powi(4)).clamp(-600.0, 600.0);
+            // SolarArrays
+            let q_sun_arr = (0.82 + 0.08 * dust) * 1.45 * SOLAR_FLUX_W_M2 * vis;
+            let q_alb_arr =
+                f_moon * 0.60 * 1.45 * SOLAR_FLUX_W_M2 * LUNAR_ALBEDO * cos_subsolar.max(0.0) * vis;
+            let q_ir_arr = f_moon
+                * 0.45
+                * 2.6
+                * SIGMA_SB
+                * (t_moon.powi(4) - t_arr.powi(4)).clamp(-600.0, 600.0);
             let q_rad_arr_k = 0.84 * 2.6 * SIGMA_SB;
             let q_arr = q_sun_arr + q_alb_arr + q_ir_arr
                 - q_rad_arr_k * (t_arr.powi(4) - T_SPACE_K.powi(4))
                 + g_hull_arr * (t_hull - t_arr);
             let j_arr = 4.0 * q_rad_arr_k * t_arr.powi(3) + g_hull_arr;
 
-            // 3. AvionicsBay (radiator + waste heat + thermostat heater)
+            // AvionicsBay
             let rad_area_eff = 0.95 * louver * rad_eff;
             let q_rad_avn_k = 0.86 * rad_area_eff * SIGMA_SB;
             let g_avn_bat = 1.65;
-            let q_avn = inp.avionics_waste_w + self.nodes[2].heater_w
+            let q_avn = inp.avionics_waste_w + self.nodes[2].heater_w + q_faces_to_avn
                 - q_rad_avn_k * (t_avn.powi(4) - T_SPACE_K.powi(4))
                 + g_hull_avn * (t_hull - t_avn)
                 + g_avn_bat * (t_bat - t_avn)
                 + 0.012 * (t_chm - t_avn);
-            let j_avn = 4.0 * q_rad_avn_k * t_avn.powi(3) + g_hull_avn + g_avn_bat + 0.012;
+            let j_avn = 4.0 * q_rad_avn_k * t_avn.powi(3)
+                + j_faces_to_avn
+                + g_hull_avn
+                + g_avn_bat
+                + 0.012;
 
-            // 4. BatteryPack (strongly coupled to avionics bay + dedicated survival heater)
-            let q_bat = inp.battery_joule_w + self.nodes[3].heater_w
+            // BatteryPack
+            let q_bat = inp.battery_joule_w
+                + self.nodes[3].heater_w
                 + g_avn_bat * (t_avn - t_bat)
                 + 0.14 * (t_hull - t_bat);
             let j_bat = g_avn_bat + 0.14;
 
-            // 5-6. Cryo tank heat leaks (returned to propulsion_sys for two-phase boiloff!)
+            // Cryo tank heat leaks
             let soak_chm_lox = 0.018 * (t_chm - t_lox).max(0.0);
             let soak_chm_lch4 = 0.012 * (t_chm - t_lch4).max(0.0);
-            // Radiative MLI leak + conductive strut leak + post-burn soakback + lunar IR factor
-            let q_in_lox = (g_hull_lox * (t_hull - t_lox) + soak_chm_lox + 1.8 * f_moon * (t_moon / 300.0)).max(0.4);
-            let q_in_lch4 = (g_hull_lch4 * (t_hull - t_lch4) + soak_chm_lch4 + 1.1 * f_moon * (t_moon / 300.0)).max(0.25);
+            let q_in_lox =
+                (g_hull_lox * (t_hull - t_lox) + soak_chm_lox + 1.8 * f_moon * (t_moon / 300.0))
+                    .max(0.4);
+            let q_in_lch4 =
+                (g_hull_lch4 * (t_hull - t_lch4) + soak_chm_lch4 + 1.1 * f_moon * (t_moon / 300.0))
+                    .max(0.25);
             q_lox_acc += q_in_lox * h;
             q_lch4_acc += q_in_lch4 * h;
 
-            // 7. COPV Helium bottle
+            // COPV Helium bottle
             let q_copv = g_hull_copv * (t_hull - t_copv) + 0.12 * (t_avn - t_copv);
             let j_copv = g_hull_copv + 0.12;
 
-            // 8. VR900 Chamber (high combustion heat when thrusting, radiative cooling in vacuum)
+            // VR900 Chamber
             let thr = inp.main_throttle.clamp(0.0, 1.0);
-            let q_comb = if thr > 0.01 { 34_000.0 * (0.45 + 0.55 * thr) } else { 0.0 };
+            let q_comb = if thr > 0.01 {
+                34_000.0 * (0.45 + 0.55 * thr)
+            } else {
+                0.0
+            };
             let q_rad_chm_k = 0.72 * 0.42 * SIGMA_SB;
-            let q_chm = q_comb - q_rad_chm_k * (t_chm.powi(4) - T_SPACE_K.powi(4))
+            let q_chm = q_comb
+                - q_rad_chm_k * (t_chm.powi(4) - T_SPACE_K.powi(4))
                 + 0.08 * (t_hull - t_chm);
             let j_chm = 4.0 * q_rad_chm_k * t_chm.powi(3) + 0.08;
 
-            // Apply semi-implicit stabilized updates: T_new = T + h * Q / (C + h * J)
             let update = |node: &mut ThermalNode, q: f64, j: f64, min_cl: f64, max_cl: f64| {
                 node.net_q_w = q;
                 let dt_k = (h * q) / (node.heat_cap_j_k + h * j.max(0.0));
@@ -371,7 +592,6 @@ impl ThermalState {
             update(&mut self.nodes[6], q_copv, j_copv, 110.0, 390.0);
             update(&mut self.nodes[7], q_chm, j_chm, 100.0, 2_200.0);
 
-            // 9-12. RCS Quad pods (localized valve/thruster firing heat + survival heaters + hull coupling)
             for qi in 0..4 {
                 let idx = ThermalNodeId::RcsQuad0 as usize + qi;
                 let t_q = self.nodes[idx].temp_k;
@@ -394,4 +614,17 @@ impl ThermalState {
             self.prev_hull_hot = hull_hot;
         }
     }
+}
+
+fn quat_rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let t = [
+        2.0 * (q[2] * v[2] - q[3] * v[1]),
+        2.0 * (q[3] * v[0] - q[1] * v[2]),
+        2.0 * (q[1] * v[1] - q[2] * v[0]),
+    ];
+    [
+        v[0] + q[0] * t[0] + (q[2] * t[2] - q[3] * t[1]),
+        v[1] + q[0] * t[1] + (q[3] * t[0] - q[1] * t[2]),
+        v[2] + q[0] * t[2] + (q[1] * t[1] - q[2] * t[0]),
+    ]
 }

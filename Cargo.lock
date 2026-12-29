@@ -239,6 +239,12 @@ dependencies = [
 [[package]]
 name = "assets-tooling"
 version = "0.1.0"
+dependencies = [
+ "gltf",
+ "serde",
+ "sim",
+ "toml",
+]
 
 [[package]]
 name = "async-broadcast"
@@ -3165,6 +3171,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]

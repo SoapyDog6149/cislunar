@@ -20,6 +20,22 @@ pub struct SolarPanelSpec {
     /// Unit outward normal in spacecraft body frame.
     pub normal_body: [f64; 3],
     pub self_shadow_factor: f64,
+    #[serde(default)]
+    pub pos_body_m: [f64; 3],
+    #[serde(default)]
+    pub sun_tracking: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SolarPanelTelemetry {
+    pub id: String,
+    pub area_m2: f64,
+    pub sun_tracking: bool,
+    pub cos_theta: f64,
+    pub self_shadow_frac: f64,
+    pub dust_loss_frac: f64,
+    pub power_w: f64,
+    pub temp_k: f64,
 }
 
 /// Extensible power generation source enum (trait-backed interface for campaign tech tree).
@@ -281,6 +297,30 @@ pub struct EpsState {
     pub rcs_actuation_w: f64,
     pub tvc_actuation_w: f64,
     pub waste_heat_avionics_w: f64,
+    #[serde(default)]
+    pub panel_telemetry: Vec<SolarPanelTelemetry>,
+    #[serde(default)]
+    pub dust_coating_frac: f64,
+    #[serde(default = "default_hull_radius")]
+    pub hull_radius_m: f64,
+    #[serde(default)]
+    pub hull_center_xy_m: [f64; 2],
+    #[serde(default = "default_hull_z_min")]
+    pub hull_z_min_m: f64,
+    #[serde(default = "default_hull_z_max")]
+    pub hull_z_max_m: f64,
+    #[serde(default)]
+    pub extra_avionics_load_w: f64,
+}
+
+fn default_hull_radius() -> f64 {
+    0.72
+}
+fn default_hull_z_min() -> f64 {
+    -1.10
+}
+fn default_hull_z_max() -> f64 {
+    2.05
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -312,6 +352,8 @@ impl EpsState {
                 efficiency: 0.295,
                 normal_body: [0.0, 0.94, 0.34],
                 self_shadow_factor: 0.98,
+                pos_body_m: [0.0, 0.028, 2.053],
+                sun_tracking: false,
             },
             SolarPanelSpec {
                 id: "sp_starboard_cant".to_owned(),
@@ -319,6 +361,8 @@ impl EpsState {
                 efficiency: 0.295,
                 normal_body: [0.76, 0.55, 0.34],
                 self_shadow_factor: 0.95,
+                pos_body_m: [0.585, 0.307, 0.286],
+                sun_tracking: false,
             },
             SolarPanelSpec {
                 id: "sp_port_cant".to_owned(),
@@ -326,6 +370,8 @@ impl EpsState {
                 efficiency: 0.295,
                 normal_body: [-0.76, 0.55, 0.34],
                 self_shadow_factor: 0.95,
+                pos_body_m: [-0.585, 0.306, 0.286],
+                sun_tracking: false,
             },
         ];
 
@@ -363,7 +409,79 @@ impl EpsState {
             rcs_actuation_w: 0.0,
             tvc_actuation_w: 0.0,
             waste_heat_avionics_w: 80.0,
+            panel_telemetry: Vec::new(),
+            dust_coating_frac: 0.0,
+            hull_radius_m: 0.72,
+            hull_center_xy_m: [0.0, 0.031],
+            hull_z_min_m: -1.10,
+            hull_z_max_m: 2.05,
+            extra_avionics_load_w: 0.0,
         }
+    }
+
+    pub fn from_craft(pkg: &crate::craft::CraftPackage) -> Self {
+        let spec = pkg.to_vehicle_spec();
+        let mut s = Self::from_spec(&spec);
+        let panels: Vec<SolarPanelSpec> = pkg
+            .systems
+            .solar_panels
+            .iter()
+            .map(|p| {
+                let n = p.normal_body;
+                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-9);
+                SolarPanelSpec {
+                    id: p.id.clone(),
+                    area_m2: p.area_m2,
+                    efficiency: p.efficiency,
+                    normal_body: [n[0] / len, n[1] / len, n[2] / len],
+                    self_shadow_factor: p.self_shadow_factor.clamp(0.0, 1.0),
+                    pos_body_m: p.pos_body_m,
+                    sun_tracking: p.sun_tracking,
+                }
+            })
+            .collect();
+        let any_tracking = panels.iter().any(|p| p.sun_tracking);
+        let mut generators = vec![PowerGeneratorKind::SolarArray {
+            panels,
+            sun_tracking: any_tracking,
+            radiation_degradation_eta: 0.992,
+        }];
+        for src in &pkg.systems.power_sources {
+            match src {
+                crate::craft::PowerSourceDef::FuelCell {
+                    max_electric_w,
+                    fuel_resource,
+                    oxidizer_kg_per_kwh,
+                    fuel_kg_per_kwh,
+                    efficiency,
+                    enabled,
+                    ..
+                } => generators.push(PowerGeneratorKind::FuelCell {
+                    max_electric_w: *max_electric_w,
+                    fuel_resource: *fuel_resource,
+                    oxidizer_kg_per_kwh: *oxidizer_kg_per_kwh,
+                    fuel_kg_per_kwh: *fuel_kg_per_kwh,
+                    efficiency: *efficiency,
+                    enabled: *enabled,
+                }),
+                crate::craft::PowerSourceDef::Rtg {
+                    base_electric_w,
+                    thermal_w,
+                    half_life_yr,
+                    ..
+                } => generators.push(PowerGeneratorKind::Rtg {
+                    base_electric_w: *base_electric_w,
+                    thermal_w: *thermal_w,
+                    half_life_yr: *half_life_yr,
+                }),
+            }
+        }
+        s.generators = generators;
+        s.hull_radius_m = pkg.manifest.hull_cylinder_radius_m;
+        s.hull_center_xy_m = pkg.manifest.hull_center_xy_body_m;
+        s.hull_z_min_m = pkg.manifest.hull_z_min_m;
+        s.hull_z_max_m = pkg.manifest.hull_z_max_m;
+        s
     }
 
     pub fn branch_powered(&self, id: PowerBranchId) -> bool {
@@ -396,30 +514,145 @@ impl EpsState {
         }
     }
 
+    /// Simplified ray-vs-hull-cylinder self-shadow check returning transmission in `[0.25, 1.0]`.
+    pub fn ray_hits_hull_cylinder(
+        origin_body: [f64; 3],
+        dir_body: [f64; 3],
+        center_xy: [f64; 2],
+        radius_m: f64,
+        z_min_m: f64,
+        z_max_m: f64,
+    ) -> bool {
+        let ox = origin_body[0] - center_xy[0];
+        let oy = origin_body[1] - center_xy[1];
+        let dx = dir_body[0];
+        let dy = dir_body[1];
+        let a = dx * dx + dy * dy;
+        if a < 1e-8 {
+            return false;
+        }
+        // Offset origin slightly outward along dir to avoid self-intersection on flush panels.
+        let r_shrunk = (radius_m * 0.88).max(0.05);
+        let b = 2.0 * (ox * dx + oy * dy);
+        let c = ox * ox + oy * oy - r_shrunk * r_shrunk;
+        let disc = b * b - 4.0 * a * c;
+        if disc <= 0.0 {
+            return false;
+        }
+        let sqrt_d = disc.sqrt();
+        for t in [(-b - sqrt_d) / (2.0 * a), (-b + sqrt_d) / (2.0 * a)] {
+            if t > 0.14 {
+                let z = origin_body[2] + t * dir_body[2];
+                if z >= z_min_m && z <= z_max_m {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn step(&mut self, dt_s: f64, preset: RealismPreset, inp: EpsStepInput) {
         self.eclipse_vis = inp.eclipse_vis.clamp(0.0, 1.0);
         self.battery.temp_k = inp.battery_temp_k;
 
-        // 1. Compute live solar & secondary generator output
+        // Plume impingement dust coating when main engine fires within 20 m of regolith.
+        if dt_s > 0.0
+            && inp.main_thrusting
+            && inp.alt_agl_m < 20.0
+            && !matches!(preset, RealismPreset::Simplified)
+        {
+            let prox = ((20.0 - inp.alt_agl_m.max(0.0)) / 20.0).powi(2);
+            self.dust_coating_frac = (self.dust_coating_frac + 0.008 * prox * dt_s).clamp(0.0, 0.35);
+        }
+
+        let sn = (inp.sun_dir_body[0] * inp.sun_dir_body[0]
+            + inp.sun_dir_body[1] * inp.sun_dir_body[1]
+            + inp.sun_dir_body[2] * inp.sun_dir_body[2])
+            .sqrt()
+            .max(1e-9);
+        let s_hat = [
+            inp.sun_dir_body[0] / sn,
+            inp.sun_dir_body[1] / sn,
+            inp.sun_dir_body[2] / sn,
+        ];
+        let temp_eta = (1.0 - 0.0042 * (inp.array_temp_k - 298.15)).clamp(0.65, 1.15);
+        let dust_mult = (1.0 - self.dust_coating_frac).clamp(0.60, 1.0);
+
+        // 1. Compute live solar (per-panel geometry + hull self-shadow + dust) & secondary generator output
         let mut solar_w = 0.0;
         let mut gen_other_w = 0.0;
+        self.panel_telemetry.clear();
         for g in &mut self.generators {
-            if let PowerGeneratorKind::SolarArray {
-                radiation_degradation_eta,
-                ..
-            } = g
-            {
-                if dt_s > 0.0 && !matches!(preset, RealismPreset::Simplified) {
-                    // Slow radiation/micrometeoroid degradation (~1.5%/yr)
-                    let deg = (0.015 / (365.25 * 86_400.0)) * dt_s;
-                    *radiation_degradation_eta = (*radiation_degradation_eta - deg).max(0.65);
+            match g {
+                PowerGeneratorKind::SolarArray {
+                    panels,
+                    sun_tracking,
+                    radiation_degradation_eta,
+                } => {
+                    if dt_s > 0.0 && !matches!(preset, RealismPreset::Simplified) {
+                        let deg = (0.015 / (365.25 * 86_400.0)) * dt_s;
+                        *radiation_degradation_eta = (*radiation_degradation_eta - deg).max(0.65);
+                    }
+                    let rad_eta = radiation_degradation_eta.clamp(0.2, 1.0);
+                    for p in panels.iter() {
+                        let track = *sun_tracking || p.sun_tracking;
+                        let cos_theta = if track {
+                            1.0
+                        } else {
+                            (p.normal_body[0] * s_hat[0]
+                                + p.normal_body[1] * s_hat[1]
+                                + p.normal_body[2] * s_hat[2])
+                                .max(0.0)
+                        };
+                        let shadowed = !track
+                            && cos_theta > 0.01
+                            && Self::ray_hits_hull_cylinder(
+                                p.pos_body_m,
+                                s_hat,
+                                self.hull_center_xy_m,
+                                self.hull_radius_m,
+                                self.hull_z_min_m,
+                                self.hull_z_max_m,
+                            );
+                        let shadow_mult = if shadowed {
+                            0.25 * p.self_shadow_factor
+                        } else {
+                            p.self_shadow_factor
+                        };
+                        let pw = if self.eclipse_vis <= 1e-4 {
+                            0.0
+                        } else {
+                            SOLAR_CONSTANT_W_M2
+                                * p.area_m2
+                                * p.efficiency
+                                * cos_theta
+                                * self.eclipse_vis
+                                * shadow_mult
+                                * temp_eta
+                                * rad_eta
+                                * dust_mult
+                        };
+                        solar_w += pw;
+                        self.panel_telemetry.push(SolarPanelTelemetry {
+                            id: p.id.clone(),
+                            area_m2: p.area_m2,
+                            sun_tracking: track,
+                            cos_theta,
+                            self_shadow_frac: if shadowed { 0.75 } else { 1.0 - p.self_shadow_factor },
+                            dust_loss_frac: self.dust_coating_frac,
+                            power_w: pw,
+                            temp_k: inp.array_temp_k,
+                        });
+                    }
                 }
-            }
-            let pw = g.electrical_output_w(inp.sun_dir_body, self.eclipse_vis, inp.array_temp_k, inp.met_s);
-            if matches!(g, PowerGeneratorKind::SolarArray { .. }) {
-                solar_w += pw;
-            } else {
-                gen_other_w += pw;
+                other => {
+                    gen_other_w += other.electrical_output_w(
+                        inp.sun_dir_body,
+                        self.eclipse_vis,
+                        inp.array_temp_k,
+                        inp.met_s,
+                    );
+                }
             }
         }
         self.solar_w = solar_w;
@@ -491,7 +724,7 @@ impl EpsState {
         let avn_w = if self.avionics_safe_mode {
             32.0
         } else {
-            80.0 + rcs_w + tvc_w
+            80.0 + rcs_w + tvc_w + self.extra_avionics_load_w.max(0.0)
         };
         let trn_w = if inp.alt_agl_m < 15_000.0 { 65.0 } else { 8.0 };
         let com_w = if self.load_shed_active && inp.comms_mode == CommsTxMode::HighRateTx {

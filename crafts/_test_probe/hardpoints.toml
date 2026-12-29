@@ -1,0 +1,187 @@
+schema_version = 1
+body_origin_y_m = 0.0
+
+[[components]]
+id = "main_eng"
+name = "Monoprop Thruster"
+category = "main_engine"
+gltf_node = "internal"
+pos_body_m = [0.0, 0.0, -0.60]
+dir_body = [0.0, 0.0, -1.0]
+pick_radius_m = 0.18
+mass_kg = 12.0
+internal = false
+
+[[components]]
+id = "tank_n2h4"
+name = "Hydrazine Tank"
+category = "tank"
+gltf_node = "internal"
+pos_body_m = [0.0, 0.0, 0.10]
+pick_radius_m = 0.25
+mass_kg = 14.0
+internal = true
+
+[[components]]
+id = "tank_lh2"
+name = "LH2 Aux Cryo Tank"
+category = "tank"
+gltf_node = "internal"
+pos_body_m = [0.0, 0.0, -0.22]
+pick_radius_m = 0.22
+mass_kg = 18.0
+internal = true
+
+[[components]]
+id = "tank_he"
+name = "Pressurant He COPV"
+category = "copv"
+gltf_node = "internal"
+pos_body_m = [0.22, 0.0, 0.15]
+pick_radius_m = 0.12
+mass_kg = 6.0
+internal = true
+
+[[components]]
+id = "rcs_pod_px"
+name = "RCS Cluster +X"
+category = "rcs_quad"
+gltf_node = "internal"
+pos_body_m = [0.56, 0.0, 0.20]
+dir_body = [1.0, 0.0, 0.0]
+pick_radius_m = 0.10
+mass_kg = 2.0
+
+[[components]]
+id = "rcs_pod_mx"
+name = "RCS Cluster -X"
+category = "rcs_quad"
+gltf_node = "internal"
+pos_body_m = [-0.56, 0.0, 0.20]
+dir_body = [-1.0, 0.0, 0.0]
+pick_radius_m = 0.10
+mass_kg = 2.0
+
+[[components]]
+id = "sp_wing_p"
+name = "Port Tracking Wing"
+category = "solar_panel"
+gltf_node = "internal"
+pos_body_m = [-1.10, 0.0, 0.05]
+dir_body = [0.0, 1.0, 0.0]
+pick_radius_m = 0.35
+mass_kg = 8.0
+
+[[components]]
+id = "sp_wing_s"
+name = "Stbd Tracking Wing"
+category = "solar_panel"
+gltf_node = "internal"
+pos_body_m = [1.10, 0.0, 0.05]
+dir_body = [0.0, 1.0, 0.0]
+pick_radius_m = 0.35
+mass_kg = 8.0
+
+[[components]]
+id = "rad_dorsal"
+name = "Probe Radiator"
+category = "radiator"
+gltf_node = "internal"
+pos_body_m = [0.0, 0.56, 0.0]
+dir_body = [0.0, 1.0, 0.0]
+pick_radius_m = 0.22
+mass_kg = 4.0
+
+[[components]]
+id = "hga_boom"
+name = "Deployable HGA Boom"
+category = "antenna"
+gltf_node = "internal"
+pos_body_m = [0.0, 0.0, 0.72]
+dir_body = [0.0, 0.0, 1.0]
+pick_radius_m = 0.22
+mass_kg = 9.0
+
+[[components]]
+id = "lga_omni"
+name = "Omni Whip"
+category = "antenna"
+gltf_node = "internal"
+pos_body_m = [0.15, 0.0, 0.64]
+dir_body = [0.0, 0.0, 1.0]
+pick_radius_m = 0.10
+mass_kg = 1.0
+
+[[components]]
+id = "fcc_unit"
+name = "Probe FCC"
+category = "avionics"
+gltf_node = "internal"
+pos_body_m = [0.0, 0.0, 0.32]
+pick_radius_m = 0.18
+mass_kg = 7.0
+internal = true
+
+[[components]]
+id = "rw_x"
+name = "Reaction Wheel X"
+category = "reaction_wheel"
+gltf_node = "internal"
+pos_body_m = [0.12, 0.0, 0.25]
+dir_body = [1.0, 0.0, 0.0]
+pick_radius_m = 0.12
+mass_kg = 3.5
+internal = true
+
+[[components]]
+id = "rw_y"
+name = "Reaction Wheel Y"
+category = "reaction_wheel"
+gltf_node = "internal"
+pos_body_m = [0.0, 0.12, 0.25]
+dir_body = [0.0, 1.0, 0.0]
+pick_radius_m = 0.12
+mass_kg = 3.5
+internal = true
+
+[[components]]
+id = "rw_z"
+name = "Reaction Wheel Z"
+category = "reaction_wheel"
+gltf_node = "internal"
+pos_body_m = [0.0, 0.0, 0.38]
+dir_body = [0.0, 0.0, 1.0]
+pick_radius_m = 0.12
+mass_kg = 3.5
+internal = true
+
+[[components]]
+id = "st_1"
+name = "Star Tracker 1"
+category = "sensor"
+gltf_node = "internal"
+pos_body_m = [0.0, -0.56, 0.25]
+dir_body = [0.0, -1.0, 0.0]
+pick_radius_m = 0.10
+mass_kg = 2.0
+
+[[components]]
+id = "imu_core"
+name = "Probe IMU"
+category = "sensor"
+gltf_node = "internal"
+pos_body_m = [-0.10, 0.05, 0.28]
+dir_body = [0.0, 0.0, 1.0]
+pick_radius_m = 0.08
+mass_kg = 1.5
+internal = true
+
+[[components]]
+id = "lidar_alt"
+name = "Probe LiDAR"
+category = "sensor"
+gltf_node = "internal"
+pos_body_m = [0.18, 0.0, -0.56]
+dir_body = [0.0, 0.0, -1.0]
+pick_radius_m = 0.10
+mass_kg = 3.0

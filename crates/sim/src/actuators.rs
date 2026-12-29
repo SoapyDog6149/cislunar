@@ -59,8 +59,8 @@ pub fn tvc_torque_body(lever_arm: LeverArm<Body>, thrust: Force<Body>) -> Torque
     torque_from(lever_arm, thrust)
 }
 
-/// One body-fixed cold-gas RCS thruster.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// One body-fixed cold-gas or monoprop/biprop RCS thruster.
+#[derive(Clone, Debug, PartialEq)]
 pub struct RcsThruster {
     /// Thruster location in body coordinates (m).
     pub position_body: Position<Body>,
@@ -68,8 +68,8 @@ pub struct RcsThruster {
     pub thrust_direction_body: Vec3<Body>,
     /// Maximum thrust (N).
     pub max_thrust_n: f64,
-    /// Stable id for logs / tests (e.g. `Q0_PX`).
-    pub id: &'static str,
+    /// Stable id for logs / tests (e.g. `Q0_PX` or custom craft thruster ID).
+    pub id: std::borrow::Cow<'static, str>,
 }
 
 /// The RCS layout: body-mounted pods only.

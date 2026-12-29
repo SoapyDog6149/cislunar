@@ -140,6 +140,15 @@ impl CrushCoreState {
         yielded
     }
 
+    pub fn from_legs(legs: &[crate::craft::LandingLegDef]) -> Self {
+        let mut s = Self::default();
+        if let Some(first) = legs.first() {
+            s.yield_force_n = first.yield_force_n.max(100.0);
+            s.max_stroke_m = first.max_stroke_m.max(0.02);
+        }
+        s
+    }
+
     pub fn max_stroke_frac(&self) -> f64 {
         self.stroke_frac.iter().copied().fold(0.0_f64, f64::max)
     }
@@ -173,6 +182,11 @@ pub enum FaultCommand {
     HgaGimbalJam,
     SensorDropout(SensorKind),
     LatchValveLeak(u8),
+    FccSeu,
+    MicrometeoroidHit,
+    PlumbingSegmentLeak(usize),
+    DeployableJam(usize),
+    ReactionWheelFail(usize),
     ClearAll,
 }
 

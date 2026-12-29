@@ -91,6 +91,77 @@ pub struct CommsState {
     pub one_way_light_time_s: f64,
     pub rtt_s: f64,
     pub signal_bars: u8,
+    #[serde(default = "default_hga_pos")]
+    pub hga_pos_body_m: [f64; 3],
+    #[serde(default = "default_hga_bore")]
+    pub hga_boresight_body: [f64; 3],
+    #[serde(default = "default_dish_d")]
+    pub dish_diameter_m: f64,
+    #[serde(default = "default_hga_gain")]
+    pub hga_gain_dbi: f64,
+    #[serde(default = "default_lga_gain")]
+    pub lga_gain_dbi: f64,
+    #[serde(default = "default_beamwidth")]
+    pub beamwidth_3db_deg: f64,
+    #[serde(default = "default_gimbal_cone")]
+    pub gimbal_max_cone_deg: f64,
+    #[serde(default = "default_gimbal_slew")]
+    pub gimbal_slew_deg_s: f64,
+    #[serde(default)]
+    pub gimbal_az_deg: f64,
+    #[serde(default)]
+    pub gimbal_el_deg: f64,
+    #[serde(default)]
+    pub hga_gimbal_limited: bool,
+    #[serde(default)]
+    pub hga_body_masked: bool,
+    #[serde(default)]
+    pub earth_dir_body: [f64; 3],
+    #[serde(default = "default_comms_hull_r")]
+    pub hull_radius_m: f64,
+    #[serde(default = "default_comms_hull_xy")]
+    pub hull_center_xy_m: [f64; 2],
+    #[serde(default = "default_comms_hull_zmin")]
+    pub hull_z_min_m: f64,
+    #[serde(default = "default_comms_hull_zmax")]
+    pub hull_z_max_m: f64,
+}
+
+fn default_hga_pos() -> [f64; 3] {
+    [0.303, -0.754, 1.335]
+}
+fn default_hga_bore() -> [f64; 3] {
+    [0.170, -0.970, 0.170]
+}
+fn default_dish_d() -> f64 {
+    0.35
+}
+fn default_hga_gain() -> f64 {
+    27.5
+}
+fn default_lga_gain() -> f64 {
+    3.0
+}
+fn default_beamwidth() -> f64 {
+    3.5
+}
+fn default_gimbal_cone() -> f64 {
+    55.0
+}
+fn default_gimbal_slew() -> f64 {
+    12.0
+}
+fn default_comms_hull_r() -> f64 {
+    0.72
+}
+fn default_comms_hull_xy() -> [f64; 2] {
+    [0.0, 0.031]
+}
+fn default_comms_hull_zmin() -> f64 {
+    -1.10
+}
+fn default_comms_hull_zmax() -> f64 {
+    2.05
 }
 
 impl Default for CommsState {
@@ -110,11 +181,49 @@ impl Default for CommsState {
             one_way_light_time_s: 1.282,
             rtt_s: 2.564,
             signal_bars: 4,
+            hga_pos_body_m: default_hga_pos(),
+            hga_boresight_body: default_hga_bore(),
+            dish_diameter_m: default_dish_d(),
+            hga_gain_dbi: default_hga_gain(),
+            lga_gain_dbi: default_lga_gain(),
+            beamwidth_3db_deg: default_beamwidth(),
+            gimbal_max_cone_deg: default_gimbal_cone(),
+            gimbal_slew_deg_s: default_gimbal_slew(),
+            gimbal_az_deg: 0.0,
+            gimbal_el_deg: 0.0,
+            hga_gimbal_limited: false,
+            hga_body_masked: false,
+            earth_dir_body: [0.170, -0.970, 0.170],
+            hull_radius_m: default_comms_hull_r(),
+            hull_center_xy_m: default_comms_hull_xy(),
+            hull_z_min_m: default_comms_hull_zmin(),
+            hull_z_max_m: default_comms_hull_zmax(),
         }
     }
 }
 
 impl CommsState {
+    pub fn from_craft(pkg: &crate::craft::CraftPackage) -> Self {
+        let c = &pkg.systems.comms;
+        let b = c.hga_boresight_body;
+        let bn = (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt().max(1e-9);
+        Self {
+            hga_pos_body_m: c.hga_pos_body_m,
+            hga_boresight_body: [b[0] / bn, b[1] / bn, b[2] / bn],
+            dish_diameter_m: c.dish_diameter_m,
+            hga_gain_dbi: c.hga_gain_dbi,
+            lga_gain_dbi: c.lga_gain_dbi,
+            beamwidth_3db_deg: c.beamwidth_3db_deg.max(0.5),
+            gimbal_max_cone_deg: c.gimbal_max_cone_deg.clamp(5.0, 180.0),
+            gimbal_slew_deg_s: c.gimbal_slew_deg_s.max(0.5),
+            hull_radius_m: pkg.manifest.hull_cylinder_radius_m,
+            hull_center_xy_m: pkg.manifest.hull_center_xy_body_m,
+            hull_z_min_m: pkg.manifest.hull_z_min_m,
+            hull_z_max_m: pkg.manifest.hull_z_max_m,
+            ..Self::default()
+        }
+    }
+
     /// True if ray from `pos_mci` toward unit `earth_dir` is blocked by the Moon sphere.
     pub fn check_lunar_occultation(pos_mci: [f64; 3], earth_dir: [f64; 3]) -> bool {
         let dot_pe = pos_mci[0] * earth_dir[0] + pos_mci[1] * earth_dir[1] + pos_mci[2] * earth_dir[2];
@@ -123,10 +232,11 @@ impl CommsState {
         }
         let r2 = pos_mci[0] * pos_mci[0] + pos_mci[1] * pos_mci[1] + pos_mci[2] * pos_mci[2];
         let d_perp_sq = (r2 - dot_pe * dot_pe).max(0.0);
-        // Occulted if closest approach to Moon center along Earth ray lies within lunar radius.
         d_perp_sq < (MOON_RADIUS_M - 100.0) * (MOON_RADIUS_M - 100.0)
     }
 
+    /// Backwards-compatible step delegating with full slew & deployed HGA.
+    #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
         dt_s: f64,
@@ -135,6 +245,32 @@ impl CommsState {
         quat_body_to_mci: [f64; 4],
         powered: bool,
         load_shed: bool,
+        ssr: &mut ScienceBuffer,
+    ) {
+        self.step_with_constraints(
+            dt_s,
+            jd_utc,
+            pos_mci,
+            quat_body_to_mci,
+            powered,
+            load_shed,
+            1.0,
+            true,
+            ssr,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_constraints(
+        &mut self,
+        dt_s: f64,
+        jd_utc: f64,
+        pos_mci: [f64; 3],
+        quat_body_to_mci: [f64; 4],
+        powered: bool,
+        load_shed: bool,
+        actuator_slew_scale: f64,
+        hga_deployed: bool,
         ssr: &mut ScienceBuffer,
     ) {
         let sky = lunar_sky(jd_utc);
@@ -157,14 +293,51 @@ impl CommsState {
         let fspl = 20.0 * ((4.0 * std::f64::consts::PI * self.earth_range_m * X_BAND_FREQ_HZ) / SPEED_OF_LIGHT_M_S).log10();
         self.fspl_db = fspl;
 
-        // HGA boresight pointing error (gimbal auto-tracks unless jammed to body +X axis)
-        let body_x_mci = quat_rotate(quat_body_to_mci, [1.0, 0.0, 0.0]);
-        let raw_dot = (body_x_mci[0] * earth_hat[0] + body_x_mci[1] * earth_hat[1] + body_x_mci[2] * earth_hat[2]).clamp(-1.0, 1.0);
-        let body_err_deg = raw_dot.acos().to_degrees();
-        self.pointing_error_deg = if self.hga_gimbal_jammed {
-            body_err_deg
+        // Earth vector in spacecraft body frame for gimbal cone limits & hull occlusion ray check.
+        let earth_body = quat_inv_rotate(quat_body_to_mci, earth_hat);
+        self.earth_dir_body = earth_body;
+        let b_norm = (self.hga_boresight_body[0] * self.hga_boresight_body[0]
+            + self.hga_boresight_body[1] * self.hga_boresight_body[1]
+            + self.hga_boresight_body[2] * self.hga_boresight_body[2])
+            .sqrt()
+            .max(1e-9);
+        let bore = [
+            self.hga_boresight_body[0] / b_norm,
+            self.hga_boresight_body[1] / b_norm,
+            self.hga_boresight_body[2] / b_norm,
+        ];
+        let cone_dot = (bore[0] * earth_body[0] + bore[1] * earth_body[1] + bore[2] * earth_body[2])
+            .clamp(-1.0, 1.0);
+        let off_boresight_deg = cone_dot.acos().to_degrees();
+
+        // Update gimbal azimuth/elevation display angles relative to body +X/+Y plane.
+        let tgt_az = earth_body[1].atan2(earth_body[0]).to_degrees().clamp(-180.0, 180.0);
+        let tgt_el = earth_body[2].clamp(-1.0, 1.0).asin().to_degrees();
+        let max_step = (self.gimbal_slew_deg_s * actuator_slew_scale.clamp(0.0, 1.0)) * dt_s.max(0.0);
+        if !self.hga_gimbal_jammed && powered && hga_deployed && dt_s > 0.0 {
+            let daz = (tgt_az - self.gimbal_az_deg).clamp(-max_step, max_step);
+            let del = (tgt_el - self.gimbal_el_deg).clamp(-max_step, max_step);
+            self.gimbal_az_deg += daz;
+            self.gimbal_el_deg += del;
+        }
+
+        // Hull cylinder body-mask check from HGA dish center toward Earth.
+        self.hga_body_masked = crate::systems::eps::EpsState::ray_hits_hull_cylinder(
+            self.hga_pos_body_m,
+            earth_body,
+            self.hull_center_xy_m,
+            self.hull_radius_m,
+            self.hull_z_min_m,
+            self.hull_z_max_m,
+        );
+        self.hga_gimbal_limited = off_boresight_deg > self.gimbal_max_cone_deg;
+
+        self.pointing_error_deg = if self.hga_gimbal_jammed || !hga_deployed {
+            off_boresight_deg
+        } else if self.hga_gimbal_limited {
+            (off_boresight_deg - self.gimbal_max_cone_deg).max(0.0)
         } else {
-            0.35 + (body_err_deg * 0.005).min(0.65)
+            0.35 + (off_boresight_deg * 0.005).min(0.65)
         };
 
         if !powered {
@@ -198,21 +371,36 @@ impl CommsState {
             self.tx_mode
         };
         let tx_dbw = match eff_tx {
-            CommsTxMode::HighRateTx => 13.0, // ~20 W RF
-            CommsTxMode::LowRateTx => 7.0,   // ~5 W RF
+            CommsTxMode::HighRateTx => 13.0,
+            CommsTxMode::LowRateTx => 7.0,
             CommsTxMode::Rx => 0.0,
             CommsTxMode::Standby => -20.0,
         };
-        let (ant_gain_dbi, pointing_loss_db, mode_link) = match self.antenna_mode {
-            AntennaMode::Hga => {
-                // 3.5 deg 3 dB beamwidth; jammed dish off boresight drops rapidly onto LGA fallback
-                let loss = (12.0 * (self.pointing_error_deg / 3.5).powi(2)).min(26.0);
-                (27.5, loss, LinkState::HgaLock)
-            }
-            AntennaMode::Lga => (3.0, 0.2, LinkState::OmniLock),
+
+        // Automatic LGA/OMNI fallback when HGA is body-masked, out of gimbal limits, undeployed, or severely jammed.
+        let hga_usable = self.antenna_mode == AntennaMode::Hga
+            && hga_deployed
+            && !self.hga_body_masked
+            && !self.hga_gimbal_limited
+            && self.pointing_error_deg < self.beamwidth_3db_deg * 2.5;
+
+        let (ant_gain_dbi, pointing_loss_db, mode_link) = if hga_usable {
+            let bw = self.beamwidth_3db_deg.max(0.5);
+            let loss = (12.0 * (self.pointing_error_deg / bw).powi(2)).min(26.0);
+            (self.hga_gain_dbi, loss, LinkState::HgaLock)
+        } else {
+            let body_pen = if self.hga_body_masked && self.antenna_mode == AntennaMode::Hga {
+                4.5
+            } else {
+                0.2
+            };
+            (self.lga_gain_dbi, body_pen, LinkState::OmniLock)
         };
-        // DSN 34 m ground G/T ~= +54.0 dB/K, Boltzmann +228.6, reference 30 kHz noise BW
-        let snr_db = (tx_dbw + ant_gain_dbi - pointing_loss_db - fspl + 54.0 + 228.6 - 10.0 * (500_000.0_f64).log10()).clamp(-20.0, 42.0);
+
+        // DSN 34 m ground G/T ~= +54.0 dB/K, Boltzmann +228.6, 500 kHz ref noise BW
+        let snr_db = (tx_dbw + ant_gain_dbi - pointing_loss_db - fspl + 54.0 + 228.6
+            - 10.0 * (500_000.0_f64).log10())
+            .clamp(-20.0, 42.0);
         self.snr_db = snr_db;
 
         let kbps = if eff_tx == CommsTxMode::Rx {
@@ -221,8 +409,12 @@ impl CommsState {
             0.0
         } else {
             match (mode_link, eff_tx) {
-                (LinkState::HgaLock, CommsTxMode::HighRateTx) => (256.0 * (snr_db / 10.0).clamp(0.25, 16.0)).min(4_096.0),
-                (LinkState::HgaLock, CommsTxMode::LowRateTx) => (32.0 * (snr_db / 8.0).clamp(0.25, 8.0)).min(256.0),
+                (LinkState::HgaLock, CommsTxMode::HighRateTx) => {
+                    (256.0 * (snr_db / 10.0).clamp(0.25, 16.0)).min(4_096.0)
+                }
+                (LinkState::HgaLock, CommsTxMode::LowRateTx) => {
+                    (32.0 * (snr_db / 8.0).clamp(0.25, 8.0)).min(256.0)
+                }
                 (_, _) => (4.0 * (snr_db / 6.0).clamp(0.25, 8.0)).min(32.0),
             }
         };
@@ -248,15 +440,16 @@ impl CommsState {
     }
 }
 
-fn quat_rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+fn quat_inv_rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let qc = [q[0], -q[1], -q[2], -q[3]];
     let t = [
-        2.0 * (q[2] * v[2] - q[3] * v[1]),
-        2.0 * (q[3] * v[0] - q[1] * v[2]),
-        2.0 * (q[1] * v[1] - q[2] * v[0]),
+        2.0 * (qc[2] * v[2] - qc[3] * v[1]),
+        2.0 * (qc[3] * v[0] - qc[1] * v[2]),
+        2.0 * (qc[1] * v[1] - qc[2] * v[0]),
     ];
     [
-        v[0] + q[0] * t[0] + (q[2] * t[2] - q[3] * t[1]),
-        v[1] + q[0] * t[1] + (q[3] * t[0] - q[1] * t[2]),
-        v[2] + q[0] * t[2] + (q[1] * t[1] - q[2] * t[0]),
+        v[0] + qc[0] * t[0] + (qc[2] * t[2] - qc[3] * t[1]),
+        v[1] + qc[0] * t[1] + (qc[3] * t[0] - qc[1] * t[2]),
+        v[2] + qc[0] * t[2] + (qc[1] * t[1] - qc[2] * t[0]),
     ]
 }

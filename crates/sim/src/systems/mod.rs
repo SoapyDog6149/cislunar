@@ -1,13 +1,16 @@
-//! Opt-in spacecraft systems simulation: resources, cryogenics, pressurization, EPS,
-//! 12-node thermal network, Earth-Moon comms/SSR, GNC sensor states, crush-core wear,
-//! fault injection, and campaign data contracts.
+//! Opt-in spacecraft systems simulation: resources, cryogenics, pressurization, plumbing,
+//! EPS, 12-node + per-face thermal network, Earth-Moon comms/SSR, GNC sensor states,
+//! dual FCC avionics, reaction wheels, deployables, crush-core wear, fault injection,
+//! and campaign data contracts.
 //!
 //! Legacy headless benchmarks leave `PdiDescentSim::systems == None` for bit-identical parity.
 
+pub mod avionics;
 pub mod campaign_contract;
 pub mod comms;
 pub mod eps;
 pub mod health;
+pub mod plumbing;
 pub mod propulsion_sys;
 pub mod sensors;
 pub mod thermal;
@@ -16,6 +19,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub use avionics::{AvionicsState, DeployableState, FccStringState, ReactionWheelState};
 pub use campaign_contract::{
     AnomalyCategory, AnomalyEvent, AnomalySeverity, MissionClockEpoch, ResourceId,
     ResourceSnapshot, ResourceTransferPort, ScienceBuffer, VehicleSpec,
@@ -23,15 +27,23 @@ pub use campaign_contract::{
 pub use comms::{AntennaMode, CommsState, CommsTxMode, LinkState};
 pub use eps::{
     BatteryPack, BreakerState, EpsState, EpsStepInput, PowerBranchId, PowerGenerator,
-    PowerGeneratorKind, SolarPanelSpec,
+    PowerGeneratorKind, SolarPanelSpec, SolarPanelTelemetry,
 };
-pub use health::{CrushCoreState, FaultCommand, HealthState, SubsystemHealth, SubsystemId, WearCounters};
+pub use health::{
+    CrushCoreState, FaultCommand, HealthState, SubsystemHealth, SubsystemId, WearCounters,
+};
+pub use plumbing::{PlumbingFlowInput, PlumbingFlowOutput, PlumbingGraph, PlumbingSegmentState};
 pub use propulsion_sys::{
-    CryoSpecies, CryoTank, MainBurnResult, PressurizationSystem, PropulsionSystem, Valve, ValveState,
+    CryoSpecies, CryoTank, GenericTank, MainBurnResult, PressurizationSystem,
+    PropellantSloshState, PropulsionSystem, Valve, ValveState,
 };
-pub use sensors::{AltimeterTrnState, ImuState, SensorKind, SensorsState, StarTrackerState};
-pub use thermal::{ThermalNode, ThermalNodeId, ThermalState, ThermalStepInput};
+pub use sensors::{
+    AltimeterTrnState, ImuState, OpticalCameraUnit, RangefinderUnit, SensorKind, SensorsState,
+    StarTrackerState, StarTrackerUnit,
+};
+pub use thermal::{ThermalAttitudeExt, ThermalFaceState, ThermalNode, ThermalNodeId, ThermalState, ThermalStepInput};
 
+use crate::craft::CraftPackage;
 use crate::dynamics::{InertiaDiag, MassProperties};
 use crate::ephemeris::lunar_solar_visibility;
 use crate::frames::{Position, Vec3};
@@ -100,8 +112,6 @@ impl VehicleSystemsConfig {
         Self {
             preset,
             spec: VehicleSpec::nova_c_im3(),
-            // Powered descent situations spawn pre-chilled & settled so terminal flight stays ready;
-            // orbital coast spawns unchilled/unsettled in Realistic so players perform pre-burn conditioning.
             start_chilled: !is_orbit || !matches!(preset, RealismPreset::Realistic),
             start_settled: !is_orbit || !matches!(preset, RealismPreset::Realistic),
         }
@@ -119,6 +129,8 @@ pub struct MassLedger {
     pub copv_he_kg: f64,
     pub ullage_he_kg: f64,
     pub rcs_prop_kg: f64,
+    #[serde(default)]
+    pub extra_prop_kg: f64,
     pub total_wet_kg: f64,
     pub cg_body_m: [f64; 3],
     pub inertia_diag: [f64; 3],
@@ -134,10 +146,15 @@ impl MassLedger {
             + self.copv_he_kg
             + self.ullage_he_kg
             + self.rcs_prop_kg
+            + self.extra_prop_kg
     }
 
     pub fn main_prop_total_kg(&self) -> f64 {
-        self.lox_liquid_kg + self.lox_vapor_kg + self.lch4_liquid_kg + self.lch4_vapor_kg
+        self.lox_liquid_kg
+            + self.lox_vapor_kg
+            + self.lch4_liquid_kg
+            + self.lch4_vapor_kg
+            + self.extra_prop_kg
     }
 
     pub fn he_and_rcs_total_kg(&self) -> f64 {
@@ -174,6 +191,15 @@ pub struct VehicleSystemsInput {
     pub footpad_normal_forces_n: [f64; 6],
 }
 
+/// Extended Phase 6 inputs passed via `step_with_ext` (leaving `VehicleSystemsInput` backwards-compatible).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VehicleSystemsExtInput {
+    pub alpha_body: [f64; 3],
+    pub terrain_ground_h_m: f64,
+    pub landed_contacts: usize,
+    pub rw_torque_req_body_nm: [f64; 3],
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VehicleSystemsStepOutput {
     pub parasitic_force_body_n: [f64; 3],
@@ -206,6 +232,16 @@ pub struct VehicleSystemsState {
     prev_low_voltage: bool,
     prev_thermal_warn: bool,
     prev_ullage_warn: bool,
+    #[serde(default = "default_craft_id")]
+    pub craft_id: String,
+    #[serde(default)]
+    pub plumbing: PlumbingGraph,
+    #[serde(default)]
+    pub avionics: AvionicsState,
+}
+
+fn default_craft_id() -> String {
+    "nova_c_im3".to_owned()
 }
 
 impl VehicleSystemsState {
@@ -219,6 +255,7 @@ impl VehicleSystemsState {
         let thermal = ThermalState::nova_c_nominal();
         let transfer_ports = config.spec.default_transfer_ports();
         let mut s = Self {
+            craft_id: config.spec.id.clone(),
             config,
             propulsion,
             eps,
@@ -238,6 +275,7 @@ impl VehicleSystemsState {
                 copv_he_kg: 0.0,
                 ullage_he_kg: 0.0,
                 rcs_prop_kg: 0.0,
+                extra_prop_kg: 0.0,
                 total_wet_kg: 0.0,
                 cg_body_m: [0.0; 3],
                 inertia_diag: [2200.0, 2200.0, 800.0],
@@ -251,6 +289,80 @@ impl VehicleSystemsState {
             prev_low_voltage: false,
             prev_thermal_warn: false,
             prev_ullage_warn: false,
+            plumbing: PlumbingGraph::nova_c_default(),
+            avionics: AvionicsState::default(),
+        };
+        s.recompute_mass_ledger();
+        s
+    }
+
+    /// Initialize every subsystem directly from a validated `CraftPackage` (`crafts/<id>/`).
+    pub fn from_craft_package(
+        pkg: &CraftPackage,
+        preset: RealismPreset,
+        start_chilled: bool,
+        start_settled: bool,
+    ) -> Self {
+        let spec = pkg.to_vehicle_spec();
+        let config = VehicleSystemsConfig {
+            preset,
+            spec: spec.clone(),
+            start_chilled,
+            start_settled,
+        };
+        let propulsion = PropulsionSystem::from_craft(pkg, start_chilled, start_settled);
+        let eps = EpsState::from_craft(pkg);
+        let thermal = ThermalState::from_craft(pkg);
+        let comms = CommsState::from_craft(pkg);
+        let sensors = SensorsState::from_craft(pkg);
+        let plumbing = PlumbingGraph::from_defs(&pkg.systems.plumbing);
+        let avionics = AvionicsState::from_defs(
+            &pkg.systems.avionics,
+            &pkg.systems.reaction_wheels,
+            &pkg.systems.deployables,
+        );
+        let mut health = HealthState::default();
+        health.crush_core = CrushCoreState::from_legs(&pkg.systems.landing_legs);
+        let mut ssr = ScienceBuffer::default();
+        ssr.capacity_mb = pkg.systems.comms.ssr_capacity_mb.max(64.0);
+        let transfer_ports = spec.default_transfer_ports();
+        let mut s = Self {
+            craft_id: pkg.manifest.id.clone(),
+            config,
+            propulsion,
+            eps,
+            thermal,
+            comms,
+            sensors,
+            health,
+            ssr,
+            transfer_ports,
+            anomalies: Vec::new(),
+            mass_ledger: MassLedger {
+                dry_kg: 0.0,
+                lox_liquid_kg: 0.0,
+                lox_vapor_kg: 0.0,
+                lch4_liquid_kg: 0.0,
+                lch4_vapor_kg: 0.0,
+                copv_he_kg: 0.0,
+                ullage_he_kg: 0.0,
+                rcs_prop_kg: 0.0,
+                extra_prop_kg: 0.0,
+                total_wet_kg: 0.0,
+                cg_body_m: [0.0; 3],
+                inertia_diag: pkg.manifest.inertia_wet_kg_m2,
+            },
+            met_s: 0.0,
+            last_jd_utc: crate::ephemeris::DEFAULT_EPOCH_JD_UTC,
+            prev_in_eclipse: false,
+            prev_occulted: false,
+            prev_bus_blackout: false,
+            prev_load_shed: false,
+            prev_low_voltage: false,
+            prev_thermal_warn: false,
+            prev_ullage_warn: false,
+            plumbing,
+            avionics,
         };
         s.recompute_mass_ledger();
         s
@@ -267,7 +379,18 @@ impl VehicleSystemsState {
         let copv_he = self.propulsion.pressurization.copv_he_kg.max(0.0);
         let ullage_he = self.propulsion.total_ullage_he_kg().max(0.0);
         let rcs_p = self.propulsion.rcs_prop_kg.max(0.0);
-        let wet = dry + lox_l + lox_v + lch4_l + lch4_v + copv_he + ullage_he + rcs_p;
+        let mut extra_p = 0.0;
+        let mut extra_mx = 0.0;
+        let mut extra_my = 0.0;
+        let mut extra_mz = 0.0;
+        for t in &self.propulsion.extra_tanks {
+            let tm = t.total_mass_kg();
+            extra_p += tm;
+            extra_mx += tm * t.pos_body_m[0];
+            extra_my += tm * t.pos_body_m[1];
+            extra_mz += tm * t.pos_body_m[2];
+        }
+        let wet = dry + lox_l + lox_v + lch4_l + lch4_v + copv_he + ullage_he + rcs_p + extra_p;
 
         let lox_tot = lox_l + lox_v;
         let lch4_tot = lch4_l + lch4_v;
@@ -282,14 +405,16 @@ impl VehicleSystemsState {
             + self.propulsion.lox.ullage_he_kg * p_lox[0]
             + self.propulsion.lch4.ullage_he_kg * p_lch4[0]
             + copv_he * p_copv[0]
-            + rcs_p * p_rcs[0])
+            + rcs_p * p_rcs[0]
+            + extra_mx)
             * inv_m;
         let cg_y = (lox_tot * p_lox[1]
             + lch4_tot * p_lch4[1]
             + self.propulsion.lox.ullage_he_kg * p_lox[1]
             + self.propulsion.lch4.ullage_he_kg * p_lch4[1]
             + copv_he * p_copv[1]
-            + rcs_p * p_rcs[1])
+            + rcs_p * p_rcs[1]
+            + extra_my)
             * inv_m;
         let cg_z = (dry * spec.z_dry_m
             + lox_tot * p_lox[2]
@@ -297,10 +422,12 @@ impl VehicleSystemsState {
             + self.propulsion.lox.ullage_he_kg * p_lox[2]
             + self.propulsion.lch4.ullage_he_kg * p_lch4[2]
             + copv_he * p_copv[2]
-            + rcs_p * p_rcs[2])
+            + rcs_p * p_rcs[2]
+            + extra_mz)
             * inv_m;
 
-        let main_frac = ((lox_tot + lch4_tot) / spec.main_prop_initial_kg.max(1.0)).clamp(0.0, 1.0);
+        let main_frac =
+            ((lox_tot + lch4_tot + extra_p) / spec.main_prop_initial_kg.max(1.0)).clamp(0.0, 1.0);
         let t_dry = 1.0 - main_frac;
         let lerp = |a: f64, b: f64| a + (b - a) * t_dry;
         let inertia_diag = [
@@ -318,6 +445,7 @@ impl VehicleSystemsState {
             copv_he_kg: copv_he,
             ullage_he_kg: ullage_he,
             rcs_prop_kg: rcs_p,
+            extra_prop_kg: extra_p,
             total_wet_kg: wet,
             cg_body_m: [cg_x, cg_y, cg_z],
             inertia_diag,
@@ -332,6 +460,9 @@ impl VehicleSystemsState {
         resources.insert(ResourceId::Lch4, self.propulsion.lch4.total_prop_kg());
         resources.insert(ResourceId::Helium, self.propulsion.total_he_budget_kg());
         resources.insert(ResourceId::RcsProp, self.propulsion.rcs_prop_kg);
+        for t in &self.propulsion.extra_tanks {
+            *resources.entry(t.resource).or_insert(0.0) += t.total_mass_kg();
+        }
         resources.insert(ResourceId::ElectricityWh, self.eps.battery.stored_wh());
         resources.insert(ResourceId::IgniterCharge, self.propulsion.igniters_remaining as f64);
         resources.insert(ResourceId::DataBufferMb, self.ssr.used_mb());
@@ -375,7 +506,6 @@ impl VehicleSystemsState {
         code: &str,
         message: impl Into<String>,
     ) {
-        // Deduplicate active identical anomaly codes so 200 Hz ticks never flood the log.
         if self.anomalies.iter().any(|e| e.active && e.code == code) {
             return;
         }
@@ -402,9 +532,19 @@ impl VehicleSystemsState {
         }
     }
 
-    /// Advance all coupled spacecraft subsystems by `dt_s`.
-    /// Safe across both 200 Hz (`dt = 0.005 s`) descent physics and 1000x / 28-day soak steps.
+    /// Backwards-compatible step delegating to `step_with_ext`.
     pub fn step(&mut self, dt_s: f64, inp: &VehicleSystemsInput) -> VehicleSystemsStepOutput {
+        self.step_with_ext(dt_s, inp, &VehicleSystemsExtInput::default())
+    }
+
+    /// Advance all coupled spacecraft subsystems by `dt_s` with Phase 6 attitude/sensor/plumbing coupling.
+    /// Safe across both 200 Hz (`dt = 0.005 s`) descent physics and 1000x / 28-day soak steps.
+    pub fn step_with_ext(
+        &mut self,
+        dt_s: f64,
+        inp: &VehicleSystemsInput,
+        ext: &VehicleSystemsExtInput,
+    ) -> VehicleSystemsStepOutput {
         self.met_s += dt_s.max(0.0);
         self.last_jd_utc = inp.jd_utc;
         let preset = self.config.preset;
@@ -423,14 +563,27 @@ impl VehicleSystemsState {
         let cryo_pwr_w = self.propulsion.active_cryocooler_power_w(cryo_brk_closed);
         let cryo_cool_w = self.propulsion.active_cryocooler_cooling_w(cryo_brk_closed);
 
-        // 3. 12-node Thermal Control System step
+        // 3. Avionics redundancy, deployables, and reaction wheels
+        let avn_powered_pre = !self.eps.bus_blackout;
+        self.avionics.step(
+            dt_s,
+            avn_powered_pre,
+            self.eps.battery.bus_voltage_v,
+            inp.alt_agl_m < 25_000.0,
+        );
+        let (rw_tau_body, rw_pwr_w) =
+            self.avionics
+                .apply_reaction_wheels(ext.rw_torque_req_body_nm, dt_s, avn_powered_pre);
+        self.eps.extra_avionics_load_w = rw_pwr_w + self.avionics.deployable_power_w;
+
+        // 4. 12-node + per-face attitude-coupled Thermal Control System step
         let rcs_quads = [
             (inp.active_rcs_mask & 0x000F) != 0,
             (inp.active_rcs_mask & 0x00F0) != 0,
             (inp.active_rcs_mask & 0x0F00) != 0,
             (inp.active_rcs_mask & 0xF000) != 0,
         ];
-        self.thermal.step(
+        self.thermal.step_attitude(
             dt_s,
             preset,
             ThermalStepInput {
@@ -446,20 +599,37 @@ impl VehicleSystemsState {
                 lch4_temp_k: self.propulsion.lch4.temp_k,
                 cryocooler_w: cryo_cool_w,
             },
+            ThermalAttitudeExt {
+                quat_body_to_mci: inp.quat_body_to_mci,
+                earth_dir_mci: self.comms.earth_dir_mci,
+                dust_coating_frac: self.eps.dust_coating_frac,
+                landed_contacts: ext.landed_contacts,
+            },
         );
 
-        // 4. Pressurization regulation (COPV He -> ullages) & Cryo Boiloff / PRV venting
+        // 5. Pressurization regulation, Cryo stratification / boiloff / PRV, aux tanks, and slosh
         let cg = self.mass_ledger.cg_body_m;
         let reg_on = !matches!(preset, RealismPreset::Simplified);
-        self.propulsion
-            .pressurization
-            .copv_temp_k = self.thermal.temp_k(ThermalNodeId::CopvHe);
+        self.propulsion.pressurization.copv_temp_k = self.thermal.temp_k(ThermalNodeId::CopvHe);
         self.propulsion
             .pressurization
             .regulate_tank(&mut self.propulsion.lox, dt_s, reg_on);
         self.propulsion
             .pressurization
             .regulate_tank(&mut self.propulsion.lch4, dt_s, reg_on);
+
+        self.propulsion.lox.step_stratification(
+            self.thermal.q_in_lox_w,
+            inp.axial_accel_m_s2,
+            dt_s,
+            allow_cryo,
+        );
+        self.propulsion.lch4.step_stratification(
+            self.thermal.q_in_lch4_w,
+            inp.axial_accel_m_s2,
+            dt_s,
+            allow_cryo,
+        );
 
         let v_lox = self.propulsion.lox.step_thermo_and_prv(
             self.thermal.q_in_lox_w,
@@ -477,6 +647,22 @@ impl VehicleSystemsState {
             allow_prv,
             cg,
         );
+        for t in &mut self.propulsion.extra_tanks {
+            if t.resource == ResourceId::Lh2 {
+                t.step_boiloff(2.4, cryo_cool_w * 0.25, dt_s, allow_cryo);
+            }
+        }
+        let tank_z_rel = self.propulsion.lox.pos_body_m[2] - cg[2];
+        self.propulsion.slosh.step(
+            dt_s,
+            self.propulsion.lox.fill_fraction(),
+            self.propulsion.lox.liquid_kg,
+            inp.axial_accel_m_s2,
+            inp.omega_body,
+            ext.alpha_body,
+            tank_z_rel,
+        );
+
         if v_lox.prv_opened_edge || v_lch4.prv_opened_edge {
             self.health.wear.prv_vents += 1;
             self.log_anomaly(
@@ -487,6 +673,46 @@ impl VehicleSystemsState {
             );
         } else if !self.propulsion.any_prv_open() {
             self.resolve_anomaly("PRV_VENT");
+        }
+
+        // 6. Fluid plumbing graph flow, ΔP, check valves, and isolatable leak accounting
+        let of = self.propulsion.nominal_of_ratio.max(0.1);
+        let mdot_lox = self.propulsion.last_main_mdot_kg_s * of / (of + 1.0);
+        let mdot_lch4 = self.propulsion.last_main_mdot_kg_s / (of + 1.0);
+        let flow = self.plumbing.step_flow(
+            dt_s,
+            PlumbingFlowInput {
+                lox_tank_bar: self.propulsion.lox.pressure_bar,
+                lch4_tank_bar: self.propulsion.lch4.pressure_bar,
+                copv_bar: self.propulsion.pressurization.copv_pressure_bar,
+                rcs_tank_bar: 18.0,
+                mdot_lox_kg_s: mdot_lox,
+                mdot_lch4_kg_s: mdot_lch4,
+                mdot_rcs_kg_s: self.propulsion.last_rcs_mdot_kg_s,
+                lox_prv_open: self.propulsion.lox.prv_open,
+                lch4_prv_open: self.propulsion.lch4.prv_open,
+                lox_vent_kg_s: self.propulsion.lox.vent_rate_kg_s,
+                lch4_vent_kg_s: self.propulsion.lch4.vent_rate_kg_s,
+            },
+        );
+        self.propulsion.main_feed_open = flow.lox_path_open && flow.lch4_path_open;
+        self.propulsion.main_feed_drop_bar = flow.main_feed_drop_bar;
+        if flow.leaked_lox_kg > 0.0 {
+            self.propulsion.lox.liquid_kg =
+                (self.propulsion.lox.liquid_kg - flow.leaked_lox_kg).max(0.0);
+        }
+        if flow.leaked_lch4_kg > 0.0 {
+            self.propulsion.lch4.liquid_kg =
+                (self.propulsion.lch4.liquid_kg - flow.leaked_lch4_kg).max(0.0);
+        }
+        if flow.leaked_he_kg > 0.0 {
+            self.propulsion.pressurization.copv_he_kg =
+                (self.propulsion.pressurization.copv_he_kg - flow.leaked_he_kg).max(0.0);
+            self.propulsion.pressurization.recompute_copv_pressure();
+        }
+        if flow.leaked_rcs_kg > 0.0 {
+            self.propulsion.rcs_prop_kg =
+                (self.propulsion.rcs_prop_kg - flow.leaked_rcs_kg).max(0.0);
         }
 
         let omega_norm = (inp.omega_body[0] * inp.omega_body[0]
@@ -508,7 +734,7 @@ impl VehicleSystemsState {
         self.thermal.nodes[ThermalNodeId::LoxTank as usize].temp_k = self.propulsion.lox.temp_k;
         self.thermal.nodes[ThermalNodeId::Lch4Tank as usize].temp_k = self.propulsion.lch4.temp_k;
 
-        // 5. EPS step
+        // 7. EPS step
         self.eps.step(
             dt_s,
             preset,
@@ -528,24 +754,27 @@ impl VehicleSystemsState {
             },
         );
 
-        // 6. Comms & SSR step
+        // 8. Comms & SSR step (with gimbal cone limits, voltage-coupled slew & body-mask check)
         let avn_powered = !self.eps.bus_blackout;
         let comms_powered = self.eps.branch_powered(PowerBranchId::Comms);
         let payload_powered = self.eps.branch_powered(PowerBranchId::Payload);
         self.ssr.record(dt_s, avn_powered, payload_powered);
-        self.comms.step(
+        let hga_ready = self.avionics.is_hga_deployable_ready();
+        self.comms.step_with_constraints(
             dt_s,
             inp.jd_utc,
             inp.pos_mci,
             inp.quat_body_to_mci,
             comms_powered,
             self.eps.load_shed_active,
+            self.avionics.actuator_slew_scale,
+            hga_ready,
             &mut self.ssr,
         );
 
-        // 7. GNC sensors
+        // 9. GNC sensors (multi-star-tracker, raycast LiDAR/radar, optical cameras, IMU lever arm)
         let trn_powered = self.eps.branch_powered(PowerBranchId::NavTrn);
-        self.sensors.step(
+        self.sensors.step_detailed(
             dt_s,
             avn_powered,
             trn_powered,
@@ -553,16 +782,21 @@ impl VehicleSystemsState {
             inp.pos_mci,
             inp.sun_dir_mci,
             inp.quat_body_to_mci,
+            inp.omega_body,
+            ext.alpha_body,
+            cg,
+            ext.terrain_ground_h_m,
         );
 
-        // 8. Crush-core permanent wear & subsystem health/anomalies
+        // 10. Crush-core permanent wear & subsystem health/anomalies
         let crush_yielded = self
             .health
             .crush_core
             .record_contact(inp.footpad_normal_forces_n, dt_s);
         if crush_yielded {
             self.health.wear.hard_landings += 1;
-            self.health.set(SubsystemId::LandingGear, SubsystemHealth::Degraded);
+            self.health
+                .set(SubsystemId::LandingGear, SubsystemHealth::Degraded);
             self.log_anomaly(
                 AnomalySeverity::Warning,
                 AnomalyCategory::Structure,
@@ -586,9 +820,18 @@ impl VehicleSystemsState {
                 v_lox.force_body_n[2] + v_lch4.force_body_n[2],
             ],
             parasitic_torque_body_nm: [
-                v_lox.torque_body_nm[0] + v_lch4.torque_body_nm[0],
-                v_lox.torque_body_nm[1] + v_lch4.torque_body_nm[1],
-                v_lox.torque_body_nm[2] + v_lch4.torque_body_nm[2],
+                v_lox.torque_body_nm[0]
+                    + v_lch4.torque_body_nm[0]
+                    + self.propulsion.slosh.torque_body_nm[0]
+                    + rw_tau_body[0],
+                v_lox.torque_body_nm[1]
+                    + v_lch4.torque_body_nm[1]
+                    + self.propulsion.slosh.torque_body_nm[1]
+                    + rw_tau_body[1],
+                v_lox.torque_body_nm[2]
+                    + v_lch4.torque_body_nm[2]
+                    + self.propulsion.slosh.torque_body_nm[2]
+                    + rw_tau_body[2],
             ],
             prv_vent_intensity: self.propulsion.prv_vent_intensity(),
             bus_power_level: self.eps.bus_power_level(),
@@ -729,10 +972,17 @@ impl VehicleSystemsState {
     }
 
     pub fn set_he_regulator_valve(&mut self, open: bool) {
-        self.propulsion.pressurization.regulator_valve.set_commanded_open(open);
+        self.propulsion
+            .pressurization
+            .regulator_valve
+            .set_commanded_open(open);
         self.health.set(
             SubsystemId::Pressurization,
-            if open { SubsystemHealth::Nominal } else { SubsystemHealth::Isolated },
+            if open {
+                SubsystemHealth::Nominal
+            } else {
+                SubsystemHealth::Isolated
+            },
         );
     }
 
@@ -753,6 +1003,27 @@ impl VehicleSystemsState {
 
     pub fn set_tx_mode(&mut self, mode: CommsTxMode) {
         self.comms.tx_mode = mode;
+    }
+
+    pub fn set_plumbing_open(&mut self, seg_id: &str, open: bool) -> bool {
+        self.plumbing.set_open(seg_id, open)
+    }
+
+    pub fn set_plumbing_leak(&mut self, seg_id: &str, rate_kg_s: f64) {
+        self.plumbing.set_leak(seg_id, rate_kg_s);
+    }
+
+    pub fn command_deployable(&mut self, dep_id: &str, deploy: bool) -> bool {
+        self.avionics.command_deploy(dep_id, deploy)
+    }
+
+    pub fn command_thruster_test_fire(&mut self, thruster_idx: usize, duration_s: f64) {
+        if self.propulsion.thruster_test_fire_timer_s.len() <= thruster_idx {
+            self.propulsion
+                .thruster_test_fire_timer_s
+                .resize(thruster_idx + 1, 0.0);
+        }
+        self.propulsion.thruster_test_fire_timer_s[thruster_idx] = duration_s.clamp(0.0, 2.0);
     }
 
     /// Deterministic Apollo-style fault injection & recovery commands.
@@ -812,7 +1083,8 @@ impl VehicleSystemsState {
             FaultCommand::BatteryStringDrop => {
                 if self.eps.battery.strings_active > 1 {
                     self.eps.battery.strings_active -= 1;
-                    self.health.set(SubsystemId::EpsBattery, SubsystemHealth::Degraded);
+                    self.health
+                        .set(SubsystemId::EpsBattery, SubsystemHealth::Degraded);
                     self.log_anomaly(
                         AnomalySeverity::Warning,
                         AnomalyCategory::Fault,
@@ -826,18 +1098,23 @@ impl VehicleSystemsState {
             }
             FaultCommand::RadiatorDamage(frac) => {
                 self.thermal.radiator_damage_frac = frac.clamp(0.0, 0.90);
-                self.health.set(SubsystemId::ThermalRadiator, SubsystemHealth::Degraded);
+                self.health
+                    .set(SubsystemId::ThermalRadiator, SubsystemHealth::Degraded);
                 self.log_anomaly(
                     AnomalySeverity::Warning,
                     AnomalyCategory::Fault,
                     "FLT_RAD_DMG",
-                    format!("Fault: Radiator efficiency reduced by {:.0}%", frac.clamp(0.0, 0.90) * 100.0),
+                    format!(
+                        "Fault: Radiator efficiency reduced by {:.0}%",
+                        frac.clamp(0.0, 0.90) * 100.0
+                    ),
                 );
             }
             FaultCommand::StuckPrvOpen(res) => match res {
                 ResourceId::Lox => {
                     self.propulsion.lox.prv_fault_stuck_open = true;
-                    self.health.set(SubsystemId::CryoLox, SubsystemHealth::Failed);
+                    self.health
+                        .set(SubsystemId::CryoLox, SubsystemHealth::Failed);
                     self.log_anomaly(
                         AnomalySeverity::Warning,
                         AnomalyCategory::Fault,
@@ -847,7 +1124,8 @@ impl VehicleSystemsState {
                 }
                 ResourceId::Lch4 => {
                     self.propulsion.lch4.prv_fault_stuck_open = true;
-                    self.health.set(SubsystemId::CryoLch4, SubsystemHealth::Failed);
+                    self.health
+                        .set(SubsystemId::CryoLch4, SubsystemHealth::Failed);
                     self.log_anomaly(
                         AnomalySeverity::Warning,
                         AnomalyCategory::Fault,
@@ -859,27 +1137,37 @@ impl VehicleSystemsState {
             },
             FaultCommand::HgaGimbalJam => {
                 self.comms.hga_gimbal_jammed = true;
-                self.health.set(SubsystemId::CommsHga, SubsystemHealth::Degraded);
+                self.health
+                    .set(SubsystemId::CommsHga, SubsystemHealth::Degraded);
                 self.log_anomaly(
                     AnomalySeverity::Caution,
                     AnomalyCategory::Fault,
                     "FLT_HGA_JAM",
-                    "Fault: HGA dish gimbal jammed to body +X",
+                    "Fault: HGA dish gimbal jammed",
                 );
             }
             FaultCommand::SensorDropout(kind) => {
                 match kind {
                     SensorKind::Imu => {
                         self.sensors.imu.healthy = false;
-                        self.health.set(SubsystemId::SensorImu, SubsystemHealth::Failed);
+                        self.health
+                            .set(SubsystemId::SensorImu, SubsystemHealth::Failed);
                     }
                     SensorKind::StarTracker => {
                         self.sensors.star_tracker.healthy = false;
-                        self.health.set(SubsystemId::SensorStarTracker, SubsystemHealth::Failed);
+                        for st in &mut self.sensors.star_trackers {
+                            st.healthy = false;
+                        }
+                        self.health
+                            .set(SubsystemId::SensorStarTracker, SubsystemHealth::Failed);
                     }
                     SensorKind::AltimeterTrn => {
                         self.sensors.altimeter_trn.healthy = false;
-                        self.health.set(SubsystemId::SensorTrn, SubsystemHealth::Failed);
+                        for rf in &mut self.sensors.rangefinders {
+                            rf.healthy = false;
+                        }
+                        self.health
+                            .set(SubsystemId::SensorTrn, SubsystemHealth::Failed);
                     }
                 }
                 self.log_anomaly(
@@ -888,6 +1176,64 @@ impl VehicleSystemsState {
                     "FLT_SENSOR",
                     format!("Fault: Sensor dropout ({kind:?})"),
                 );
+            }
+            FaultCommand::FccSeu => {
+                if let Some(id) = self.avionics.inject_spe_seu() {
+                    self.log_anomaly(
+                        AnomalySeverity::Caution,
+                        AnomalyCategory::Fault,
+                        "FLT_FCC_SEU",
+                        format!("SPE Single-Event Upset on {id} — watchdog rebooting"),
+                    );
+                }
+            }
+            FaultCommand::MicrometeoroidHit => {
+                self.avionics.inject_micrometeoroid_hit();
+                self.thermal.radiator_damage_frac =
+                    (self.thermal.radiator_damage_frac + 0.15).min(0.90);
+                self.log_anomaly(
+                    AnomalySeverity::Warning,
+                    AnomalyCategory::Fault,
+                    "FLT_MM_HIT",
+                    "Micrometeoroid strike — radiator/MLI degradation",
+                );
+            }
+            FaultCommand::PlumbingSegmentLeak(idx) => {
+                if let Some(seg) = self.plumbing.segments.get_mut(idx) {
+                    seg.leak_rate_kg_s = 0.015;
+                    let sid = seg.id.clone();
+                    self.log_anomaly(
+                        AnomalySeverity::Warning,
+                        AnomalyCategory::Fault,
+                        "FLT_PIPE_LEAK",
+                        format!("Plumbing segment '{sid}' leaking — close valve to isolate"),
+                    );
+                }
+            }
+            FaultCommand::DeployableJam(idx) => {
+                if let Some(dep) = self.avionics.deployables.get_mut(idx) {
+                    dep.stuck = true;
+                    dep.deploying = false;
+                    let dname = dep.name.clone();
+                    self.log_anomaly(
+                        AnomalySeverity::Caution,
+                        AnomalyCategory::Fault,
+                        "FLT_DEP_JAM",
+                        format!("Deployable jammed: {dname}"),
+                    );
+                }
+            }
+            FaultCommand::ReactionWheelFail(idx) => {
+                if let Some(rw) = self.avionics.reaction_wheels.get_mut(idx) {
+                    rw.healthy = false;
+                    let rid = rw.id.clone();
+                    self.log_anomaly(
+                        AnomalySeverity::Caution,
+                        AnomalyCategory::Fault,
+                        "FLT_RW_FAIL",
+                        format!("Reaction wheel '{rid}' failed offline"),
+                    );
+                }
             }
             FaultCommand::ClearAll => {
                 for q in &mut self.propulsion.rcs_quad_valves {
@@ -899,12 +1245,29 @@ impl VehicleSystemsState {
                 self.propulsion.lox.manual_vent = false;
                 self.propulsion.lch4.manual_vent = false;
                 self.propulsion.pressurization.regulator_valve.state = ValveState::Open;
+                self.plumbing.clear_leaks_and_faults();
                 self.eps.battery.strings_active = self.eps.battery.strings_total;
                 self.thermal.radiator_damage_frac = 0.0;
                 self.comms.hga_gimbal_jammed = false;
                 self.sensors.imu.healthy = true;
                 self.sensors.star_tracker.healthy = true;
                 self.sensors.altimeter_trn.healthy = true;
+                for st in &mut self.sensors.star_trackers {
+                    st.healthy = true;
+                }
+                for rf in &mut self.sensors.rangefinders {
+                    rf.healthy = true;
+                }
+                for f in &mut self.avionics.fcc_strings {
+                    f.healthy = true;
+                    f.watchdog_reboot_timer_s = 0.0;
+                }
+                for rw in &mut self.avionics.reaction_wheels {
+                    rw.healthy = true;
+                }
+                for d in &mut self.avionics.deployables {
+                    d.stuck = false;
+                }
                 for id in SubsystemId::ALL {
                     if id != SubsystemId::LandingGear {
                         self.health.set(id, SubsystemHealth::Nominal);

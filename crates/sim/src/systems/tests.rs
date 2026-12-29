@@ -170,7 +170,17 @@ fn cryo_boiloff_prv_hysteresis_and_cryocooler_power_coupling() {
             saw_vent = true;
         }
     }
-    assert!(saw_prv && saw_vent, "PRV must crack open and vent vapor");
+    assert!(
+        saw_prv && saw_vent,
+        "PRV must crack open and vent vapor (saw_prv={saw_prv} saw_vent={saw_vent} p={:.3} t={:.2} film={:.2} vap={:.4} liq={:.2} prv_open={} crack={:.2})",
+        t_boil.pressure_bar,
+        t_boil.temp_k,
+        t_boil.surface_film_temp_k,
+        t_boil.vapor_kg,
+        t_boil.liquid_kg,
+        t_boil.prv_open,
+        t_boil.prv_crack_bar
+    );
     assert!(t_boil.total_prop_kg() < liq0, "PRV venting must permanently reduce propellant mass / dV");
 
     // Cryocooler reduces boiloff while drawing real EPS Watts
@@ -334,11 +344,22 @@ fn comms_far_side_occultation_and_light_time_latency() {
     sys.set_antenna_mode(AntennaMode::Hga);
     sys.set_tx_mode(CommsTxMode::HighRateTx);
 
+    // Orient HGA boresight ([0.170, -0.970, 0.170]) toward sky.earth_dir for unobstructed lock.
+    let q_earth = quat_from_to([0.170, -0.970, 0.170], ed);
+
     // Near-side LOS toward Earth
     let near_pos = [ed[0] * r, ed[1] * r, ed[2] * r];
     let ssr0 = sys.ssr.used_mb();
-    sys.step(10.0, &base_input(jd, near_pos, sky.sun_dir));
-    assert!(!sys.comms.earth_occulted && sys.comms.link_state == LinkState::HgaLock);
+    let mut inp = base_input(jd, near_pos, sky.sun_dir);
+    inp.quat_body_to_mci = q_earth;
+    sys.step(10.0, &inp);
+    assert!(
+        !sys.comms.earth_occulted && sys.comms.link_state == LinkState::HgaLock,
+        "expected HgaLock, got {:?} (masked={} lim={})",
+        sys.comms.link_state,
+        sys.comms.hga_body_masked,
+        sys.comms.hga_gimbal_limited
+    );
     assert!(sys.comms.downlink_kbps > 500.0, "HGA lock should achieve high kbps, got {}", sys.comms.downlink_kbps);
     assert!((sys.comms.one_way_light_time_s - 1.28).abs() < 0.15, "light time = {}", sys.comms.one_way_light_time_s);
     assert!(sys.ssr.downlinked_telemetry_mb + sys.ssr.downlinked_science_mb > 0.0, "SSR must drain during LOS");
@@ -346,14 +367,16 @@ fn comms_far_side_occultation_and_light_time_latency() {
 
     // Far-side behind Moon: occulted blackout
     let far_pos = [-ed[0] * r, -ed[1] * r, -ed[2] * r];
-    sys.step(10.0, &base_input(jd, far_pos, sky.sun_dir));
+    let mut inp_far = base_input(jd, far_pos, sky.sun_dir);
+    inp_far.quat_body_to_mci = q_earth;
+    sys.step(10.0, &inp_far);
     assert!(CommsState::check_lunar_occultation(far_pos, ed));
     assert!(sys.comms.earth_occulted && sys.comms.link_state == LinkState::Occulted);
     assert_eq!(sys.comms.downlink_kbps, 0.0);
     assert_eq!(sys.comms.signal_bars, 0);
 
     // AOS restores link
-    sys.step(10.0, &base_input(jd, near_pos, sky.sun_dir));
+    sys.step(10.0, &inp);
     assert!(!sys.comms.earth_occulted && sys.comms.downlink_kbps > 500.0);
 }
 
@@ -425,3 +448,355 @@ fn vehicle_systems_state_serde_json_roundtrip_exact() {
     let decoded: VehicleSystemsState = serde_json::from_str(&json).expect("deserialize VehicleSystemsState");
     assert_eq!(sys, decoded, "serde JSON roundtrip must be exact");
 }
+
+// ----------------------------------------------------------------- Phase 6 tests
+
+fn quat_from_to(from: [f64; 3], to: [f64; 3]) -> [f64; 4] {
+    let norm = |v: [f64; 3]| {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
+        [v[0] / l, v[1] / l, v[2] / l]
+    };
+    let a = norm(from);
+    let b = norm(to);
+    let dot = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]).clamp(-1.0, 1.0);
+    if dot < -0.999_999 {
+        let ortho = if a[0].abs() < 0.8 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let ax = norm([
+            a[1] * ortho[2] - a[2] * ortho[1],
+            a[2] * ortho[0] - a[0] * ortho[2],
+            a[0] * ortho[1] - a[1] * ortho[0],
+        ]);
+        return [0.0, ax[0], ax[1], ax[2]];
+    }
+    let c = [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ];
+    let q = [1.0 + dot, c[0], c[1], c[2]];
+    let ql = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt().max(1e-12);
+    [q[0] / ql, q[1] / ql, q[2] / ql, q[3] / ql]
+}
+
+fn quat_axis_angle(axis: [f64; 3], rad: f64) -> [f64; 4] {
+    let half = 0.5 * rad;
+    let s = half.sin();
+    let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt().max(1e-12);
+    [half.cos(), axis[0] / l * s, axis[1] / l * s, axis[2] / l * s]
+}
+
+#[test]
+fn attitude_sensitivity_suite_nova_c_im3() {
+    use crate::craft::CraftRegistry;
+    use crate::rcs_layout::couples;
+
+    let reg = CraftRegistry::discover_default().expect("discover crafts/");
+    let pkg = reg.get("nova_c_im3").expect("nova_c_im3 package");
+    let jd = DEFAULT_EPOCH_JD_UTC;
+    let sky = lunar_sky(jd);
+    let ed = sky.earth_dir;
+    let r = MOON_RADIUS_M + 2_000.0;
+
+    // 1. Solar W & per-face MLI/radiator temps diverge across 0 deg vs 180 deg attitudes
+    let mut s0 = VehicleSystemsState::from_craft_package(pkg, RealismPreset::Realistic, true, true);
+    let mut s180 = VehicleSystemsState::from_craft_package(pkg, RealismPreset::Realistic, true, true);
+    let sun_dorsal = [0.0, 1.0, 0.0];
+    let sun_top = [0.0, 0.0, 1.0];
+    let q0 = [1.0, 0.0, 0.0, 0.0];
+    let q90 = quat_axis_angle([1.0, 0.0, 0.0], std::f64::consts::FRAC_PI_2);
+    let q180 = quat_axis_angle([1.0, 0.0, 0.0], std::f64::consts::PI);
+
+    let mut inp_a = base_input(jd, [0.0, r, 0.0], sun_top);
+    inp_a.quat_body_to_mci = q0;
+    inp_a.alt_agl_m = 2_000.0;
+    s0.step(10.0, &inp_a);
+    let w_top_0 = s0.eps.solar_w;
+
+    let mut inp_b = inp_a;
+    inp_b.quat_body_to_mci = q90;
+    s0.step(10.0, &inp_b);
+    let w_top_90 = s0.eps.solar_w;
+
+    let mut inp_c = inp_a;
+    inp_c.quat_body_to_mci = q180;
+    s180.step(10.0, &inp_c);
+    let w_top_180 = s180.eps.solar_w;
+    assert!(
+        w_top_0 > 600.0 && w_top_90 < w_top_0 * 0.5 && w_top_180 < w_top_0 * 0.1,
+        "solar W must track attitude: 0={w_top_0:.1}, 90={w_top_90:.1}, 180={w_top_180:.1}"
+    );
+
+    // Thermal face divergence: dorsal MLI illuminated vs ventral MLI shaded
+    let mut th_sys = VehicleSystemsState::from_craft_package(pkg, RealismPreset::Realistic, true, true);
+    let mut inp_th = base_input(jd, [0.0, r, 0.0], sun_dorsal);
+    inp_th.quat_body_to_mci = q0;
+    for _ in 0..80 {
+        th_sys.step(60.0, &inp_th);
+    }
+    let t_dorsal = th_sys.thermal.face("mli_dorsal_upper").unwrap().temp_k;
+    let t_ventral = th_sys.thermal.face("mli_ventral_upper").unwrap().temp_k;
+    assert!(
+        (t_dorsal - t_ventral).abs() > 20.0,
+        "opposite MLI faces must diverge (>20 K): dorsal={t_dorsal:.1} K ventral={t_ventral:.1} K"
+    );
+
+    // 2. HGA lock vs body-masked/gimbal-limited fallback to OMNI
+    let mut cm_sys = VehicleSystemsState::from_craft_package(pkg, RealismPreset::Realistic, true, true);
+    let pos_earth = [ed[0] * r, ed[1] * r, ed[2] * r];
+    let q_hga_lock = quat_from_to([0.170, -0.970, 0.170], ed);
+    let q_hga_away = quat_from_to([-0.170, 0.970, -0.170], ed);
+
+    let mut inp_lock = base_input(jd, pos_earth, sky.sun_dir);
+    inp_lock.quat_body_to_mci = q_hga_lock;
+    cm_sys.step(1.0, &inp_lock);
+    assert_eq!(cm_sys.comms.link_state, LinkState::HgaLock);
+    assert!(cm_sys.comms.downlink_kbps > 500.0);
+
+    let mut inp_away = inp_lock;
+    inp_away.quat_body_to_mci = q_hga_away;
+    cm_sys.step(1.0, &inp_away);
+    assert_eq!(cm_sys.comms.link_state, LinkState::OmniLock);
+    assert!(cm_sys.comms.hga_gimbal_limited || cm_sys.comms.hga_body_masked);
+    assert!(
+        cm_sys.comms.downlink_kbps < 35.0,
+        "masked/limited HGA must drop to OMNI rate, got {}",
+        cm_sys.comms.downlink_kbps
+    );
+
+    // 3. Star tracker blinding & LiDAR/radar raycast Return vs NO RETURN
+    let mut sn_sys = VehicleSystemsState::from_craft_package(pkg, RealismPreset::Realistic, true, true);
+    // Point body +Z straight up (+X_mci) so body -Z points straight at Moon nadir!
+    let pos_x = [MOON_RADIUS_M + 2_000.0, 0.0, 0.0];
+    let q_nadir = quat_from_to([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let mut inp_rf = base_input(jd, pos_x, [0.0, 1.0, 0.0]);
+    inp_rf.quat_body_to_mci = q_nadir;
+    inp_rf.alt_agl_m = 2_000.0;
+    sn_sys.step(0.5, &inp_rf);
+    assert!(
+        sn_sys.sensors.altimeter_trn.lidar_trn_valid
+            && sn_sys.sensors.altimeter_trn.radar_valid,
+        "nadir LiDAR/radar must return lock at 2 km"
+    );
+    assert!(sn_sys
+        .sensors
+        .rangefinders
+        .iter()
+        .all(|rf| rf.has_return && rf.slant_range_m.unwrap_or(0.0) > 1_900.0));
+
+    // Flip 180 deg away from Moon -> NO RETURN
+    let mut inp_flip = inp_rf;
+    inp_flip.quat_body_to_mci = quat_from_to([0.0, 0.0, 1.0], [-1.0, 0.0, 0.0]);
+    sn_sys.step(0.5, &inp_flip);
+    assert!(!sn_sys.sensors.altimeter_trn.lidar_trn_valid);
+    assert!(!sn_sys.sensors.altimeter_trn.radar_valid);
+    assert!(sn_sys
+        .sensors
+        .rangefinders
+        .iter()
+        .all(|rf| !rf.has_return && rf.status == "NO RETURN"));
+
+    // Aim Star Tracker A directly into Sun -> SUN BLIND
+    let q_st_sun = quat_from_to([0.866, 0.500, 0.0], [0.0, 1.0, 0.0]);
+    let mut inp_st = base_input(jd, pos_x, [0.0, 1.0, 0.0]);
+    inp_st.quat_body_to_mci = q_st_sun;
+    sn_sys.step(0.5, &inp_st);
+    assert_eq!(
+        sn_sys.sensors.star_trackers[0].blind_reason.as_deref(),
+        Some("SUN BLIND")
+    );
+
+    // 4. Extracted nova_c_im3 RCS layout produces all 6 exact torque signs
+    let layout = pkg.to_rcs_layout();
+    let cg = crate::frames::Position(crate::frames::Vec3::new(0.0, 0.031, 0.12));
+    let tx_p = crate::actuators::rcs_torque_body(&layout, &couples::plus_tau_x(&layout), cg).0;
+    let tx_m = crate::actuators::rcs_torque_body(&layout, &couples::minus_tau_x(&layout), cg).0;
+    let ty_p = crate::actuators::rcs_torque_body(&layout, &couples::plus_tau_y(&layout), cg).0;
+    let ty_m = crate::actuators::rcs_torque_body(&layout, &couples::minus_tau_y(&layout), cg).0;
+    let tz_p = crate::actuators::rcs_torque_body(&layout, &couples::plus_tau_z(&layout), cg).0;
+    let tz_m = crate::actuators::rcs_torque_body(&layout, &couples::minus_tau_z(&layout), cg).0;
+    assert!(tx_p.x > 5.0 && tx_m.x < -5.0, "tau_x wrong: +{} -{}", tx_p.x, tx_m.x);
+    assert!(ty_p.y > 5.0 && ty_m.y < -5.0, "tau_y wrong: +{} -{}", ty_p.y, ty_m.y);
+    assert!(tz_p.z > 2.0 && tz_m.z < -2.0, "tau_z wrong: +{} -{}", tz_p.z, tz_m.z);
+}
+
+#[test]
+fn multi_craft_isolation_test_probe() {
+    use crate::craft::CraftRegistry;
+    use crate::systems::VehicleSystemsExtInput;
+
+    let reg = CraftRegistry::discover_default().expect("discover crafts/");
+    assert!(reg.get("nova_c_im3").is_some());
+    let probe = reg.get("_test_probe").expect("_test_probe fixture");
+    assert!(
+        reg.visible_crafts().iter().all(|c| c.manifest.id != "_test_probe"),
+        "hidden_dev_only fixture must not appear in visible_crafts()"
+    );
+
+    let mut sys = VehicleSystemsState::from_craft_package(probe, RealismPreset::Realistic, true, true);
+    assert!((sys.mass_ledger.dry_kg - 240.0).abs() < 1e-6);
+    assert_eq!(sys.propulsion.extra_tanks.len(), 2);
+    assert_eq!(sys.avionics.reaction_wheels.len(), 3);
+    assert_eq!(sys.propulsion.thruster_pulses.len(), 8);
+    assert!(!sys.avionics.is_hga_deployable_ready(), "HGA boom starts stowed");
+
+    // Step with reaction wheel torque + deployable boom command + Hydrazine burn + LH2 boiloff
+    let r = MOON_RADIUS_M + 100_000.0;
+    let jd = DEFAULT_EPOCH_JD_UTC;
+    let sky = lunar_sky(jd);
+    let q_hga = quat_from_to([0.0, 0.0, 1.0], sky.earth_dir);
+    let pos_e = [sky.earth_dir[0] * r, sky.earth_dir[1] * r, sky.earth_dir[2] * r];
+    let mut inp = base_input(jd, pos_e, sky.sun_dir);
+    inp.quat_body_to_mci = q_hga;
+    let ext = VehicleSystemsExtInput {
+        rw_torque_req_body_nm: [0.12, -0.08, 0.05],
+        ..Default::default()
+    };
+
+    // Burn Hydrazine aux main engine
+    let hyd0 = sys.propulsion.extra_tanks[0].liquid_kg;
+    let burn = sys.propulsion.consume_main_engine(1.0, 1.0, RealismPreset::Realistic, 300.0, false);
+    assert!(burn.actual_throttle > 0.9);
+    assert!(sys.propulsion.extra_tanks[0].liquid_kg < hyd0 - 0.1, "Hydrazine must burn");
+
+    // Deploy HGA boom over 15 s
+    sys.command_deployable("dep_hga_boom", true);
+    for _ in 0..15 {
+        sys.step_with_ext(1.0, &inp, &ext);
+    }
+    assert!(sys.avionics.is_hga_deployable_ready(), "HGA boom must deploy");
+    assert!(sys.avionics.reaction_wheels[0].momentum_nms.abs() > 0.5, "RW must store momentum");
+    assert!(sys.avionics.rw_power_w > 10.0, "RW must draw EPS power");
+    assert!(sys.eps.generator_w > sys.eps.solar_w + 30.0, "RTG must contribute power");
+    assert!(sys.propulsion.extra_tanks[1].cumulative_boiloff_kg >= 0.0);
+    assert_eq!(sys.comms.link_state, LinkState::HgaLock, "deployed HGA must lock");
+
+    let sum = sys.mass_ledger.sum_components();
+    assert!((sys.mass_ledger.total_wet_kg - sum).abs() < 1e-6);
+
+    // Ensure PdiDescentSim accepts _test_probe directly with zero Nova-C panics
+    struct ZeroHeightProvider;
+    impl crate::terrain_eval::TileHeightProvider for ZeroHeightProvider {
+        fn load_height_tile(&self, _l: u8, _f: u8, _ti: u32, _tj: u32) -> Option<Vec<u8>> {
+            None
+        }
+    }
+    let te = crate::terrain_eval::TerrainEval::new(ZeroHeightProvider, 7.5, -58.9, 4);
+    let mut sim = crate::pdi_sim::PdiDescentSim::new(7.5, -58.9, te, Vec::new());
+    sim.enable_craft_package(probe, RealismPreset::Realistic, true, true);
+    let _ = sim.advance_on_rails_s(1.0);
+    assert_eq!(sim.vehicle.rcs.len(), 8);
+}
+
+#[test]
+fn plumbing_conservation_leak_isolation_slosh_dust_imu_voltage_and_soak() {
+    use crate::craft::CraftRegistry;
+    use crate::systems::VehicleSystemsExtInput;
+
+    let reg = CraftRegistry::discover_default().expect("discover crafts/");
+    let pkg = reg.get("nova_c_im3").expect("nova_c_im3");
+    let mut sys = VehicleSystemsState::from_craft_package(pkg, RealismPreset::Realistic, true, true);
+    let r = MOON_RADIUS_M + 100_000.0;
+    let jd = DEFAULT_EPOCH_JD_UTC;
+    let sun = [0.0, 0.0, 1.0];
+
+    // 1. Plumbing leak drains tank conservatively & isolates on valve close
+    let lox0 = sys.propulsion.lox.liquid_kg;
+    sys.set_plumbing_leak("lox_feed_chk", 0.05);
+    for _ in 0..10 {
+        sys.step(1.0, &base_input(jd, [0.0, r, 0.0], sun));
+        let sum = sys.mass_ledger.sum_components();
+        assert!((sys.mass_ledger.total_wet_kg - sum).abs() < 1e-6);
+    }
+    let lox_after_leak = sys.propulsion.lox.liquid_kg;
+    assert!(lox_after_leak < lox0 - 0.4, "plumbing leak must drain LOX");
+    assert!(sys.set_plumbing_open("lox_feed_chk", false));
+    sys.step(10.0, &base_input(jd, [0.0, r, 0.0], sun));
+    assert!(
+        (sys.propulsion.lox.liquid_kg - lox_after_leak).abs() < 1e-4,
+        "closing leaking valve must isolate leak"
+    );
+    sys.inject_fault(FaultCommand::ClearAll);
+
+    // 2. Lateral slosh produces bounded disturbance torque under angular accel & decays on warp
+    let mut inp_sl = base_input(jd, [0.0, r, 0.0], sun);
+    inp_sl.axial_accel_m_s2 = 2.0;
+    inp_sl.omega_body = [0.2, 0.1, 0.05];
+    let ext_sl = VehicleSystemsExtInput {
+        alpha_body: [0.6, -0.4, 0.0],
+        ..Default::default()
+    };
+    let mut max_tau = 0.0_f64;
+    for _ in 0..200 {
+        let out = sys.step_with_ext(0.005, &inp_sl, &ext_sl);
+        let tmag = (out.parasitic_torque_body_nm[0].powi(2) + out.parasitic_torque_body_nm[1].powi(2)).sqrt();
+        max_tau = max_tau.max(tmag);
+        assert!(tmag <= 18.0, "slosh torque unbounded: {tmag}");
+    }
+    assert!(max_tau > 0.05, "expected non-zero slosh torque, got {max_tau}");
+    // Coarse warp step decays slosh cleanly to zero torque
+    let out_w = sys.step_with_ext(60.0, &inp_sl, &ext_sl);
+    assert_eq!(out_w.parasitic_torque_body_nm[0], 0.0);
+
+    // 3. IMU lever-arm acceleration non-zero & star tracker aiding decays drift
+    let a_imu = sys.sensors.imu.lever_arm_accel_body_m_s2;
+    let a_mag = (a_imu[0] * a_imu[0] + a_imu[1] * a_imu[1] + a_imu[2] * a_imu[2]).sqrt();
+    assert!(a_mag > 0.1, "expected non-zero IMU lever-arm accel, got {a_mag}");
+
+    // 4. Low-HAT plume dust coating degrades solar output
+    let mut clean = VehicleSystemsState::from_craft_package(pkg, RealismPreset::Realistic, true, true);
+    let mut inp_low = base_input(jd, [0.0, r, 0.0], sun);
+    inp_low.alt_agl_m = 4.0;
+    inp_low.main_throttle = 0.0;
+    clean.step(1.0, &inp_low);
+    let w_clean = clean.eps.solar_w;
+    inp_low.main_throttle = 1.0;
+    for _ in 0..20 {
+        clean.step(1.0, &inp_low);
+    }
+    assert!(clean.eps.dust_coating_frac > 0.05, "low-HAT burn must deposit dust");
+    assert!(clean.eps.solar_w < w_clean * 0.96, "dust must degrade solar W");
+
+    // 5. Low bus voltage throttles actuator slew scale
+    clean.avionics.update_voltage_coupling(22.2, false);
+    assert!(clean.avionics.actuator_slew_scale < 0.6);
+
+    // 6. CraftPackage VehicleSystemsState serde roundtrip & 28-day soak determinism + CPU p95
+    let json = serde_json::to_string(&sys).expect("serialize CraftPackage systems state");
+    let dec: VehicleSystemsState = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(sys, dec);
+
+    let run_soak = || -> VehicleSystemsState {
+        let mut s = VehicleSystemsState::from_craft_package(pkg, RealismPreset::Realistic, true, true);
+        let rs = MOON_RADIUS_M + 100.0;
+        let dt = 300.0;
+        let steps_per_14d = (14 * 86_400) / 300;
+        for i in 0..(2 * steps_per_14d) {
+            let pos = if i < steps_per_14d { [0.0, rs, 0.0] } else { [0.0, -rs, 0.0] };
+            let jdi = jd + (i as f64 * dt) / 86_400.0;
+            s.step(dt, &base_input(jdi, pos, [0.0, 1.0, 0.0]));
+            for f in &s.thermal.faces {
+                assert!(f.temp_k.is_finite() && f.temp_k >= 50.0 && f.temp_k <= 450.0);
+            }
+        }
+        s
+    };
+    let a = run_soak();
+    let b = run_soak();
+    assert_eq!(a, b, "28-day CraftPackage soak must be deterministic");
+
+    // CPU step cost check (200 Hz and 1000x warp)
+    let mut bench = VehicleSystemsState::from_craft_package(pkg, RealismPreset::Realistic, true, true);
+    let bi = base_input(jd, [0.0, r, 0.0], sun);
+    let mut samples_200 = Vec::with_capacity(1000);
+    for _ in 0..1000 {
+        let t0 = std::time::Instant::now();
+        bench.step_with_ext(0.005, &bi, &VehicleSystemsExtInput::default());
+        samples_200.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    samples_200.sort_by(|x, y| x.total_cmp(y));
+    let p50 = samples_200[samples_200.len() / 2];
+    let p95 = samples_200[(samples_200.len() * 95) / 100];
+    println!("PHASE6_SYSTEMS_CPU_200HZ p50={p50:.4} ms p95={p95:.4} ms");
+    assert!(p95 < 0.15, "systems CPU p95 exceeded 0.15 ms: {p95:.4} ms");
+}
+
