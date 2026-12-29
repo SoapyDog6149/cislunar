@@ -309,7 +309,8 @@ fn fs_earth(in: VsOut) -> FsOut {
 
         let clip = earth.view_proj * vec4<f32>(hit * radius, 1.0);
         out.depth = clip.z / clip.w;
-        out.color = vec4<f32>(tonemap_filmic(lit * exposure) * coverage, coverage);
+        let out_c = select(tonemap_filmic(lit * exposure), lit * (-exposure), exposure < 0.0);
+        out.color = vec4<f32>(out_c * coverage, coverage);
         return out;
     }
 
@@ -319,6 +320,7 @@ fn fs_earth(in: VsOut) -> FsOut {
     let lit = sc.inscat;
     let clip = earth.view_proj * vec4<f32>(dir * t_enter * radius, 1.0);
     out.depth = clip.z / clip.w;
-    out.color = vec4<f32>(tonemap_filmic(lit * exposure) * coverage, coverage);
+    let out_l = select(tonemap_filmic(lit * exposure), lit * (-exposure), exposure < 0.0);
+    out.color = vec4<f32>(out_l * coverage, coverage);
     return out;
 }

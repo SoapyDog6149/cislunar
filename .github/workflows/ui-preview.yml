@@ -1,0 +1,303 @@
+name: ui-preview
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/phase4-ui-prototype
+    paths:
+      - "crates/ui/**"
+      - "assets/splash/**"
+      - ".github/workflows/ui-preview.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  capture:
+    name: Capture UI Preview Screenshots
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GUI and software rendering dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb \
+            scrot \
+            ffmpeg \
+            libxkbcommon-dev \
+            libxkbcommon-x11-0 \
+            libxkbcommon-x11-dev \
+            libx11-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcursor1 \
+            libxi6 \
+            libxrandr2 \
+            libwayland-dev \
+            libgl1-mesa-dev \
+            libgl1-mesa-dri \
+            libglx-mesa0 \
+            libegl1 \
+            mesa-vulkan-drivers \
+            libssl-dev \
+            pkg-config \
+            imagemagick
+
+      - name: Fetch all 19 curated splash images
+        run: |
+          set -euo pipefail
+          mkdir -p assets/splash
+
+          fetch() {
+            local id="$1"
+            local url="$2"
+            local dest="assets/splash/${id}.jpg"
+            if [ -s "$dest" ]; then
+              echo "Already present: $dest"
+              return 0
+            fi
+            echo "Fetching $id from $url"
+            if curl -fsSL --connect-timeout 10 --max-time 30 --retry 1 --retry-delay 2 -A "cislunar-ui-preview/1.0" -o "$dest" "$url"; then
+              # Resize huge raw scans to ~1920px wide JPEG for fast loading
+              if command -v convert >/dev/null; then
+                local width
+                width=$(identify -format "%w" "$dest" 2>/dev/null || echo 0)
+                if [ "$width" -gt 2200 ]; then
+                  echo "Resizing $id from ${width}px wide to 1920px"
+                  convert "$dest" -resize 1920x -quality 85 "$dest.tmp.jpg" && mv "$dest.tmp.jpg" "$dest"
+                fi
+              fi
+              echo "OK: $dest ($(stat -c%s "$dest") bytes)"
+            else
+              echo "WARN: Failed to fetch $id from $url (non-NASA mirror or block?); will fall back to dark space gradient"
+              rm -f "$dest"
+              return 1
+            fi
+          }
+
+          # 0–15: Apollo orbital / cislunar (NASA public domain)
+          fetch "AS08-14-2383"   "https://images-assets.nasa.gov/image/as08-14-2383/as08-14-2383~large.jpg" || true
+          fetch "AS10-34-5162"   "https://images-assets.nasa.gov/image/as10-34-5162/as10-34-5162~large.jpg" || true
+          fetch "AS11-44-6642"   "https://images-assets.nasa.gov/image/as11-44-6642/as11-44-6642~large.jpg" || true
+          fetch "AS11-44-6551"   "https://images-assets.nasa.gov/image/as11-44-6551/as11-44-6551~large.jpg" || true
+          fetch "AS12-51-7507"   "https://images-assets.nasa.gov/image/as12-51-7507/as12-51-7507~large.jpg" || true
+          fetch "AS16-120-19187" "https://images-assets.nasa.gov/image/as16-120-19187/as16-120-19187~large.jpg" || true
+          fetch "AS10-34-5112"   "https://images-assets.nasa.gov/image/as10-34-5112/as10-34-5112~large.jpg" || true
+          fetch "AS11-44-6665"   "https://images-assets.nasa.gov/image/as11-44-6665/as11-44-6665~large.jpg" || true
+          fetch "AS10-27-3908"   "https://images-assets.nasa.gov/image/as10-27-3908/as10-27-3908~large.jpg" || true
+          fetch "AS16-120-19242" "https://images-assets.nasa.gov/image/as16-120-19242/as16-120-19242~large.jpg" || true
+          fetch "AS17-145-22257" "https://eol.jsc.nasa.gov/DatabaseImages/ISD/highres/AS17/AS17-145-22257.JPG" || true
+          fetch "AS08-14-2384"   "https://images-assets.nasa.gov/image/as08-14-2384/as08-14-2384~large.jpg" || true
+          fetch "AS11-44-6548"   "https://images-assets.nasa.gov/image/as11-44-6548/as11-44-6548~large.jpg" || true
+          fetch "AS15-88-11963"  "https://eol.jsc.nasa.gov/DatabaseImages/ISD/highres/AS15/AS15-88-11963.JPG" || true
+          fetch "AS17-145-22254" "https://images-assets.nasa.gov/image/as17-145-22254/as17-145-22254~orig.jpg" || true
+          fetch "AS16-113-18294" "https://upload.wikimedia.org/wikipedia/commons/4/4b/AS16-113-18294.jpg" || true
+
+          # 16–18: Modern orbital / cislunar
+          fetch "ARTEMIS-I-EARTHSET"    "https://planetary.s3.amazonaws.com/web/assets/pictures/artemis-1-earthset.jpg" || true
+          fetch "art002e009288"         "https://images-assets.nasa.gov/image/art002e009288/art002e009288~orig.jpg" || true
+          fetch "HAKUTO-R-M1-EARTHRISE" "https://cdn.mos.cms.futurecdn.net/v2/t:0,l:203,cw:1218,ch:914,q:80,w:1218/ePG6JakXoGxFpZmuvgN5wY.jpg" || true
+
+          echo "=== Splash assets after fetch ==="
+          ls -lh assets/splash/ || true
+          file assets/splash/*.jpg 2>/dev/null || true
+
+      - name: Build cislunar-ui-preview
+        run: |
+          rustc --version
+          cargo --version
+          cargo build -p ui --bin cislunar-ui-preview
+
+      - name: Capture all 19 slides, loading, menu, config, and settings screens
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          BIN: "./target/debug/cislunar-ui-preview"
+        run: |
+          set -euo pipefail
+          rm -f slide_*.png loading.png menu.png config.png config_orbit.png config_customize.png settings.png *.log
+
+          capture_slide() {
+            local i="$1"
+            local out="slide_${i}.png"
+            local log="slide_${i}.log"
+            echo "=== Capturing slide $i ==="
+            xvfb-run -a -s "-screen 0 1280x720x24" bash -c "
+              set -euo pipefail
+              \"\$BIN\" --slide $i > $log 2>&1 &
+              APP_PID=\$!
+              trap \"kill -TERM \$APP_PID 2>/dev/null || true; wait \$APP_PID 2>/dev/null || true\" EXIT
+
+              START_S=\$(date +%s)
+              READY=0
+              for poll in \$(seq 1 30); do
+                sleep 1
+                if ! kill -0 \"\$APP_PID\" 2>/dev/null; then
+                  echo \"App exited early on slide $i:\"
+                  cat $log || true
+                  exit 1
+                fi
+                rm -f $out
+                scrot $out
+                SZ=\$(stat -c%s $out)
+                echo \"slide $i poll \$poll: t=\$(( \$(date +%s) - START_S ))s size=\${SZ}B\"
+                if [ \"\$SZ\" -gt 15000 ]; then
+                  READY=1
+                  break
+                fi
+              done
+              if [ \"\$READY\" -ne 1 ]; then
+                echo \"Timed out waiting for non-black frame on slide $i\"
+                cat $log || true
+                exit 1
+              fi
+              # Extra ~1s for wordmark fade-in / framing to settle
+              sleep 1
+              rm -f $out
+              scrot $out
+              echo \"captured $out at t=\$(( \$(date +%s) - START_S ))s (\$(stat -c%s $out)B)\"
+              kill -TERM \"\$APP_PID\" 2>/dev/null || true
+              wait \"\$APP_PID\" 2>/dev/null || true
+              trap - EXIT
+            "
+          }
+
+          for i in $(seq 0 18); do
+            capture_slide "$i" || echo "WARN: failed to capture slide $i (continuing)"
+          done
+
+          echo "=== Capturing loading scenario ==="
+          xvfb-run -a -s "-screen 0 1280x720x24" bash -c '
+            set -euo pipefail
+            "$BIN" --scenario-loading > loading.log 2>&1 &
+            APP_PID=$!
+            trap "kill -TERM $APP_PID 2>/dev/null || true; wait $APP_PID 2>/dev/null || true" EXIT
+
+            sleep 5
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              echo "App exited early during scenario loading:"
+              cat loading.log || true
+              exit 1
+            fi
+            rm -f loading.png
+            scrot loading.png
+            SZ=$(stat -c%s loading.png)
+            if [ "$SZ" -le 15000 ]; then
+              echo "loading.png appears blank (${SZ}B)"
+              cat loading.log || true
+              exit 1
+            fi
+            echo "captured loading.png ($(stat -c%s loading.png)B)"
+            kill -TERM "$APP_PID" 2>/dev/null || true
+            wait "$APP_PID" 2>/dev/null || true
+            trap - EXIT
+          '
+
+          for spec in "menu:--main-menu" "config:--mission-config" "config_orbit:--config-orbit" "config_customize:--config-customize" "settings:--settings"; do
+            name="${spec%%:*}"
+            flag="${spec#*:}"
+            echo "=== Capturing ${name}.png (${flag}) ==="
+            xvfb-run -a -s "-screen 0 1280x720x24" bash -c "
+              set -euo pipefail
+              \"\$BIN\" $flag > ${name}.log 2>&1 &
+              APP_PID=\$!
+              trap \"kill -TERM \$APP_PID 2>/dev/null || true; wait \$APP_PID 2>/dev/null || true\" EXIT
+              sleep 5
+              if ! kill -0 \"\$APP_PID\" 2>/dev/null; then
+                echo \"App exited early on ${name}:\"
+                cat ${name}.log || true
+                exit 1
+              fi
+              rm -f ${name}.png
+              scrot ${name}.png
+              echo \"captured ${name}.png (\$(stat -c%s ${name}.png)B)\"
+              kill -TERM \"\$APP_PID\" 2>/dev/null || true
+              wait \"\$APP_PID\" 2>/dev/null || true
+              trap - EXIT
+            "
+          done
+
+          echo "=== Captured files ==="
+          ls -lh slide_*.png loading.png menu.png config.png config_orbit.png config_customize.png settings.png 2>/dev/null || true
+          file slide_*.png loading.png menu.png config.png config_orbit.png config_customize.png settings.png 2>/dev/null || true
+
+      - name: Record live demo video (demo.mp4)
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          BIN: "./target/debug/cislunar-ui-preview"
+          DEMO_SECONDS: "104"
+        run: |
+          set -euo pipefail
+          rm -f demo.mp4 demo.log xvfb.log
+
+          Xvfb :99 -screen 0 1280x720x24 -nolisten tcp > xvfb.log 2>&1 &
+          XVFB_PID=$!
+          APP_PID=""
+          cleanup() {
+            [ -n "$APP_PID" ] && kill -TERM "$APP_PID" 2>/dev/null || true
+            [ -n "$APP_PID" ] && wait "$APP_PID" 2>/dev/null || true
+            kill -TERM "$XVFB_PID" 2>/dev/null || true
+            wait "$XVFB_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          sleep 1
+
+          DISPLAY=:99 "$BIN" --demo-tour > demo.log 2>&1 &
+          APP_PID=$!
+
+          # Wait for the first non-black painted frame before starting ffmpeg (eliminates ~1s black start).
+          DEMO_READY=0
+          for poll in $(seq 1 150); do
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              echo "App exited early before demo tour started:"
+              cat demo.log || true
+              exit 1
+            fi
+            rm -f /tmp/demo_probe.png
+            DISPLAY=:99 scrot /tmp/demo_probe.png 2>/dev/null || true
+            SZ=$(stat -c%s /tmp/demo_probe.png 2>/dev/null || echo 0)
+            if [ "$SZ" -gt 15000 ]; then
+              DEMO_READY=1
+              echo "demo tour first frame ready on poll $poll (${SZ}B)"
+              break
+            fi
+            sleep 0.2
+          done
+          rm -f /tmp/demo_probe.png
+          if [ "$DEMO_READY" -ne 1 ]; then
+            echo "Timed out waiting for first non-black frame in --demo-tour"
+            cat demo.log || true
+            exit 1
+          fi
+
+          # Record scripted 104s demo tour (all 19 slides -> MainMenu 5s -> vehicles -> Configure -> sites -> 2D/3D map -> right-click & pin -> orbit & UTC -> ScenarioLoading 10s)
+          ffmpeg -y -f x11grab -draw_mouse 0 -video_size 1280x720 -framerate 15 \
+            -i :99.0 -t "$DEMO_SECONDS" \
+            -c:v libx264 -preset veryfast -pix_fmt yuv420p -movflags +faststart \
+            demo.mp4 || {
+              echo "ffmpeg recording failed:"
+              cat demo.log || true
+              exit 1
+            }
+
+          ls -lh demo.mp4
+          file demo.mp4
+
+      - name: Upload screenshots and demo video artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cislunar-ui-preview
+          path: |
+            slide_*.png
+            loading.png
+            menu.png
+            config.png
+            config_orbit.png
+            config_customize.png
+            settings.png
+            demo.mp4
+          if-no-files-found: error

@@ -197,6 +197,235 @@ pub fn load_lander(asset_dir: &Path) -> Result<LanderCpu, LanderLoadError> {
     })
 }
 
+
+/// Number of landing legs / footpads on Nova-C (IM-1 / IM-3 hexagonal 6-leg gear).
+pub const NOVA_C_FOOTPAD_COUNT: usize = 6;
+
+/// Footpad sole geometry extracted from the loaded Nova-C lander mesh in model coordinates
+/// (`+Y` = up, `X` = east, `-Z` = north).
+#[derive(Clone, Copy, Debug)]
+pub struct LanderFootpadGeometry {
+    /// Lowest Y coordinate across all lander vertices (bottommost sole vertex in model space, metres).
+    pub sole_y_m: f32,
+    /// Highest Y coordinate across all lander vertices (metres).
+    pub top_y_m: f32,
+    /// Exact 6 footpad horizontal `(east_m, north_m)` footprint centers (metres), sorted by azimuth.
+    pub pads_enu: [[f64; 2]; NOVA_C_FOOTPAD_COUNT],
+    /// Per-pad bottommost Y coordinate in model space (metres).
+    pub pad_min_y_m: [f32; NOVA_C_FOOTPAD_COUNT],
+}
+
+impl LanderCpu {
+    /// Compute exact mesh vertical bounds and all 6 hexagonal footpad footprints in body/ENU metres.
+    pub fn footpad_geometry(&self) -> LanderFootpadGeometry {
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for m in &self.meshes {
+            for v in &m.vertices {
+                min_y = min_y.min(v.position[1]);
+                max_y = max_y.max(v.position[1]);
+            }
+        }
+        // Cluster sole vertices (within 0.08 m of min_y, radius > 0.5 m) into distinct footpads.
+        let mut clusters: Vec<(f64, f64, f32, usize)> = Vec::new();
+        for m in &self.meshes {
+            for v in &m.vertices {
+                if v.position[1] <= min_y + 0.08 {
+                    let e = v.position[0] as f64;
+                    let n = -(v.position[2] as f64);
+                    if e * e + n * n < 0.25 {
+                        continue;
+                    }
+                    let mut matched = None;
+                    for (ci, c) in clusters.iter().enumerate() {
+                        let ce = c.0 / c.3 as f64;
+                        let cn = c.1 / c.3 as f64;
+                        if (e - ce).hypot(n - cn) < 0.55 {
+                            matched = Some(ci);
+                            break;
+                        }
+                    }
+                    if let Some(ci) = matched {
+                        clusters[ci].0 += e;
+                        clusters[ci].1 += n;
+                        clusters[ci].2 = clusters[ci].2.min(v.position[1]);
+                        clusters[ci].3 += 1;
+                    } else {
+                        clusters.push((e, n, v.position[1], 1));
+                    }
+                }
+            }
+        }
+        // Sort clusters by azimuth angle in [0, 2pi) for deterministic pad0..pad5 ordering.
+        clusters.sort_by(|a, b| {
+            let aa = (a.1 / a.3 as f64).atan2(a.0 / a.3 as f64).rem_euclid(std::f64::consts::TAU);
+            let bb = (b.1 / b.3 as f64).atan2(b.0 / b.3 as f64).rem_euclid(std::f64::consts::TAU);
+            aa.total_cmp(&bb)
+        });
+        // Hexagonal fallback if a synthetic test mesh has fewer than 6 pad clusters.
+        let mut pads_enu = [[0.0_f64; 2]; NOVA_C_FOOTPAD_COUNT];
+        let mut pad_min_y_m = [min_y; NOVA_C_FOOTPAD_COUNT];
+        for i in 0..NOVA_C_FOOTPAD_COUNT {
+            if let Some(&(se, sn, pmin, cnt)) = clusters.get(i) {
+                pads_enu[i] = [se / cnt as f64, sn / cnt as f64];
+                pad_min_y_m[i] = pmin;
+            } else {
+                let ang = (i as f64) * std::f64::consts::FRAC_PI_3;
+                pads_enu[i] = [1.80 * ang.cos(), 1.80 * ang.sin()];
+            }
+        }
+        LanderFootpadGeometry {
+            sole_y_m: min_y,
+            top_y_m: max_y,
+            pads_enu,
+            pad_min_y_m,
+        }
+    }
+
+    /// Split the CAD main-engine bell (node[1] M-1_A, below throat y <= 0.805 m around
+    /// `BELL_AXIS_XZ`) out of the static lander body meshes so it can gimbal cleanly around
+    /// `BELL_PIVOT_MODEL` without detached gaps or clipping.
+    pub fn split_main_engine_bell(&self) -> (Vec<CpuMesh>, Option<CpuMesh>) {
+        let [cx, cz] = crate::plume::BELL_AXIS_XZ;
+        let is_bell_vert = |p: [f32; 3]| -> bool {
+            let r = (p[0] - cx).hypot(p[2] - cz);
+            p[1] >= 0.185 && p[1] <= 0.805 && r < 0.268
+        };
+        let mut body_meshes = Vec::with_capacity(self.meshes.len());
+        let mut bell_verts: Vec<Vertex> = Vec::new();
+        let mut bell_indices: Vec<u32> = Vec::new();
+        let mut bell_mat = String::from("M-1_A");
+
+        for m in &self.meshes {
+            let mut body_v: Vec<Vertex> = Vec::new();
+            let mut body_i: Vec<u32> = Vec::new();
+            let mut body_remap = vec![u32::MAX; m.vertices.len()];
+            let mut inner_bell_remap = vec![u32::MAX; m.vertices.len()];
+            let mut outer_bell_remap = vec![u32::MAX; m.vertices.len()];
+            let mut any_bell = false;
+            let mut stripped_any = false;
+
+            for tri in m.indices.chunks_exact(3) {
+                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                let p0 = m.vertices[i0].position;
+                let p1 = m.vertices[i1].position;
+                let p2 = m.vertices[i2].position;
+                let y_min = p0[1].min(p1[1]).min(p2[1]);
+                let y_max = p0[1].max(p1[1]).max(p2[1]);
+                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let nx = e1[1] * e2[2] - e1[2] * e2[1];
+                let ny = e1[2] * e2[0] - e1[0] * e2[2];
+                let nz = e1[0] * e2[1] - e1[1] * e2[0];
+                let nlen = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-9);
+                let ny_unit = ny / nlen;
+                let flat_y = ny_unit.abs() > 0.68;
+                let r0 = (p0[0] - cx).hypot(p0[2] - cz);
+                let r1 = (p1[0] - cx).hypot(p1[2] - cz);
+                let r2 = (p2[0] - cx).hypot(p2[2] - cz);
+                let r_min = r0.min(r1).min(r2);
+                let r_max = r0.max(r1).max(r2);
+
+                // Phase 4F Run 2: strip ONLY the Node 1 M-1_A flat downward chamber/injector cap
+                // above the throat (r_min < 0.12 && r_max < 0.45) and closed upper throat apex
+                // plug triangles, while preserving all 128 baseplate annulus triangles (mesh 2,
+                // r_min ~ 0.206..0.220, r_max ~ 0.623..0.636) to eliminate the pie-slice hole!
+                if (m.material == "M-1_A"
+                    && y_min >= 0.70
+                    && y_max <= 0.94
+                    && ny_unit < -0.55
+                    && r_min < 0.12
+                    && r_max < 0.45)
+                    || (y_min >= 0.72 && y_max <= 0.85 && r_max < 0.048)
+                {
+                    stripped_any = true;
+                    continue;
+                }
+
+                let b0 = is_bell_vert(p0);
+                let b1 = is_bell_vert(p1);
+                let b2 = is_bell_vert(p2);
+                if b0 && b1 && b2 {
+                    any_bell = true;
+                    bell_mat = m.material.clone();
+                    // Strip ONLY true interior exit-cap triangles closing the bore (r_min < 0.165),
+                    // preserving the entire rolled toroidal exit lip (r = 0.175..0.261) so no detached hairline loop forms.
+                    if y_max <= 0.248 && flat_y && r_min < 0.165 {
+                        stripped_any = true;
+                        continue;
+                    }
+                    let mid_x = (p0[0] + p1[0] + p2[0]) / 3.0 - cx;
+                    let mid_z = (p0[2] + p1[2] + p2[2]) / 3.0 - cz;
+                    let mid_r = mid_x.hypot(mid_z).max(1e-6);
+                    let mid_y = (p0[1] + p1[1] + p2[1]) / 3.0;
+                    let fn_rad = ((nx * mid_x + nz * mid_z) / (nlen * mid_r)).clamp(-1.0, 1.0);
+                    let is_inner_liner = mid_y >= 0.24 && mid_y <= 0.78 && mid_r < 0.208 && fn_rad < -0.25;
+                    let remap = if is_inner_liner {
+                        &mut inner_bell_remap
+                    } else {
+                        &mut outer_bell_remap
+                    };
+                    for &idx in &[i0, i1, i2] {
+                        let mapped = if remap[idx] != u32::MAX {
+                            remap[idx]
+                        } else {
+                            let ni = bell_verts.len() as u32;
+                            let mut v = m.vertices[idx];
+                            let vx = v.position[0] - cx;
+                            let vz = v.position[2] - cz;
+                            let vr = vx.hypot(vz).max(1e-6);
+                            let rad_dot = (v.normal[0] * vx + v.normal[2] * vz) / vr;
+                            if is_inner_liner {
+                                if rad_dot > 0.10 {
+                                    v.normal = [-v.normal[0], -v.normal[1], -v.normal[2]];
+                                }
+                            } else if !flat_y && rad_dot < -0.10 {
+                                v.normal = [-v.normal[0], -v.normal[1], -v.normal[2]];
+                            }
+                            bell_verts.push(v);
+                            remap[idx] = ni;
+                            ni
+                        };
+                        bell_indices.push(mapped);
+                    }
+                } else {
+                    for &idx in &[i0, i1, i2] {
+                        let mapped = if body_remap[idx] != u32::MAX {
+                            body_remap[idx]
+                        } else {
+                            let ni = body_v.len() as u32;
+                            body_v.push(m.vertices[idx]);
+                            body_remap[idx] = ni;
+                            ni
+                        };
+                        body_i.push(mapped);
+                    }
+                }
+            }
+            if !any_bell && !stripped_any {
+                body_meshes.push(m.clone());
+            } else if !body_i.is_empty() {
+                body_meshes.push(CpuMesh {
+                    vertices: body_v,
+                    indices: body_i,
+                    material: m.material.clone(),
+                });
+            }
+        }
+
+        let bell = if bell_indices.is_empty() {
+            None
+        } else {
+            Some(CpuMesh {
+                vertices: bell_verts,
+                indices: bell_indices,
+                material: bell_mat,
+            })
+        };
+        (body_meshes, bell)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +433,20 @@ mod tests {
 
     fn asset_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/lander")
+    }
+
+    #[test]
+    fn footpad_geometry_reports_exact_sole_y_and_six_pads() {
+        let lander = load_lander(&asset_dir()).expect("lander assets present");
+        let g = lander.footpad_geometry();
+        eprintln!("LANDER_GEOM sole_y_m={:.4} top_y_m={:.4} pads_enu={:?} pad_min_y_m={:?}", g.sole_y_m, g.top_y_m, g.pads_enu, g.pad_min_y_m);
+        assert!(g.top_y_m > g.sole_y_m + 2.0);
+        assert_eq!(g.pads_enu.len(), NOVA_C_FOOTPAD_COUNT);
+        for i in 0..NOVA_C_FOOTPAD_COUNT {
+            let r = g.pads_enu[i][0].hypot(g.pads_enu[i][1]);
+            assert!((r - 2.01).abs() < 0.08, "pad {i} radius {r:.3} m");
+            assert!((g.pad_min_y_m[i] - g.sole_y_m).abs() < 0.002, "pad {i} min_y mismatch");
+        }
     }
 
     #[test]
@@ -222,5 +465,101 @@ mod tests {
                 .iter()
                 .all(|(_, p)| !p.to_string_lossy().contains("Moon_Surface"))
         );
+    }
+
+    #[test]
+    fn nozzle_bore_has_no_blocking_interior_cap() {
+        let lander = load_lander(&asset_dir()).expect("lander assets present");
+        let (body, bell_opt) = lander.split_main_engine_bell();
+        let bell = bell_opt.expect("bell mesh split");
+        let [cx, cz] = crate::plume::BELL_AXIS_XZ;
+
+        let mut exit_caps = 0usize;
+        let mut rolled_lip_tris = 0usize;
+        let mut upper_caps = 0usize;
+        let mut apex_plugs = 0usize;
+        for m in body.iter().chain(std::iter::once(&bell)) {
+            for tri in m.indices.chunks_exact(3) {
+                let p0 = m.vertices[tri[0] as usize].position;
+                let p1 = m.vertices[tri[1] as usize].position;
+                let p2 = m.vertices[tri[2] as usize].position;
+                let y_min = p0[1].min(p1[1]).min(p2[1]);
+                let y_max = p0[1].max(p1[1]).max(p2[1]);
+                let r0 = (p0[0] - cx).hypot(p0[2] - cz);
+                let r1 = (p1[0] - cx).hypot(p1[2] - cz);
+                let r2 = (p2[0] - cx).hypot(p2[2] - cz);
+                let r_min = r0.min(r1).min(r2);
+                let r_max = r0.max(r1).max(r2);
+                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let nx = e1[1] * e2[2] - e1[2] * e2[1];
+                let ny = e1[2] * e2[0] - e1[0] * e2[2];
+                let nz = e1[0] * e2[1] - e1[1] * e2[0];
+                let nlen = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-9);
+                let ny_unit = ny / nlen;
+                if y_min >= 0.185 && y_max <= 0.248 && ny_unit.abs() > 0.68 && r_min < 0.165 {
+                    exit_caps += 1;
+                }
+                if y_min >= 0.205 && y_max <= 0.248 && r_min >= 0.170 && r_max <= 0.268 {
+                    rolled_lip_tris += 1;
+                }
+                if m.material == "M-1_A"
+                    && y_min >= 0.70
+                    && y_max <= 0.94
+                    && ny_unit < -0.55
+                    && r_min < 0.12
+                    && r_max < 0.45
+                {
+                    upper_caps += 1;
+                }
+                if y_min >= 0.72 && y_max <= 0.85 && r_max < 0.048 {
+                    apex_plugs += 1;
+                }
+            }
+        }
+        assert_eq!(exit_caps, 0, "remaining flat exit cap tris={exit_caps}");
+        assert!(
+            rolled_lip_tris >= 400,
+            "rolled toroidal exit lip must remain intact (no hairline detachment), got {rolled_lip_tris}"
+        );
+        assert_eq!(upper_caps, 0, "remaining upper throat cap tris={upper_caps}");
+        assert_eq!(apex_plugs, 0, "remaining apex throat plug tris={apex_plugs}");
+        assert!(bell.indices.len() >= 300, "expected intact bell shell");
+    }
+
+    #[test]
+    fn baseplate_annulus_preserves_all_128_triangles() {
+        let lander = load_lander(&asset_dir()).expect("lander assets present");
+        let (body, _) = lander.split_main_engine_bell();
+        let [cx, cz] = crate::plume::BELL_AXIS_XZ;
+        let mut annulus_tris = 0usize;
+        for m in &body {
+            if m.material != "M-1_A" {
+                continue;
+            }
+            for tri in m.indices.chunks_exact(3) {
+                let p0 = m.vertices[tri[0] as usize].position;
+                let p1 = m.vertices[tri[1] as usize].position;
+                let p2 = m.vertices[tri[2] as usize].position;
+                let y_min = p0[1].min(p1[1]).min(p2[1]);
+                let y_max = p0[1].max(p1[1]).max(p2[1]);
+                let r0 = (p0[0] - cx).hypot(p0[2] - cz);
+                let r1 = (p1[0] - cx).hypot(p1[2] - cz);
+                let r2 = (p2[0] - cx).hypot(p2[2] - cz);
+                let r_min = r0.min(r1).min(r2);
+                let r_max = r0.max(r1).max(r2);
+                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let nx = e1[1] * e2[2] - e1[2] * e2[1];
+                let ny = e1[2] * e2[0] - e1[0] * e2[2];
+                let nz = e1[0] * e2[1] - e1[1] * e2[0];
+                let nlen = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-9);
+                let ny_unit = ny / nlen;
+                if y_min >= 0.87 && y_max <= 0.92 && ny_unit < -0.55 && r_min >= 0.18 && r_max >= 0.58 {
+                    annulus_tris += 1;
+                }
+            }
+        }
+        assert_eq!(annulus_tris, 128, "expected all 128 baseplate annulus tris intact, got {annulus_tris}");
     }
 }

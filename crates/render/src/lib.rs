@@ -11,11 +11,22 @@
 mod camera;
 mod earth;
 mod gpu;
+pub mod horizon_map;
+pub mod pri_dust;
+pub mod vfx;
+pub mod geo_detail;
+pub mod post_hdr;
+pub mod sun;
 mod lander;
 mod lookdev;
+mod descent_path;
+mod telem_overlay;
 mod mesh;
 mod moon_globe;
+pub mod pak;
+pub mod terrain_parity;
 mod plume;
+pub mod rocks;
 mod settings;
 mod stars;
 mod terrain;
@@ -24,14 +35,33 @@ mod toroidal;
 pub use camera::{look_at_camera_relative, perspective_reversed_z};
 pub use gpu::{GpuContext, GpuInitError};
 pub use lander::{load_lander, DISCARDED_GROUND_NODE};
-pub use lookdev::{lookdev_includes_nac_for_band, render_lookdev_png, LookdevError, LookdevRequest, LookdevView};
-pub use moon_globe::{
-    assemble_ldem64, load_moon_globe, load_moon_globe_with_lod, select_globe_lod, GlobalDemKind,
-    GlobalLdem, GlobalLdem16, GlobeLod, GlobeLodBand, LocalDenseOpts, SphereMeshOptions,
-    LDEM16_IMG_REL, LDEM64_MANIFEST_REL, MOON_RADIUS_M, NEAR_ALT_M, ORBITAL_ALT_M,
+pub use lookdev::{
+    CompletedReadback, FrameStageTimings, LiveFrameResult, LiveSimLanderPose,
+    lookdev_includes_nac_for_band, render_lookdev_frame, render_lookdev_png, LookdevCameraPose,
+    LookdevError, LookdevFrame, LookdevRequest, LookdevRuntimeSettings, LookdevSession,
+    LookdevView,
 };
-pub use plume::{engine_glow_quads, nested_mesh_plume, volumetric_bounds_cone, NozzleAssumptions};
-pub use settings::{PlumeMode, RenderSettings};
+pub use descent_path::{recommended_bake_frames, sample_descent, sample_descent_at, DescentSite, DescentTelemetry};
+pub use telem_overlay::{burn_pdi_telemetry, burn_telemetry, render_legacy_hud_box, render_pdi_hud_box};
+pub use moon_globe::{
+    assemble_ldem64, deshade_wac_global_albedo, load_moon_globe, load_moon_globe_with_lod,
+    select_globe_lod, GlobalDemKind, GlobalLdem, GlobalLdem16, GlobeLod, GlobeLodBand,
+    LocalDenseOpts, SphereMeshOptions, LDEM16_IMG_REL, LDEM64_MANIFEST_REL, MOON_RADIUS_M,
+    NEAR_ALT_M, ORBITAL_ALT_M,
+};
+pub use rocks::{
+    collider_rocks_in_bubble, generate_world_rocks, micro_relief_altitude_weight,
+    DemRockHeightSource, RockHeightSource, WorldRock, COLLIDER_BUBBLE_RADIUS_M,
+    COLLIDER_MIN_HEIGHT_M, ROCK_SCATTER_MAX_RADIUS_M,
+};
+pub use plume::{
+    engine_glow_quads, engine_glow_quads_gimbaled, nested_mesh_plume, nested_mesh_plume_gimbaled,
+    nova_c_rcs_mounts, tvc_actuator_struts_mesh, volumetric_bounds_cone,
+    volumetric_bounds_cone_gimbaled, BellThermalState, NozzleAssumptions, RcsPulseState,
+    RcsThrusterMount, TvcState, BELL_EXIT_MODEL, BELL_PIVOT_MODEL, TVC_MAX_DEFLECTION_DEG,
+    TVC_MAX_DEFLECTION_RAD, TVC_MAX_SLEW_RAD_S,
+};
+pub use settings::{PlumeMode, RenderSettings, StreamingPreset};
 pub use terrain::{
     load_nasa_reiner_heightfield, build_nac_albedo_matched_feathered, load_nasa_reiner_heightfield_moon_centered,
     load_nasa_reiner_plane_dev_fallback, HeightGrid, HeightMeta, HeightfieldMeshOptions,
@@ -50,18 +80,26 @@ pub enum QualityTier {
     /// RTX 3060 laptop. Default.
     #[default]
     Medium,
-    /// RTX 5080 desktop.
+    /// High fidelity (RTX 3060+ / desktop GPU).
     High,
+    /// Ultra fidelity (RTX 5080 / high-VRAM desktop GPU).
+    Ultra,
 }
 
 impl QualityTier {
-    pub const ALL: [QualityTier; 3] = [QualityTier::Low, QualityTier::Medium, QualityTier::High];
+    pub const ALL: [QualityTier; 4] = [
+        QualityTier::Low,
+        QualityTier::Medium,
+        QualityTier::High,
+        QualityTier::Ultra,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             QualityTier::Low => "low",
             QualityTier::Medium => "medium",
             QualityTier::High => "high",
+            QualityTier::Ultra => "ultra",
         }
     }
 
@@ -70,6 +108,7 @@ impl QualityTier {
             "low" => Some(QualityTier::Low),
             "medium" => Some(QualityTier::Medium),
             "high" => Some(QualityTier::High),
+            "ultra" => Some(QualityTier::Ultra),
             _ => None,
         }
     }
@@ -79,7 +118,8 @@ impl QualityTier {
         match self {
             QualityTier::Low => "Surface Laptop 7 (Snapdragon X, Adreno)",
             QualityTier::Medium => "RTX 3060 laptop",
-            QualityTier::High => "RTX 5080 desktop",
+            QualityTier::High => "RTX 3060–4080 desktop / laptop",
+            QualityTier::Ultra => "RTX 5080 desktop",
         }
     }
 }
@@ -120,7 +160,8 @@ mod tests {
         for t in QualityTier::ALL {
             assert_eq!(QualityTier::parse(t.as_str()), Some(t));
         }
-        assert_eq!(QualityTier::parse("ultra"), None);
+        assert_eq!(QualityTier::parse("ultra"), Some(QualityTier::Ultra));
+        assert_eq!(QualityTier::parse("invalid"), None);
     }
 
     #[test]
@@ -130,7 +171,7 @@ mod tests {
             .join("../../target/lookdev_orbital_test_frame.png");
         let req = LookdevRequest {
             assets_root: &assets,
-            out_png: &out,
+            out_png: Some(&out),
             width: 640,
             height: 360,
             backend: GraphicsBackend::Dx12,
@@ -138,6 +179,8 @@ mod tests {
             manual_tier: QualityTier::Low,
             terrain_stride: 4,
             view: LookdevView::Orbital,
+        camera_override: None,
+            live_sim_pose: None,
         };
         match render_lookdev_png(req) {
             Ok(_) => {
@@ -156,7 +199,7 @@ mod tests {
             .join("../../target/lookdev_test_frame.png");
         let req = LookdevRequest {
             assets_root: &assets,
-            out_png: &out,
+            out_png: Some(&out),
             width: 640,
             height: 360,
             backend: GraphicsBackend::Dx12, // resolves to Vulkan off Windows
@@ -165,6 +208,8 @@ mod tests {
             // Stride 4 => 8 m posts over the full 4 km extent (still true-scale patch).
             terrain_stride: 4,
             view: LookdevView::NearField,
+        camera_override: None,
+            live_sim_pose: None,
         };
         match render_lookdev_png(req) {
             Ok(settings) => {

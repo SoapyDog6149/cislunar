@@ -205,9 +205,35 @@ pub fn build_star_pass(
     viewport: [f32; 2],
     instances: &[StarInstance],
 ) -> StarPass {
+    build_star_pass_scaled(device, color_format, depth_format, view_proj, viewport, instances, 1.0)
+}
+
+pub fn build_star_pass_scaled(
+    device: &wgpu::Device,
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+    view_proj: Mat4,
+    viewport: [f32; 2],
+    instances: &[StarInstance],
+    flux_gain_scale: f32,
+) -> StarPass {
+    build_star_pass_scaled_msaa(device, color_format, depth_format, view_proj, viewport, instances, flux_gain_scale, 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_star_pass_scaled_msaa(
+    device: &wgpu::Device,
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+    view_proj: Mat4,
+    viewport: [f32; 2],
+    instances: &[StarInstance],
+    flux_gain_scale: f32,
+    sample_count: u32,
+) -> StarPass {
     let uniforms = StarUniforms {
         view_proj: view_proj.to_cols_array_2d(),
-        params: [viewport[0], viewport[1], STAR_FLUX_GAIN, 0.0],
+        params: [viewport[0], viewport[1], STAR_FLUX_GAIN * flux_gain_scale.max(0.0), 0.0],
     };
     let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("star-uniforms"),
@@ -217,7 +243,7 @@ pub fn build_star_pass(
     let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("star-instances"),
         contents: bytemuck::cast_slice(instances),
-        usage: wgpu::BufferUsages::VERTEX,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
     });
     let (verts, idx) = unit_quad();
     let mesh = GpuMesh::upload(device, &verts, &idx);
@@ -297,7 +323,11 @@ pub fn build_star_pass(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
-        multisample: wgpu::MultisampleState::default(),
+        multisample: wgpu::MultisampleState {
+            count: sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
         multiview: None,
         cache: None,
     });
@@ -309,6 +339,103 @@ pub fn build_star_pass(
         instance_buffer,
         instance_count: instances.len() as u32,
         _uniform: ubuf,
+    }
+}
+
+
+/// Persistent starfield renderer (compiles `stars.wgsl` and uploads the star instances once).
+pub struct StarRenderer {
+    pub pipeline: wgpu::RenderPipeline,
+    pub pipeline_hdr: wgpu::RenderPipeline,
+    pub bind_group: wgpu::BindGroup,
+    pub mesh: GpuMesh,
+    pub instance_buffer: wgpu::Buffer,
+    pub instance_count: u32,
+    uniform: wgpu::Buffer,
+}
+
+impl StarRenderer {
+    pub fn new(
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        instances: &[StarInstance],
+    ) -> Self {
+        Self::new_msaa(device, color_format, depth_format, instances, 1)
+    }
+
+    pub fn new_msaa(
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        instances: &[StarInstance],
+        sample_count: u32,
+    ) -> Self {
+        Self::new_msaa_hdr(device, color_format, depth_format, instances, sample_count, sample_count)
+    }
+
+    pub fn new_msaa_hdr(
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        instances: &[StarInstance],
+        sample_count: u32,
+        hdr_sample_count: u32,
+    ) -> Self {
+        let pass = build_star_pass_scaled_msaa(
+            device,
+            color_format,
+            depth_format,
+            Mat4::IDENTITY,
+            [1280.0, 720.0],
+            instances,
+            1.0,
+            sample_count,
+        );
+        let pass_hdr = build_star_pass_scaled_msaa(
+            device,
+            wgpu::TextureFormat::Rgba16Float,
+            depth_format,
+            Mat4::IDENTITY,
+            [1280.0, 720.0],
+            &[],
+            1.0,
+            hdr_sample_count,
+        );
+        Self {
+            pipeline: pass.pipeline,
+            pipeline_hdr: pass_hdr.pipeline,
+            bind_group: pass.bind_group,
+            mesh: pass.mesh,
+            instance_buffer: pass.instance_buffer,
+            instance_count: pass.instance_count,
+            uniform: pass._uniform,
+        }
+    }
+
+    pub fn update_instances(&mut self, queue: &wgpu::Queue, instances: &[StarInstance]) {
+        let count = (instances.len() as u32).min(self.instance_count);
+        if count > 0 {
+            queue.write_buffer(
+                &self.instance_buffer,
+                0,
+                bytemuck::cast_slice(&instances[..count as usize]),
+            );
+        }
+    }
+
+    pub fn update_uniforms(
+        &self,
+        queue: &wgpu::Queue,
+        view_proj: Mat4,
+        viewport: [f32; 2],
+        flux_gain_scale: f32,
+    ) {
+        let uniforms = StarUniforms {
+            view_proj: view_proj.to_cols_array_2d(),
+            params: [viewport[0], viewport[1], STAR_FLUX_GAIN * flux_gain_scale.max(0.0), 0.0],
+        };
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniforms));
     }
 }
 

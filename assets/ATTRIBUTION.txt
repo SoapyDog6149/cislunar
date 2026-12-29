@@ -1,0 +1,109 @@
+# Cislunar — Asset & Splash Imagery Attribution
+#
+# Strict curation policy for the Cislunar boot splash slideshow:
+#   - FULL COLOR ONLY (no black-and-white / grayscale imagery)
+#   - ORBITAL & CISLUNAR SPACE views only (no surface rover/boulder scenes)
+#
+# Apollo, DSCOVR EPIC, LRO, and Artemis I photographs are works of the United
+# States Government (NASA / NOAA) and are in the public domain in the U.S.
+# Chang'e 5-T1 imagery retains CNSA / CLEP credit.
+# Raw multi-megabyte image binaries are NOT committed to git; download locally
+# into assets/splash/<photo_id>.jpg from the verified official URLs below.
+#
+# See docs/splash-photos.md for the indexed table and --slide preview syntax.
+
+--------------------------------------------------------------------------------
+[00] Apollo 8 — AS08-14-2383 ("Earthrise")
+Mission:      Apollo 8 (December 1968)
+Photo ID:     AS08-14-2383 (also 68-HC-870)
+Description:  Earth rising ~5 degrees above the eastern lunar limb; sunset
+              terminator crosses Africa.
+Credit:       NASA / JSC (Public Domain)
+Official URL: https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS08&roll=14&frame=2383
+Gallery URL:  https://nssdc.gsfc.nasa.gov/photo_gallery/photogallery-earthmoon.html
+
+[01] Apollo 10 — AS10-34-5162 ("Color Earthrise")
+Mission:      Apollo 10 (May 1969)
+Photo ID:     AS10-34-5162
+Description:  Color Earthrise photographed from lunar orbit during the Apollo 10
+              dress-rehearsal mission.
+Credit:       NASA / NTRS (Public Domain)
+Official URL: https://ntrs.nasa.gov/api/citations/19710018395/downloads/19710018395.pdf
+
+[02] Apollo 11 — AS11-44-6642 ("Eagle's Return")
+Mission:      Apollo 11 (21 July 1969)
+Photo ID:     AS11-44-6642
+Description:  LM Eagle ascent stage approaching the CSM over Smyth's Sea with
+              Earth suspended above the lunar horizon.
+Credit:       NASA / JSC (Public Domain)
+Official URL: https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS11&roll=44&frame=6642
+Feature URL:  https://science.nasa.gov/resource/eagles-return/
+
+[03] Apollo 11 — AS11-44-6551 ("Lunar Limb Earthrise")
+Mission:      Apollo 11 (July 1969)
+Photo ID:     AS11-44-6551
+Description:  Earth rising above the stark lunar limb seen from Apollo 11 in
+              lunar orbit.
+Credit:       NASA / JSC (Public Domain)
+Official URL: https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS11&roll=44&frame=6551
+Archive URL:  https://www.nasa.gov/wp-content/uploads/static/history/alsj/a11/images11.html
+
+[04] Apollo 12 — AS12-51-7507 ("LM Intrepid in Lunar Orbit")
+Mission:      Apollo 12 (19 November 1969)
+Photo ID:     AS12-51-7507
+Description:  Apollo 12 Lunar Module Intrepid in landing configuration
+              photographed in lunar orbit from the Command Module.
+Credit:       NASA (Public Domain)
+Official URL: https://www.nasa.gov/gallery/apollo-12/
+
+[05] Apollo 16 — AS16-120-19187 ("Apollo 16 Earthrise")
+Mission:      Apollo 16 (19 April 1972)
+Photo ID:     AS16-120-19187
+Description:  Handheld Hasselblad color Earthrise captured from Apollo 16 in
+              lunar orbit.
+Credit:       NASA / JSC (Public Domain)
+Official URL: https://eol.jsc.nasa.gov/SearchPhotos/PhotoIdSets/PhotoIdSets.pl?set=EarthDisc&view=1
+Gallery URL:  https://www.nasa.gov/gallery/apollo-16/
+
+[06] Apollo 17 — AS17-148-22727 ("The Blue Marble")
+Mission:      Apollo 17 (7 December 1972)
+Photo ID:     AS17-148-22727
+Description:  Full-disk Earth viewed during translunar coast from the
+              Mediterranean to the Antarctic south polar ice cap.
+Credit:       NASA / JSC (Public Domain)
+Official URL: https://eol.jsc.nasa.gov/SearchPhotos/photo.pl?mission=AS17&roll=148&frame=22727
+Downloads:    https://eol.jsc.nasa.gov/Collections/EarthFromSpace/images.pl?photo=AS17-148-22727
+
+[07] Chang'e 5-T1 — CE5T1-MOON-EARTH ("Far Side & Earth")
+Mission:      Chang'e 5-T1 (October 2014)
+Photo ID:     CE5T1-MOON-EARTH
+Description:  Color cislunar portrait showing the illuminated lunar far side in
+              the foreground with Earth suspended behind it.
+Credit:       CNSA / CLEP (credit required)
+Official URL: https://science.nasa.gov/image-article/apod-2014-november-4-moon-and-earth-from-chang-e-5-t1/
+
+[08] DSCOVR EPIC — DSCOVR-EPIC-MOON-2015 ("Lunar Transit")
+Mission:      DSCOVR EPIC (16 July 2015)
+Photo ID:     DSCOVR-EPIC-MOON-2015
+Description:  Fully illuminated far side of the Moon crossing in front of the
+              sunlit face of Earth as seen from L1.
+Credit:       NASA / NOAA DSCOVR EPIC Team (Public Domain)
+Official URL: https://science.nasa.gov/earth/earth-observatory/the-dark-side-and-the-bright-side-86353/
+Feature URL:  https://www.nasa.gov/solar-system/from-a-million-miles-away-nasa-camera-shows-moon-crossing-face-of-earth/
+
+[09] LRO — LRO-EARTHRISE-2015 ("Earthrise over Compton Crater")
+Mission:      Lunar Reconnaissance Orbiter (12 October 2015)
+Photo ID:     LRO-EARTHRISE-2015
+Description:  High-resolution color Earthrise composite captured 134 km above
+              farside crater Compton.
+Credit:       NASA / GSFC / Arizona State University (Public Domain)
+Official URL: https://www.nasa.gov/image-article/nasa-releases-new-high-resolution-earthrise-image-2/
+Feature URL:  https://science.nasa.gov/earth/earth-observatory/earthrise-reimagined-87233/
+
+[10] Artemis I — ARTEMIS-I-ORION-MOON ("Orion & the Moon")
+Mission:      Artemis I (20 November 2022)
+Photo ID:     ARTEMIS-I-ORION-MOON
+Description:  Orion spacecraft captured by a solar-array wing camera with the
+              Moon beyond on flight day 5.
+Credit:       NASA (Public Domain)
+Official URL: https://www.nasa.gov/mission/artemis-i/

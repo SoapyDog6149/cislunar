@@ -188,24 +188,24 @@ At startup, query `AdapterInfo` / device limits to select a tier (overridable in
 - [x] Locked baseline captures across `100 km`, `12 km`, and `0 m` confirming stable terrain and clean orbital limb/crater geometry.
 
 #### Pre-Step-3 shader polish (immediate)
-- [ ] **Kill low-altitude `BC1` green/magenta splotches:** In `shader.wgsl`, desaturate sampled `BC1` albedo toward Rec.709 luminance (`let lum = dot(albedo, vec3f(0.2126, 0.7152, 0.0722)); albedo = mix(vec3f(lum), albedo, 0.12);` or `0.0`) to eliminate `RGB565` endpoint quantization drift at low altitudes.
-- [ ] **Multi-face frustum streaming:** Include visible adjacent cube faces in the toroidal streamer when the frustum crosses a face seam to close right-limb seams.
-- [ ] **Finite clamped explicit LOD:** Pass `clamp(lod, 0.0, max_mip)` into `textureSampleLevel` so orbital views stay crisp without grazing aliasing.
+- [x] **Kill low-altitude `BC1` green/magenta splotches:** In `shader.wgsl`, desaturate sampled `BC1` albedo toward Rec.709 luminance (`let lum = dot(albedo, vec3f(0.2126, 0.7152, 0.0722)); albedo = mix(vec3f(lum), albedo, 0.12);` or `0.0`) to eliminate `RGB565` endpoint quantization drift at low altitudes.
+- [x] **Multi-face frustum streaming:** Include visible adjacent cube faces in the toroidal streamer when the frustum crosses a face seam to close right-limb seams.
+- [x] **Finite clamped explicit LOD:** Pass `clamp(lod, 0.0, max_mip)` into `textureSampleLevel` so orbital views stay crisp without grazing aliasing.
 
 #### Step 3 — Physically based lunar lighting, exposure & tone-mapping (`shader.wgsl`)
-- [ ] **Lunar photometric BRDF:** Lommel–Seeliger–Lambert / Hapke regolith model with bounded opposition surge (backscatter near zero phase) and suppressed grazing specular sheen so slopes read as dusty regolith rather than plastic.
-- [ ] **Direct-to-ambient contrast:** Calibrate solar irradiance against minimal ambient/earthshine fill (`~120:1` ratio) so crater rims carve crisp, dark shadows matching the IM-3 references (§14).
-- [ ] **Physical EV exposure & filmic tone-mapping:** Linear HDR scene color through a calibrated filmic shoulder curve that preserves bright highland/crater-rim detail and readable white hull logos without lifting black sky or shadows to gray.
-- [ ] **Grounded lander shadow parity:** Align the spacecraft's directional PCF shadow and contact AO under the pads to the terrain's linear light scale.
+- [x] **Lunar photometric BRDF:** Lommel–Seeliger–Lambert / Hapke regolith model with bounded opposition surge (backscatter near zero phase, tightly phase-gated by ~9.2°) and suppressed grazing specular sheen so slopes read as dusty regolith rather than plastic.
+- [x] **Direct-to-ambient contrast:** Calibrate solar irradiance against minimal ambient/earthshine fill (`~120:1` ratio, `ambient = 0.0083`) so crater rims carve crisp, dark shadows matching the IM-3 references (§14) under low-elevation sun (`near_lowsun` 15° verification view added alongside untouched locked 78.9°/25.6° baselines).
+- [x] **Physical EV exposure & filmic tone-mapping:** Linear HDR scene color through a calibrated filmic shoulder curve that preserves bright highland/crater-rim detail and readable white hull logos without lifting black sky or shadows to gray.
+- [x] **Grounded lander shadow parity:** Align the spacecraft's directional PCF shadow and contact AO under the pads to the terrain's linear light scale.
 
 #### Step 4 — `< 18 km` procedural regolith micro-detail & 3D rock scatter
-- [ ] **Altitude-faded procedural micro-relief (fragment shader):** Smoothly blend from `0%` weight at `18 km` to `100%` below `~2 km` (keeping orbital views pure LOLA/LROC data). Evaluate **3–4 octaves** of distance-filtered world-space fBm (`10 m` undulations down to `2 cm` grit) to perturb the `59 m` DEM normal analytically and modulate micro-albedo by `±8–12%`. High frequencies attenuate with distance to prevent shimmer or graininess.
-- [ ] **Deterministic GPU-instanced 3D rock & boulder scatter:** Hash instances (`position`, `scale`, `orientation`, `variant`) from world coordinates inside concentric rings (`0–400 m`) so rocks never pop or drift. Weight density by `L8` slope/crater-rim proximity (clustering along rims/ejecta while keeping flat landing zones clear). Render 3–5 faceted basalt meshes (`80–250` tris each) via single-draw GPU instancing with frustum culling, distance scale-out, and grounded contact shadows.
+- [x] **Altitude-faded procedural micro-relief (fragment shader):** Smoothly blend from `0%` weight at `18 km` to `100%` below `~2 km` (keeping orbital views pure LOLA/LROC data). Evaluate **3–4 octaves** of distance-filtered world-space fBm (`10 m` undulations down to `2 cm` grit) to perturb the `59 m` DEM normal analytically and modulate micro-albedo by `±8–12%`. High frequencies attenuate with distance to prevent shimmer or graininess.
+- [x] **Deterministic GPU-instanced 3D rock & boulder scatter:** Hash instances (`position`, `scale`, `orientation`, `variant`) from world coordinates inside concentric rings (`0–400 m`) so rocks never pop or drift. Weight density by `L8` slope/crater-rim proximity (clustering along rims/ejecta while keeping flat landing zones clear). Render 3–5 faceted basalt meshes (`80–250` tris each) via single-draw GPU instancing with frustum culling, distance scale-out, and grounded contact shadows.
 
 #### Step 5 — Lossless asset footprint optimization & scalable streaming presets
-- [ ] **Lossless `delta-R16` height + `zstd` `.pak` archives:** Delta-encode adjacent texels across all `393,216` lossless `R16` `L0–L8` height tiles (`~54.8 GB → ~16–20 GB`) and pack `L0–L8` height + `L0–L7` albedo into indexed `zstd`-compressed `.pak` container files, eliminating ~524k loose files and filesystem inode overhead.
-- [ ] **Parallel background decompression:** Decode `.pak` tiles on background CPU worker threads with zero main-thread I/O stalls.
-- [ ] **Configurable streaming presets:** Expose `ring_grid_size`, `max_resident_faces`, and `max_tile_uploads_per_frame` per §4 tier so RTX 5080 / high-VRAM systems can keep full `L8`/`L7` relief out to the horizon and `3–6` cube faces resident simultaneously while staying inside SL7 / RTX 3060 budgets.
+- [x] **Lossless `delta-R16` height + `zstd` `.pak` archives:** Delta-encode adjacent texels across all `393,216` lossless `R16` `L0–L8` height tiles (`~54.8 GB → ~16–20 GB`) and pack `L0–L8` height + `L0–L7` albedo into indexed `zstd`-compressed `.pak` container files, eliminating ~524k loose files and filesystem inode overhead.
+- [x] **Parallel background decompression:** Decode `.pak` tiles on background CPU worker threads with zero main-thread I/O stalls.
+- [x] **Configurable streaming presets:** Expose `ring_grid_size`, `max_resident_faces`, and `max_tile_uploads_per_frame` per §4 tier so RTX 5080 / high-VRAM systems can keep full `L8`/`L7` relief out to the horizon and `3–6` cube faces resident simultaneously while staying inside SL7 / RTX 3060 budgets.
 
 #### Step 6 — Shared deterministic height contract & physics collisions
 - [ ] **Unified `terrain_eval` module (Rust ↔ `shader.wgsl`):** Maintain a CPU-side LRU cache of `3×3`–`5×5` decoded lossless `delta-R16` tiles read directly from the Step 5 `.pak` archive (**zero GPU readbacks**). Match cube-sphere projection, `264×264` 4-px-overlap bicubic interpolation, and wrap math identically between Rust and WGSL.
@@ -217,7 +217,7 @@ At startup, query `AdapterInfo` / device limits to select a tier (overridable in
 #### Step 7 — Motion continuity & grazing-angle horizon filtering
 - [ ] **Clipmap ring-margin geomorphing:** Smoothly morph vertex elevations and shading weights toward each coarser parent ring across the outer `10–15%` margin so crater rims never visibly pop during descent.
 - [ ] **Anisotropic grazing filtering:** Move albedo/height sampling to `textureSampleGrad` using **finite, clamped `ddx`/`ddy` screen-space derivatives** plus `4×–16×` anisotropic filtering to remove horizontal horizon banding at `0 m`.
-- [ ] **Conditional lossless `R8` albedo upgrade:** If desaturated `BC1` still displays subtle `4×4` luminance stepping at `0 m` after Steps 3–4, re-pack the smaller `~4.3 GB` `L0–L7` albedo pyramid as lossless `R8` + `zstd` inside the `.pak` archive.
+- [ ] **Conditional lossless `R8` albedo upgrade & WAC streak audit:** If desaturated `BC1` still displays subtle `4×4` luminance stepping at `0 m` after Steps 3–4, re-pack the smaller `~4.3 GB` `L0–L7` albedo pyramid as lossless `R8` + `zstd` inside the `.pak` archive. **Step 3 diagnostic note (23 Dec 2026):** The `~12 km` vertical streaks live in the `BC1`/WAC unlit albedo (`0.98–1.00` high-pass column correlation vs. clean DEM `N·L`); audit raw WAC mosaic vs. tile bake before locking the Step 5/7 albedo `.pak`.
 
 #### Step 8 — Long-range terrain self-shadowing
 - [ ] **Sparse DEM horizon map:** Compute pass over the active toroidal `L4–L7` height pyramid casting `8–16` exponentially spaced radial march steps per texel toward the sun azimuth, storing horizon elevation angle.

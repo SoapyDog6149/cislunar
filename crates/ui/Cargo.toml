@@ -1,7 +1,32 @@
 [package]
 name = "ui"
-version.workspace = true
-edition.workspace = true
-publish.workspace = true
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "ui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cislunar-ui-preview"
+path = "src/main.rs"
+
+[[bin]]
+name = "phase4b_walkthrough"
+path = "src/bin/phase4b_walkthrough.rs"
+
+[[bin]]
+name = "phase4f_hud_captures"
+path = "src/bin/phase4f_hud_captures.rs"
 
 [dependencies]
+cpal = "0.15"
+eframe = "0.31"
+egui = "0.31"
+glam = "0.29"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+render = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+sim = { workspace = true }
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis", "wav", "pcm"] }
+toml = "0.8"

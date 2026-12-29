@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "project": "nova-c-im3",
+  "branch": "phase3-visual",
+  "container_format": "NVPK v1",
+  "env_var": "NOVA_TILES_PAK",
+  "google_drive": {
+    "path": "My Drive > cislunar > phase3-visual-paks",
+    "parent_folder_id": "1DxJUWy_7CTdR6xqTbAgXUu9847rQrUv8",
+    "folder_id": "11P8RavvRqZkQlyFePlIyJhkNrlAyr2Qa",
+    "folder_url": "https://drive.google.com/drive/folders/11P8RavvRqZkQlyFePlIyJhkNrlAyr2Qa",
+    "upload_note": "Direct single-file upload recommended via Google Drive desktop / rclone / browser (box UploadFile tool has a 100.0 MB per-file cap). Both setup_assets.ps1 and setup_assets.sh also support optional split chunks (*.pak.part00, *.pak.part01, ...)."
+  },
+  "expected_layout": {
+    "description": "Place both verified .pak files inside a single local directory and point NOVA_TILES_PAK at that directory.",
+    "files": [
+      "height_l0_l8.pak",
+      "albedo_l0_l7.pak"
+    ]
+  },
+  "paks": [
+    {
+      "filename": "height_l0_l8.pak",
+      "kind": "HeightR16",
+      "codec": "DeltaR16Planar2DZstd",
+      "levels": "L0..=L8",
+      "bytes": 19100308727,
+      "gib": 17.789,
+      "tile_count": 524286,
+      "sha256": "cc6334144f1e9aa45e1e9182a73128994652be653978a0d02efabbae8e6bcc27",
+      "optional_chunk_pattern": "height_l0_l8.pak.part*"
+    },
+    {
+      "filename": "albedo_l0_l7.pak",
+      "kind": "AlbedoBc1",
+      "codec": "RawZstd",
+      "levels": "L0..=L7",
+      "bytes": 3284298769,
+      "gib": 3.059,
+      "tile_count": 131070,
+      "sha256": "57bdce8a0405b6d1ed93f9fd88a5a8b46ee122f6ebe34306ea6de95d25f58b65",
+      "optional_chunk_pattern": "albedo_l0_l7.pak.part*"
+    }
+  ]
+}

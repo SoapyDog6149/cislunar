@@ -283,13 +283,14 @@ impl GlobalLdem {
         let lat = lat_deg.clamp(-90.0, 90.0);
         let sample = self.spec.sample_offset + (lon - 180.0) * self.spec.ppd + 1.0;
         let line = self.spec.line_offset - lat * self.spec.ppd + 1.0;
-        let x = (sample - 1.0).clamp(0.0, (self.spec.cols - 1) as f64);
+        let cols_f = self.spec.cols as f64;
+        let x = (sample - 1.0).rem_euclid(cols_f);
         let y = (line - 1.0).clamp(0.0, (self.spec.rows - 1) as f64);
-        let x0 = x.floor() as u32;
+        let x0 = (x.floor() as u32) % self.spec.cols;
         let y0 = y.floor() as u32;
-        let x1 = (x0 + 1).min(self.spec.cols - 1);
+        let x1 = (x0 + 1) % self.spec.cols;
         let y1 = (y0 + 1).min(self.spec.rows - 1);
-        let tx = (x - x0 as f64) as f32;
+        let tx = (x - x.floor()) as f32;
         let ty = (y - y0 as f64) as f32;
         let h00 = self.dn_height(x0, y0);
         let h10 = self.dn_height(x1, y0);
@@ -783,10 +784,13 @@ pub fn select_globe_lod(
     use crate::QualityTier;
 
     // Base sphere is always the orbital coarse budget — do not densify the far side.
-    let (orb_lon, orb_lat, near_spacing, des_spacing, near_half, des_half) = match tier {
-        QualityTier::Low => (360, 180, 0.03, 0.04, 3.0, 5.0),
-        QualityTier::Medium => (720, 360, 0.015625, 0.022, 3.5, 6.5),
-        QualityTier::High => (720, 360, 0.015625, 0.018, 4.0, 8.0),
+    let orb_lon = crate::settings::RenderSettings::from_tier(tier).globe_lon_segs;
+    let orb_lat = orb_lon / 2;
+    let (near_spacing, des_spacing, near_half, des_half) = match tier {
+        QualityTier::Low => (0.03, 0.04, 3.0, 5.0),
+        QualityTier::Medium => (0.015625, 0.022, 3.5, 6.5),
+        QualityTier::High => (0.015625, 0.018, 4.0, 8.0),
+        QualityTier::Ultra => (0.0125, 0.015, 4.5, 9.0),
     };
 
     let to_descent = descend_blend(altitude_m, ORBITAL_ALT_M, LOD_BLEND_ALT_M);
@@ -844,6 +848,15 @@ pub fn build_ldem_local_patch_ex(
     sldem: Option<&RegionalSldem>,
     opts: LocalDenseOpts,
 ) -> Result<CpuMesh, MoonGlobeError> {
+    build_ldem_local_patch_ex_f64(dem, sldem, opts).map(|(m, _)| m)
+}
+
+/// Local collar returning exact f64 Moon-centered vertex positions alongside the CpuMesh.
+pub fn build_ldem_local_patch_ex_f64(
+    dem: &GlobalLdem,
+    sldem: Option<&RegionalSldem>,
+    opts: LocalDenseOpts,
+) -> Result<(CpuMesh, Vec<[f64; 3]>), MoonGlobeError> {
     // With SLDEM, allow denser posts so vertex normals carry sub-km crater shape.
     // Native SLDEM2015 is 512 ppd (~0.001953 deg / ~59 m). Allow that floor.
     let min_spacing = if sldem.is_some() { 1.0 / 512.0 } else { 0.005 };
@@ -858,6 +871,7 @@ pub fn build_ldem_local_patch_ex(
     }
 
     let mut positions = Vec::with_capacity((posts * posts) as usize);
+    let mut positions_f64 = Vec::with_capacity((posts * posts) as usize);
     let mut uvs = Vec::with_capacity(positions.capacity());
 
     for j in 0..posts {
@@ -869,11 +883,9 @@ pub fn build_ldem_local_patch_ex(
             let h = height_m_sldem_or_ldem(lon, lat, sldem, dem);
             let r = MOON_RADIUS_M + h as f64;
             let dir = latlon_to_unit(lat, lon);
-            positions.push([
-                (dir[0] * r) as f32,
-                (dir[1] * r) as f32,
-                (dir[2] * r) as f32,
-            ]);
+            let p64 = [dir[0] * r, dir[1] * r, dir[2] * r];
+            positions_f64.push(p64);
+            positions.push([p64[0] as f32, p64[1] as f32, p64[2] as f32]);
             let uu = (lon / 360.0) as f32;
             let vv = ((90.0 - lat) / 180.0) as f32;
             uvs.push([uu, vv]);
@@ -940,11 +952,14 @@ pub fn build_ldem_local_patch_ex(
         }
     }
 
-    Ok(CpuMesh {
-        vertices,
-        indices,
-        material: "nasa_lunar_global".into(),
-    })
+    Ok((
+        CpuMesh {
+            vertices,
+            indices,
+            material: "nasa_lunar_global".into(),
+        },
+        positions_f64,
+    ))
 }
 
 
@@ -957,65 +972,1098 @@ pub fn build_sldem_clipmap_ex(
     center_lat_deg: f64,
     center_lon_east_deg: f64,
 ) -> Result<CpuMesh, MoonGlobeError> {
-    // (spacing_deg, outer_half_extent_deg). Innermost = native SLDEM.
-    // Budget: wgpu default max buffer size 256 MiB ⇒ ≲8.3M verts at 32 B/vert.
-    // Keep native 1/512 near the site; coarsen outer rings so the whole clipmap fits
-    // one vertex buffer. Outer rings still sample SLDEM heights (not LDEM_64).
-    let levels: [(f64, f64); 4] = [
+    build_sldem_clipmap_ex_f64(dem, sldem_global, sldem, center_lat_deg, center_lon_east_deg, false)
+        .map(|(m, _)| m)
+}
+
+/// Spherical clipmap returning exact f64 Moon-centered positions alongside the CpuMesh.
+/// Includes sub-2 m (~1.23 m) and ~7.4 m near-field inner rings around the active site so
+/// GPU triangle heights match CPU `sim::terrain_eval` (L8 .pak DEM + 5–50 m crater bowls)
+/// within <= 2–5 mm with zero f32 Moon-radius quantization.
+/// Altitude-gated landing collar ring tiers for live descent (< 18 km AGL).
+/// Above 3 km AGL the coarse globe + toroidal L8 height/albedo atlas carries full
+/// surface relief with zero CPU collar rebuild cost. Below 3 km, only the rings
+/// needed for the current altitude are built, keeping total vertices <= ~86k.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CollarTier {
+    /// >= 18,000 m AGL: skip CPU landing collar completely (0 verts, 0 ms; keeps 100 km LLO untouched).
+    None,
+    /// 3,000 m .. 18,000 m AGL: lightweight 946 m / 3.8 km high-alt rings (~20k verts, ±136 km)
+    /// so 25-40 km craters (e.g. Reiner at RNG 206 km) never facet into 2 coarse-globe quads.
+    High,
+    /// 400 m .. 3,000 m AGL: 74 m / 325 m / 1.3 km rings (~23k verts).
+    Mid,
+    /// 80 m .. 400 m AGL: adds 0.62 m and 7.1 m inner rings (~46k verts).
+    Low,
+    /// < 80 m AGL: adds 0.23 m innermost pad ring (±10.9 m) for <= 0.5 mm seating (~55k verts).
+    Touchdown,
+}
+
+impl CollarTier {
+    pub const fn for_altitude_m(alt_m: f64) -> Self {
+        if alt_m >= 40_000.0 {
+            Self::None
+        } else if alt_m >= 3_000.0 {
+            Self::High
+        } else if alt_m >= 400.0 {
+            Self::Mid
+        } else if alt_m >= 80.0 {
+            Self::Low
+        } else {
+            Self::Touchdown
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::High => "high",
+            Self::Mid => "mid",
+            Self::Low => "low",
+            Self::Touchdown => "touchdown",
+        }
+    }
+
+    /// Ring table: (spacing_deg, outer_half_extent_deg).
+    /// Every descent tier uses strict 2:1 dyadic ring ratios where `N = 2 * outer / spacing`
+    /// is a constant multiple of 4 across all rings, so `inner = outer_{k-1}` lands exactly on
+    /// integer grid lines `N/4` and `3*N/4` of ring `k` with exact vertex sharing and conforming
+    /// T-junction fans extending past the local lunar horizon.
+    pub const fn levels(self) -> &'static [(f64, f64)] {
+        // HIGH (3..40 km, N=96): ~237 m inner over ±11.4 km -> ±363.9 km (past 220..312 km horizon).
+        const HIGH: [(f64, f64); 6] = [
+            (4.0 / 512.0, 0.375),
+            (8.0 / 512.0, 0.75),
+            (16.0 / 512.0, 1.5),
+            (32.0 / 512.0, 3.0),
+            (64.0 / 512.0, 6.0),
+            (128.0 / 512.0, 12.0),
+        ];
+        // MID (400..3000 m, N=80): ~29.6 m inner over ±1.18 km -> ±151.6 km (past 102 km horizon).
+        const MID: [(f64, f64); 8] = [
+            (0.5 / 512.0, 20.0 / 512.0),
+            (1.0 / 512.0, 40.0 / 512.0),
+            (2.0 / 512.0, 80.0 / 512.0),
+            (4.0 / 512.0, 160.0 / 512.0),
+            (8.0 / 512.0, 320.0 / 512.0),
+            (16.0 / 512.0, 640.0 / 512.0),
+            (32.0 / 512.0, 1280.0 / 512.0),
+            (64.0 / 512.0, 2560.0 / 512.0),
+        ];
+        // LOW (80..400 m, N=64): ~0.93 m inner over ±15.2 m -> ±60.6 km (past 37 km horizon).
+        const LOW: [(f64, f64); 12] = [
+            (1.0 / (512.0 * 64.0), 32.0 / (512.0 * 64.0)),
+            (2.0 / (512.0 * 64.0), 64.0 / (512.0 * 64.0)),
+            (4.0 / (512.0 * 64.0), 128.0 / (512.0 * 64.0)),
+            (8.0 / (512.0 * 64.0), 256.0 / (512.0 * 64.0)),
+            (16.0 / (512.0 * 64.0), 512.0 / (512.0 * 64.0)),
+            (32.0 / (512.0 * 64.0), 1024.0 / (512.0 * 64.0)),
+            (64.0 / (512.0 * 64.0), 2048.0 / (512.0 * 64.0)),
+            (128.0 / (512.0 * 64.0), 4096.0 / (512.0 * 64.0)),
+            (256.0 / (512.0 * 64.0), 8192.0 / (512.0 * 64.0)),
+            (512.0 / (512.0 * 64.0), 16384.0 / (512.0 * 64.0)),
+            (1024.0 / (512.0 * 64.0), 32768.0 / (512.0 * 64.0)),
+            (2048.0 / (512.0 * 64.0), 65536.0 / (512.0 * 64.0)),
+        ];
+        // TOUCHDOWN (< 80 m, N=72): ~0.23 m inner over ±8.33 m -> ±34.1 km (2x past 16.7 km horizon).
+        const TOUCHDOWN: [(f64, f64); 13] = [
+            (1.0 / (512.0 * 256.0), 36.0 / (512.0 * 256.0)),
+            (2.0 / (512.0 * 256.0), 72.0 / (512.0 * 256.0)),
+            (4.0 / (512.0 * 256.0), 144.0 / (512.0 * 256.0)),
+            (8.0 / (512.0 * 256.0), 288.0 / (512.0 * 256.0)),
+            (16.0 / (512.0 * 256.0), 576.0 / (512.0 * 256.0)),
+            (32.0 / (512.0 * 256.0), 1152.0 / (512.0 * 256.0)),
+            (64.0 / (512.0 * 256.0), 2304.0 / (512.0 * 256.0)),
+            (128.0 / (512.0 * 256.0), 4608.0 / (512.0 * 256.0)),
+            (256.0 / (512.0 * 256.0), 9216.0 / (512.0 * 256.0)),
+            (512.0 / (512.0 * 256.0), 18432.0 / (512.0 * 256.0)),
+            (1024.0 / (512.0 * 256.0), 36864.0 / (512.0 * 256.0)),
+            (2048.0 / (512.0 * 256.0), 73728.0 / (512.0 * 256.0)),
+            (4096.0 / (512.0 * 256.0), 147456.0 / (512.0 * 256.0)),
+        ];
+        match self {
+            Self::None => &[],
+            Self::High => &HIGH,
+            Self::Mid => &MID,
+            Self::Low => &LOW,
+            Self::Touchdown => &TOUCHDOWN,
+        }
+    }
+
+    /// Return ring levels scaled by `density_scale` while preserving strict 2:1 dyadic parity
+    /// (constant grid dimension `N` divisible by 4 across all rings, zero T-junction cracks).
+    pub fn scaled_levels(self, density_scale: f32) -> Vec<(f64, f64)> {
+        let base = self.levels();
+        if base.is_empty() {
+            return Vec::new();
+        }
+        let s = density_scale.clamp(0.5, 1.75) as f64;
+        if (s - 1.0).abs() < 0.02 {
+            return base.to_vec();
+        }
+        let n0 = (2.0 * base[0].1 / base[0].0).round();
+        let n_scaled = (((n0 * s) / 4.0).round() as i32 * 4).clamp(32, 144) as f64;
+        base.iter()
+            .map(|&(_sp, outer)| (2.0 * outer / n_scaled, outer))
+            .collect()
+    }
+
+    /// (snap_quantum_deg, hysteresis_deg) proportional to altitude.
+    /// Touchdown keeps the lander within ±3.6 m of the ±8.33 m 0.23 m pad ring.
+    pub const fn snap_and_hysteresis_deg(self) -> (f64, f64) {
+        match self {
+            Self::None => (0.02, 0.0),
+            Self::High => (0.25, 0.18),              // ~7.6 km snap, ~5.5 km hysteresis
+            Self::Mid => (0.01, 0.007),              // ~303 m snap, ~212 m hysteresis
+            Self::Low => (0.00025, 0.00018),         // ~7.6 m snap, ~5.5 m hysteresis
+            Self::Touchdown => (0.00012, 0.000085),  // ~3.6 m snap, ~2.6 m hysteresis
+        }
+    }
+}
+
+/// Build the coarse MoonGlobe mesh from already-loaded DEMs (zero disk I/O, zero SHA-256).
+pub fn build_moon_globe_from_loaded(
+    assets_root: &Path,
+    dem: &GlobalLdem,
+    sldem_global: Option<&GlobalSldem>,
+    coarse: SphereMeshOptions,
+) -> Result<MoonGlobe, MoonGlobeError> {
+    let albedo_path = assets_root.join(WAC_GLOBAL_ALBEDO_REL);
+    if !albedo_path.is_file() {
+        return Err(MoonGlobeError::Missing(format!(
+            "missing global albedo {albedo_path:?}"
+        )));
+    }
+    let mesh = build_ldem_displaced_sphere_ex(dem, sldem_global, coarse)?;
+    Ok(MoonGlobe {
+        mesh,
+        albedo_path,
+        dem_path: dem.path.clone(),
+        dem_kind: dem.kind,
+        height_min_m: -9_128.0,
+        height_max_m: 10_786.0,
+    })
+}
+
+/// Spherical clipmap returning exact f64 Moon-centered positions alongside the CpuMesh.
+/// Includes sub-2 m (~0.23 m / ~0.46 m) near-field inner rings when `include_near_rings`
+/// is true; `include_near_rings == false` preserves the exact legacy 4-ring orbital/LLO mesh.
+pub fn build_sldem_clipmap_ex_f64(
+    dem: &GlobalLdem,
+    sldem_global: Option<&GlobalSldem>,
+    sldem: Option<&RegionalSldem>,
+    center_lat_deg: f64,
+    center_lon_east_deg: f64,
+    include_near_rings: bool,
+) -> Result<(CpuMesh, Vec<[f64; 3]>), MoonGlobeError> {
+    const FAR_LEVELS: [(f64, f64); 4] = [
         (1.0 / 512.0, 1.25),
         (2.0 / 512.0, 3.0),
         (4.0 / 512.0, 7.0),
         (16.0 / 512.0, 20.0),
     ];
+    let levels: &[(f64, f64)] = if include_near_rings {
+        CollarTier::Touchdown.levels()
+    } else {
+        &FAR_LEVELS
+    };
+    build_sldem_clipmap_levels_f64(
+        dem,
+        sldem_global,
+        sldem,
+        center_lat_deg,
+        center_lon_east_deg,
+        levels,
+        false, // legacy FAR_LEVELS / LLO: bit-identical keep+no weld
+    )
+}
+
+/// Append downward-extending skirts on every mesh boundary edge.
+/// Boundary edges are those referenced by exactly one triangle. Skirt verts are
+/// pushed toward the Moon center by a depth that scales with local edge length
+/// so both the +/-10 m pad ring and the +/-60 km outer ring hide cracks at grazing
+/// angles without introducing visible walls under nadir views.
+/// Append downward-extending skirts on every open boundary edge of a collar CpuMesh.
+/// MUST be called AFTER L8 height alignment (`align_collar_to_l8_fast`) so skirt
+/// vertices stay tucked beneath the surface and never get pulled back up.
+pub fn append_collar_edge_skirts_mesh(
+    mesh: &mut CpuMesh,
+    positions_f64: &mut Vec<[f64; 3]>,
+) {
+    if mesh.indices.len() < 3 || positions_f64.is_empty() || mesh.vertices.len() != positions_f64.len() {
+        return;
+    }
+    // Zero-hash O(T) boundary edge extraction: each vertex u has <= 6 neighbors v > u
+    // on a regular grid (rare spills go to overflow), avoiding SipHash over ~500k half-edges.
+    let nv = positions_f64.len();
+    #[derive(Clone, Copy)]
+    struct VertEdges {
+        nbr: [u32; 6],
+        cnt: [u8; 6],
+        dir: [u8; 6], // 1 if original directed edge was (u -> v), 0 if (v -> u)
+        len: u8,
+    }
+    let mut table = vec![
+        VertEdges {
+            nbr: [0; 6],
+            cnt: [0; 6],
+            dir: [0; 6],
+            len: 0,
+        };
+        nv
+    ];
+    let mut overflow: std::collections::HashMap<(u32, u32), (u8, bool)> =
+        std::collections::HashMap::new();
+    for tri in mesh.indices.chunks_exact(3) {
+        let (a, b, c) = (tri[0], tri[1], tri[2]);
+        for (i0, i1) in [(a, b), (b, c), (c, a)] {
+            let (u, v, fwd) = if i0 < i1 { (i0, i1, true) } else { (i1, i0, false) };
+            let ve = &mut table[u as usize];
+            let l = ve.len as usize;
+            let mut found = false;
+            for k in 0..l {
+                if ve.nbr[k] == v {
+                    ve.cnt[k] = ve.cnt[k].saturating_add(1);
+                    ve.dir[k] = fwd as u8;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                if l < 6 {
+                    ve.nbr[l] = v;
+                    ve.cnt[l] = 1;
+                    ve.dir[l] = fwd as u8;
+                    ve.len = (l + 1) as u8;
+                } else {
+                    let e = overflow.entry((u, v)).or_insert((0, fwd));
+                    e.0 = e.0.saturating_add(1);
+                    e.1 = fwd;
+                }
+            }
+        }
+    }
+    let mut boundary: Vec<((u32, u32), (u32, u32))> = Vec::with_capacity(2048);
+    for (u_idx, ve) in table.iter().enumerate() {
+        let u = u_idx as u32;
+        for k in 0..ve.len as usize {
+            if ve.cnt[k] == 1 {
+                let v = ve.nbr[k];
+                let w = if ve.dir[k] != 0 { (u, v) } else { (v, u) };
+                boundary.push(((u, v), w));
+            }
+        }
+    }
+    for ((u, v), (cnt, fwd)) in overflow {
+        if cnt == 1 {
+            let w = if fwd { (u, v) } else { (v, u) };
+            boundary.push(((u, v), w));
+        }
+    }
+    if boundary.is_empty() {
+        return;
+    }
+    let mut skirt_of: std::collections::HashMap<u32, u32> = std::collections::HashMap::with_capacity(boundary.len());
+    let mut next = positions_f64.len() as u32;
+    let mut new_verts: Vec<Vertex> = Vec::new();
+    let mut new_pos64: Vec<[f64; 3]> = Vec::new();
+    let mut new_indices: Vec<u32> = Vec::with_capacity(boundary.len() * 6);
+    for (_key, (i0, i1)) in boundary {
+        let p0 = positions_f64[i0 as usize];
+        let p1 = positions_f64[i1 as usize];
+        let edge_len = ((p0[0] - p1[0]).hypot(p0[2] - p1[2])).hypot(p0[1] - p1[1]);
+        let mut ensure = |vi: u32| -> u32 {
+            if let Some(&s) = skirt_of.get(&vi) {
+                return s;
+            }
+            let p = positions_f64[vi as usize];
+            let r = (p[0].hypot(p[2])).hypot(p[1]).max(1.0);
+            let depth = (24.0_f64)
+                .max(edge_len * 0.65)
+                .min(1200.0)
+                .min(r * 0.0035);
+            let scale = ((r - depth) / r).max(0.985);
+            let p64 = [p[0] * scale, p[1] * scale, p[2] * scale];
+            let sid = next;
+            next += 1;
+            let v_orig = mesh.vertices[vi as usize];
+            new_pos64.push(p64);
+            new_verts.push(Vertex {
+                position: [p64[0] as f32, p64[1] as f32, p64[2] as f32],
+                normal: v_orig.normal,
+                uv: v_orig.uv,
+            });
+            skirt_of.insert(vi, sid);
+            sid
+        };
+        let s0 = ensure(i0);
+        let s1 = ensure(i1);
+        new_indices.extend_from_slice(&[i0, i1, s1, i0, s1, s0]);
+    }
+    mesh.vertices.extend(new_verts);
+    positions_f64.extend(new_pos64);
+    mesh.indices.extend(new_indices);
+}
+
+/// Close the gap between each finer collar ring and the next coarser ring (descent only).
+///
+/// With the non-overlapping cut the coarse ring starts at its first grid line with
+/// cheb >= inner, leaving a gap up to one coarse cell wide. Every open boundary edge of
+/// the coarse ring that faces that gap is joined to the finer ring's outer boundary loop
+/// by a triangle strip. The strip lies only inside the gap, so it never covers either
+/// ring's top surface (no coplanar overlap), and both loops keep their own heights.
+/// Midpoint angle of an edge, continuous across the +/-pi seam.
+fn seam_safe_mid(a: f64, b: f64) -> f64 {
+    let mut m = a + 0.5 * {
+        let mut d = (b - a) % std::f64::consts::TAU;
+        if d > std::f64::consts::PI {
+            d -= std::f64::consts::TAU;
+        } else if d < -std::f64::consts::PI {
+            d += std::f64::consts::TAU;
+        }
+        d
+    };
+    if m > std::f64::consts::PI {
+        m -= std::f64::consts::TAU;
+    } else if m < -std::f64::consts::PI {
+        m += std::f64::consts::TAU;
+    }
+    m
+}
+
+fn stitch_collar_ring_gaps(
+    ring_ranges: &[(usize, usize, f64, f64)],
+    ring_index_ranges: &[(usize, usize)],
+    center_lat_deg: f64,
+    center_lon_east_deg: f64,
+    positions_f64: &[[f64; 3]],
+    indices: &mut Vec<u32>,
+) {
+    use std::collections::HashMap;
+    let two_pi = std::f64::consts::TAU;
+    let polar = |vi: u32| -> (f64, f64) {
+        let p = positions_f64[vi as usize];
+        let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1.0);
+        let lat = (p[1] / r).clamp(-1.0, 1.0).asin().to_degrees();
+        let lon = p[2].atan2(p[0]).to_degrees().rem_euclid(360.0);
+        let mut dlon = lon - center_lon_east_deg;
+        if dlon > 180.0 {
+            dlon -= 360.0;
+        } else if dlon < -180.0 {
+            dlon += 360.0;
+        }
+        let dlat = lat - center_lat_deg;
+        (dlat.abs().max(dlon.abs()), dlat.atan2(dlon))
+    };
+    let ang_diff = |a: f64, b: f64| -> f64 {
+        let mut d = (a - b) % two_pi;
+        if d > std::f64::consts::PI {
+            d -= two_pi;
+        } else if d < -std::f64::consts::PI {
+            d += two_pi;
+        }
+        d
+    };
+    // Only inspect triangles touching the boundary band around `target_cheb +/- band`,
+    // cutting HashMap work by ~40x while preserving exact boundary-edge counts.
+    let boundary_edges_band =
+        |indices: &[u32], (i0, i1): (usize, usize), lo_cheb: f64, hi_cheb: f64| -> Vec<(u32, u32)> {
+            let mut count: HashMap<(u32, u32), u32> = HashMap::new();
+            let mut cand_tris: Vec<[u32; 3]> = Vec::new();
+            for tri in indices[i0..i1].chunks_exact(3) {
+                let (a, b, c) = (tri[0], tri[1], tri[2]);
+                let ca = polar(a).0;
+                let cb = polar(b).0;
+                let cc = polar(c).0;
+                if (ca >= lo_cheb && ca <= hi_cheb)
+                    || (cb >= lo_cheb && cb <= hi_cheb)
+                    || (cc >= lo_cheb && cc <= hi_cheb)
+                {
+                    cand_tris.push([a, b, c]);
+                    for (u, v) in [(a, b), (b, c), (c, a)] {
+                        *count.entry(if u < v { (u, v) } else { (v, u) }).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            for [a, b, c] in cand_tris {
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    let key = if u < v { (u, v) } else { (v, u) };
+                    if count[&key] == 1 {
+                        out.push((u, v));
+                    }
+                }
+            }
+            out
+        };
+
+    for ri in 0..ring_ranges.len() - 1 {
+        let (_f0, _f1, boundary, f_sp) = ring_ranges[ri];
+        let (_c0, _c1, c_out, c_sp) = ring_ranges[ri + 1];
+
+        let fine_edges: Vec<(u32, u32)> = boundary_edges_band(
+            indices,
+            ring_index_ranges[ri],
+            boundary - f_sp * 4.0,
+            boundary + f_sp * 4.0,
+        )
+            .into_iter()
+            .filter(|&(a, b)| {
+                (polar(a).0 - boundary).abs() <= f_sp * 1.5
+                    && (polar(b).0 - boundary).abs() <= f_sp * 1.5
+            })
+            .collect();
+        if fine_edges.len() < 4 {
+            continue;
+        }
+        // Undirected adjacency: boundary-edge orientation follows triangle winding and is
+        // not consistent on every ring, so walk neighbours rather than directed edges.
+        let mut adj: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &(a, b) in &fine_edges {
+            adj.entry(a).or_default().push(b);
+            adj.entry(b).or_default().push(a);
+        }
+        let mut loop_v: Vec<u32> = Vec::with_capacity(fine_edges.len());
+        if adj.values().all(|v| v.len() == 2) {
+            let start = fine_edges[0].0;
+            let mut prev = u32::MAX;
+            let mut cur = start;
+            loop {
+                loop_v.push(cur);
+                let nb = &adj[&cur];
+                let next = if nb[0] != prev { nb[0] } else { nb[1] };
+                prev = cur;
+                cur = next;
+                if cur == start || loop_v.len() > fine_edges.len() {
+                    break;
+                }
+            }
+        }
+        if loop_v.len() != fine_edges.len() {
+            continue;
+        }
+        let m = loop_v.len();
+        let loop_ang: Vec<f64> = loop_v.iter().map(|&v| polar(v).1).collect();
+        let mut turn = 0.0;
+        for k in 0..m {
+            turn += ang_diff(loop_ang[(k + 1) % m], loop_ang[k]);
+        }
+        let ccw = turn >= 0.0;
+        // Loop vertex at or just before angle t along the loop direction.
+        let locate = |t: f64| -> usize {
+            for k in 0..m {
+                let a = loop_ang[k];
+                let b = loop_ang[(k + 1) % m];
+                let span = if ccw { ang_diff(b, a) } else { ang_diff(a, b) };
+                let rel = if ccw { ang_diff(t, a) } else { ang_diff(a, t) };
+                if span > 1e-12 && rel >= -1e-9 && rel <= span + 1e-9 {
+                    if rel > span - 1e-9 {
+                        return (k + 1) % m;
+                    }
+                    return k;
+                }
+            }
+            0
+        };
+
+        let coarse_edges: Vec<(u32, u32)> = boundary_edges_band(
+            indices,
+            ring_index_ranges[ri + 1],
+            boundary - c_sp * 2.0,
+            boundary + c_sp * 4.0,
+        )
+            .into_iter()
+            .filter(|&(a, b)| {
+                let ca = polar(a).0;
+                let cb = polar(b).0;
+                ca >= boundary - 1e-12
+                    && cb >= boundary - 1e-12
+                    && ca <= boundary + c_sp * 1.18
+                    && cb <= boundary + c_sp * 1.18
+                    && ca < c_out - c_sp * 0.5
+                    && cb < c_out - c_sp * 0.5
+            })
+            .collect();
+
+        let mut add: Vec<u32> = Vec::new();
+        // Stitch in angle order: consecutive coarse boundary edges then share their
+        // junction vertex on the fine loop, so the strip has no gaps or overlaps.
+        let mut coarse_edges = coarse_edges;
+        coarse_edges.sort_by(|&(p0, q0), &(p1, q1)| {
+            let m0 = seam_safe_mid(polar(p0).1, polar(q0).1);
+            let m1 = seam_safe_mid(polar(p1).1, polar(q1).1);
+            m0.total_cmp(&m1)
+        });
+        // Fine-loop vertex reached at the end of the previous coarse edge.
+        // The fine loop is counter-clockwise; coarse inner boundary edges run clockwise,
+        // so visit coarse edges in decreasing angle and walk the loop forward.
+        coarse_edges.reverse();
+        let nce = coarse_edges.len();
+        // Oriented so each edge runs p -> q with decreasing angle (opposite the ccw
+        // fine loop). Consecutive edges in this order share a junction vertex, and the
+        // chain runs from locate(p) backward along the loop to locate(q).
+        let oriented: Vec<(u32, u32)> = coarse_edges
+            .iter()
+            .map(|&(p, q)| if ang_diff(polar(q).1, polar(p).1) <= 0.0 { (p, q) } else { (q, p) })
+            .collect();
+        for (_ei, &(p, q)) in oriented.iter().enumerate() {
+            let kp = locate(polar(p).1);
+            let kq = locate(polar(q).1);
+            // Previous vertex along the loop is on the far side of p; step forward one if
+            // locate landed on the near side... locate returns the vertex at or before t,
+            // so kp is just past p when walking backward. Walk backward kp -> kq.
+            let mut chain: Vec<usize> = vec![kp];
+            let mut k = kp;
+            let mut guard = 0;
+            while k != kq && guard <= m {
+                k = if ccw { (k + m - 1) % m } else { (k + 1) % m };
+                chain.push(k);
+                guard += 1;
+            }
+            let _ = nce;
+            // Zipper polygon [p, chain vertices..., q]; fan from p.
+            let mut poly: Vec<u32> = vec![p];
+            for &kk in &chain {
+                let v = loop_v[kk];
+                if v != p && v != q && *poly.last().unwrap() != v {
+                    poly.push(v);
+                }
+            }
+            if *poly.last().unwrap() != q {
+                poly.push(q);
+            }
+            for kk in 1..poly.len() - 1 {
+                let (b, c) = (poly[kk], poly[kk + 1]);
+                add.extend_from_slice(&[poly[0], c, b]);
+            }
+        }
+        indices.extend(add);
+    }
+}
+
+/// Returns true iff `levels` forms a strict 2:1 dyadic hierarchy with a constant
+/// grid count `N >= 8` divisible by 4 across every ring.
+pub fn is_strict_dyadic_levels(levels: &[(f64, f64)]) -> bool {
+    if levels.is_empty() {
+        return false;
+    }
+    let n0_f = 2.0 * levels[0].1 / levels[0].0;
+    let n0 = n0_f.round();
+    if (n0_f - n0).abs() > 1e-5 || n0 < 8.0 || (n0 as u32) % 4 != 0 {
+        return false;
+    }
+    for k in 1..levels.len() {
+        let (sp_prev, out_prev) = levels[k - 1];
+        let (sp, out) = levels[k];
+        let nk_f = 2.0 * out / sp;
+        if (nk_f - n0).abs() > 1e-5 {
+            return false;
+        }
+        if (sp - 2.0 * sp_prev).abs() > 1e-12 * sp.max(1.0)
+            || (out - 2.0 * out_prev).abs() > 1e-12 * out.max(1.0)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Snap every odd 2:1 T-junction boundary vertex `(mid, e0, e1)` to the exact linear
+/// midpoint position and normalized average normal of its two adjacent coarse vertices.
+pub fn resnap_collar_t_junctions(
+    mesh: &mut CpuMesh,
+    pos64: &mut [[f64; 3]],
+    t_junctions: &[(u32, u32, u32)],
+) {
+    for &(mid, e0, e1) in t_junctions {
+        let (mi, i0, i1) = (mid as usize, e0 as usize, e1 as usize);
+        if mi >= pos64.len() || i0 >= pos64.len() || i1 >= pos64.len() {
+            continue;
+        }
+        let p0 = pos64[i0];
+        let p1 = pos64[i1];
+        let pm = [
+            0.5 * (p0[0] + p1[0]),
+            0.5 * (p0[1] + p1[1]),
+            0.5 * (p0[2] + p1[2]),
+        ];
+        pos64[mi] = pm;
+        mesh.vertices[mi].position = [pm[0] as f32, pm[1] as f32, pm[2] as f32];
+
+        let n0 = mesh.vertices[i0].normal;
+        let n1 = mesh.vertices[i1].normal;
+        let nx = n0[0] + n1[0];
+        let ny = n0[1] + n1[1];
+        let nz = n0[2] + n1[2];
+        let nl = (nx * nx + ny * ny + nz * nz).sqrt();
+        if nl > 1e-6 {
+            mesh.vertices[mi].normal = [nx / nl, ny / nl, nz / nl];
+        }
+    }
+}
+
+/// Recompute smooth area-weighted surface normals in f64 from current `pos64` (MUST be
+/// called BEFORE `append_collar_edge_skirts_mesh`) and re-snap all 2:1 T-junction midpoints
+/// and normals so seam height error is 0.0 m and seam normals are continuous.
+pub fn recompute_collar_normals_and_resnap(
+    mesh: &mut CpuMesh,
+    pos64: &mut [[f64; 3]],
+    t_junctions: &[(u32, u32, u32)],
+) {
+    // Snap midpoint positions before accumulating face normals so zero-area sliver drift stays 0.
+    for &(mid, e0, e1) in t_junctions {
+        let (mi, i0, i1) = (mid as usize, e0 as usize, e1 as usize);
+        if mi >= pos64.len() || i0 >= pos64.len() || i1 >= pos64.len() {
+            continue;
+        }
+        let p0 = pos64[i0];
+        let p1 = pos64[i1];
+        let pm = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]), 0.5 * (p0[2] + p1[2])];
+        pos64[mi] = pm;
+        mesh.vertices[mi].position = [pm[0] as f32, pm[1] as f32, pm[2] as f32];
+    }
+    let nv = pos64.len();
+    let mut acc = vec![[0.0_f64; 3]; nv];
+    for tri in mesh.indices.chunks_exact(3) {
+        let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if a >= nv || b >= nv || c >= nv {
+            continue;
+        }
+        let p0 = pos64[a];
+        let p1 = pos64[b];
+        let p2 = pos64[c];
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let mut fn_v = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        if fn_v[0] * p0[0] + fn_v[1] * p0[1] + fn_v[2] * p0[2] < 0.0 {
+            fn_v = [-fn_v[0], -fn_v[1], -fn_v[2]];
+        }
+        for idx in [a, b, c] {
+            acc[idx][0] += fn_v[0];
+            acc[idx][1] += fn_v[1];
+            acc[idx][2] += fn_v[2];
+        }
+    }
+    for (i, n_sum) in acc.iter().enumerate() {
+        let len = (n_sum[0] * n_sum[0] + n_sum[1] * n_sum[1] + n_sum[2] * n_sum[2]).sqrt();
+        if len > 1e-12 {
+            mesh.vertices[i].normal = [
+                (n_sum[0] / len) as f32,
+                (n_sum[1] / len) as f32,
+                (n_sum[2] / len) as f32,
+            ];
+        } else {
+            let p = pos64[i];
+            let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1.0);
+            mesh.vertices[i].normal = [(p[0] / r) as f32, (p[1] / r) as f32, (p[2] / r) as f32];
+        }
+    }
+    resnap_collar_t_junctions(mesh, pos64, t_junctions);
+}
+
+/// Build a strict 2:1 dyadic spherical collar with exact shared boundary vertices,
+/// conforming 3-triangle T-junction fans (0 open interior edges, 0 duplicate seam vertices,
+/// 0.0 m step across every ring transition), and singularity-free tangent-plane projection
+/// for polar latitudes (`|center_lat_deg| > 60 deg`).
+pub fn build_dyadic_collar_with_tjunctions(
+    dem: &GlobalLdem,
+    sldem_global: Option<&GlobalSldem>,
+    sldem: Option<&RegionalSldem>,
+    center_lat_deg: f64,
+    center_lon_east_deg: f64,
+    levels: &[(f64, f64)],
+) -> Result<(CpuMesh, Vec<[f64; 3]>, Vec<(u32, u32, u32)>), MoonGlobeError> {
+    let n = (2.0 * levels[0].1 / levels[0].0).round() as usize;
+    let posts = n + 1;
+    let lo = n / 4;
+    let hi = (3 * n) / 4;
+
+    let use_tangent = center_lat_deg.abs() > 60.0;
+    let up = latlon_to_unit(center_lat_deg, center_lon_east_deg);
+    let east_raw = [-up[2], 0.0, up[0]];
+    let east_len = (east_raw[0] * east_raw[0] + east_raw[2] * east_raw[2]).sqrt();
+    let east = if east_len > 1e-6 {
+        [east_raw[0] / east_len, 0.0, east_raw[2] / east_len]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let north = [
+        up[1] * east[2] - up[2] * east[1],
+        up[2] * east[0] - up[0] * east[2],
+        up[0] * east[1] - up[1] * east[0],
+    ];
+
+    let dir_and_latlon = |dlat_deg: f64, dlon_deg: f64| -> ([f64; 3], f64, f64) {
+        if use_tangent {
+            let ex = dlon_deg.to_radians();
+            let ny = dlat_deg.to_radians();
+            let vx = up[0] + east[0] * ex + north[0] * ny;
+            let vy = up[1] + east[1] * ex + north[1] * ny;
+            let vz = up[2] + east[2] * ex + north[2] * ny;
+            let len = (vx * vx + vy * vy + vz * vz).sqrt().max(1e-12);
+            let d = [vx / len, vy / len, vz / len];
+            let lat = d[1].clamp(-1.0, 1.0).asin().to_degrees();
+            let lon = d[2].atan2(d[0]).to_degrees().rem_euclid(360.0);
+            (d, lat, lon)
+        } else {
+            let lat = (center_lat_deg + dlat_deg).clamp(-89.9, 89.9);
+            let lon = (center_lon_east_deg + dlon_deg).rem_euclid(360.0);
+            let (slat, clat) = lat.to_radians().sin_cos();
+            let (slon, clon) = lon.to_radians().sin_cos();
+            ([clat * clon, slat, clat * slon], lat, lon)
+        }
+    };
+
+    let mut positions_f64: Vec<[f64; 3]> = Vec::new();
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut t_junctions: Vec<(u32, u32, u32)> = Vec::new();
+    let mut prev_grid: Option<Vec<u32>> = None;
+
+    for (ri, &(_spacing, outer)) in levels.iter().enumerate() {
+        let mut cur_grid = vec![u32::MAX; posts * posts];
+        let step_d = (2.0 * outer) / (n as f64);
+
+        // Reuse exact even outer-perimeter vertex indices from ring ri - 1 on ring ri's inner hole edge.
+        if let Some(ref pg) = prev_grid {
+            // Top inner edge (j = lo, i = lo..=hi) -> fine top (j = 0, i = 2*(i-lo))
+            for i in lo..=hi {
+                let fi = 2 * (i - lo);
+                cur_grid[lo * posts + i] = pg[fi];
+                cur_grid[hi * posts + i] = pg[n * posts + fi];
+            }
+            // Left & right inner edges (i = lo / hi, j = lo..=hi) -> fine left/right
+            for j in lo..=hi {
+                let fj = 2 * (j - lo);
+                cur_grid[j * posts + lo] = pg[fj * posts];
+                cur_grid[j * posts + hi] = pg[fj * posts + n];
+            }
+            // Collect all odd T-junction triplets (mid, e0, e1) along ring ri - 1's outer perimeter.
+            for i in lo..hi {
+                let fi = 2 * (i - lo);
+                t_junctions.push((pg[fi + 1], pg[fi], pg[fi + 2]));
+                let bot = n * posts;
+                t_junctions.push((pg[bot + fi + 1], pg[bot + fi], pg[bot + fi + 2]));
+            }
+            for j in lo..hi {
+                let fj = 2 * (j - lo);
+                t_junctions.push((pg[(fj + 1) * posts], pg[fj * posts], pg[(fj + 2) * posts]));
+                t_junctions.push((
+                    pg[(fj + 1) * posts + n],
+                    pg[fj * posts + n],
+                    pg[(fj + 2) * posts + n],
+                ));
+            }
+        }
+
+        // Allocate new vertices strictly outside the inner hole (and not already shared from prev_grid).
+        for j in 0..posts {
+            let dlat = outer - (j as f64) * step_d;
+            for i in 0..posts {
+                let in_hole = ri > 0 && i > lo && i < hi && j > lo && j < hi;
+                if in_hole {
+                    continue;
+                }
+                let cell = j * posts + i;
+                if cur_grid[cell] != u32::MAX {
+                    continue;
+                }
+                let dlon = -outer + (i as f64) * step_d;
+                let (d, lat, lon) = dir_and_latlon(dlat, dlon);
+                let h = height_m_sldem_global_or_regional(lon, lat, sldem_global, sldem, dem);
+                let r = MOON_RADIUS_M + h as f64;
+                let p64 = [d[0] * r, d[1] * r, d[2] * r];
+                let id = positions_f64.len() as u32;
+                positions_f64.push(p64);
+                vertices.push(Vertex {
+                    position: [p64[0] as f32, p64[1] as f32, p64[2] as f32],
+                    normal: [d[0] as f32, d[1] as f32, d[2] as f32],
+                    uv: [(lon / 360.0) as f32, ((90.0 - lat) / 180.0) as f32],
+                });
+                cur_grid[cell] = id;
+            }
+        }
+
+        // Emit outward CCW triangles; use conforming 3-triangle 2:1 fans on the 4 strips touching the hole.
+        for j in 0..n {
+            for i in 0..n {
+                if ri > 0 && i >= lo && i < hi && j >= lo && j < hi {
+                    continue;
+                }
+                let i00 = cur_grid[j * posts + i];
+                let i10 = cur_grid[j * posts + i + 1];
+                let i01 = cur_grid[(j + 1) * posts + i];
+                let i11 = cur_grid[(j + 1) * posts + i + 1];
+                if let Some(ref pg) = prev_grid {
+                    if j + 1 == lo && i >= lo && i < hi {
+                        let m = pg[2 * (i - lo) + 1];
+                        indices.extend_from_slice(&[i00, i01, m, i00, m, i10, i10, m, i11]);
+                        continue;
+                    }
+                    if j == hi && i >= lo && i < hi {
+                        let m = pg[n * posts + 2 * (i - lo) + 1];
+                        indices.extend_from_slice(&[i00, i01, m, m, i01, i11, m, i11, i10]);
+                        continue;
+                    }
+                    if i + 1 == lo && j >= lo && j < hi {
+                        let m = pg[(2 * (j - lo) + 1) * posts];
+                        indices.extend_from_slice(&[i00, i01, m, i00, m, i10, m, i01, i11]);
+                        continue;
+                    }
+                    if i == hi && j >= lo && j < hi {
+                        let m = pg[(2 * (j - lo) + 1) * posts + n];
+                        indices.extend_from_slice(&[i00, m, i10, m, i11, i10, m, i01, i11]);
+                        continue;
+                    }
+                }
+                indices.extend_from_slice(&[i00, i01, i10, i10, i01, i11]);
+            }
+        }
+        prev_grid = Some(cur_grid);
+    }
+
+    let mut mesh = CpuMesh {
+        vertices,
+        indices,
+        material: "nasa_lunar_global".into(),
+    };
+    recompute_collar_normals_and_resnap(&mut mesh, &mut positions_f64, &t_junctions);
+    Ok((mesh, positions_f64, t_junctions))
+}
+
+/// Build an altitude-gated spherical clipmap from an explicit ring table.
+/// Uses exact 2:1 dyadic vertex sharing + conforming T-junction fans whenever `seam_weld`
+/// is true and `levels` is strictly dyadic; falls back to legacy stitching otherwise.
+pub fn build_sldem_clipmap_levels_f64(
+    dem: &GlobalLdem,
+    sldem_global: Option<&GlobalSldem>,
+    sldem: Option<&RegionalSldem>,
+    center_lat_deg: f64,
+    center_lon_east_deg: f64,
+    levels: &[(f64, f64)],
+    seam_weld: bool,
+) -> Result<(CpuMesh, Vec<[f64; 3]>), MoonGlobeError> {
+    if seam_weld && is_strict_dyadic_levels(levels) {
+        let (mesh, pos64, _tj) = build_dyadic_collar_with_tjunctions(
+            dem,
+            sldem_global,
+            sldem,
+            center_lat_deg,
+            center_lon_east_deg,
+            levels,
+        )?;
+        return Ok((mesh, pos64));
+    }
     let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut positions_f64: Vec<[f64; 3]> = Vec::new();
     let mut uvs: Vec<[f32; 2]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     let mut inner = 0.0_f64;
-    for &(spacing, outer) in &levels {
-        let spacing = spacing.max(1.0 / 512.0);
+    // (vert_start, vert_end, outer_half_extent_deg, spacing_deg) per ring for seam welding.
+    let mut ring_ranges: Vec<(usize, usize, f64, f64)> = Vec::with_capacity(levels.len());
+    // (index_start, index_end) per ring, parallel to ring_ranges.
+    let mut ring_index_ranges: Vec<(usize, usize)> = Vec::with_capacity(levels.len());
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|p| p.get().min(8))
+        .unwrap_or(1);
+
+    for &(spacing, outer) in levels {
+        let spacing = spacing.max(1.0 / (512.0 * 256.0));
         let n = ((2.0 * outer / spacing).ceil() as u32).max(2);
         let posts = n + 1;
+        let inv_n = 1.0 / (n as f64);
         let base = positions.len() as u32;
         let mut local_index = vec![u32::MAX; (posts * posts) as usize];
+
+        // Pre-pass: assign compact indices for kept annulus posts (fast pure-math loop).
         let mut live = 0_u32;
+        let mut row_counts = vec![0_u32; posts as usize];
         for j in 0..posts {
-            let v = j as f64 / n as f64;
-            let dlat = outer - v * 2.0 * outer; // +outer..-outer
+            let v = (j as f64) * inv_n;
+            let dlat = outer - v * 2.0 * outer;
+            let adlat = dlat.abs();
+            let row_off = (j * posts) as usize;
+            let mut rc = 0_u32;
             for i in 0..posts {
-                let u = i as f64 / n as f64;
+                let u = (i as f64) * inv_n;
                 let dlon = -outer + u * 2.0 * outer;
-                let cheb = dlat.abs().max(dlon.abs());
-                // Annulus: keep posts in (inner, outer]; innermost includes center.
+                let cheb = adlat.max(dlon.abs());
+                // Descent (seam_weld): exclusive annulus kills the ruler-edged
+                // z-fight ribbon. Legacy LLO FAR_LEVELS keeps the historical
+                // half-spacing overlap for 0-pixel parity.
+                // Overlap outer ring by half a cell (same as FAR_LEVELS) so there is
+                // NEVER a 1-cell empty gap between rings; inner-overlap verts tuck
+                // cleanly under the finer ring via post-L8-align downward skirts.
+                // Descent (seam_weld): keep only posts at cheb >= inner, so the coarse ring
+                // never lies coplanar on top of the finer ring (the half-cell overlap drew
+                // dashed z-fighting streaks). The <=1 coarse-cell gap that remains is closed
+                // by stitch_collar_ring_gaps() with a non-overlapping strip to the fine
+                // ring's outer edge. Legacy LLO FAR_LEVELS keeps the half-spacing overlap.
                 let keep = if inner <= 0.0 {
                     cheb <= outer + 1e-9
+                } else if seam_weld {
+                    cheb <= outer + 1e-9 && cheb >= inner - 1e-12
                 } else {
                     cheb <= outer + 1e-9 && cheb > inner - spacing * 0.5
                 };
-                if !keep {
+                if keep {
+                    local_index[row_off + i as usize] = base + live;
+                    live += 1;
+                    rc += 1;
+                }
+            }
+            row_counts[j as usize] = rc;
+        }
+
+        let live_usize = live as usize;
+        positions.resize(base as usize + live_usize, [0.0; 3]);
+        positions_f64.resize(base as usize + live_usize, [0.0; 3]);
+        uvs.resize(base as usize + live_usize, [0.0; 2]);
+
+        let pos_slice = &mut positions[base as usize..];
+        let pos64_slice = &mut positions_f64[base as usize..];
+        let uv_slice = &mut uvs[base as usize..];
+
+        // Compute prefix offsets per row so rows can be filled independently in parallel.
+        let mut row_starts = Vec::with_capacity(posts as usize);
+        let mut acc = 0usize;
+        for &rc in &row_counts {
+            row_starts.push(acc);
+            acc += rc as usize;
+        }
+
+        let fill_row = |j: u32,
+                        out_p: &mut [[f32; 3]],
+                        out_p64: &mut [[f64; 3]],
+                        out_uv: &mut [[f32; 2]]| {
+            let v = (j as f64) * inv_n;
+            let dlat = outer - v * 2.0 * outer;
+            let lat = (center_lat_deg + dlat).clamp(-89.9, 89.9);
+            let lat_rad = lat.to_radians();
+            let (slat, clat) = lat_rad.sin_cos();
+            let uv_v = ((90.0 - lat) / 180.0) as f32;
+            let row_off = (j * posts) as usize;
+            let mut k = 0usize;
+            for i in 0..posts {
+                if local_index[row_off + i as usize] == u32::MAX {
                     continue;
                 }
-                let lat = (center_lat_deg + dlat).clamp(-89.9, 89.9);
+                let u = (i as f64) * inv_n;
+                let dlon = -outer + u * 2.0 * outer;
                 let lon = (center_lon_east_deg + dlon).rem_euclid(360.0);
                 let h = height_m_sldem_global_or_regional(lon, lat, sldem_global, sldem, dem);
                 let r = MOON_RADIUS_M + h as f64;
-                let dir = latlon_to_unit(lat, lon);
-                local_index[(j * posts + i) as usize] = base + live;
-                live += 1;
-                positions.push([
-                    (dir[0] * r) as f32,
-                    (dir[1] * r) as f32,
-                    (dir[2] * r) as f32,
-                ]);
-                uvs.push([(lon / 360.0) as f32, ((90.0 - lat) / 180.0) as f32]);
+                let (slon, clon) = lon.to_radians().sin_cos();
+                let p64 = [clat * clon * r, slat * r, clat * slon * r];
+                out_p64[k] = p64;
+                out_p[k] = [p64[0] as f32, p64[1] as f32, p64[2] as f32];
+                out_uv[k] = [(lon / 360.0) as f32, uv_v];
+                k += 1;
+            }
+        };
+
+        if n_threads > 1 && live_usize >= 8_192 {
+            let rows_per_chunk = (posts as usize).div_ceil(n_threads);
+            let mut p_rem = pos_slice;
+            let mut p64_rem = pos64_slice;
+            let mut uv_rem = uv_slice;
+            let mut chunks = Vec::with_capacity(n_threads);
+            let mut r0 = 0usize;
+            while r0 < posts as usize {
+                let r1 = (r0 + rows_per_chunk).min(posts as usize);
+                let start_v = row_starts[r0];
+                let end_v = if r1 < posts as usize {
+                    row_starts[r1]
+                } else {
+                    live_usize
+                };
+                let len = end_v - start_v;
+                let (p_head, p_tail) = p_rem.split_at_mut(len);
+                let (p64_head, p64_tail) = p64_rem.split_at_mut(len);
+                let (uv_head, uv_tail) = uv_rem.split_at_mut(len);
+                p_rem = p_tail;
+                p64_rem = p64_tail;
+                uv_rem = uv_tail;
+                chunks.push((r0, r1, start_v, p_head, p64_head, uv_head));
+                r0 = r1;
+            }
+            let row_starts_ref = &row_starts;
+            let row_counts_ref = &row_counts;
+            let local_index_ref = &local_index;
+            std::thread::scope(|s| {
+                for (r0, r1, chunk_base, p_ch, p64_ch, uv_ch) in chunks {
+                    s.spawn(move || {
+                        for j in r0..r1 {
+                            let rc = row_counts_ref[j] as usize;
+                            if rc == 0 {
+                                continue;
+                            }
+                            let off = row_starts_ref[j] - chunk_base;
+                            let v = (j as f64) * inv_n;
+                            let dlat = outer - v * 2.0 * outer;
+                            let lat = (center_lat_deg + dlat).clamp(-89.9, 89.9);
+                            let (slat, clat) = lat.to_radians().sin_cos();
+                            let uv_v = ((90.0 - lat) / 180.0) as f32;
+                            let row_off = j * (posts as usize);
+                            let mut k = 0usize;
+                            for i in 0..posts {
+                                if local_index_ref[row_off + i as usize] == u32::MAX {
+                                    continue;
+                                }
+                                let u = (i as f64) * inv_n;
+                                let dlon = -outer + u * 2.0 * outer;
+                                let lon = (center_lon_east_deg + dlon).rem_euclid(360.0);
+                                let h = height_m_sldem_global_or_regional(
+                                    lon,
+                                    lat,
+                                    sldem_global,
+                                    sldem,
+                                    dem,
+                                );
+                                let r = MOON_RADIUS_M + h as f64;
+                                let (slon, clon) = lon.to_radians().sin_cos();
+                                let p64 = [clat * clon * r, slat * r, clat * slon * r];
+                                p64_ch[off + k] = p64;
+                                p_ch[off + k] = [p64[0] as f32, p64[1] as f32, p64[2] as f32];
+                                uv_ch[off + k] = [(lon / 360.0) as f32, uv_v];
+                                k += 1;
+                            }
+                        }
+                    });
+                }
+            });
+        } else {
+            for j in 0..posts {
+                let rc = row_counts[j as usize] as usize;
+                if rc == 0 {
+                    continue;
+                }
+                let off = row_starts[j as usize];
+                fill_row(
+                    j,
+                    &mut pos_slice[off..off + rc],
+                    &mut pos64_slice[off..off + rc],
+                    &mut uv_slice[off..off + rc],
+                );
             }
         }
-        // Triangles for this level's grid where all 4 corners exist.
+
+        let ring_index_start = indices.len();
+        indices.reserve(live_usize * 6);
         for j in 0..n {
+            let r0 = (j * posts) as usize;
+            let r1 = ((j + 1) * posts) as usize;
             for i in 0..n {
-                let i00 = local_index[(j * posts + i) as usize];
-                let i10 = local_index[(j * posts + i + 1) as usize];
-                let i01 = local_index[((j + 1) * posts + i) as usize];
-                let i11 = local_index[((j + 1) * posts + i + 1) as usize];
+                let ii = i as usize;
+                let i00 = local_index[r0 + ii];
+                let i10 = local_index[r0 + ii + 1];
+                let i01 = local_index[r1 + ii];
+                let i11 = local_index[r1 + ii + 1];
                 if i00 == u32::MAX || i10 == u32::MAX || i01 == u32::MAX || i11 == u32::MAX {
                     continue;
                 }
@@ -1027,96 +2075,171 @@ pub fn build_sldem_clipmap_ex(
                 indices.push(i11);
             }
         }
-        eprintln!(
-            "clipmap level spacing={spacing:.5} outer={outer:.2} live_verts={live}"
-        );
+        ring_ranges.push((base as usize, positions.len(), outer, spacing));
+        ring_index_ranges.push((ring_index_start, indices.len()));
         inner = outer;
     }
     if positions.is_empty() {
         return Err(MoonGlobeError::Decode("clipmap produced no verts".into()));
     }
-    // Vertex normals: area-weighted cross products with a degeneracy guard, then
-    // replace with analytical Catmull-Rom SLDEM slopes. f32 world positions at
-    // lunar radius make skinny-triangle cross products unstable under the pad
-    // key-light (sun ~1–2° below the local horizon), which produced isolated
-    // ambient-only ground dots when DEM fragment normals were off.
-    let mut normals = vec![[0.0_f32; 3]; positions.len()];
-    let mut accum_len2 = vec![0.0_f32; positions.len()];
-    let mut degenerate_tris = 0u32;
-    for tri in indices.chunks_exact(6) {
-        for (a, b, c) in [(tri[0], tri[1], tri[2]), (tri[3], tri[4], tri[5])] {
-            let pa = positions[a as usize];
-            let pb = positions[b as usize];
-            let pc = positions[c as usize];
-            let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
-            let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
-            let mut n = [
-                e1[1] * e2[2] - e1[2] * e2[1],
-                e1[2] * e2[0] - e1[0] * e2[2],
-                e1[0] * e2[1] - e1[1] * e2[0],
-            ];
-            let nlen2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
-            // Guard SLDEM-cell / T-junction degenerates: skip zero-area faces.
-            if nlen2 < 1.0e-4 {
-                degenerate_tris += 1;
+
+    // Weld coarse-ring verts just outside each Chebyshev boundary onto the finer
+    // ring's outer-edge radius so T-junctions cannot bridge crater bowls as a
+    // straight light-grey ribbon (CPU + GPU share the same welded positions).
+    // Strictly off for legacy FAR_LEVELS / 100 km LLO (seam_weld=false).
+    if seam_weld && ring_ranges.len() >= 2 {
+        for ri in 0..ring_ranges.len() - 1 {
+            let (f0, f1, boundary, f_sp) = ring_ranges[ri];
+            let (c0, c1, _c_out, c_sp) = ring_ranges[ri + 1];
+            let band = (c_sp * 1.05).max(1e-9);
+            let mut fine_edge: Vec<([f64; 3], f64)> = Vec::new();
+            for vi in f0..f1 {
+                let uv = uvs[vi];
+                let lon = (uv[0] as f64) * 360.0;
+                let lat = 90.0 - (uv[1] as f64) * 180.0;
+                let dlat = lat - center_lat_deg;
+                let mut dlon = lon - center_lon_east_deg;
+                if dlon > 180.0 {
+                    dlon -= 360.0;
+                } else if dlon < -180.0 {
+                    dlon += 360.0;
+                }
+                let cheb = dlat.abs().max(dlon.abs());
+                if (cheb - boundary).abs() <= f_sp * 0.75 + 1e-12 {
+                    let r = (positions_f64[vi][0].hypot(positions_f64[vi][2])).hypot(positions_f64[vi][1]);
+                    fine_edge.push((positions_f64[vi], r));
+                }
+            }
+            if fine_edge.is_empty() {
                 continue;
             }
-            if n[0] * pa[0] + n[1] * pa[1] + n[2] * pa[2] < 0.0 {
-                n = [-n[0], -n[1], -n[2]];
-            }
-            for idx in [a, b, c] {
-                let i = idx as usize;
-                normals[i][0] += n[0];
-                normals[i][1] += n[1];
-                normals[i][2] += n[2];
-                accum_len2[i] += nlen2;
+            for vi in c0..c1 {
+                let uv = uvs[vi];
+                let lon = (uv[0] as f64) * 360.0;
+                let lat = 90.0 - (uv[1] as f64) * 180.0;
+                let dlat = lat - center_lat_deg;
+                let mut dlon = lon - center_lon_east_deg;
+                if dlon > 180.0 {
+                    dlon -= 360.0;
+                } else if dlon < -180.0 {
+                    dlon += 360.0;
+                }
+                let cheb = dlat.abs().max(dlon.abs());
+                if cheb > boundary - 1e-12 && cheb <= boundary + band {
+                    let p = positions_f64[vi];
+                    // Identical CPU height evaluation at this lon/lat (same fn as ring fill).
+                    let h = height_m_sldem_global_or_regional(
+                        lon, lat, sldem_global, sldem, dem,
+                    ) as f64;
+                    let target_r = MOON_RADIUS_M + h;
+                    let mut best_r = target_r;
+                    let mut best_d2 = f64::MAX;
+                    for (fp, fr) in &fine_edge {
+                        let dx = p[0] - fp[0];
+                        let dy = p[1] - fp[1];
+                        let dz = p[2] - fp[2];
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_r = *fr;
+                        }
+                    }
+                    let spacing_m = c_sp * MOON_RADIUS_M * std::f64::consts::PI / 180.0;
+                    let use_r = if best_d2 < (spacing_m * 0.35).powi(2) {
+                        best_r
+                    } else {
+                        target_r
+                    };
+                    let len = (p[0].hypot(p[2])).hypot(p[1]).max(1.0);
+                    let scale = use_r / len;
+                    let p64 = [p[0] * scale, p[1] * scale, p[2] * scale];
+                    positions_f64[vi] = p64;
+                    positions[vi] = [p64[0] as f32, p64[1] as f32, p64[2] as f32];
+                }
             }
         }
     }
-    // Always publish analytical DEM normals on clipmap verts. Cross-product
-    // pass above only measures degeneracy for the log; f32 mesh slopes are not
-    // trusted under the pad key-light grazing geometry.
-    let mut weak_cross = 0u32;
-    for i in 0..positions.len() {
-        let lon = (uvs[i][0] as f64) * 360.0;
-        let lat = 90.0 - (uvs[i][1] as f64) * 180.0;
-        if accum_len2[i] < 1.0e-4 {
-            weak_cross += 1;
-        }
-        normals[i] = analytical_sldem_normal(dem, sldem_global, lon, lat, 1.0);
+
+    if seam_weld && ring_ranges.len() >= 2 {
+        stitch_collar_ring_gaps(
+            &ring_ranges,
+            &ring_index_ranges,
+            center_lat_deg,
+            center_lon_east_deg,
+            &positions_f64,
+            &mut indices,
+        );
     }
-    eprintln!(
-        "clipmap normals: analytical={}/{} weak_cross_accum={} degenerate_tris_skipped={}",
-        positions.len(),
-        positions.len(),
-        weak_cross,
-        degenerate_tris
-    );
-    let mut vertices = Vec::with_capacity(positions.len());
-    for i in 0..positions.len() {
-        vertices.push(Vertex {
-            position: positions[i],
-            normal: normals[i],
-            uv: uvs[i],
+
+    // Note: downward edge skirts are appended AFTER align_collar_to_l8_fast in lookdev.rs
+    // via append_collar_edge_skirts_mesh so L8 height alignment never pulls skirt verts
+    // back up to the surface.
+
+    // Analytical DEM normals on all clipmap verts (parallelized across CPU cores).
+    let mut vertices = vec![
+        Vertex {
+            position: [0.0; 3],
+            normal: [0.0; 3],
+            uv: [0.0; 2],
+        };
+        positions.len()
+    ];
+    if n_threads > 1 && positions.len() >= 16_384 {
+        let chunk_sz = positions.len().div_ceil(n_threads);
+        let pos_ref = &positions;
+        let uv_ref = &uvs;
+        std::thread::scope(|s| {
+            for (ci, v_chunk) in vertices.chunks_mut(chunk_sz).enumerate() {
+                let start = ci * chunk_sz;
+                s.spawn(move || {
+                    for (k, vtx) in v_chunk.iter_mut().enumerate() {
+                        let idx = start + k;
+                        let uv = uv_ref[idx];
+                        let lon = (uv[0] as f64) * 360.0;
+                        let lat = 90.0 - (uv[1] as f64) * 180.0;
+                        vtx.position = pos_ref[idx];
+                        vtx.normal = analytical_sldem_normal(dem, sldem_global, lon, lat, 1.0);
+                        vtx.uv = uv;
+                    }
+                });
+            }
         });
+    } else {
+        for i in 0..positions.len() {
+            let uv = uvs[i];
+            let lon = (uv[0] as f64) * 360.0;
+            let lat = 90.0 - (uv[1] as f64) * 180.0;
+            vertices[i] = Vertex {
+                position: positions[i],
+                normal: analytical_sldem_normal(dem, sldem_global, lon, lat, 1.0),
+                uv,
+            };
+        }
     }
-    eprintln!(
-        "clipmap total verts={} tris~{} sldem={}",
-        vertices.len(),
-        indices.len() / 3,
-        sldem.is_some()
-    );
-    Ok(CpuMesh {
-        vertices,
-        indices,
-        material: "nasa_lunar_global".into(),
-    })
+
+    Ok((
+        CpuMesh {
+            vertices,
+            indices,
+            material: "nasa_lunar_global".into(),
+        },
+        positions_f64,
+    ))
 }
 
 pub fn load_moon_globe_with_lod(
     assets_root: &Path,
     lod: &GlobeLod,
 ) -> Result<(MoonGlobe, Option<CpuMesh>), MoonGlobeError> {
+    load_moon_globe_with_lod_f64(assets_root, lod, false)
+        .map(|(g, local)| (g, local.map(|(m, _)| m)))
+}
+
+pub fn load_moon_globe_with_lod_f64(
+    assets_root: &Path,
+    lod: &GlobeLod,
+    include_near_rings: bool,
+) -> Result<(MoonGlobe, Option<(CpuMesh, Vec<[f64; 3]>)>), MoonGlobeError> {
     let dem = GlobalLdem::load_preferred(assets_root)?;
     // Full ±60° SLDEM2015 when converted; else regional crop; poles stay LDEM.
     let sldem_global = GlobalSldem::load_optional(assets_root);
@@ -1149,15 +2272,16 @@ pub fn load_moon_globe_with_lod(
             {
                 // t151/t152: whole visible surface at SLDEM detail via clipmap LOD.
                 // Native 1/512 deg near the site; coarser rings out to 24 deg.
-                Some(build_sldem_clipmap_ex(
+                Some(build_sldem_clipmap_ex_f64(
                     &dem,
                     sldem_global.as_ref(),
                     sldem.as_ref(),
                     opts.center_lat_deg,
                     opts.center_lon_east_deg,
+                    include_near_rings,
                 )?)
             } else {
-                Some(build_ldem_local_patch_ex(&dem, sldem.as_ref(), opts)?)
+                Some(build_ldem_local_patch_ex_f64(&dem, sldem.as_ref(), opts)?)
             }
         }
         None => None,
@@ -1390,10 +2514,11 @@ pub fn build_ldem_displaced_sphere_ex(
     for j in 0..=n_lat {
         for i in 0..=n_lon {
             let i0 = idx(i, j) as usize;
-            let il = idx(i.saturating_sub(1), j) as usize;
-            let ir = idx((i + 1).min(n_lon), j) as usize;
-            let jd = idx(i, j.saturating_sub(1)) as usize;
-            let ju = idx(i, (j + 1).min(n_lat)) as usize;
+            let i_wrap = i % n_lon;
+            let il = idx((i_wrap + n_lon - 1) % n_lon, j) as usize;
+            let ir = idx((i_wrap + 1) % n_lon, j) as usize;
+            let jd = idx(i_wrap, j.saturating_sub(1)) as usize;
+            let ju = idx(i_wrap, (j + 1).min(n_lat)) as usize;
             let p = positions[i0];
             let dx = [
                 positions[ir][0] - positions[il][0],
@@ -1450,6 +2575,7 @@ pub fn build_ldem_displaced_sphere_ex(
     })
 }
 
+#[derive(Clone)]
 pub struct MoonGlobe {
     pub mesh: CpuMesh,
     pub albedo_path: PathBuf,
@@ -1610,4 +2736,537 @@ mod tests {
         assert!(!crate::lookdev_includes_nac_for_band(GlobeLodBand::Orbital));
     }
 
+    #[test]
+    fn touchdown_collar_has_zero_unstitched_interior_edges() {
+        use std::collections::HashMap;
+        // Synthetic flat GlobalLdem so the test runs fast and deterministically without disk I/O.
+        let dem = GlobalLdem {
+            kind: GlobalDemKind::Ldem16,
+            path: PathBuf::from("synthetic"),
+            dn: vec![0i16; 5760 * 2880],
+            spec: DemGridSpec::ldem16(),
+        };
+        let center_lat = 7.5_f64;
+        let center_lon = 301.1_f64; // -58.9 E
+        let (mesh, pos_f64) = build_sldem_clipmap_levels_f64(
+            &dem,
+            None,
+            None,
+            center_lat,
+            center_lon,
+            CollarTier::Touchdown.levels(),
+            true,
+        )
+        .expect("build Touchdown collar");
+
+        let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::new();
+        for tri in mesh.indices.chunks_exact(3) {
+            for (u, v) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                let key = if u < v { (u, v) } else { (v, u) };
+                *edge_counts.entry(key).or_insert(0) += 1;
+            }
+        }
+        let levels = CollarTier::Touchdown.levels();
+        let outer_half = levels.last().unwrap().1;
+        let outer_sp = levels.last().unwrap().0;
+        let cheb = |vi: u32| -> f64 {
+            let p = pos_f64[vi as usize];
+            let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1.0);
+            let lat = (p[1] / r).clamp(-1.0, 1.0).asin().to_degrees();
+            let lon = p[2].atan2(p[0]).to_degrees().rem_euclid(360.0);
+            let mut dlon = lon - center_lon;
+            if dlon > 180.0 {
+                dlon -= 360.0;
+            } else if dlon < -180.0 {
+                dlon += 360.0;
+            }
+            (lat - center_lat).abs().max(dlon.abs())
+        };
+        let mut interior_open = Vec::new();
+        for (&(u, v), &cnt) in &edge_counts {
+            if cnt == 1 {
+                let cu = cheb(u);
+                let cv = cheb(v);
+                // Any open edge not on the outermost perimeter is an unstitched interior ring seam.
+                if cu < outer_half - outer_sp * 1.5 || cv < outer_half - outer_sp * 1.5 {
+                    interior_open.push((u, v, cu, cv));
+                }
+            }
+        }
+        assert!(
+            interior_open.is_empty(),
+            "CollarTier::Touchdown has {} unstitched interior edges (first 5: {:?})",
+            interior_open.len(),
+            &interior_open[..interior_open.len().min(5)]
+        );
+    }
+
+
+
+    #[test]
+    fn collar_ring_stitch_and_skirts_have_zero_interior_gaps() {
+        let root = assets_root();
+        let Ok(dem) = GlobalLdem::load_preferred(&root) else {
+            return;
+        };
+        for tier in [CollarTier::High, CollarTier::Mid, CollarTier::Low] {
+            let (mut mesh, mut pos64) = build_sldem_clipmap_levels_f64(
+                &dem,
+                None,
+                None,
+                7.5,
+                301.1,
+                tier.levels(),
+                true,
+            )
+            .expect("build collar");
+            let max_outer = tier.levels().last().unwrap().1;
+            // Count open boundary edges strictly inside the outermost ring (ring seams).
+            let mut edge_cnt: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
+            for tri in mesh.indices.chunks_exact(3) {
+                for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                    let k = if a < b { (a, b) } else { (b, a) };
+                    *edge_cnt.entry(k).or_insert(0) += 1;
+                }
+            }
+            let mut interior_open = 0usize;
+            for (&(a, b), &cnt) in &edge_cnt {
+                if cnt == 1 {
+                    let cheb = |v: u32| -> f64 {
+                        let p = pos64[v as usize];
+                        let r = (p[0].hypot(p[2])).hypot(p[1]).max(1.0);
+                        let lat = (p[1] / r).clamp(-1.0, 1.0).asin().to_degrees();
+                        let lon = p[2].atan2(p[0]).to_degrees().rem_euclid(360.0);
+                        let mut dlon = lon - 301.1;
+                        if dlon > 180.0 { dlon -= 360.0; } else if dlon < -180.0 { dlon += 360.0; }
+                        (lat - 7.5).abs().max(dlon.abs())
+                    };
+                    if cheb(a) < max_outer * 0.90 && cheb(b) < max_outer * 0.90 {
+                        interior_open += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                interior_open, 0,
+                "CollarTier::{:?} has {} unstitched interior ring-seam edges (causes horizontal terrain tears)",
+                tier, interior_open
+            );
+            let before = mesh.indices.len();
+            append_collar_edge_skirts_mesh(&mut mesh, &mut pos64);
+            assert!(mesh.indices.len() > before, "outer skirts must be appended");
+        }
+    }
+
+    #[test]
+    fn dyadic_collar_tjunction_height_and_normal_continuity() {
+        let root = assets_root();
+        let Ok(dem) = GlobalLdem::load_preferred(&root) else {
+            return;
+        };
+        let sites = [
+            ("PDI_13_87km", 7.5, 316.6),      // ~472 km east of Reiner Gamma (HDG 268°)
+            ("Nobile_SouthPole", -85.2, 53.5), // South Pole high-relief crater rim
+        ];
+        for (name, lat, lon) in sites {
+            for tier in [
+                CollarTier::High,
+                CollarTier::Mid,
+                CollarTier::Low,
+                CollarTier::Touchdown,
+            ] {
+                let levels = tier.levels();
+                assert!(
+                    is_strict_dyadic_levels(levels),
+                    "{name} CollarTier::{tier:?} is not strictly 2:1 dyadic"
+                );
+                for k in 1..levels.len() {
+                    let ratio = levels[k].0 / levels[k - 1].0;
+                    assert!(
+                        ratio <= 2.0001,
+                        "{name} CollarTier::{tier:?} ring ratio {ratio} > 2.0"
+                    );
+                }
+                let (mesh, pos64, tj) =
+                    build_dyadic_collar_with_tjunctions(&dem, None, None, lat, lon, levels)
+                        .expect("build dyadic collar");
+                assert!(!tj.is_empty(), "{name} {tier:?} must have T-junction triplets");
+                let mut worst_h_err_m = 0.0_f64;
+                let mut min_n_dot = 1.0_f32;
+                for &(mid, e0, e1) in &tj {
+                    let pm = pos64[mid as usize];
+                    let p0 = pos64[e0 as usize];
+                    let p1 = pos64[e1 as usize];
+                    let mx = 0.5 * (p0[0] + p1[0]);
+                    let my = 0.5 * (p0[1] + p1[1]);
+                    let mz = 0.5 * (p0[2] + p1[2]);
+                    let err = ((pm[0] - mx).powi(2) + (pm[1] - my).powi(2) + (pm[2] - mz).powi(2)).sqrt();
+                    worst_h_err_m = worst_h_err_m.max(err);
+                    let n0 = mesh.vertices[e0 as usize].normal;
+                    let n1 = mesh.vertices[e1 as usize].normal;
+                    let nx = n0[0] + n1[0];
+                    let ny = n0[1] + n1[1];
+                    let nz = n0[2] + n1[2];
+                    let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+                    let nm = mesh.vertices[mid as usize].normal;
+                    let d = (nm[0] * nx + nm[1] * ny + nm[2] * nz) / nl;
+                    min_n_dot = min_n_dot.min(d);
+                }
+                assert!(
+                    worst_h_err_m < 1e-3,
+                    "{name} {tier:?} T-junction height error {worst_h_err_m} m >= 1e-3 m"
+                );
+                assert!(
+                    min_n_dot > 0.9999,
+                    "{name} {tier:?} T-junction normal dot {min_n_dot} <= 0.9999"
+                );
+
+                // Verify zero open interior edges (strict manifoldness across every 2:1 boundary).
+                let mut edge_cnt: std::collections::HashMap<(u32, u32), u32> =
+                    std::collections::HashMap::new();
+                for tri in mesh.indices.chunks_exact(3) {
+                    for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                        let k = if a < b { (a, b) } else { (b, a) };
+                        *edge_cnt.entry(k).or_insert(0) += 1;
+                    }
+                }
+                let n = (2.0 * levels[0].1 / levels[0].0).round() as usize;
+                let outer_ring_verts = 4 * n;
+                let open_edges = edge_cnt.values().filter(|&&c| c == 1).count();
+                assert_eq!(
+                    open_edges, outer_ring_verts,
+                    "{name} {tier:?} open_edges={open_edges} != outer perimeter {outer_ring_verts}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wac_deshade_eliminates_180_and_270_meridian_seams() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let wac_path = root.join(WAC_GLOBAL_ALBEDO_REL);
+        if !wac_path.is_file() {
+            return;
+        }
+        let Ok(dem) = GlobalLdem::load_ldem16(&root) else {
+            return;
+        };
+        let img = image::open(&wac_path).expect("open WAC").to_rgba8();
+        let (w, h) = img.dimensions();
+        let mut buf = img.into_raw();
+
+        let seam_corr_and_diff = |data: &[u8], x_seam: u32| -> (f64, f64) {
+            let mut xs = Vec::new();
+            let mut ys = Vec::new();
+            let mut lsum = 0.0_f64;
+            let mut rsum = 0.0_f64;
+            let mut cnt = 0.0_f64;
+            let y0 = (h as f64 * (30.0 / 180.0)) as u32;
+            let y1 = (h as f64 * (150.0 / 180.0)) as u32;
+            let xl = (x_seam + w - 1) % w;
+            let xr = x_seam % w;
+            for y in y0..y1 {
+                let lv = data[((y * w + xl) * 4) as usize] as f64;
+                let rv = data[((y * w + xr) * 4) as usize] as f64;
+                xs.push(lv);
+                ys.push(rv);
+                for dx in 4..36 {
+                    lsum += data[((y * w + (x_seam + w - dx) % w) * 4) as usize] as f64;
+                    rsum += data[((y * w + (x_seam + dx) % w) * 4) as usize] as f64;
+                    cnt += 1.0;
+                }
+            }
+            let mx = xs.iter().sum::<f64>() / xs.len() as f64;
+            let my = ys.iter().sum::<f64>() / ys.len() as f64;
+            let mut num = 0.0_f64;
+            let mut vx = 0.0_f64;
+            let mut vy = 0.0_f64;
+            for (&a, &b) in xs.iter().zip(ys.iter()) {
+                num += (a - mx) * (b - my);
+                vx += (a - mx).powi(2);
+                vy += (b - my).powi(2);
+            }
+            let r = num / (vx * vy).sqrt().max(1e-9);
+            (r, (rsum - lsum) / cnt.max(1.0))
+        };
+
+        let (r270_before, d270_before) = seam_corr_and_diff(&buf, (w * 3) / 4);
+        let (r180_before, d180_before) = seam_corr_and_diff(&buf, w / 2);
+        let (r300_before, d300_before) = seam_corr_and_diff(&buf, (w * 5) / 6);
+        deshade_wac_global_albedo(&mut buf, w, h, &dem);
+        let (r270_after, d270_after) = seam_corr_and_diff(&buf, (w * 3) / 4);
+        let (r180_after, d180_after) = seam_corr_and_diff(&buf, w / 2);
+        let (r300_after, d300_after) = seam_corr_and_diff(&buf, (w * 5) / 6);
+        eprintln!(
+            "WAC_DESHADE 270E: r {r270_before:.3} -> {r270_after:.3}, diff {d270_before:+.2} -> {d270_after:+.2} DN | 180E: r {r180_before:.3} -> {r180_after:.3}, diff {d180_before:+.2} -> {d180_after:+.2} DN | 300E: r {r300_before:.3} -> {r300_after:.3}, diff {d300_before:+.2} -> {d300_after:+.2} DN"
+        );
+        assert!(r270_after > 0.60, "270E seam correlation too low: {r270_after:.3}");
+        assert!(r180_after > 0.60, "180E seam correlation too low: {r180_after:.3}");
+        assert!(r300_after > 0.60, "300E seam correlation too low: {r300_after:.3}");
+        assert!(d270_after.abs() < 1.5, "270E seam mean step too high: {d270_after:+.2} DN");
+        assert!(d180_after.abs() < 1.5, "180E seam mean step too high: {d180_after:+.2} DN");
+        assert!(d300_after.abs() < 1.5, "300E seam mean step too high: {d300_after:+.2} DN");
+
+        // Regression check for 04c (lon=300E): assert consistent < 1.5 DN step across vertical strips
+        // (checks 10 latitude strips across lat +55..-40 matching 04c y=80..1020).
+        let x300 = (w * 5) / 6;
+        let y_top = (h as f64 * (35.0 / 180.0)) as u32;
+        let y_bot = (h as f64 * (130.0 / 180.0)) as u32;
+        let strip_h = ((y_bot - y_top) / 10).max(1);
+        let mut strip_steps = Vec::with_capacity(10);
+        for k in 0..10 {
+            let ya = y_top + k * strip_h;
+            let yb = (ya + strip_h).min(y_bot);
+            let mut lsum = 0.0_f64;
+            let mut rsum = 0.0_f64;
+            let mut cnt = 0.0_f64;
+            for y in ya..yb {
+                for dx in 1..=6u32 {
+                    let xl = (x300 + w - dx) % w;
+                    let xr = (x300 + dx - 1) % w;
+                    lsum += buf[((y * w + xl) * 4) as usize] as f64;
+                    rsum += buf[((y * w + xr) * 4) as usize] as f64;
+                    cnt += 1.0;
+                }
+            }
+            strip_steps.push((rsum - lsum) / cnt.max(1.0));
+        }
+        let mean_strip_step = strip_steps.iter().sum::<f64>() / strip_steps.len() as f64;
+        assert!(
+            mean_strip_step.abs() < 1.5,
+            "04c 300E 10-strip mean step too high: {mean_strip_step:+.2} DN (strips={strip_steps:?})"
+        );
+    }
+}
+
+/// Remove the opposing 180-degree baked solar-azimuth shading zones (`[0..180]`, `[180..270]`,
+/// `[270..360]` east longitude) and narrow vertical LROC WAC push-broom / 60-degree mosaic seams
+/// (including `lon = 300E / 60W` visible in `04c`) from NASA's LROC WAC 100 m Global Morphology
+/// Basemap using periodic east-west LDEM slope regression, coherent vertical-swath destriping,
+/// and smooth cross-meridian gain equalization.
+pub fn deshade_wac_global_albedo(wac_rgba: &mut [u8], w: u32, h: u32, ldem: &GlobalLdem) {
+    let wu = w as usize;
+    let hu = h as usize;
+    if wu < 64 || hu < 32 || wac_rgba.len() < wu * hu * 4 {
+        return;
+    }
+    let x180 = wu / 2;
+    let x270 = (wu * 3) / 4;
+
+    // 1. Precompute periodic east-west terrain slope sx = dh / dx_m from GlobalLdem.
+    let mut sx = vec![0.0_f32; wu * hu];
+    let deg_per_px = 360.0 / wu as f64;
+    for y in 0..hu {
+        let lat = 90.0 - ((y as f64 + 0.5) / hu as f64) * 180.0;
+        let cos_lat = lat.to_radians().cos().abs().max(0.18);
+        let dx_m = (2.0 * deg_per_px).to_radians() * MOON_RADIUS_M * cos_lat;
+        let row_off = y * wu;
+        for x in 0..wu {
+            let lon_l = (((x + wu - 1) % wu) as f64 + 0.5) * deg_per_px;
+            let lon_r = (((x + 1) % wu) as f64 + 0.5) * deg_per_px;
+            let hl = ldem.height_m(lon_l, lat) as f64;
+            let hr = ldem.height_m(lon_r, lat) as f64;
+            sx[row_off + x] = ((hr - hl) / dx_m).clamp(-0.65, 0.65) as f32;
+        }
+    }
+
+    // 2. Regress log(linear_lum) against sx independently per solar-azimuth zone over mid-latitudes.
+    let zones = [(0usize, x180), (x180, x270), (x270, wu)];
+    let mut k_zone = [0.0_f64; 3];
+    let y_lo = (hu as f64 * (25.0 / 180.0)) as usize;
+    let y_hi = (hu as f64 * (155.0 / 180.0)) as usize;
+    for (zi, &(xa, xb)) in zones.iter().enumerate() {
+        let mut s_sum = 0.0_f64;
+        let mut y_sum = 0.0_f64;
+        let mut ss_sum = 0.0_f64;
+        let mut sy_sum = 0.0_f64;
+        let mut n = 0.0_f64;
+        for y in (y_lo..y_hi).step_by(2) {
+            let row_off = y * wu;
+            for x in (xa..xb).step_by(2) {
+                let s = sx[row_off + x] as f64;
+                if s.abs() > 0.35 {
+                    continue;
+                }
+                let p = (row_off + x) * 4;
+                let lum_srgb = (0.2126 * wac_rgba[p] as f64
+                    + 0.7152 * wac_rgba[p + 1] as f64
+                    + 0.0722 * wac_rgba[p + 2] as f64)
+                    / 255.0;
+                if lum_srgb < 0.04 || lum_srgb > 0.92 {
+                    continue;
+                }
+                let ly = (lum_srgb.powf(2.2)).ln();
+                s_sum += s;
+                y_sum += ly;
+                ss_sum += s * s;
+                sy_sum += s * ly;
+                n += 1.0;
+            }
+        }
+        if n > 100.0 {
+            let ms = s_sum / n;
+            let my = y_sum / n;
+            let var_s = (ss_sum / n - ms * ms).max(1e-9);
+            let cov = sy_sum / n - ms * my;
+            k_zone[zi] = (cov / var_s).clamp(-6.5, 6.5);
+        }
+    }
+
+    // 3. Divide out the baked slope shading smoothly across each zone (attenuated near poles).
+    let mut lin_buf = vec![0.0_f32; wu * hu * 3];
+    for y in 0..hu {
+        let lat = 90.0 - ((y as f64 + 0.5) / hu as f64) * 180.0;
+        let polar_fade = ((78.0 - lat.abs()) / 18.0).clamp(0.0, 1.0);
+        let row_off = y * wu;
+        for x in 0..wu {
+            let zi = if x < x180 {
+                0
+            } else if x < x270 {
+                1
+            } else {
+                2
+            };
+            let s = (sx[row_off + x] as f64).clamp(-0.40, 0.40);
+            let inv_shade = (-k_zone[zi] * s * polar_fade).clamp(-1.35, 1.35).exp() as f32;
+            let p4 = (row_off + x) * 4;
+            let p3 = (row_off + x) * 3;
+            for c in 0..3 {
+                let v = (wac_rgba[p4 + c] as f32 / 255.0).powf(2.2) * inv_shade;
+                lin_buf[p3 + c] = v.clamp(0.0, 1.25);
+            }
+        }
+    }
+
+    // 4. Broad cross-meridian gain equalization across all major 60/90-deg LROC WAC mosaic seams
+    //    (0, 60, 90, 120, 180, 240, 270, 300 E) matching regional tile brightness smoothly across ±96 px.
+    let half_band = 96usize;
+    let seam_xs = [
+        0usize,
+        wu / 6,
+        wu / 4,
+        wu / 3,
+        x180,
+        (wu * 2) / 3,
+        x270,
+        (wu * 5) / 6,
+    ];
+    for &xs in &seam_xs {
+        let mut raw_log_ratio = vec![0.0_f32; hu];
+        for y in 0..hu {
+            let row_off = y * wu;
+            let mut ls = 0.0_f32;
+            let mut rs = 0.0_f32;
+            for dx in 2..=36 {
+                let xl = (xs + wu - dx) % wu;
+                let xr = (xs + dx - 1) % wu;
+                ls += lin_buf[(row_off + xl) * 3 + 1];
+                rs += lin_buf[(row_off + xr) * 3 + 1];
+            }
+            if ls > 1e-4 && rs > 1e-4 {
+                raw_log_ratio[y] = ((rs / ls).ln()).clamp(-0.55, 0.55);
+            }
+        }
+        // Box-smooth vertically (±16 rows) so craters straddling the seam keep their true contrast.
+        let mut sm_log = vec![0.0_f32; hu];
+        for y in 0..hu {
+            let ya = y.saturating_sub(16);
+            let yb = (y + 16).min(hu - 1);
+            let mut acc = 0.0_f32;
+            for yy in ya..=yb {
+                acc += raw_log_ratio[yy];
+            }
+            sm_log[y] = acc / (yb - ya + 1) as f32;
+        }
+        for y in 0..hu {
+            let row_off = y * wu;
+            let lr = sm_log[y];
+            for dx in 0..half_band {
+                let t = 1.0 - (dx as f32 + 0.5) / half_band as f32;
+                let w_cos = 0.5 * (1.0 - (std::f32::consts::PI * t).cos());
+                let g_left = (0.5 * lr * w_cos).exp();
+                let g_right = (-0.5 * lr * w_cos).exp();
+                let xl = (xs + wu - 1 - dx) % wu;
+                let xr = (xs + dx) % wu;
+                for c in 0..3 {
+                    lin_buf[(row_off + xl) * 3 + c] *= g_left;
+                    lin_buf[(row_off + xr) * 3 + c] *= g_right;
+                }
+            }
+            // Gentle 2-px cross-seam anti-artifact filter right on the mosaic cut line.
+            let xl1 = (xs + wu - 2) % wu;
+            let xl0 = (xs + wu - 1) % wu;
+            let xr0 = xs % wu;
+            let xr1 = (xs + 1) % wu;
+            for c in 0..3 {
+                let a = lin_buf[(row_off + xl1) * 3 + c];
+                let b = lin_buf[(row_off + xl0) * 3 + c];
+                let d = lin_buf[(row_off + xr0) * 3 + c];
+                let e = lin_buf[(row_off + xr1) * 3 + c];
+                lin_buf[(row_off + xl0) * 3 + c] = 0.20 * a + 0.50 * b + 0.30 * d;
+                lin_buf[(row_off + xr0) * 3 + c] = 0.30 * b + 0.50 * d + 0.20 * e;
+            }
+        }
+    }
+
+    // 5. Two-pass latitude-varying narrow vertical-swath destriping: remove persistent orbital
+    //    push-broom stripes & immediate-seam ridges (such as the ~14 px dark swath + bright ridge
+    //    at lon = 300E / 60W in 04c) without disturbing regional mare/highland contrast or craters.
+    for _pass in 0..2 {
+        let win_h = 36usize;
+        let inv_win_h = 1.0 / (2 * win_h + 1) as f32;
+        let mut h_resid = vec![0.0_f32; wu * hu];
+        let mut row_log = vec![0.0_f32; wu];
+        let mut pref = vec![0.0_f32; wu + 2 * win_h + 2];
+        for y in 0..hu {
+            let row_off = y * wu;
+            for x in 0..wu {
+                row_log[x] = lin_buf[(row_off + x) * 3 + 1].max(1e-4).ln();
+            }
+            pref[0] = 0.0;
+            for i in 0..(wu + 2 * win_h) {
+                let x = (i + wu - win_h) % wu;
+                pref[i + 1] = pref[i] + row_log[x];
+            }
+            for x in 0..wu {
+                let base = (pref[x + 2 * win_h + 1] - pref[x]) * inv_win_h;
+                h_resid[row_off + x] = (row_log[x] - base).clamp(-0.28, 0.28);
+            }
+        }
+        // Smooth h_resid vertically over ±140 rows (~17.5 deg latitude) per column.
+        let win_v = 140usize;
+        let mut col_pref = vec![0.0_f32; hu + 1];
+        for x in 0..wu {
+            col_pref[0] = 0.0;
+            for y in 0..hu {
+                col_pref[y + 1] = col_pref[y] + h_resid[y * wu + x];
+            }
+            for y in 0..hu {
+                let lat = 90.0 - ((y as f64 + 0.5) / hu as f64) * 180.0;
+                let pf = ((78.0 - lat.abs()) / 14.0).clamp(0.0, 1.0) as f32;
+                if pf <= 0.001 {
+                    continue;
+                }
+                let ya = y.saturating_sub(win_v);
+                let yb = (y + win_v + 1).min(hu);
+                let mean_r = (col_pref[yb] - col_pref[ya]) / (yb - ya).max(1) as f32;
+                let mag = (mean_r.abs() - 0.002).max(0.0);
+                let b = (mean_r.signum() * mag).clamp(-0.28, 0.28) * pf;
+                if b.abs() > 1e-4 {
+                    let g = (-b).exp();
+                    let p3 = (y * wu + x) * 3;
+                    lin_buf[p3] = (lin_buf[p3] * g).clamp(0.0, 1.25);
+                    lin_buf[p3 + 1] = (lin_buf[p3 + 1] * g).clamp(0.0, 1.25);
+                    lin_buf[p3 + 2] = (lin_buf[p3 + 2] * g).clamp(0.0, 1.25);
+                }
+            }
+        }
+    }
+
+    // 6. Write back to sRGB RGBA8.
+    for i in 0..(wu * hu) {
+        for c in 0..3 {
+            let srgb = lin_buf[i * 3 + c].clamp(0.0, 1.0).powf(1.0 / 2.2);
+            wac_rgba[i * 4 + c] = (srgb * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
 }

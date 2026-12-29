@@ -9,14 +9,24 @@ sim = { workspace = true }
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.29"
 gltf = { version = "1", default-features = true, features = ["utils"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
 flate2 = "1"
 pollster = "0.4"
 serde_json = "1.0.157"
 sha2 = "0.11.0"
 wgpu = { version = "24", default-features = true }
 memmap2 = "0.9"
+zstd = "0.13"
+winit = { version = "0.30", default-features = true }
 
 [[bin]]
 name = "lookdev_frame"
 path = "src/bin/lookdev_frame.rs"
+
+[[bin]]
+name = "pak_tiles"
+path = "src/bin/pak_tiles.rs"
+
+[[bin]]
+name = "lookdev_descent_live"
+path = "src/bin/lookdev_descent_live.rs"
