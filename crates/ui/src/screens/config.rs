@@ -167,15 +167,33 @@ const LUNAR_LANDMARKS: &[LunarLandmark] = &[
     LunarLandmark { name: "Apollo 17", lat_deg: 20.19, lon_deg: 30.77, priority: 2, is_point: true },
 ];
 
-fn find_asset_path(candidates: &[&'static str]) -> Option<PathBuf> {
+fn find_asset_path(candidates: &[String]) -> Option<PathBuf> {
     candidates.iter().find_map(|rel| {
-        [
-            PathBuf::from(rel),
-            PathBuf::from("..").join(rel),
-            PathBuf::from("../..").join(rel),
-        ]
-        .into_iter()
-        .find(|p| p.is_file())
+        let p = PathBuf::from(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+        for base in [PathBuf::from(".."), PathBuf::from("../..")] {
+            let cand = base.join(rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cur = exe.parent();
+            for _ in 0..5 {
+                if let Some(dir) = cur {
+                    let cand = dir.join(rel);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                    cur = dir.parent();
+                } else {
+                    break;
+                }
+            }
+        }
+        None
     })
 }
 
@@ -211,7 +229,7 @@ struct AsyncTexture {
     pending_img: Option<DecodedImage>,
     tex: Option<TextureHandle>,
     cache_key: String,
-    candidates: Vec<&'static str>,
+    candidates: Vec<String>,
     max_w: u32,
     max_h: u32,
 }
@@ -219,7 +237,7 @@ struct AsyncTexture {
 impl AsyncTexture {
     fn new(
         cache_key: String,
-        candidates: Vec<&'static str>,
+        candidates: Vec<String>,
         max_w: u32,
         max_h: u32,
     ) -> Self {
@@ -365,7 +383,7 @@ impl LunarMapAsset {
             return;
         }
         self.spawned = true;
-        let candidates = ["assets/lunar/global/wac_global_16ppd_0_360.png"];
+        let candidates = ["assets/lunar/global/wac_global_16ppd_0_360.png".to_owned()];
         if let Some(path) = find_asset_path(&candidates) {
             let (tx, rx) = mpsc::channel();
             self.rx = Some(rx);
@@ -390,7 +408,7 @@ impl LunarMapAsset {
         }
         if !self.spawned {
             self.spawned = true;
-            let candidates = ["assets/lunar/global/wac_global_16ppd_0_360.png"];
+            let candidates = ["assets/lunar/global/wac_global_16ppd_0_360.png".to_owned()];
             if let Some(path) = find_asset_path(&candidates) {
                 self.raw =
                     decode_image_rgba(&path, 1024, 512).map(|(width, height, rgba)| DecodedImage {
@@ -596,11 +614,33 @@ impl Default for MissionConfigState {
 
 impl MissionConfigState {
     pub fn new() -> Self {
-        let mut vehicles = catalog_vehicles();
+        let mut vehicles: Vec<VehicleCatalogEntry> = Vec::new();
+        // Discover data-driven craft packages from `crafts/*/` first (visible crafts only).
+        if let Ok(reg) = sim::craft::CraftRegistry::discover_default() {
+            let mut discovered: Vec<&sim::craft::CraftPackage> = reg.visible_crafts();
+            // Guarantee `nova_c_im3` stays at index 0 as the default launch craft.
+            discovered.sort_by_key(|p| {
+                let prio = if p.manifest.id == "nova_c_im3" { 0u8 } else { 1u8 };
+                (prio, p.manifest.id.clone())
+            });
+            for pkg in discovered {
+                vehicles.push(VehicleCatalogEntry::from_craft_package(pkg));
+            }
+        }
+        // Append remaining catalog entries without duplicating any discovered craft package.
+        for fallback in catalog_vehicles() {
+            let dup = vehicles.iter().any(|v| {
+                v.craft_id.is_some() && v.craft_id == fallback.craft_id
+                    || v.manifest.id == fallback.manifest.id
+            });
+            if !dup {
+                vehicles.push(fallback);
+            }
+        }
         // Rename "Apollo LM (Descent)" / "Apollo LM Descent" -> "Apollo LM" everywhere in UI.
         for v in &mut vehicles {
             if v.card_title.contains("Apollo LM") {
-                v.card_title = "Apollo LM";
+                v.card_title = "Apollo LM".to_owned();
             }
             if v.manifest.display_name.contains("Apollo LM") {
                 v.manifest.display_name = "Apollo LM".to_owned();
@@ -620,9 +660,12 @@ impl MissionConfigState {
         let vehicle_thumbs = vehicles
             .iter()
             .map(|entry| {
-                let mut candidates = vec![entry.thumbnail_path];
+                let mut candidates = vec![entry.thumbnail_path.clone()];
+                if let Some(cid) = entry.craft_id.as_deref() {
+                    candidates.push(format!("crafts/{cid}/thumbnail.png"));
+                }
                 if entry.silhouette == VehicleSilhouette::NovaC {
-                    candidates.push("docs/refs/im3_gold_front.png");
+                    candidates.push("docs/refs/im3_gold_front.png".to_owned());
                 }
                 AsyncTexture::new(
                     format!("vehicle_thumb_{}", entry.manifest.id),
@@ -723,6 +766,26 @@ impl MissionConfigState {
             self.main_prop_pct = 100.0_f32;
             self.rcs_prop_pct = 100.0_f32;
         }
+    }
+
+    /// Select a craft by its `crafts/<craft_id>/` identifier (fallback to index 0).
+    pub fn select_craft_by_id(&mut self, craft_id: &str) {
+        if let Some(idx) = self.vehicles.iter().position(|v| {
+            v.craft_id.as_deref() == Some(craft_id) || v.manifest.id == craft_id
+        }) {
+            self.select_vehicle(idx);
+        }
+    }
+
+    /// Active craft folder ID for `CraftRegistry` lookup (defaults to `"nova_c_im3"`).
+    pub fn selected_craft_id(&self) -> String {
+        let idx = self
+            .selected_vehicle_idx
+            .min(self.vehicles.len().saturating_sub(1));
+        self.vehicles
+            .get(idx)
+            .and_then(|v| v.craft_id.clone())
+            .unwrap_or_else(|| "nova_c_im3".to_owned())
     }
 
     pub fn select_site(&mut self, idx: usize) {
@@ -1348,19 +1411,28 @@ fn draw_vehicle_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState) {
                                 StrokeKind::Inside,
                             );
 
-                            // Title only — no Planned/Active/IM-3 status badges.
+                            // Title + compact package badge when backed by `crafts/<id>/`.
                             cp.text(
-                                Pos2::new(card_rect.left() + 10.0_f32, card_rect.top() + 10.0_f32),
+                                Pos2::new(card_rect.left() + 10.0_f32, card_rect.top() + 8.0_f32),
                                 Align2::LEFT_TOP,
-                                entry.card_title,
+                                &entry.card_title,
                                 FontId::proportional(12.5_f32),
                                 TEXT_PRIMARY,
                             );
+                            if entry.craft_id.is_some() {
+                                cp.text(
+                                    Pos2::new(card_rect.right() - 10.0_f32, card_rect.top() + 10.0_f32),
+                                    Align2::RIGHT_TOP,
+                                    format!("{} RCS", entry.rcs_count),
+                                    FontId::monospace(9.0_f32),
+                                    ACCENT_SOFT,
+                                );
+                            }
 
                             // Real 3D model render thumbnail when available, else minimal orthographic placeholder.
                             let art_rect = Rect::from_min_max(
-                                Pos2::new(card_rect.left() + 10.0_f32, card_rect.top() + 34.0_f32),
-                                Pos2::new(card_rect.right() - 10.0_f32, card_rect.bottom() - 36.0_f32),
+                                Pos2::new(card_rect.left() + 10.0_f32, card_rect.top() + 28.0_f32),
+                                Pos2::new(card_rect.right() - 10.0_f32, card_rect.bottom() - 42.0_f32),
                             );
                             if let Some(tex) = thumb.as_ref() {
                                 paint_contain_texture(&cp, art_rect, tex);
@@ -1368,14 +1440,31 @@ fn draw_vehicle_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState) {
                                 paint_lander_silhouette(&cp, art_rect, entry.silhouette, selected);
                             }
 
-                            // Chemical propulsion + starting delta-V at bottom-left.
+                            // Chemical propulsion + starting delta-V + power/comms summary at bottom-left.
                             let dv = entry.starting_delta_v_mps().max(0.0).round() as u64;
-                            cp.text(
-                                Pos2::new(card_rect.left() + 10.0_f32, card_rect.bottom() - 12.0_f32),
+                            let text_right = if selected {
+                                (card_rect.right() - 84.0_f32).max(card_rect.left() + 60.0_f32)
+                            } else {
+                                card_rect.right() - 10.0_f32
+                            };
+                            let text_clip = Rect::from_min_max(
+                                Pos2::new(card_rect.left() + 8.0_f32, card_rect.bottom() - 40.0_f32),
+                                Pos2::new(text_right, card_rect.bottom() - 4.0_f32),
+                            );
+                            let tp = ui.painter_at(text_clip);
+                            tp.text(
+                                Pos2::new(card_rect.left() + 10.0_f32, card_rect.bottom() - 22.0_f32),
                                 Align2::LEFT_BOTTOM,
                                 format!("{} · ΔV {} m/s", entry.propulsion, format_thousands(dv)),
                                 FontId::monospace(9.5_f32),
                                 TEXT_MUTED,
+                            );
+                            tp.text(
+                                Pos2::new(card_rect.left() + 10.0_f32, card_rect.bottom() - 9.0_f32),
+                                Align2::LEFT_BOTTOM,
+                                &entry.power_comms_summary,
+                                FontId::monospace(8.5_f32),
+                                Color32::from_rgb(138, 152, 168),
                             );
 
                             // Explicit bottom-right `Configure` button on selected craft card.
@@ -1520,9 +1609,9 @@ fn draw_customize_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState)
                     .num_columns(2)
                     .spacing([28.0_f32, 6.0_f32])
                     .show(ui, |ui| {
-                        spec_row(ui, "CLASS", entry.vehicle_class);
+                        spec_row(ui, "CLASS", &entry.vehicle_class);
                         spec_row(ui, "MANUFACTURER", vehicle_manufacturer(entry));
-                        spec_row(ui, "PROPULSION", entry.propulsion);
+                        spec_row(ui, "PROPULSION", &entry.propulsion);
                         spec_row(
                             ui,
                             "DRY MASS",
@@ -1547,6 +1636,12 @@ fn draw_customize_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState)
                                 entry.manifest.nozzle_isp_s
                             ),
                         );
+                        spec_row(
+                            ui,
+                            "RCS / SYSTEMS",
+                            &format!("{} thrusters  ·  {}", entry.rcs_count, entry.power_comms_summary),
+                        );
+                        spec_row(ui, "DEFAULT REALISM", &entry.realism_default);
                     });
             }
             CustomizeTab::MassPropellant => {

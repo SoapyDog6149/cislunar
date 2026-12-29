@@ -232,20 +232,71 @@ pub struct RcsThrusterMount {
     pub torque_sign: [i8; 3],
 }
 
-/// 16-thruster 4-quad Nova-C RCS layout in model space (upper bus corners at y ≈ 3.45 m).
+/// Data-driven thruster/vent emitter mount in model space (derived from `CraftPackage`).
+#[derive(Clone, Copy, Debug)]
+pub struct DynamicMount {
+    pub pos_model: [f32; 3],
+    pub dir_model: [f32; 3],
+}
+
+/// Extract model-space RCS plume emitter mounts from a validated `CraftPackage`.
+pub fn rcs_mounts_from_craft(pkg: &sim::craft::CraftPackage) -> Vec<DynamicMount> {
+    let origin_y = pkg.manifest.body_origin_y_m;
+    pkg.systems
+        .rcs_thrusters
+        .iter()
+        .map(|th| {
+            let pm = sim::craft::body_to_model_point(th.pos_body_m, origin_y);
+            // Exhaust jet points opposite to thrust direction.
+            let ex_b = [
+                -th.thrust_dir_body[0],
+                -th.thrust_dir_body[1],
+                -th.thrust_dir_body[2],
+            ];
+            let dm = sim::craft::body_to_model_dir(ex_b);
+            let n = (dm[0] * dm[0] + dm[1] * dm[1] + dm[2] * dm[2])
+                .sqrt()
+                .max(1e-9);
+            DynamicMount {
+                pos_model: [pm[0] as f32, pm[1] as f32, pm[2] as f32],
+                dir_model: [(dm[0] / n) as f32, (dm[1] / n) as f32, (dm[2] / n) as f32],
+            }
+        })
+        .collect()
+}
+
+/// Extract model-space PRV boiloff vent ports from a validated `CraftPackage`.
+pub fn vent_mounts_from_craft(pkg: &sim::craft::CraftPackage) -> Vec<DynamicMount> {
+    let origin_y = pkg.manifest.body_origin_y_m;
+    pkg.hardpoints
+        .by_category(sim::craft::ComponentCategory::VentPort)
+        .map(|hp| {
+            let pm = sim::craft::body_to_model_point(hp.pos_body_m, origin_y);
+            let db = hp.dir_body.unwrap_or([1.0, 0.0, 0.0]);
+            let dm = sim::craft::body_to_model_dir(db);
+            let n = (dm[0] * dm[0] + dm[1] * dm[1] + dm[2] * dm[2])
+                .sqrt()
+                .max(1e-9);
+            DynamicMount {
+                pos_model: [pm[0] as f32, pm[1] as f32, pm[2] as f32],
+                dir_model: [(dm[0] / n) as f32, (dm[1] / n) as f32, (dm[2] / n) as f32],
+            }
+        })
+        .collect()
+}
+
+/// 16-thruster 4-quad Nova-C RCS layout in model space anchored to extracted `model.gltf` wing pods.
 pub fn nova_c_rcs_mounts() -> [RcsThrusterMount; 16] {
-    // Model space: body +x_B -> model +X, body +y_B -> model -Z, body +z_B -> model +Y.
-    // Upper bus corner radius in model.gltf: M-1_B bbox x=[-0.79, 0.79], z=[-0.72, 0.66], y=3.45.
-    let a = 0.78_f32;
-    let y = 3.42_f32;
+    // Extracted from assets/lander/model.gltf M-1_A_M-1_A_0:c364,c365,c396,c395:
+    //   Q0: (+1.120, 3.746, -0.417)  Q1: (+1.113, 3.746, +0.380)
+    //   Q2: (-1.113, 3.746, -0.443)  Q3: (-1.120, 3.746, +0.354)
+    let y = 3.746_f32;
     let corners: [([f32; 2], &str); 4] = [
-        ([ a, -a], "Q0"), // body (+a, +a)
-        ([ a,  a], "Q1"), // body (+a, -a)
-        ([-a, -a], "Q2"), // body (-a, +a)
-        ([-a,  a], "Q3"), // body (-a, -a)
+        ([ 1.120, -0.417], "Q0"),
+        ([ 1.113,  0.380], "Q1"),
+        ([-1.113, -0.443], "Q2"),
+        ([-1.120,  0.354], "Q3"),
     ];
-    // Thrust dirs in body: +X, -X, +Y, -Y -> exhaust dirs are -X, +X, -Y, +Y in body
-    // -> in model space: (-1,0,0), (+1,0,0), (0,0,+1), (0,0,-1).
     let mut out = [RcsThrusterMount {
         id: "",
         pos_model: [0.0; 3],
@@ -268,11 +319,6 @@ pub fn nova_c_rcs_mounts() -> [RcsThrusterMount; 16] {
     for (ci, (xz, _)) in corners.iter().enumerate() {
         for di in 0..4 {
             let ex = exhaust_dirs[di];
-            // Thrust force F = -ex. Lever arm from CG (0, 2.0, 0) is r = (xz[0], y-2.0, xz[1]).
-            // Torque tau = r x F:
-            //   tau_y (roll)  = r_z * F_x - r_x * F_z
-            //   tau_x (pitch) = r_y * F_z - r_z * F_y = (y - 2.0) * (-ex[2])
-            //   tau_z (yaw)   = r_x * F_y - r_y * F_x = -(y - 2.0) * (-ex[0]) = (y - 2.0) * ex[0]
             let fx = -ex[0];
             let fz = -ex[2];
             let ty = xz[1] * fx - xz[0] * fz;

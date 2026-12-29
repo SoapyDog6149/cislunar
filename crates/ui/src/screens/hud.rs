@@ -104,6 +104,18 @@ pub struct HudState {
     pub vp_drag_active: bool,
     pub last_mmb_click_t: Option<f64>,
     pub map_view: crate::map_view::MapViewState,
+    /// Phase 6: 3D `Hardpoints & Gizmos` debug overlay (off by default during normal flight).
+    pub show_hardpoint_gizmos: bool,
+    /// Phase 6: RMB short-click (<= 4 px, <= 250 ms) vs RMB drag (> 4 px orbit) state.
+    pub rmb_press_pos: Option<Pos2>,
+    pub rmb_press_t: Option<f64>,
+    pub rmb_dragged: bool,
+    pub hovered_component_id: Option<String>,
+    pub selected_component_id: Option<String>,
+    pub inspector_pinned: bool,
+    pub inspector_pos: Option<Pos2>,
+    pub inspector_fault_open: bool,
+    pub inspector_show_fov_cone: bool,
 }
 
 impl Default for HudState {
@@ -147,6 +159,16 @@ impl Default for HudState {
             vp_drag_active: false,
             last_mmb_click_t: None,
             map_view: crate::map_view::MapViewState::default(),
+            show_hardpoint_gizmos: false,
+            rmb_press_pos: None,
+            rmb_press_t: None,
+            rmb_dragged: false,
+            hovered_component_id: None,
+            selected_component_id: None,
+            inspector_pinned: false,
+            inspector_pos: None,
+            inspector_fault_open: false,
+            inspector_show_fov_cone: false,
         }
     }
 }
@@ -227,15 +249,24 @@ fn ztheme_btn(ui: &mut Ui, label: &str, active: bool, w: f32, h: f32, opacity: f
     resp
 }
 
-/// Process viewport mouse orbit, pan, double-MMB reset, and scroll log-zoom for both
-/// Flight View and Map View while strictly ignoring drags/scrolls starting on overlay HUD panels.
+/// Outcome of one frame's viewport pointer pass (cleanly separating RMB short-click pick from RMB drag orbit).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ViewportPointerOutcome {
+    pub rmb_pick_pos: Option<Pos2>,
+    pub lmb_empty_click: bool,
+    pub hover_pos: Option<Pos2>,
+}
+
+/// Process viewport mouse orbit, pan, double-MMB reset, scroll log-zoom, and RMB short-click
+/// (`<= 4 px` movement and `<= 250 ms` duration) 3D component picking while strictly ignoring
+/// drags/clicks/scrolls over overlay HUD panels.
 fn process_viewport_pointer_input(
     ctx: &egui::Context,
     viewport_layer: egui::LayerId,
     camera: &mut crate::flight::FlightCamera,
     hud: &mut HudState,
     live_settings: &LiveSimSettings,
-) {
+) -> ViewportPointerOutcome {
     // NOTE: Do NOT register a full-screen `Sense::click_and_drag()` widget or gate on
     // `ctx.wants_pointer_input()`, because an interactive full-screen widget makes
     // `wants_pointer_input()` return true everywhere over the 3D viewport.
@@ -244,6 +275,7 @@ fn process_viewport_pointer_input(
         ptr_delta,
         lmb_pressed,
         rmb_pressed,
+        rmb_released,
         mmb_pressed,
         lmb_down,
         rmb_down,
@@ -261,6 +293,7 @@ fn process_viewport_pointer_input(
             i.pointer.delta(),
             i.pointer.button_pressed(egui::PointerButton::Primary),
             i.pointer.button_pressed(egui::PointerButton::Secondary),
+            i.pointer.button_released(egui::PointerButton::Secondary),
             i.pointer.button_pressed(egui::PointerButton::Middle),
             i.pointer.button_down(egui::PointerButton::Primary),
             i.pointer.button_down(egui::PointerButton::Secondary),
@@ -269,18 +302,66 @@ fn process_viewport_pointer_input(
             i.time,
         )
     });
-    let any_cam_pressed = rmb_pressed || mmb_pressed || (hud.map_view.active && lmb_pressed);
-    let any_cam_down = rmb_down || mmb_down || (hud.map_view.active && lmb_down);
     let over_overlay_ui = ctx.is_using_pointer()
         || ptr_pos.is_some_and(|p| {
             ctx.layer_id_at(p)
                 .is_some_and(|layer| layer != viewport_layer)
         });
 
+    let mut outcome = ViewportPointerOutcome {
+        rmb_pick_pos: None,
+        lmb_empty_click: false,
+        hover_pos: if !over_overlay_ui && !hud.pause_modal_open && !hud.map_view.active {
+            ptr_pos
+        } else {
+            None
+        },
+    };
+
     if !hud.pause_modal_open {
-        if any_cam_pressed && !over_overlay_ui {
-            hud.vp_drag_active = true;
-            if mmb_pressed && !hud.map_view.active {
+        // Track RMB short-click (<= 4 px & <= 250 ms) vs RMB drag (> 4 px orbit) in Flight View.
+        if !hud.map_view.active {
+            if rmb_pressed && !over_overlay_ui {
+                hud.rmb_press_pos = ptr_pos;
+                hud.rmb_press_t = Some(now_t);
+                hud.rmb_dragged = false;
+            }
+            if rmb_down {
+                if let (Some(p0), Some(p_cur)) = (hud.rmb_press_pos, ptr_pos) {
+                    if !hud.rmb_dragged && (p_cur - p0).length() > 4.0 {
+                        hud.rmb_dragged = true;
+                        hud.vp_drag_active = true;
+                        let total = p_cur - p0;
+                        camera.orbit(total.x, total.y);
+                    } else if hud.rmb_dragged && ptr_delta.length_sq() > 0.0 {
+                        camera.orbit(ptr_delta.x, ptr_delta.y);
+                    }
+                }
+            }
+            if rmb_released {
+                if let (Some(p0), Some(t0)) = (hud.rmb_press_pos.take(), hud.rmb_press_t.take()) {
+                    let p_rel = ptr_pos.unwrap_or(p0);
+                    let dist = (p_rel - p0).length();
+                    let dur_s = (now_t - t0).max(0.0);
+                    if !hud.rmb_dragged && dist <= 4.0 && dur_s <= 0.250 && !over_overlay_ui {
+                        outcome.rmb_pick_pos = Some(p_rel);
+                    }
+                }
+                hud.rmb_dragged = false;
+            }
+            if !rmb_down && !rmb_released {
+                hud.rmb_press_pos = None;
+                hud.rmb_press_t = None;
+                hud.rmb_dragged = false;
+            }
+
+            if lmb_pressed && !over_overlay_ui {
+                outcome.lmb_empty_click = true;
+            }
+
+            // MMB pan + double-MMB reset pivot
+            if mmb_pressed && !over_overlay_ui {
+                hud.vp_drag_active = true;
                 if let Some(prev_t) = hud.last_mmb_click_t {
                     if (now_t - prev_t) < 0.35 {
                         camera.reset_pivot();
@@ -292,29 +373,32 @@ fn process_viewport_pointer_input(
                     hud.last_mmb_click_t = Some(now_t);
                 }
             }
-        }
-        if !any_cam_down {
-            hud.vp_drag_active = false;
-        }
-        if hud.vp_drag_active && ptr_delta.length_sq() > 0.0 {
-            if hud.map_view.active {
-                if rmb_down || lmb_down {
-                    hud.map_view.orbit(
-                        ptr_delta.x,
-                        ptr_delta.y,
-                        live_settings.mouse_sensitivity,
-                        live_settings.invert_y,
-                    );
-                }
-            } else {
-                if rmb_down {
-                    camera.orbit(ptr_delta.x, ptr_delta.y);
-                }
-                if mmb_down {
-                    camera.pan(ptr_delta.x, ptr_delta.y);
-                }
+            if mmb_down && hud.vp_drag_active && ptr_delta.length_sq() > 0.0 {
+                camera.pan(ptr_delta.x, ptr_delta.y);
+            }
+            if !rmb_down && !mmb_down {
+                hud.vp_drag_active = false;
+            }
+        } else {
+            // Map View: RMB or LMB drag orbits immediately
+            let map_pressed = rmb_pressed || lmb_pressed;
+            let map_down = rmb_down || lmb_down;
+            if map_pressed && !over_overlay_ui {
+                hud.vp_drag_active = true;
+            }
+            if !map_down {
+                hud.vp_drag_active = false;
+            }
+            if hud.vp_drag_active && ptr_delta.length_sq() > 0.0 {
+                hud.map_view.orbit(
+                    ptr_delta.x,
+                    ptr_delta.y,
+                    live_settings.mouse_sensitivity,
+                    live_settings.invert_y,
+                );
             }
         }
+
         if !over_overlay_ui && scroll_y.abs() > 0.05 {
             if hud.map_view.active {
                 hud.map_view.zoom(scroll_y);
@@ -324,7 +408,12 @@ fn process_viewport_pointer_input(
         }
     } else {
         hud.vp_drag_active = false;
+        hud.rmb_press_pos = None;
+        hud.rmb_press_t = None;
+        hud.rmb_dragged = false;
     }
+
+    outcome
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -400,20 +489,65 @@ pub fn show(
         );
     }
 
-    // 2. KSP-Style Free Camera / Map View mouse controls (RMB orbit, MMB pan pivot,
-    //    double-MMB reset pivot, Scroll log zoom; in Map View LMB-drag on empty space also orbits;
-    //    strictly ignores drags/scrolls starting on any overlay HUD panel or floating window).
-    process_viewport_pointer_input(
+    // 2. KSP-Style Free Camera / Map View mouse controls + Phase 6 RMB short-click 3D component pick.
+    let ptr_outcome = process_viewport_pointer_input(
         ctx,
         ui.layer_id(),
         &mut flight.camera,
         hud,
         live_settings,
     );
+    if !hud.map_view.active && !hud.pause_modal_open {
+        hud.hovered_component_id = ptr_outcome.hover_pos.and_then(|pos| {
+            crate::inspector::pick_component_at_screen_pos(
+                pos,
+                rect,
+                flight,
+                hud.show_hardpoint_gizmos,
+            )
+        });
+        if let Some(pick_pos) = ptr_outcome.rmb_pick_pos {
+            let picked = crate::inspector::pick_component_at_screen_pos(
+                pick_pos,
+                rect,
+                flight,
+                hud.show_hardpoint_gizmos,
+            );
+            if picked.is_some() {
+                if hud.selected_component_id != picked {
+                    hud.inspector_fault_open = false;
+                    hud.inspector_show_fov_cone = false;
+                }
+                hud.selected_component_id = picked;
+                hud.inspector_pos = Some(Pos2::new(
+                    (pick_pos.x + 16.0).clamp(rect.left() + 8.0, (rect.right() - 246.0).max(8.0)),
+                    (pick_pos.y - 24.0).clamp(rect.top() + 36.0, (rect.bottom() - 240.0).max(36.0)),
+                ));
+            } else if !hud.inspector_pinned {
+                hud.selected_component_id = None;
+            }
+        } else if ptr_outcome.lmb_empty_click && !hud.inspector_pinned {
+            hud.selected_component_id = None;
+        }
+        // 2b. Paint subtle 3D hover/selected wireframe box + optional `Hardpoints & Gizmos` overlay.
+        crate::inspector::draw_3d_overlays(
+            ui.painter(),
+            rect,
+            flight,
+            hud.show_hardpoint_gizmos,
+            hud.hovered_component_id.as_deref(),
+            hud.selected_component_id.as_deref(),
+            hud.inspector_show_fov_cone,
+        );
+    } else {
+        hud.hovered_component_id = None;
+    }
 
-    // 3. Esc toggles SIM PAUSED modal (freezes physics clock; NEVER exits or jumps to Site Selector!).
+    // 3. Esc closes unpinned Component Inspector first, otherwise toggles SIM PAUSED modal.
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        if hud.pause_modal_open {
+        if !hud.pause_modal_open && hud.selected_component_id.is_some() && !hud.inspector_pinned {
+            hud.selected_component_id = None;
+        } else if hud.pause_modal_open {
             if hud.pause_subview != PauseSubView::Menu {
                 hud.pause_subview = PauseSubView::Menu;
             } else {
@@ -649,6 +783,23 @@ pub fn show(
             opacity,
             &mut action,
         );
+        if !hud.map_view.active {
+            crate::inspector::draw_component_inspector(
+                ctx,
+                rect,
+                flight,
+                &mut hud.selected_component_id,
+                &mut hud.inspector_pinned,
+                &mut hud.inspector_pos,
+                &mut hud.inspector_fault_open,
+                &mut hud.inspector_show_fov_cone,
+                opacity,
+            );
+        }
+        if live_settings.show_hardpoint_gizmos != hud.show_hardpoint_gizmos {
+            live_settings.show_hardpoint_gizmos = hud.show_hardpoint_gizmos;
+            let _ = live_settings.save_to_disk();
+        }
     }
 
     if hud.pause_modal_open {
@@ -1431,6 +1582,8 @@ fn draw_top_right_tools(ctx: &egui::Context, screen: Rect, hud: &mut HudState, o
                         ui.checkbox(&mut hud.win_eps_power, "EPS / Power");
                         ui.checkbox(&mut hud.win_thermal_tcs, "Thermal (TCS)");
                         ui.checkbox(&mut hud.win_comms_sys, "Comms & Systems");
+                        ui.separator();
+                        ui.checkbox(&mut hud.show_hardpoint_gizmos, "Hardpoints & Gizmos");
                     });
             });
     }
@@ -2496,21 +2649,42 @@ fn draw_floating_windows(
             if let Some(zcg) = z_cg_opt {
                 kv_row(ui, "CoM z_cg", &format!("{zcg:+.3} m"), TEXT_MID);
             }
+            if let Some(sys) = flight.sim.vehicle_systems() {
+                kv_row(
+                    ui,
+                    "FCC / Dust",
+                    &format!("{} · {:.1}%", sys.avionics.active_fcc_id(), sys.eps.dust_coating_frac * 100.0),
+                    if sys.eps.dust_coating_frac > 0.05 { ACCENT_WARN } else { ACCENT_OK },
+                );
+                if !sys.avionics.reaction_wheels.is_empty() {
+                    kv_row(
+                        ui,
+                        "Reaction Whls",
+                        &format!("{} active", sys.avionics.reaction_wheels.len()),
+                        ACCENT_ICE,
+                    );
+                }
+            }
             kv_row(ui, "Contact / Crush", &format!("{}/6 · {:.0}%", telem.footpad_contacts, crush_max_pct), if crush_max_pct > 1.0 { ACCENT_WARN } else { ACCENT_OK });
             kv_row(ui, "VR900 Temp", &format!("{:.0} K", 290.0 + flight.bell_thermal.heat * 1560.0), ACCENT_WARN);
             kv_row(ui, "Gear / Lights", &format!("{} / {}", if flight.control.gear_deployed { "DN" } else { "UP" }, if flight.control.lights_on { "ON" } else { "OFF" }), TEXT_MID);
         },
     );
-    persist_win(live_settings, "craft_info", hud.win_craft_info, hud.col_craft_info, ci_rect, [win_w, 148.0], screen, &mut layout_dirty);
+    persist_win(live_settings, "craft_info", hud.win_craft_info, hud.col_craft_info, ci_rect, [win_w, 162.0], screen, &mut layout_dirty);
 
     // 5. RCS Info / Set
     let rcs_pos = saved_win_pos(live_settings, "rcs", Pos2::new(right_x, screen.top() + 200.0), [win_w, 146.0], screen);
+    let rcs_total_nozzles = flight
+        .craft_package
+        .as_ref()
+        .map(|p| p.systems.rcs_thrusters.len())
+        .unwrap_or(16);
     let rcs_rect = ztheme_window(
         ctx, "rcs", "RCS Info / Set", &mut hud.win_rcs, &mut hud.col_rcs,
         rcs_pos, win_w, screen, opacity,
         |ui| {
             let mask = flight.rcs_pulse.active_mask;
-            kv_row(ui, "Active Nozzles", &format!("{} / 16", mask.count_ones()), ACCENT_ICE);
+            kv_row(ui, "Active Nozzles", &format!("{} / {rcs_total_nozzles}", mask.count_ones()), ACCENT_ICE);
             kv_row(ui, "RCS Prop", &format!("{:.2} kg", flight.sim.state_rcs_prop_kg()), TEXT_HI);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
@@ -2731,6 +2905,22 @@ fn draw_floating_windows(
                 &format!("{:.0}K · {}", sys.propulsion.feedline_temp_k, sys.propulsion.last_burn_reason),
                 if sys.propulsion.is_chilled() { ACCENT_OK } else { ACCENT_WARN },
             );
+            kv_row(
+                ui,
+                "Slosh / Leaks",
+                &format!(
+                    "{:.0}% · {:.2} kg",
+                    sys.propulsion.slosh.energy_frac * 100.0,
+                    sys.plumbing.total_leaked_kg
+                ),
+                if sys.plumbing.total_leaked_kg > 1e-4 {
+                    ACCENT_ERR
+                } else if sys.propulsion.slosh.energy_frac > 0.35 {
+                    ACCENT_WARN
+                } else {
+                    TEXT_MID
+                },
+            );
             mini_bar(
                 ui,
                 sys.propulsion.ullage_settled as f32,
@@ -2742,6 +2932,7 @@ fn draw_floating_windows(
             let chill_on = sys.propulsion.chilldown_active;
             let cooler_on = sys.propulsion.cryocooler_equipped && sys.propulsion.cryocooler_enabled;
             let reg_open = sys.propulsion.pressurization.regulator_valve.is_passing();
+            let xfeed_on = sys.plumbing.crossfeed_open;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 if ztheme_btn(ui, "VENT", vent_on, 46.0, 17.0, opacity).clicked() {
@@ -2758,13 +2949,19 @@ fn draw_floating_windows(
                 }
             });
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                if ztheme_btn(ui, "He", reg_open, 30.0, 17.0, opacity).clicked() {
+                ui.spacing_mut().item_spacing.x = 2.5;
+                if ztheme_btn(ui, "He", reg_open, 25.0, 17.0, opacity).clicked() {
                     sys.set_he_regulator_valve(!reg_open);
+                }
+                if ztheme_btn(ui, "XF", xfeed_on, 25.0, 17.0, opacity)
+                    .on_hover_text("Toggle plumbing crossfeed valve")
+                    .clicked()
+                {
+                    sys.plumbing.set_crossfeed(!xfeed_on);
                 }
                 for q in 0..4usize {
                     let is_open = sys.propulsion.rcs_quad_valves[q].is_passing();
-                    if ztheme_btn(ui, &format!("Q{q}"), is_open, 38.0, 17.0, opacity).clicked() {
+                    if ztheme_btn(ui, &format!("Q{q}"), is_open, 32.0, 17.0, opacity).clicked() {
                         sys.set_rcs_quad_valve(q, !is_open);
                     }
                 }
@@ -2777,7 +2974,7 @@ fn draw_floating_windows(
         hud.win_prop_cryo,
         hud.col_prop_cryo,
         pc_rect,
-        [sys_w, 300.0],
+        [sys_w, 316.0],
         screen,
         &mut layout_dirty,
     );
@@ -2786,8 +2983,8 @@ fn draw_floating_windows(
     let eps_pos = saved_win_pos(
         live_settings,
         "eps_power",
-        Pos2::new(screen.left() + 10.0, screen.top() + 368.0),
-        [sys_w, 240.0],
+        Pos2::new(screen.left() + 10.0, screen.top() + 384.0),
+        [sys_w, 256.0],
         screen,
     );
     let eps_rect = ztheme_window(
@@ -2813,6 +3010,20 @@ fn draw_floating_windows(
                 if in_eclipse { ACCENT_WARN } else { ACCENT_OK },
             );
             kv_row(ui, "Load / Net", &format!("{:.0} / {:+.0} W", sys.eps.total_load_w, sys.eps.net_w), if sys.eps.net_w >= 0.0 { ACCENT_OK } else { ACCENT_WARN });
+            kv_row(
+                ui,
+                "Dust / Slew",
+                &format!(
+                    "{:.1}% · {:.0}%",
+                    sys.eps.dust_coating_frac * 100.0,
+                    sys.avionics.actuator_slew_scale * 100.0
+                ),
+                if sys.eps.dust_coating_frac > 0.05 || sys.avionics.actuator_slew_scale < 0.9 {
+                    ACCENT_WARN
+                } else {
+                    TEXT_MID
+                },
+            );
             mini_bar(
                 ui,
                 sys.eps.battery.soc as f32,
@@ -2900,7 +3111,7 @@ fn draw_floating_windows(
         hud.win_eps_power,
         hud.col_eps_power,
         eps_rect,
-        [sys_w, 240.0],
+        [sys_w, 256.0],
         screen,
         &mut layout_dirty,
     );
@@ -2910,7 +3121,7 @@ fn draw_floating_windows(
         live_settings,
         "thermal_tcs",
         Pos2::new(sys_right_x, screen.top() + 46.0),
-        [sys_w, 315.0],
+        [sys_w, 336.0],
         screen,
     );
     let th_rect = ztheme_window(
@@ -2940,6 +3151,24 @@ fn draw_floating_windows(
                 &format!("{:.0}W · {:.0}K", sys.thermal.total_heater_w, sys.thermal.lunar_surface_temp_k),
                 TEXT_MID,
             );
+            if !sys.thermal.faces.is_empty() {
+                let t_min = sys.thermal.faces.iter().map(|f| f.temp_k).fold(f64::INFINITY, f64::min);
+                let t_max = sys.thermal.faces.iter().map(|f| f.temp_k).fold(0.0_f64, f64::max);
+                kv_row(
+                    ui,
+                    "MLI Min/Max",
+                    &format!("{:.0} / {:.0} K", t_min, t_max),
+                    if t_max > 380.0 || t_min < 120.0 { ACCENT_WARN } else { ACCENT_ICE },
+                );
+            }
+            if sys.thermal.footpad_cond_q_w.abs() > 0.05 || sys.thermal.dust_coating_frac > 0.005 {
+                kv_row(
+                    ui,
+                    "RegQ / Dust",
+                    &format!("{:+.1}W · {:.1}%", sys.thermal.footpad_cond_q_w, sys.thermal.dust_coating_frac * 100.0),
+                    TEXT_MID,
+                );
+            }
             ui.separator();
             for n in &sys.thermal.nodes {
                 let col = if n.temp_k > n.max_op_k || n.temp_k < n.min_op_k {
@@ -2965,17 +3194,17 @@ fn draw_floating_windows(
         hud.win_thermal_tcs,
         hud.col_thermal_tcs,
         th_rect,
-        [sys_w, 315.0],
+        [sys_w, 336.0],
         screen,
         &mut layout_dirty,
     );
 
-    // 12. Comms & Systems (+ collapsed-by-default Fault Test drawer)
+    // 12. Comms & Systems (+ collapsed-by-default Fault Test drawer & Hardpoints toggle)
     let cm_pos = saved_win_pos(
         live_settings,
         "comms_sys",
-        Pos2::new(sys_right_x, screen.top() + 382.0),
-        [sys_w, 300.0],
+        Pos2::new(sys_right_x, screen.top() + 394.0),
+        [sys_w, 340.0],
         screen,
     );
     let cm_rect = ztheme_window(
@@ -3001,6 +3230,21 @@ fn draw_floating_windows(
                 sim::systems::LinkState::Standby => ("STANDBY", TEXT_MID),
             };
             kv_row(ui, "Earth Link", lk_lbl, lk_col);
+            let hga_mask = if sys.comms.hga_body_masked {
+                "BODY MASK"
+            } else if sys.comms.hga_gimbal_limited {
+                "GIMB LIM"
+            } else if sys.comms.hga_gimbal_jammed {
+                "JAMMED"
+            } else {
+                "TRACKING"
+            };
+            kv_row(
+                ui,
+                "HGA / Err",
+                &format!("{hga_mask} · {:.0}°", sys.comms.pointing_error_deg),
+                if hga_mask == "TRACKING" { ACCENT_OK } else { ACCENT_WARN },
+            );
             kv_row(ui, "SNR / Rate", &format!("{:+.1}dB · {:.0}kbps", sys.comms.snr_db, sys.comms.downlink_kbps), TEXT_HI);
             kv_row(ui, "RTT / Range", &format!("{:.2}s · {:.0}Mm", sys.comms.rtt_s, sys.comms.earth_range_m * 1e-6), TEXT_MID);
             mini_bar(
@@ -3026,6 +3270,49 @@ fn draw_floating_windows(
                     sys.set_tx_mode(sim::systems::CommsTxMode::LowRateTx);
                 }
             });
+            ui.separator();
+            // Phase 6 FCC-A/B & Sensor Return / Blind summary
+            let fcc_active = sys.avionics.active_fcc_id().to_owned();
+            let fcc_cpu = sys
+                .avionics
+                .fcc_strings
+                .iter()
+                .find(|f| f.active_master)
+                .map(|f| f.cpu_load_pct)
+                .unwrap_or(0.0);
+            kv_row(ui, "Avionics FCC", &format!("{fcc_active} · {fcc_cpu:.0}% CPU"), ACCENT_ICE);
+            let rf_ok = sys.sensors.rangefinders.iter().any(|r| r.has_return);
+            let st_ok = sys.sensors.star_tracker.valid;
+            kv_row(
+                ui,
+                "LiDAR / StarT",
+                &format!(
+                    "{} · {}",
+                    if rf_ok { "LOCK" } else { "NO RET" },
+                    if st_ok { "LOCK" } else { "BLIND" }
+                ),
+                if rf_ok && st_ok { ACCENT_OK } else { ACCENT_WARN },
+            );
+            if !sys.avionics.reaction_wheels.is_empty() {
+                let max_sat = sys
+                    .avionics
+                    .reaction_wheels
+                    .iter()
+                    .map(|w| w.saturation_frac() * 100.0)
+                    .fold(0.0_f64, f64::max);
+                kv_row(
+                    ui,
+                    "RW Saturation",
+                    &format!("{} whl · {:.0}%", sys.avionics.reaction_wheels.len(), max_sat),
+                    if max_sat > 85.0 { ACCENT_WARN } else { ACCENT_ICE },
+                );
+            }
+            if !sys.avionics.deployables.is_empty() {
+                let dep_ok = sys.avionics.deployables.iter().filter(|d| d.deployed).count();
+                let dep_tot = sys.avionics.deployables.len();
+                kv_row(ui, "Deployables", &format!("{dep_ok}/{dep_tot} deployed"), TEXT_MID);
+            }
+            ui.checkbox(&mut hud.show_hardpoint_gizmos, "Hardpoints & Gizmos");
             ui.separator();
             let mut active_cnt = 0usize;
             for ev in sys.anomalies.iter().rev().filter(|e| e.active).take(3) {
@@ -3100,6 +3387,18 @@ fn draw_floating_windows(
                 });
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
+                    if ztheme_btn(ui, "FCC SEU", false, 60.0, 16.0, opacity).clicked() {
+                        sys.inject_fault(sim::systems::FaultCommand::FccSeu);
+                    }
+                    if ztheme_btn(ui, "PipeLk", false, 60.0, 16.0, opacity).clicked() {
+                        sys.inject_fault(sim::systems::FaultCommand::PlumbingSegmentLeak(2));
+                    }
+                    if ztheme_btn(ui, "Microm", false, 62.0, 16.0, opacity).clicked() {
+                        sys.inject_fault(sim::systems::FaultCommand::MicrometeoroidHit);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
                     if ztheme_btn(ui, "TRN Out", false, 60.0, 16.0, opacity).clicked() {
                         sys.inject_fault(sim::systems::FaultCommand::SensorDropout(sim::systems::SensorKind::AltimeterTrn));
                     }
@@ -3116,7 +3415,7 @@ fn draw_floating_windows(
         hud.win_comms_sys,
         hud.col_comms_sys,
         cm_rect,
-        [sys_w, 300.0],
+        [sys_w, 340.0],
         screen,
         &mut layout_dirty,
     );
@@ -3853,6 +4152,135 @@ mod tests {
             (hud.map_view.distance_m - mdist0).abs() > 100_000.0,
             "Map View scroll must zoom ({mdist0} -> {})",
             hud.map_view.distance_m
+        );
+    }
+
+    #[test]
+    fn rmb_short_click_picks_component_without_orbiting_and_drag_orbits_without_picking() {
+        let ctx = egui::Context::default();
+        let settings = LiveSimSettings::default();
+        let mut cam = crate::flight::FlightCamera::default();
+        let mut hud = HudState::default();
+
+        let step = |cam: &mut crate::flight::FlightCamera,
+                    hud: &mut HudState,
+                    time_s: f64,
+                    events: Vec<egui::Event>| -> ViewportPointerOutcome {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1536.0, 864.0)));
+            raw.time = Some(time_s);
+            raw.events = events;
+            let mut out = ViewportPointerOutcome::default();
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        out = process_viewport_pointer_input(ctx, ui.layer_id(), cam, hud, &settings);
+                    });
+            });
+            out
+        };
+
+        // Warmup frame
+        let _ = step(&mut cam, &mut hud, 0.0, vec![]);
+
+        // 1. Short RMB click (<= 4 px movement, <= 250 ms): must emit rmb_pick_pos and leave camera UNMOVED.
+        let orient0 = cam.orient;
+        let _ = step(
+            &mut cam,
+            &mut hud,
+            0.10,
+            vec![
+                egui::Event::PointerMoved(Pos2::new(768.0, 432.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(768.0, 432.0),
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = step(
+            &mut cam,
+            &mut hud,
+            0.15,
+            vec![egui::Event::PointerMoved(Pos2::new(770.0, 433.0))], // 2.24 px <= 4 px
+        );
+        let click_out = step(
+            &mut cam,
+            &mut hud,
+            0.22, // 120 ms <= 250 ms
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(770.0, 433.0),
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            click_out.rmb_pick_pos.is_some(),
+            "Short RMB click (<= 4 px, <= 250 ms) must emit rmb_pick_pos"
+        );
+        assert!(
+            cam.orient.angle_between(orient0) < 1e-6,
+            "Short RMB click must NOT orbit camera"
+        );
+
+        // Verify 3D raycast against real nova_c_im3 hardpoints picks a valid component from body-centered ray.
+        let reg = sim::craft::CraftRegistry::discover_default().expect("discover crafts");
+        let pkg = reg.get("nova_c_im3").expect("nova_c_im3");
+        let picked = crate::inspector::pick_hardpoint(
+            [4.0, 0.417, 1.666],
+            [-1.0, 0.0, 0.0],
+            &pkg.hardpoints,
+            false,
+        );
+        assert_eq!(
+            picked.as_deref(),
+            Some("rcs_q0"),
+            "Ray aimed at RCS Q0 pod must pick rcs_q0, got {picked:?}"
+        );
+
+        // 2. RMB drag (> 4 px): must orbit camera and MUST NOT emit rmb_pick_pos!
+        let orient1 = cam.orient;
+        let _ = step(
+            &mut cam,
+            &mut hud,
+            0.50,
+            vec![
+                egui::Event::PointerMoved(Pos2::new(768.0, 432.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(768.0, 432.0),
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = step(
+            &mut cam,
+            &mut hud,
+            0.56,
+            vec![egui::Event::PointerMoved(Pos2::new(828.0, 452.0))], // > 60 px drag
+        );
+        let drag_out = step(
+            &mut cam,
+            &mut hud,
+            0.62,
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(828.0, 452.0),
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            drag_out.rmb_pick_pos.is_none(),
+            "RMB drag (> 4 px) must NOT open component inspector"
+        );
+        assert!(
+            cam.orient.angle_between(orient1) > 0.05,
+            "RMB drag (> 4 px) must orbit FlightCamera"
         );
     }
 }

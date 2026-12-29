@@ -350,6 +350,25 @@ impl AvionicsState {
             .any(|f| f.healthy && f.watchdog_reboot_timer_s <= 0.0)
     }
 
+    pub fn active_fcc_id(&self) -> &str {
+        self.fcc_strings
+            .iter()
+            .find(|f| f.active_master && f.powered && f.healthy)
+            .or_else(|| self.fcc_strings.iter().find(|f| f.powered && f.healthy))
+            .map(|f| f.id.as_str())
+            .unwrap_or("OFFLINE")
+    }
+
+    pub fn trigger_deploy(&mut self, idx: usize) -> bool {
+        if let Some(d) = self.deployables.get_mut(idx) {
+            if !d.stuck && !d.deployed {
+                d.deploying = true;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Trigger a Solar Particle Event Single-Event Upset on the active FCC string (recovers via watchdog).
     pub fn inject_spe_seu(&mut self) -> Option<String> {
         self.spe_dose_rad += 0.35;

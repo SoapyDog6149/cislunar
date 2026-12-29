@@ -38,7 +38,15 @@ pub struct LiveSimSettings {
     pub audio_sfx: f32,
     pub audio_muted: bool,
     pub realism_preset: sim::systems::RealismPreset,
+    #[serde(default = "default_selected_craft_id")]
+    pub selected_craft_id: String,
+    #[serde(default)]
+    pub show_hardpoint_gizmos: bool,
     pub windows: BTreeMap<String, FloatingWindowState>,
+}
+
+fn default_selected_craft_id() -> String {
+    "nova_c_im3".to_owned()
 }
 
 impl Default for LiveSimSettings {
@@ -66,6 +74,8 @@ impl Default for LiveSimSettings {
             audio_sfx: 0.85,
             audio_muted: false,
             realism_preset: sim::systems::RealismPreset::Realistic,
+            selected_craft_id: default_selected_craft_id(),
+            show_hardpoint_gizmos: false,
             windows: BTreeMap::new(),
         }
     }
@@ -168,6 +178,8 @@ mod tests {
         s.clock_default_utc = true;
         s.invert_y = true;
         s.realism_preset = sim::systems::RealismPreset::Standard;
+        s.selected_craft_id = "nova_c_im3".to_owned();
+        s.show_hardpoint_gizmos = true;
         s.windows.insert(
             "delta_v".into(),
             FloatingWindowState {

@@ -7,6 +7,7 @@
 pub mod audio;
 pub mod contracts;
 pub mod flight;
+pub mod inspector;
 pub mod live_settings;
 pub mod map_view;
 pub mod mock;
@@ -99,17 +100,21 @@ impl CislunarUiApp {
 
         let live_settings = live_settings::LiveSimSettings::load_from_disk();
         config_state.realism_preset = live_settings.realism_preset;
+        config_state.select_craft_by_id(&live_settings.selected_craft_id);
+        let initial_vehicle = config_state.selected_vehicle();
         let mut settings = Settings::default();
         settings.quality_tier = live_settings.quality_tier;
         let mut settings_state = SettingsState::new();
         settings_state.sync_from_live(&live_settings);
         let borderless_fullscreen = live_settings.borderless_fullscreen;
         let audio_engine = AudioEngine::try_init(&PathBuf::from("assets"));
+        let mut hud_state = screens::hud::HudState::default();
+        hud_state.show_hardpoint_gizmos = live_settings.show_hardpoint_gizmos;
 
         Self {
             state: AppState::BootLoading,
             settings,
-            vehicle: default_vehicle(),
+            vehicle: initial_vehicle,
             scenario: default_scenario(),
             boot_splash: BootSplashState::new(curated_apollo_slides()),
             menu_state: MainMenuState::default(),
@@ -121,7 +126,7 @@ impl CislunarUiApp {
             real_loader: RealScenarioLoader::default(),
             live_flight: None,
             viewport_tex: None,
-            hud_state: screens::hud::HudState::default(),
+            hud_state,
             live_settings,
             audio_engine,
             borderless_fullscreen,
@@ -456,8 +461,9 @@ impl eframe::App for CislunarUiApp {
                         MenuAction::ResumeLastMission => {
                             self.shutdown_flight();
                             self.settings.quality_tier = self.live_settings.quality_tier;
-                            self.real_loader.start_with_realism(
+                            self.real_loader.start_with_craft_and_realism(
                                 &self.scenario,
+                                &self.live_settings.selected_craft_id,
                                 self.live_settings.quality_tier,
                                 self.live_settings.realism_preset,
                                 phys_w,
@@ -467,10 +473,12 @@ impl eframe::App for CislunarUiApp {
                         }
                         MenuAction::NewMission => {
                             self.config_state.realism_preset = self.live_settings.realism_preset;
+                            self.config_state.select_craft_by_id(&self.live_settings.selected_craft_id);
                             self.state = AppState::MissionConfig;
                         }
                         MenuAction::LoadSavedState | MenuAction::GuidedTutorials => {
                             self.config_state.realism_preset = self.live_settings.realism_preset;
+                            self.config_state.select_craft_by_id(&self.live_settings.selected_craft_id);
                             self.state = AppState::MissionConfig;
                         }
                         MenuAction::Settings => {
@@ -486,16 +494,19 @@ impl eframe::App for CislunarUiApp {
                 AppState::MissionConfig => match screens::config::show(ui, &mut self.config_state) {
                     ConfigAction::BackToMenu => {
                         self.live_settings.realism_preset = self.config_state.realism_preset;
+                        self.live_settings.selected_craft_id = self.config_state.selected_craft_id();
                         self.state = AppState::MainMenu;
                     }
                     ConfigAction::LaunchMission => {
                         self.live_settings.realism_preset = self.config_state.realism_preset;
+                        self.live_settings.selected_craft_id = self.config_state.selected_craft_id();
                         let _ = self.live_settings.save_to_disk();
                         self.sync_from_config();
                         self.shutdown_flight();
                         self.settings.quality_tier = self.live_settings.quality_tier;
-                        self.real_loader.start_with_realism(
+                        self.real_loader.start_with_craft_and_realism(
                             &self.scenario,
+                            &self.live_settings.selected_craft_id,
                             self.live_settings.quality_tier,
                             self.live_settings.realism_preset,
                             phys_w,
@@ -586,8 +597,9 @@ impl eframe::App for CislunarUiApp {
                         match hud_act {
                             HudAction::Restart => {
                                 self.shutdown_flight();
-                                self.real_loader.start_with_realism(
+                                self.real_loader.start_with_craft_and_realism(
                                     &self.scenario,
+                                    &self.live_settings.selected_craft_id,
                                     self.live_settings.quality_tier,
                                     self.live_settings.realism_preset,
                                     phys_w,
@@ -598,6 +610,7 @@ impl eframe::App for CislunarUiApp {
                             HudAction::OpenSiteSelector | HudAction::ReturnToSiteSelect => {
                                 self.shutdown_flight();
                                 self.config_state.realism_preset = self.live_settings.realism_preset;
+                                self.config_state.select_craft_by_id(&self.live_settings.selected_craft_id);
                                 self.state = AppState::MissionConfig;
                             }
                             HudAction::ReturnToMenu => {

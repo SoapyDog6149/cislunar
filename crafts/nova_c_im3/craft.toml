@@ -3,7 +3,7 @@ display_name = "Nova-C IM-3"
 agency = "Intuitive Machines"
 vehicle_class = "Lunar Lander"
 program = "CLPS / IM-3"
-propulsion_label = "VR900 LOX/LCH4 (4.0 kN)"
+propulsion_label = "CH4/LOX"
 summary = "Cryogenic methalox lunar lander with 4-quad cold-gas He RCS, body-mounted solar arrays, X-band HGA, and 6 crush-core landing legs."
 hidden_dev_only = false
 

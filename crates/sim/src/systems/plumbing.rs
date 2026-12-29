@@ -208,6 +208,15 @@ impl PlumbingGraph {
         }
     }
 
+    pub fn set_crossfeed(&mut self, open: bool) {
+        self.crossfeed_open = open;
+        for seg in &mut self.segments {
+            if seg.kind == PlumbingEdgeKind::Crossfeed {
+                seg.set_commanded_open(open);
+            }
+        }
+    }
+
     pub fn set_leak(&mut self, id: &str, rate_kg_s: f64) {
         if let Some(s) = self.find_mut(id) {
             s.leak_rate_kg_s = rate_kg_s.max(0.0);

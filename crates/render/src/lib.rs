@@ -36,10 +36,10 @@ pub use camera::{look_at_camera_relative, perspective_reversed_z};
 pub use gpu::{GpuContext, GpuInitError};
 pub use lander::{load_lander, DISCARDED_GROUND_NODE};
 pub use lookdev::{
-    CompletedReadback, FrameStageTimings, LiveFrameResult, LiveSimLanderPose,
-    lookdev_includes_nac_for_band, render_lookdev_frame, render_lookdev_png, LookdevCameraPose,
-    LookdevError, LookdevFrame, LookdevRequest, LookdevRuntimeSettings, LookdevSession,
-    LookdevView,
+    compute_camera_view_proj, CompletedReadback, FrameStageTimings, LiveFrameResult,
+    LiveSimLanderPose, lookdev_includes_nac_for_band, render_lookdev_frame, render_lookdev_png,
+    LookdevCameraPose, LookdevError, LookdevFrame, LookdevRequest, LookdevRuntimeSettings,
+    LookdevSession, LookdevView,
 };
 pub use descent_path::{recommended_bake_frames, sample_descent, sample_descent_at, DescentSite, DescentTelemetry};
 pub use telem_overlay::{burn_pdi_telemetry, burn_telemetry, render_legacy_hud_box, render_pdi_hud_box};
@@ -56,10 +56,10 @@ pub use rocks::{
 };
 pub use plume::{
     engine_glow_quads, engine_glow_quads_gimbaled, nested_mesh_plume, nested_mesh_plume_gimbaled,
-    nova_c_rcs_mounts, tvc_actuator_struts_mesh, volumetric_bounds_cone,
-    volumetric_bounds_cone_gimbaled, BellThermalState, NozzleAssumptions, RcsPulseState,
-    RcsThrusterMount, TvcState, BELL_EXIT_MODEL, BELL_PIVOT_MODEL, TVC_MAX_DEFLECTION_DEG,
-    TVC_MAX_DEFLECTION_RAD, TVC_MAX_SLEW_RAD_S,
+    nova_c_rcs_mounts, rcs_mounts_from_craft, tvc_actuator_struts_mesh, vent_mounts_from_craft,
+    volumetric_bounds_cone, volumetric_bounds_cone_gimbaled, BellThermalState, DynamicMount,
+    NozzleAssumptions, RcsPulseState, RcsThrusterMount, TvcState, BELL_EXIT_MODEL,
+    BELL_PIVOT_MODEL, TVC_MAX_DEFLECTION_DEG, TVC_MAX_DEFLECTION_RAD, TVC_MAX_SLEW_RAD_S,
 };
 pub use settings::{PlumeMode, RenderSettings, StreamingPreset};
 pub use terrain::{

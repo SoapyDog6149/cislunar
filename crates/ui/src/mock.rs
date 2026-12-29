@@ -259,16 +259,110 @@ pub enum VehicleSilhouette {
 #[derive(Debug, Clone)]
 pub struct VehicleCatalogEntry {
     pub manifest: VehicleManifest,
-    pub card_title: &'static str,
-    pub vehicle_class: &'static str,
+    /// Backing `crafts/<craft_id>/` folder ID when discovered dynamically.
+    pub craft_id: Option<String>,
+    pub card_title: String,
+    pub vehicle_class: String,
     /// Chemical notation (`CH4/LOX`, `NTO/MMH`, `LH2/LOX`).
-    pub propulsion: &'static str,
-    pub program: &'static str,
-    pub thumbnail_path: &'static str,
+    pub propulsion: String,
+    pub program: String,
+    pub thumbnail_path: String,
     pub silhouette: VehicleSilhouette,
+    pub rcs_count: usize,
+    pub power_comms_summary: String,
+    pub realism_default: String,
 }
 
 impl VehicleCatalogEntry {
+    /// Build a Mission Configuration catalog entry directly from a discovered `crafts/<id>/` package.
+    pub fn from_craft_package(pkg: &sim::craft::CraftPackage) -> Self {
+        let m = &pkg.manifest;
+        let s = &pkg.systems;
+        let total_prop_kg: f64 = s
+            .tanks
+            .iter()
+            .filter(|t| t.role == "main_ox" || t.role == "main_fuel" || t.role == "aux")
+            .map(|t| t.initial_mass_kg + t.initial_vapor_kg)
+            .sum();
+        let solar_area_m2: f64 = s.solar_panels.iter().map(|p| p.area_m2).sum();
+        let has_tracking = s.solar_panels.iter().any(|p| p.sun_tracking);
+        let has_rw = !s.reaction_wheels.is_empty();
+        let power_comms_summary = format!(
+            "{:.1}m² {}Solar · {:.0}Wh · HGA {:.0}dBi{}",
+            solar_area_m2,
+            if has_tracking { "Trk " } else { "" },
+            s.battery.nominal_wh,
+            s.comms.hga_gain_dbi,
+            if has_rw {
+                format!(" · {} RW", s.reaction_wheels.len())
+            } else {
+                String::new()
+            }
+        );
+        let thumbnail_path = pkg
+            .thumbnail_abs
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("crafts/{}/thumbnail.png", m.id));
+        let silhouette = if m.id.contains("nova") {
+            VehicleSilhouette::NovaC
+        } else if m.id.contains("apollo") {
+            VehicleSilhouette::ApolloLm
+        } else if m.id.contains("blue") {
+            VehicleSilhouette::BlueMoon
+        } else if m.id.contains("griffin") {
+            VehicleSilhouette::Griffin
+        } else if m.id.contains("hakuto") {
+            VehicleSilhouette::HakutoR
+        } else {
+            VehicleSilhouette::Slim
+        };
+        let card_title = if m.display_name.contains("Nova-C") {
+            "Nova-C".to_owned()
+        } else {
+            m.display_name.clone()
+        };
+        Self {
+            manifest: VehicleManifest {
+                id: m.id.clone(),
+                display_name: m.display_name.clone(),
+                agency_or_operator: if m.agency.is_empty() {
+                    "Custom".to_owned()
+                } else {
+                    m.agency.clone()
+                },
+                dry_mass_kg: m.dry_mass_kg,
+                propellant_mass_kg: total_prop_kg,
+                payload_mass_kg: m.payload_mass_kg,
+                main_engine_thrust_n: s.engine.max_thrust_n,
+                nozzle_isp_s: s.engine.isp_s,
+                summary: m.summary.clone(),
+            },
+            craft_id: Some(m.id.clone()),
+            card_title,
+            vehicle_class: if m.vehicle_class.is_empty() {
+                "Commercial Lander".to_owned()
+            } else {
+                m.vehicle_class.clone()
+            },
+            propulsion: if m.propulsion_label.is_empty() {
+                "CH4/LOX".to_owned()
+            } else {
+                m.propulsion_label.clone()
+            },
+            program: if m.program.is_empty() {
+                "CLPS".to_owned()
+            } else {
+                m.program.clone()
+            },
+            thumbnail_path,
+            silhouette,
+            rcs_count: s.rcs_thrusters.len(),
+            power_comms_summary,
+            realism_default: m.default_realism.clone(),
+        }
+    }
+
     /// Starting ideal delta-V (m/s) via the Tsiolkovsky rocket equation.
     pub fn starting_delta_v_mps(&self) -> f64 {
         const G0: f64 = 9.80665;
@@ -283,12 +377,16 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
     vec![
         VehicleCatalogEntry {
             manifest: default_vehicle(),
-            card_title: "Nova-C",
-            vehicle_class: "Commercial Lander",
-            propulsion: "CH4/LOX",
-            program: "CLPS",
-            thumbnail_path: "assets/vehicles/nova-c-im3.png",
+            craft_id: Some("nova_c_im3".to_owned()),
+            card_title: "Nova-C".to_owned(),
+            vehicle_class: "Commercial Lander".to_owned(),
+            propulsion: "CH4/LOX".to_owned(),
+            program: "CLPS".to_owned(),
+            thumbnail_path: "crafts/nova_c_im3/thumbnail.png".to_owned(),
             silhouette: VehicleSilhouette::NovaC,
+            rcs_count: 16,
+            power_comms_summary: "2.0m² Solar · 4200Wh · HGA 29dBi".to_owned(),
+            realism_default: "Realistic".to_owned(),
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -302,12 +400,16 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
                 nozzle_isp_s: 311.0,
                 summary: "Crewed two-stage lunar module descent configuration.".to_owned(),
             },
-            card_title: "Apollo LM (Descent)",
-            vehicle_class: "Crewed Lander",
-            propulsion: "NTO/MMH",
-            program: "Apollo",
-            thumbnail_path: "assets/vehicles/apollo-lm-descent.png",
+            craft_id: None,
+            card_title: "Apollo LM (Descent)".to_owned(),
+            vehicle_class: "Crewed Lander".to_owned(),
+            propulsion: "NTO/MMH".to_owned(),
+            program: "Apollo".to_owned(),
+            thumbnail_path: "assets/vehicles/apollo-lm-descent.png".to_owned(),
             silhouette: VehicleSilhouette::ApolloLm,
+            rcs_count: 16,
+            power_comms_summary: "AgZn Batteries · S-Band Steerable".to_owned(),
+            realism_default: "Realistic".to_owned(),
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -321,12 +423,16 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
                 nozzle_isp_s: 450.0,
                 summary: "High-capacity uncrewed hydrolox cargo lander.".to_owned(),
             },
-            card_title: "Blue Moon Mk1",
-            vehicle_class: "Cargo Lander",
-            propulsion: "LH2/LOX",
-            program: "CLPS",
-            thumbnail_path: "assets/vehicles/blue-moon-mk1.png",
+            craft_id: None,
+            card_title: "Blue Moon Mk1".to_owned(),
+            vehicle_class: "Cargo Lander".to_owned(),
+            propulsion: "LH2/LOX".to_owned(),
+            program: "CLPS".to_owned(),
+            thumbnail_path: "assets/vehicles/blue-moon-mk1.png".to_owned(),
             silhouette: VehicleSilhouette::BlueMoon,
+            rcs_count: 16,
+            power_comms_summary: "Fuel Cell + Solar · X/Ka-Band".to_owned(),
+            realism_default: "Realistic".to_owned(),
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -340,12 +446,16 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
                 nozzle_isp_s: 318.0,
                 summary: "Medium-class hypergolic rover delivery lander.".to_owned(),
             },
-            card_title: "Griffin",
-            vehicle_class: "Cargo Lander",
-            propulsion: "NTO/MMH",
-            program: "CLPS",
-            thumbnail_path: "assets/vehicles/astrobotic-griffin.png",
+            craft_id: None,
+            card_title: "Griffin".to_owned(),
+            vehicle_class: "Cargo Lander".to_owned(),
+            propulsion: "NTO/MMH".to_owned(),
+            program: "CLPS".to_owned(),
+            thumbnail_path: "assets/vehicles/astrobotic-griffin.png".to_owned(),
             silhouette: VehicleSilhouette::Griffin,
+            rcs_count: 12,
+            power_comms_summary: "Body Solar · X-Band HGA".to_owned(),
+            realism_default: "Realistic".to_owned(),
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -359,12 +469,16 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
                 nozzle_isp_s: 315.0,
                 summary: "Compact commercial micro-lander for polar and mare payloads.".to_owned(),
             },
-            card_title: "Hakuto-R M1",
-            vehicle_class: "Micro Lander",
-            propulsion: "NTO/MMH",
-            program: "Commercial",
-            thumbnail_path: "assets/vehicles/hakuto-r-m1.png",
+            craft_id: None,
+            card_title: "Hakuto-R M1".to_owned(),
+            vehicle_class: "Micro Lander".to_owned(),
+            propulsion: "NTO/MMH".to_owned(),
+            program: "Commercial".to_owned(),
+            thumbnail_path: "assets/vehicles/hakuto-r-m1.png".to_owned(),
             silhouette: VehicleSilhouette::HakutoR,
+            rcs_count: 6,
+            power_comms_summary: "Wrap Solar · X-Band MGA".to_owned(),
+            realism_default: "Realistic".to_owned(),
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -378,12 +492,16 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
                 nozzle_isp_s: 320.0,
                 summary: "Precision pinpoint demonstrator with vision-based navigation.".to_owned(),
             },
-            card_title: "SLIM",
-            vehicle_class: "Precision Lander",
-            propulsion: "NTO/MMH",
-            program: "JAXA",
-            thumbnail_path: "assets/vehicles/jaxa-slim.png",
+            craft_id: None,
+            card_title: "SLIM".to_owned(),
+            vehicle_class: "Precision Lander".to_owned(),
+            propulsion: "NTO/MMH".to_owned(),
+            program: "JAXA".to_owned(),
+            thumbnail_path: "assets/vehicles/jaxa-slim.png".to_owned(),
             silhouette: VehicleSilhouette::Slim,
+            rcs_count: 12,
+            power_comms_summary: "Thin-Film Solar · S-Band".to_owned(),
+            realism_default: "Realistic".to_owned(),
         },
     ]
 }

@@ -601,6 +601,19 @@ pub struct LiveFlightSession {
     pub frame_count: u64,
     /// When `Some`, renders the 1:1 isotropic 3D Moon (`LookdevView::Orbital`) for Map View (`M`).
     pub map_camera_override: Option<LookdevCameraPose>,
+    /// Data-driven craft package loaded from `crafts/<craft_id>/` driving hardpoints, picking, gizmos, & systems.
+    pub craft_package: Option<sim::craft::CraftPackage>,
+    /// Exact reversed-Z `proj * view` matrix from the most recently rendered flight camera frame.
+    pub last_view_proj: [[f32; 4]; 4],
+    /// Camera eye position in MCI (m) matching `last_view_proj`.
+    pub last_eye_mci: [f64; 3],
+    /// Body-frame origin (`telem.pos_mci`, i.e., `y_model = body_origin_y_m`) in MCI (m).
+    pub last_craft_pos_mci: [f64; 3],
+    /// Live right-handed craft body basis `(body_east, body_north, body_up)` in MCI.
+    pub last_craft_basis: ([f64; 3], [f64; 3], [f64; 3]),
+    /// Momentary 16-bit RCS mask triggered from Component Inspector `Test Fire`.
+    pub rcs_test_fire_mask: u16,
+    pub rcs_test_fire_timer_s: f32,
 }
 
 impl LiveFlightSession {
@@ -835,8 +848,14 @@ impl LiveFlightSession {
             self.tvc.step(cmd_p, cmd_y, eff_throttle, step_dt);
             self.bell_thermal.step(eff_throttle, step_dt);
 
+            if self.rcs_test_fire_timer_s > 0.0 {
+                self.rcs_test_fire_timer_s = (self.rcs_test_fire_timer_s - step_dt).max(0.0);
+                if self.rcs_test_fire_timer_s <= 0.0 {
+                    self.rcs_test_fire_mask = 0;
+                }
+            }
             if self.control.manual_override {
-                self.rcs_pulse.active_mask = self.sim.last_rcs_mask();
+                self.rcs_pulse.active_mask = self.sim.last_rcs_mask() | self.rcs_test_fire_mask;
             } else if self.control.rcs_enabled {
                 let mask = self.rcs_pulse.step(
                     omega,
@@ -845,10 +864,12 @@ impl LiveFlightSession {
                     telem.rcs_firing,
                     step_dt,
                 );
-                self.rcs_pulse.active_mask = mask;
+                self.rcs_pulse.active_mask = mask | self.rcs_test_fire_mask;
             } else {
-                self.rcs_pulse.active_mask = 0;
+                self.rcs_pulse.active_mask = self.rcs_test_fire_mask;
             }
+        } else if self.rcs_test_fire_timer_s > 0.0 {
+            self.rcs_pulse.active_mask |= self.rcs_test_fire_mask;
         }
 
         // Sync live sim UTC epoch into renderer (Sun disc, starfield, Earth phase, terminator).
@@ -904,6 +925,15 @@ impl LiveFlightSession {
             &self.session,
         );
         let cam = self.camera.build_pose(&telem, live_pose.lander_origin_mci, live_jd_utc);
+        let (vp, eye_mci) = render::compute_camera_view_proj(cam, self.width, self.height);
+        self.last_view_proj = vp;
+        self.last_eye_mci = eye_mci;
+        self.last_craft_pos_mci = telem.pos_mci;
+        self.last_craft_basis = (
+            live_pose.body_east_mci,
+            live_pose.body_north_mci,
+            live_pose.body_up_mci,
+        );
         let view = select_view_for_telem(&telem);
 
         let t0 = Instant::now();
@@ -945,6 +975,22 @@ impl LiveFlightSession {
             self.frame_times_ms.pop_front();
         }
         self.frame_times_ms.push_back(self.last_render_ms as f32);
+    }
+
+    /// Trigger a momentary 0.25 s test pulse on all 4 nozzles of an RCS quad (if unisolated).
+    pub fn test_fire_rcs_quad(&mut self, quad_idx: u8) {
+        let q = (quad_idx as usize).min(3);
+        let isolated = self
+            .sim
+            .vehicle_systems()
+            .is_some_and(|sys| !sys.propulsion.rcs_quad_valves[q].is_passing());
+        if !isolated {
+            self.rcs_test_fire_mask = 0x000F_u16 << (q * 4);
+            self.rcs_test_fire_timer_s = 0.25;
+            if let Some(sys) = self.sim.vehicle_systems_mut() {
+                sys.health.wear.rcs_pulses = sys.health.wear.rcs_pulses.saturating_add(4);
+            }
+        }
     }
 
     /// Immediately re-render the current frame (flight or Map View) without advancing physics.
@@ -1067,7 +1113,27 @@ impl RealScenarioLoader {
         width: u32,
         height: u32,
     ) {
+        self.start_with_craft_and_realism(
+            scenario,
+            "nova_c_im3",
+            quality_tier,
+            realism_preset,
+            width,
+            height,
+        );
+    }
+
+    pub fn start_with_craft_and_realism(
+        &mut self,
+        scenario: &ScenarioManifest,
+        craft_id: &str,
+        quality_tier: QualityTier,
+        realism_preset: sim::systems::RealismPreset,
+        width: u32,
+        height: u32,
+    ) {
         self.cancel();
+        let craft_id = craft_id.to_owned();
         let lat = scenario.latitude_deg;
         let lon = scenario.longitude_deg;
         let lon_east = lon.rem_euclid(360.0);
@@ -1146,7 +1212,7 @@ impl RealScenarioLoader {
                 let _ = tx.send(LoadMsg::Stage {
                     idx: 2,
                     fraction: 0.52,
-                    caption: "Initializing 6-DOF sim, spacecraft systems & propulsion FX...".into(),
+                    caption: "Initializing 6-DOF sim, craft package & propulsion FX...".into(),
                 });
                 let Some(te) = sess.create_pak_terrain_eval(lat, lon_east) else {
                     let _ = tx.send(LoadMsg::Failed(format!(
@@ -1164,11 +1230,29 @@ impl RealScenarioLoader {
                     })
                     .unwrap_or_else(|| sim::ephemeris::SimEpoch::default().epoch_jd_utc);
                 sim.set_epoch_jd_utc(chosen_jd);
-                sim.enable_vehicle_systems(sim::systems::VehicleSystemsConfig::for_situation(
-                    realism_preset,
-                    situation,
-                ));
-                // Evaluate one zero-dt-free 5 ms systems init tick so comms/EPS/thermal telemetry are live on Frame 0.
+
+                // Discover and bind data-driven craft package (`crafts/<craft_id>/`).
+                let craft_package = sim::craft::CraftRegistry::discover_default()
+                    .ok()
+                    .and_then(|reg| {
+                        reg.get(&craft_id)
+                            .or_else(|| reg.get("nova_c_im3"))
+                            .cloned()
+                    });
+                if let Some(ref pkg) = craft_package {
+                    let is_orbit = matches!(situation, SimStartSituation::Orbit { .. });
+                    let start_chilled = !is_orbit || !matches!(realism_preset, sim::systems::RealismPreset::Realistic);
+                    let start_settled = !is_orbit || !matches!(realism_preset, sim::systems::RealismPreset::Realistic);
+                    sim.enable_craft_package(pkg, realism_preset, start_chilled, start_settled);
+                    sess.set_craft_hardpoint_mounts(pkg);
+                } else {
+                    sim.enable_vehicle_systems(sim::systems::VehicleSystemsConfig::for_situation(
+                        realism_preset,
+                        situation,
+                    ));
+                }
+
+                // Evaluate one zero-dt systems init tick so comms/EPS/thermal/sensor telemetry are live on Frame 0.
                 let init_sun = sim.current_sun_dir();
                 let init_t = sim.last_telem;
                 if let Some(sys) = sim.vehicle_systems_mut() {
@@ -1214,6 +1298,12 @@ impl RealScenarioLoader {
                     &sess,
                 );
                 let init_cam = camera.build_pose(&init_telem, init_pose.lander_origin_mci, sim.current_jd_utc());
+                let (init_vp, init_eye) = render::compute_camera_view_proj(init_cam, width, height);
+                let init_basis = (
+                    init_pose.body_east_mci,
+                    init_pose.body_north_mci,
+                    init_pose.body_up_mci,
+                );
                 timings[2] = t2.elapsed().as_secs_f64() * 1000.0;
 
                 // Stage 4: Initial async toroidal (ring=8) cache warm-up
@@ -1283,6 +1373,13 @@ impl RealScenarioLoader {
                     last_render_ms: timings[4],
                     frame_count: 1,
                     map_camera_override: None,
+                    craft_package,
+                    last_view_proj: init_vp,
+                    last_eye_mci: init_eye,
+                    last_craft_pos_mci: init_telem.pos_mci,
+                    last_craft_basis: init_basis,
+                    rcs_test_fire_mask: 0,
+                    rcs_test_fire_timer_s: 0.0,
                 };
                 let _ = tx.send(LoadMsg::Done(Box::new(live)));
             })

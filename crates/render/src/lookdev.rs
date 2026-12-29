@@ -332,6 +332,21 @@ pub struct LookdevCameraPose {
     pub exposure: Option<f32>,
 }
 
+/// Exact camera-relative `view_proj` (`proj * view`) and `eye_mci` matching `LookdevSession::render_frame`.
+/// Used by UI 3D component picking and the `Hardpoints & Gizmos` overlay for 1:1 pixel registration.
+pub fn compute_camera_view_proj(
+    pose: LookdevCameraPose,
+    width: u32,
+    height: u32,
+) -> ([[f32; 4]; 4], [f64; 3]) {
+    let cam_up = pose.up.map(|u| u.normalize()).unwrap_or(DVec3::Y);
+    let (view, eye_out) = look_at_camera_relative(pose.eye, pose.target, cam_up);
+    let aspect = width.max(1) as f32 / height.max(1) as f32;
+    let proj = perspective_reversed_z(pose.fovy_deg.to_radians(), aspect, pose.z_near);
+    let view_proj = proj * view;
+    (view_proj.to_cols_array_2d(), [eye_out.x, eye_out.y, eye_out.z])
+}
+
 /// Live 6-DOF lander state from `sim::pdi_sim::PdiDescentSim`.
 #[derive(Clone, Debug)]
 pub struct LiveSimLanderPose {
@@ -1833,6 +1848,8 @@ pub struct LookdevSession {
     bell_mat_bg: wgpu::BindGroup,
     active_collar_tier: Option<moon_globe::CollarTier>,
     active_globe_band: Option<GlobeLodBand>,
+    craft_rcs_mounts: Vec<plume::DynamicMount>,
+    craft_prv_vents: Vec<plume::DynamicMount>,
     pub runtime_settings: LookdevRuntimeSettings,
 }
 
@@ -2944,8 +2961,16 @@ impl LookdevSession {
             bell_mat_bg,
             active_collar_tier: None,
             active_globe_band: None,
+            craft_rcs_mounts: Vec::new(),
+            craft_prv_vents: Vec::new(),
             runtime_settings: LookdevRuntimeSettings::default(),
         })
+    }
+
+    /// Override RCS jet & PRV vent emitters directly from a validated `CraftPackage`.
+    pub fn set_craft_hardpoint_mounts(&mut self, pkg: &sim::craft::CraftPackage) {
+        self.craft_rcs_mounts = plume::rcs_mounts_from_craft(pkg);
+        self.craft_prv_vents = plume::vent_mounts_from_craft(pkg);
     }
 
     /// Return (hits, misses, altitude_skipped) counters for the local landing collar cache.
@@ -6123,37 +6148,78 @@ impl LookdevSession {
                 let lo_cam = crate::vfx::cam_rel_f32(lo, eye_out);
                 let mut rcs_jets = Vec::new();
                 if sp.rcs_mask != 0 {
-                    let mounts = plume::nova_c_rcs_mounts();
-                    for (mi, m) in mounts.iter().enumerate() {
-                        if (sp.rcs_mask & (1u16 << mi)) != 0 {
-                            let j_orig = Vec3::from_array(model_to_camera_relative_pad(
-                                m.pos_model, be, bn, bu, lo, eye_out,
-                            ));
-                            let j_dir = Vec3::from_array(model_normal_to_world(
-                                m.exhaust_dir_model, be, bn, bu,
-                            )).normalize_or(Vec3::X);
-                            rcs_jets.push(crate::pri_dust::RcsJetVisual {
-                                origin_cam: j_orig,
-                                dir_world: j_dir,
-                                intensity: 1.0,
-                            });
+                    if !self.craft_rcs_mounts.is_empty() {
+                        for (mi, m) in self.craft_rcs_mounts.iter().enumerate().take(16) {
+                            if (sp.rcs_mask & (1u16 << mi)) != 0 {
+                                let j_orig = Vec3::from_array(model_to_camera_relative_pad(
+                                    m.pos_model, be, bn, bu, lo, eye_out,
+                                ));
+                                let j_dir = Vec3::from_array(model_normal_to_world(
+                                    m.dir_model, be, bn, bu,
+                                ))
+                                .normalize_or(Vec3::X);
+                                rcs_jets.push(crate::pri_dust::RcsJetVisual {
+                                    origin_cam: j_orig,
+                                    dir_world: j_dir,
+                                    intensity: 1.0,
+                                });
+                            }
+                        }
+                    } else {
+                        let mounts = plume::nova_c_rcs_mounts();
+                        for (mi, m) in mounts.iter().enumerate() {
+                            if (sp.rcs_mask & (1u16 << mi)) != 0 {
+                                let j_orig = Vec3::from_array(model_to_camera_relative_pad(
+                                    m.pos_model, be, bn, bu, lo, eye_out,
+                                ));
+                                let j_dir = Vec3::from_array(model_normal_to_world(
+                                    m.exhaust_dir_model, be, bn, bu,
+                                ))
+                                .normalize_or(Vec3::X);
+                                rcs_jets.push(crate::pri_dust::RcsJetVisual {
+                                    origin_cam: j_orig,
+                                    dir_world: j_dir,
+                                    intensity: 1.0,
+                                });
+                            }
                         }
                     }
                 }
                 let mut prv_vents = Vec::new();
                 if need_prv {
-                    for side in [-1.0_f32, 1.0_f32] {
-                        let v_orig = Vec3::from_array(model_to_camera_relative_pad(
-                            [0.62 * side, 2.25, 0.0], be, bn, bu, lo, eye_out,
-                        ));
-                        let v_dir = Vec3::from_array(model_normal_to_world(
-                            [1.0 * side, 0.15, 0.0], be, bn, bu,
-                        )).normalize_or(Vec3::X * side);
-                        prv_vents.push(crate::pri_dust::PrvVentVisual {
-                            origin_cam: v_orig,
-                            dir_world: v_dir,
-                            intensity: sp.prv_vent_intensity.clamp(0.0, 1.0),
-                        });
+                    if !self.craft_prv_vents.is_empty() {
+                        for v in &self.craft_prv_vents {
+                            let v_orig = Vec3::from_array(model_to_camera_relative_pad(
+                                v.pos_model, be, bn, bu, lo, eye_out,
+                            ));
+                            let v_dir = Vec3::from_array(model_normal_to_world(
+                                v.dir_model, be, bn, bu,
+                            ))
+                            .normalize_or(Vec3::X);
+                            prv_vents.push(crate::pri_dust::PrvVentVisual {
+                                origin_cam: v_orig,
+                                dir_world: v_dir,
+                                intensity: sp.prv_vent_intensity.clamp(0.0, 1.0),
+                            });
+                        }
+                    } else {
+                        for (v_pos, v_dir_m) in [
+                            ([0.788_f32, 2.278, -0.030], [1.0_f32, 0.10, 0.0]),
+                            ([-0.641_f32, 2.304, -0.031], [-1.0_f32, 0.10, 0.0]),
+                        ] {
+                            let v_orig = Vec3::from_array(model_to_camera_relative_pad(
+                                v_pos, be, bn, bu, lo, eye_out,
+                            ));
+                            let v_dir = Vec3::from_array(model_normal_to_world(
+                                v_dir_m, be, bn, bu,
+                            ))
+                            .normalize_or(Vec3::X);
+                            prv_vents.push(crate::pri_dust::PrvVentVisual {
+                                origin_cam: v_orig,
+                                dir_world: v_dir,
+                                intensity: sp.prv_vent_intensity.clamp(0.0, 1.0),
+                            });
+                        }
                     }
                 }
                 let mut beacons = Vec::new();
