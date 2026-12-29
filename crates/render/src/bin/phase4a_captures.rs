@@ -81,6 +81,9 @@ fn main() {
             bell_heat,
             rcs_mask,
             sim_time_s: t_s,
+            prv_vent_intensity: 0.0,
+            bus_power_level: 1.0,
+            beacon_enabled: false,
         }
     };
 

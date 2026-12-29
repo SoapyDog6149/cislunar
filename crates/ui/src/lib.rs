@@ -98,6 +98,7 @@ impl CislunarUiApp {
         config_state.kick_off_preload();
 
         let live_settings = live_settings::LiveSimSettings::load_from_disk();
+        config_state.realism_preset = live_settings.realism_preset;
         let mut settings = Settings::default();
         settings.quality_tier = live_settings.quality_tier;
         let mut settings_state = SettingsState::new();
@@ -455,13 +456,21 @@ impl eframe::App for CislunarUiApp {
                         MenuAction::ResumeLastMission => {
                             self.shutdown_flight();
                             self.settings.quality_tier = self.live_settings.quality_tier;
-                            self.real_loader.start(&self.scenario, self.live_settings.quality_tier, phys_w, phys_h);
+                            self.real_loader.start_with_realism(
+                                &self.scenario,
+                                self.live_settings.quality_tier,
+                                self.live_settings.realism_preset,
+                                phys_w,
+                                phys_h,
+                            );
                             self.state = AppState::ScenarioLoading;
                         }
                         MenuAction::NewMission => {
+                            self.config_state.realism_preset = self.live_settings.realism_preset;
                             self.state = AppState::MissionConfig;
                         }
                         MenuAction::LoadSavedState | MenuAction::GuidedTutorials => {
+                            self.config_state.realism_preset = self.live_settings.realism_preset;
                             self.state = AppState::MissionConfig;
                         }
                         MenuAction::Settings => {
@@ -476,13 +485,22 @@ impl eframe::App for CislunarUiApp {
                 }
                 AppState::MissionConfig => match screens::config::show(ui, &mut self.config_state) {
                     ConfigAction::BackToMenu => {
+                        self.live_settings.realism_preset = self.config_state.realism_preset;
                         self.state = AppState::MainMenu;
                     }
                     ConfigAction::LaunchMission => {
+                        self.live_settings.realism_preset = self.config_state.realism_preset;
+                        let _ = self.live_settings.save_to_disk();
                         self.sync_from_config();
                         self.shutdown_flight();
                         self.settings.quality_tier = self.live_settings.quality_tier;
-                        self.real_loader.start(&self.scenario, self.live_settings.quality_tier, phys_w, phys_h);
+                        self.real_loader.start_with_realism(
+                            &self.scenario,
+                            self.live_settings.quality_tier,
+                            self.live_settings.realism_preset,
+                            phys_w,
+                            phys_h,
+                        );
                         self.state = AppState::ScenarioLoading;
                     }
                     ConfigAction::None => {}
@@ -494,6 +512,7 @@ impl eframe::App for CislunarUiApp {
                     SettingsAction::Applied => {
                         let prev_fs = self.live_settings.borderless_fullscreen;
                         self.settings_state.apply_to_live(&mut self.live_settings);
+                        self.config_state.realism_preset = self.live_settings.realism_preset;
                         self.settings.quality_tier = self.live_settings.quality_tier;
                         let _ = self.live_settings.save_to_disk();
                         if self.live_settings.borderless_fullscreen != prev_fs {
@@ -567,11 +586,18 @@ impl eframe::App for CislunarUiApp {
                         match hud_act {
                             HudAction::Restart => {
                                 self.shutdown_flight();
-                                self.real_loader.start(&self.scenario, self.live_settings.quality_tier, phys_w, phys_h);
+                                self.real_loader.start_with_realism(
+                                    &self.scenario,
+                                    self.live_settings.quality_tier,
+                                    self.live_settings.realism_preset,
+                                    phys_w,
+                                    phys_h,
+                                );
                                 self.state = AppState::ScenarioLoading;
                             }
                             HudAction::OpenSiteSelector | HudAction::ReturnToSiteSelect => {
                                 self.shutdown_flight();
+                                self.config_state.realism_preset = self.live_settings.realism_preset;
                                 self.state = AppState::MissionConfig;
                             }
                             HudAction::ReturnToMenu => {

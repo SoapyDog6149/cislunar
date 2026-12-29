@@ -37,7 +37,27 @@ pub struct RcsJetVisual {
     pub intensity: f32,
 }
 
-/// Per-frame physical state driving lunar PSI dust, far-field vacuum plume, and RCS jets.
+/// One active cryogenic PRV boiloff vent wisp in camera-relative world space.
+#[derive(Clone, Copy, Debug)]
+pub struct PrvVentVisual {
+    /// Vent port position in camera-relative world space (m).
+    pub origin_cam: Vec3,
+    /// Unit vent direction in world space.
+    pub dir_world: Vec3,
+    /// Vent intensity [0, 1].
+    pub intensity: f32,
+}
+
+/// Exterior spacecraft status beacon dimmed by main EPS bus power level.
+#[derive(Clone, Copy, Debug)]
+pub struct BeaconVisual {
+    /// Beacon position in camera-relative world space (m).
+    pub origin_cam: Vec3,
+    /// EPS bus power multiplier [0, 1] (0.0 = blackout / extinguished).
+    pub power_level: f32,
+}
+
+/// Per-frame physical state driving lunar PSI dust, far-field vacuum plume, RCS jets, PRV vents, and beacons.
 #[derive(Clone, Debug)]
 pub struct PriDustState {
     pub hat_m: f32,
@@ -67,6 +87,10 @@ pub struct PriDustState {
     pub lander_up: Vec3,
     /// Active RCS gas jets (0..=16).
     pub rcs_jets: Vec<RcsJetVisual>,
+    /// Active cryogenic PRV boiloff vapor vents (0..=2).
+    pub prv_vents: Vec<PrvVentVisual>,
+    /// Exterior status beacons dimmed by EPS bus power (0..=2).
+    pub beacons: Vec<BeaconVisual>,
 }
 
 impl PriDustState {
@@ -134,6 +158,8 @@ pub struct PriInstance {
     ///   2.0 = tenuous far-field vacuum plume expansion slice (strictly downstream of lip)
     ///   3.0 = radial surface-impingement disturbance ring card
     ///   4.0 = crisp narrow diverging RCS vacuum gas jet
+    ///   5.0 = faint backlit vacuum PRV boiloff vapor wisp
+    ///   6.0 = dimmable exterior navigation/status beacon (EPS bus power)
     pub params: [f32; 4],
 }
 
@@ -218,17 +244,21 @@ fn lander_shadow_visibility(p_cam: Vec3, state: &PriDustState) -> f32 {
     }
 }
 
-/// Build all Phase 4A GPU-instanced propulsion & PSI visual cards:
+/// Build all Phase 4A/5 GPU-instanced propulsion, PSI, cryo PRV vent & status beacon cards:
 /// 1. Tenuous far-field Prandtl-Meyer vacuum plume expansion (strictly downstream of CAD exit lip).
 /// 2. Low-angle 360° radial ballistic lunar dust sheet & streaks curving under 1.6242 m/s².
 /// 3. Coarse grit / pebble ballistic ejecta arcs.
 /// 4. Expanding radial surface-impingement disturbance ring as HAT -> 0.
 /// 5. Crisp, narrow, diverging icy-white/pale-cyan RCS vacuum gas jets + low-HAT dust kicks.
+/// 6. Faint backlit cryogenic PRV boiloff vapor wisps.
+/// 7. Dimmable exterior navigation/status beacon coupled to EPS bus power.
 pub fn build_pri_instances(state: &PriDustState) -> Vec<PriInstance> {
     let drive = state.active_drive();
     let has_plume = state.throttle >= PRI_MIN_THROTTLE;
     let has_rcs = !state.rcs_jets.is_empty();
-    if drive <= 0.001 && !has_plume && !has_rcs {
+    let has_prv = state.prv_vents.iter().any(|v| v.intensity > 0.01);
+    let has_beacon = state.beacons.iter().any(|b| b.power_level > 0.02);
+    if drive <= 0.001 && !has_plume && !has_rcs && !has_prv && !has_beacon {
         return Vec::new();
     }
 
@@ -449,6 +479,56 @@ pub fn build_pri_instances(state: &PriDustState) -> Vec<PriInstance> {
                 }
             }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Faint backlit cryogenic PRV boiloff vapor wisps (kind = 5.0)
+    // -------------------------------------------------------------------------
+    for vent in &state.prv_vents {
+        let inten = vent.intensity.clamp(0.0, 1.0);
+        if inten <= 0.01 {
+            continue;
+        }
+        let dir = vent.dir_world.normalize_or_zero();
+        if dir.length_squared() < 0.5 {
+            continue;
+        }
+        let shadow_vis = lander_shadow_visibility(vent.origin_cam + dir * 0.4, state);
+        let back_lit = 0.35 + 0.65 * (0.5 + 0.5 * (-dir.dot(sun)));
+        let sun_floor = if state.ambient > 0.002 { 0.25 } else { 0.08 };
+        let sun_vis = (back_lit * shadow_vis).max(sun_floor).clamp(0.08, 1.0);
+        let len = 1.1 + 1.0 * inten;
+        for si in 0..5usize {
+            let f = (si as f32 + 0.5) / 5.0;
+            let dist = 0.06 + f * len;
+            let r = 0.045 + dist * 0.24;
+            let shimmer = 1.0 + 0.08 * (t_s * 0.9 + f).sin();
+            let pos = vent.origin_cam + dir * dist;
+            let fade = (-f * 1.45).exp() * (1.0 - f).powf(0.65);
+            let opacity = (0.28 * inten * fade * shimmer).clamp(0.0, 0.30);
+            if opacity > 0.004 {
+                out.push(PriInstance {
+                    pos_radius: [pos.x, pos.y, pos.z, r],
+                    dir_aspect: [dir.x, dir.y, dir.z, 1.6 + 0.7 * f],
+                    params: [opacity, sun_vis, 5.0, f],
+                });
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Dimmable exterior status beacon coupled to EPS bus power (kind = 6.0)
+    // -------------------------------------------------------------------------
+    for b in &state.beacons {
+        let p = b.power_level.clamp(0.0, 1.0);
+        if p <= 0.02 {
+            continue;
+        }
+        out.push(PriInstance {
+            pos_radius: [b.origin_cam.x, b.origin_cam.y, b.origin_cam.z, 0.055 + 0.03 * p],
+            dir_aspect: [state.lander_up.x, state.lander_up.y, state.lander_up.z, 1.0],
+            params: [0.85 * p, p, 6.0, p],
+        });
     }
 
     out
@@ -759,7 +839,15 @@ fn vs_pri(in: VsIn) -> VsOut {
     }
 
     var world_p: vec3<f32>;
-    if (kind > 3.5) {
+    if (kind > 5.5) {
+        // True camera-facing circular billboard for exterior status beacon.
+        let up_b = normalize(cross(to_cam, side));
+        world_p = center + side * (in.corner.x * radius) + up_b * (in.corner.y * radius);
+    } else if (kind > 4.5) {
+        // Softly expanding cryogenic PRV boiloff vapor wisp cone.
+        let cone_w = 0.65 + 0.95 * (0.5 + 0.5 * in.corner.x);
+        world_p = center + dir * (in.corner.x * radius * aspect) + side * (in.corner.y * radius * cone_w);
+    } else if (kind > 3.5) {
         // Crisp narrow diverging RCS vacuum gas jet.
         let cone_w = 0.55 + 0.65 * (0.5 + 0.5 * in.corner.x);
         world_p = center + dir * (in.corner.x * radius * aspect) + side * (in.corner.y * radius * cone_w);
@@ -780,7 +868,17 @@ fn vs_pri(in: VsIn) -> VsOut {
     let is_hdr = u.params.x < 0.0;
     let exp_abs = abs(u.params.x);
     var col: vec3<f32>;
-    if (kind > 3.5) {
+    if (kind > 5.5) {
+        // Exterior navigation/status beacon: crisp green-cyan at nominal bus, warm amber on brownout.
+        let beacon_tint = mix(vec3<f32>(1.00, 0.62, 0.20), vec3<f32>(0.36, 0.95, 0.62), radial_t);
+        let raw = beacon_tint * (0.35 + 1.35 * radial_t) * exp_abs * 0.55;
+        col = select(tonemap_filmic_pri(raw), raw, is_hdr);
+    } else if (kind > 4.5) {
+        // Backlit pale icy-white/cyan cryogenic PRV boiloff vapor wisp.
+        let vent_tint = mix(vec3<f32>(0.94, 0.97, 1.00), vec3<f32>(0.76, 0.88, 0.98), radial_t);
+        let raw = vent_tint * (0.35 + 0.85 * in.params.y) * exp_abs * 0.42;
+        col = select(tonemap_filmic_pri(raw), raw, is_hdr);
+    } else if (kind > 3.5) {
         // Icy-white / pale-cyan vacuum RCS cold-gas / bipropellant jet.
         let rcs_tint = mix(vec3<f32>(0.90, 0.97, 1.00), vec3<f32>(0.68, 0.88, 1.00), radial_t);
         let raw = rcs_tint * (0.85 + 0.55 * (1.0 - radial_t)) * exp_abs * 0.42;
@@ -818,6 +916,27 @@ fn fs_pri(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
     let kind = in.kind_rt.x;
+
+    // Exterior status beacon (kind = 6): compact glowing dot dimmed by EPS bus power.
+    if (kind > 5.5) {
+        let glow = exp(-r2 * 5.2) * (1.0 - r2);
+        let a = clamp(in.color_alpha.a * glow, 0.0, 0.95);
+        if (a < 0.002) {
+            discard;
+        }
+        return vec4<f32>(in.color_alpha.rgb * a, 0.0);
+    }
+
+    // Backlit cryogenic PRV boiloff vapor wisp (kind = 5): soft expanding vacuum puff.
+    if (kind > 4.5) {
+        let trans = exp(-in.uv.y * in.uv.y * 3.4);
+        let axial = (1.0 - in.uv.x * in.uv.x) * smoothstep(-1.0, -0.45, in.uv.x);
+        let a = clamp(in.color_alpha.a * trans * axial, 0.0, 0.45);
+        if (a < 0.002) {
+            discard;
+        }
+        return vec4<f32>(in.color_alpha.rgb * a, 0.0);
+    }
 
     // RCS vacuum gas jet (kind = 4): crisp narrow diverging additive cone, legible against black sky.
     if (kind > 3.5) {
@@ -888,6 +1007,8 @@ mod tests {
             lander_origin_cam: Vec3::new(0.0, hat_m, -15.0),
             lander_up: Vec3::Y,
             rcs_jets: Vec::new(),
+            prv_vents: Vec::new(),
+            beacons: Vec::new(),
         }
     }
 
@@ -924,5 +1045,37 @@ mod tests {
         let inst = build_pri_instances(&st);
         assert_eq!(inst.len(), 4);
         assert!((inst[0].params[2] - 4.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn prv_vents_emit_backlit_wisp_instances() {
+        let mut st = sample_state(100_000.0, 0.0, 100.0);
+        st.prv_vents.push(PrvVentVisual {
+            origin_cam: Vec3::new(0.62, 2.25, -9.0),
+            dir_world: Vec3::new(1.0, 0.15, 0.0).normalize(),
+            intensity: 0.85,
+        });
+        let inst = build_pri_instances(&st);
+        assert_eq!(inst.len(), 5);
+        for item in &inst {
+            assert!((item.params[2] - 5.0).abs() < 1e-4);
+            assert!(item.params[0] > 0.0 && item.params[0] <= 0.30);
+        }
+    }
+
+    #[test]
+    fn beacon_extinguishes_in_bus_blackout() {
+        let mut st = sample_state(100_000.0, 0.0, 100.0);
+        st.beacons.push(BeaconVisual {
+            origin_cam: Vec3::new(0.0, 4.18, -9.0),
+            power_level: 1.0,
+        });
+        let on_inst = build_pri_instances(&st);
+        assert_eq!(on_inst.len(), 1);
+        assert!((on_inst[0].params[2] - 6.0).abs() < 1e-4);
+
+        st.beacons[0].power_level = 0.0;
+        let off_inst = build_pri_instances(&st);
+        assert!(off_inst.is_empty());
     }
 }

@@ -370,6 +370,9 @@ fn build_live_pose(
     tvc: &TvcState,
     bell_heat: f32,
     rcs_mask: u16,
+    prv_vent_intensity: f32,
+    bus_power_level: f32,
+    beacon_enabled: bool,
     sess: &LookdevSession,
 ) -> LiveSimLanderPose {
     let (body_east, body_north, body_up) = pose_basis_from_quat(telem.quat_body_to_mci);
@@ -402,12 +405,15 @@ fn build_live_pose(
         bell_heat,
         rcs_mask,
         sim_time_s: telem.t_s as f32,
+        prv_vent_intensity,
+        bus_power_level,
+        beacon_enabled,
     }
 }
 
 pub use sim::{RcahHoldMode, VelRefFrame};
 
-/// Regime-gated time warp tiers (Task 5: zero AUTO warp; analytic on-rails above 4x in coast).
+/// Regime-gated time warp tiers (Task 5: zero automatic warp; analytic on-rails above 4x in coast).
 pub fn regime_warp_tiers(hat_m: f64, powered_or_rcs: bool, landed: bool) -> &'static [f64] {
     if landed || powered_or_rcs || hat_m < 5_000.0 {
         &[1.0, 2.0, 4.0]
@@ -420,13 +426,21 @@ pub fn regime_warp_tiers(hat_m: f64, powered_or_rcs: bool, landed: bool) -> &'st
     }
 }
 
-/// Comms / telemetry relay status backing the top-right status pill.
+/// Comms / telemetry relay status backing the top-left status pill.
 #[derive(Debug, Clone, Copy)]
 pub struct CommsLinkStatus {
     pub signal_bars: u8,
     pub dsn_direct: bool,
     pub relay_active: bool,
     pub latency_s: f32,
+    pub link_state: sim::systems::LinkState,
+    pub antenna_mode: sim::systems::AntennaMode,
+    pub snr_db: f32,
+    pub bitrate_kbps: f32,
+    pub rtt_s: f32,
+    pub ssr_used_mb: f32,
+    pub ssr_cap_mb: f32,
+    pub occulted: bool,
 }
 
 impl Default for CommsLinkStatus {
@@ -436,6 +450,14 @@ impl Default for CommsLinkStatus {
             dsn_direct: true,
             relay_active: true,
             latency_s: 1.28,
+            link_state: sim::systems::LinkState::HgaLock,
+            antenna_mode: sim::systems::AntennaMode::Hga,
+            snr_db: 28.0,
+            bitrate_kbps: 1024.0,
+            rtt_s: 2.56,
+            ssr_used_mb: 0.0,
+            ssr_cap_mb: 8192.0,
+            occulted: false,
         }
     }
 }
@@ -572,6 +594,7 @@ pub struct LiveFlightSession {
     pub show_prop_panel: bool,
     pub control: InteractiveFlightControl,
     pub frame_times_ms: VecDeque<f32>,
+    pub systems_step_ms: VecDeque<f32>,
     pub latest_frame: LookdevFrame,
     pub stage_timings_ms: [f64; 5],
     pub last_render_ms: f64,
@@ -673,7 +696,19 @@ impl LiveFlightSession {
         (p50, p95)
     }
 
-    /// Apply persisted/live settings to camera, quality tier, render scale, and GPU runtime toggles.
+    pub fn systems_perf_p50_p95_ms(&self) -> (f32, f32) {
+        if self.systems_step_ms.is_empty() {
+            let v = self.sim.last_systems_step_ms() as f32;
+            return (v, v);
+        }
+        let mut sorted: Vec<f32> = self.systems_step_ms.iter().copied().collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let p50 = sorted[sorted.len() / 2];
+        let p95 = sorted[((sorted.len() as f32 * 0.95) as usize).min(sorted.len() - 1)];
+        (p50, p95)
+    }
+
+    /// Apply persisted/live settings to camera, quality tier, render scale, realism preset, and GPU runtime toggles.
     pub fn apply_live_settings(&mut self, s: &crate::live_settings::LiveSimSettings) {
         self.camera.fovy_deg = s.camera_fov_deg;
         self.camera.mouse_sensitivity = s.mouse_sensitivity;
@@ -686,6 +721,7 @@ impl LiveFlightSession {
         self.session.runtime_settings.auto_ev = s.auto_ev;
         self.session.runtime_settings.ev_trim = s.ev_trim;
         self.session.runtime_settings.terrain_lod_scale = s.terrain_lod_scale;
+        self.sim.set_systems_realism(s.realism_preset);
     }
 
     pub fn resize_if_needed(&mut self, phys_width: u32, phys_height: u32) {
@@ -819,10 +855,41 @@ impl LiveFlightSession {
         let live_jd_utc = self.sim.current_jd_utc();
         self.session.runtime_settings.epoch_jd_utc = Some(live_jd_utc);
 
+        if let Some(sys) = self.sim.vehicle_systems() {
+            self.bell_thermal.heat = sys.thermal.vr900_bell_heat();
+            self.control.comms = CommsLinkStatus {
+                signal_bars: sys.comms.signal_bars,
+                dsn_direct: !sys.comms.earth_occulted
+                    && sys.comms.link_state == sim::systems::LinkState::HgaLock,
+                relay_active: !sys.comms.earth_occulted
+                    && sys.comms.link_state == sim::systems::LinkState::OmniLock,
+                latency_s: sys.comms.one_way_light_time_s as f32,
+                link_state: sys.comms.link_state,
+                antenna_mode: sys.comms.antenna_mode,
+                snr_db: sys.comms.snr_db as f32,
+                bitrate_kbps: sys.comms.downlink_kbps as f32,
+                rtt_s: sys.comms.rtt_s as f32,
+                ssr_used_mb: sys.ssr.used_mb() as f32,
+                ssr_cap_mb: sys.ssr.capacity_mb as f32,
+                occulted: sys.comms.earth_occulted,
+            };
+        }
+        if !self.paused {
+            if self.systems_step_ms.len() >= 120 {
+                self.systems_step_ms.pop_front();
+            }
+            self.systems_step_ms.push_back(self.sim.last_systems_step_ms() as f32);
+        }
+
         let since_cutoff = self
             .cutoff_t_s
             .map(|ct| (telem.t_s - ct).max(0.0) as f32)
             .unwrap_or(0.0);
+        let (prv_vent_intensity, bus_power_level) = self
+            .sim
+            .vehicle_systems()
+            .map(|sys| (sys.propulsion.prv_vent_intensity(), sys.eps.bus_power_level()))
+            .unwrap_or((0.0, 1.0));
         let live_pose = build_live_pose(
             &telem,
             self.scour_accum,
@@ -831,6 +898,9 @@ impl LiveFlightSession {
             &self.tvc,
             self.bell_thermal.heat,
             self.rcs_pulse.active_mask,
+            prv_vent_intensity,
+            bus_power_level,
+            true,
             &self.session,
         );
         let cam = self.camera.build_pose(&telem, live_pose.lander_origin_mci, live_jd_utc);
@@ -980,6 +1050,23 @@ impl RealScenarioLoader {
         width: u32,
         height: u32,
     ) {
+        self.start_with_realism(
+            scenario,
+            quality_tier,
+            sim::systems::RealismPreset::Realistic,
+            width,
+            height,
+        );
+    }
+
+    pub fn start_with_realism(
+        &mut self,
+        scenario: &ScenarioManifest,
+        quality_tier: QualityTier,
+        realism_preset: sim::systems::RealismPreset,
+        width: u32,
+        height: u32,
+    ) {
         self.cancel();
         let lat = scenario.latitude_deg;
         let lon = scenario.longitude_deg;
@@ -1059,7 +1146,7 @@ impl RealScenarioLoader {
                 let _ = tx.send(LoadMsg::Stage {
                     idx: 2,
                     fraction: 0.52,
-                    caption: "Initializing 6-DOF sim, lander CAD rig & Phase 4A propulsion FX...".into(),
+                    caption: "Initializing 6-DOF sim, spacecraft systems & propulsion FX...".into(),
                 });
                 let Some(te) = sess.create_pak_terrain_eval(lat, lon_east) else {
                     let _ = tx.send(LoadMsg::Failed(format!(
@@ -1077,6 +1164,32 @@ impl RealScenarioLoader {
                     })
                     .unwrap_or_else(|| sim::ephemeris::SimEpoch::default().epoch_jd_utc);
                 sim.set_epoch_jd_utc(chosen_jd);
+                sim.enable_vehicle_systems(sim::systems::VehicleSystemsConfig::for_situation(
+                    realism_preset,
+                    situation,
+                ));
+                // Evaluate one zero-dt-free 5 ms systems init tick so comms/EPS/thermal telemetry are live on Frame 0.
+                let init_sun = sim.current_sun_dir();
+                let init_t = sim.last_telem;
+                if let Some(sys) = sim.vehicle_systems_mut() {
+                    sys.step(
+                        0.0,
+                        &sim::systems::VehicleSystemsInput {
+                            jd_utc: chosen_jd,
+                            pos_mci: init_t.pos_mci,
+                            sun_dir_mci: init_sun,
+                            quat_body_to_mci: init_t.quat_body_to_mci,
+                            omega_body: [0.0; 3],
+                            alt_agl_m: init_t.hat_m,
+                            axial_accel_m_s2: 0.0,
+                            main_throttle: init_t.throttle,
+                            gimbal_activity: 0.0,
+                            active_rcs_mask: 0,
+                            settling_rcs_active: false,
+                            footpad_normal_forces_n: [0.0; 6],
+                        },
+                    );
+                }
                 sess.runtime_settings.epoch_jd_utc = Some(sim.current_jd_utc());
 
                 let init_telem = sim.last_telem;
@@ -1087,7 +1200,19 @@ impl RealScenarioLoader {
                 camera.sim_epoch = sim::ephemeris::SimEpoch {
                     epoch_jd_utc: chosen_jd,
                 };
-                let init_pose = build_live_pose(&init_telem, 0.0, 0.0, 0.0, &tvc, 0.0, 0, &sess);
+                let init_pose = build_live_pose(
+                    &init_telem,
+                    0.0,
+                    0.0,
+                    0.0,
+                    &tvc,
+                    0.0,
+                    0,
+                    0.0,
+                    1.0,
+                    true,
+                    &sess,
+                );
                 let init_cam = camera.build_pose(&init_telem, init_pose.lander_origin_mci, sim.current_jd_utc());
                 timings[2] = t2.elapsed().as_secs_f64() * 1000.0;
 
@@ -1152,6 +1277,7 @@ impl RealScenarioLoader {
                     show_prop_panel: false,
                     control: InteractiveFlightControl::default_interactive(),
                     frame_times_ms: VecDeque::with_capacity(120),
+                    systems_step_ms: VecDeque::with_capacity(120),
                     latest_frame: frame0,
                     stage_timings_ms: timings,
                     last_render_ms: timings[4],

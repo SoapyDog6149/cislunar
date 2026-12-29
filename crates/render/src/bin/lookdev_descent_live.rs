@@ -564,6 +564,9 @@ fn build_live_pose_and_camera(
         bell_heat,
         rcs_mask,
         sim_time_s: telem.t_s as f32,
+        prv_vent_intensity: 0.0,
+        bus_power_level: 1.0,
+        beacon_enabled: false,
     };
 
     // Local ENU frame at live lander position

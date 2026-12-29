@@ -37,6 +37,7 @@ pub struct LiveSimSettings {
     pub audio_music: f32,
     pub audio_sfx: f32,
     pub audio_muted: bool,
+    pub realism_preset: sim::systems::RealismPreset,
     pub windows: BTreeMap<String, FloatingWindowState>,
 }
 
@@ -64,6 +65,7 @@ impl Default for LiveSimSettings {
             audio_music: 0.70,
             audio_sfx: 0.85,
             audio_muted: false,
+            realism_preset: sim::systems::RealismPreset::Realistic,
             windows: BTreeMap::new(),
         }
     }
@@ -165,6 +167,7 @@ mod tests {
         s.glass_opacity = 0.68;
         s.clock_default_utc = true;
         s.invert_y = true;
+        s.realism_preset = sim::systems::RealismPreset::Standard;
         s.windows.insert(
             "delta_v".into(),
             FloatingWindowState {
@@ -181,6 +184,19 @@ mod tests {
                 pos: Some([980.0, 145.25]),
             },
         );
+        for (idx, key) in ["prop_cryo", "eps_power", "thermal_tcs", "comms_sys"]
+            .into_iter()
+            .enumerate()
+        {
+            s.windows.insert(
+                key.into(),
+                FloatingWindowState {
+                    open: true,
+                    collapsed: idx % 2 == 1,
+                    pos: Some([20.0 + idx as f32 * 220.0, 80.0]),
+                },
+            );
+        }
         let tmp_dir = std::env::temp_dir().join(format!("cislunar_cfg_test_{}", std::process::id()));
         let cfg_path = tmp_dir.join("config.toml");
         s.save_to_path(&cfg_path).expect("atomic save");

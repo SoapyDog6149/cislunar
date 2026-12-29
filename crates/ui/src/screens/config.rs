@@ -571,6 +571,7 @@ pub struct MissionConfigState {
     pub payload_override_kg: f64,
     pub cg_offset_m: [f64; 3],
     pub failures: Vec<FailureConfig>,
+    pub realism_preset: sim::systems::RealismPreset,
 
     // Filters
     pub filter_class: String,
@@ -669,6 +670,7 @@ impl MissionConfigState {
             payload_override_kg: init_payload,
             cg_offset_m: [0.0, 0.0, 0.12],
             failures: default_failures(),
+            realism_preset: sim::systems::RealismPreset::Realistic,
             filter_class: "All Classes".to_owned(),
             filter_propulsion: "All Propulsion".to_owned(),
             filter_program: "All Programs".to_owned(),
@@ -1124,6 +1126,7 @@ pub fn show(ui: &mut Ui, state: &mut MissionConfigState) -> ConfigAction {
                 let situation_rect = ui.scope(|ui| draw_situation_card(ui, state)).response.rect;
                 draw_illumination_card(ui, state);
                 let epoch_rect = ui.scope(|ui| draw_epoch_card(ui, state)).response.rect;
+                draw_realism_card(ui, state);
 
                 match scroll_target {
                     Some(RightScrollTarget::Top) => {
@@ -3175,6 +3178,40 @@ fn draw_illumination_card(ui: &mut Ui, state: &mut MissionConfigState) {
                     .show_value(false),
             );
         });
+    });
+}
+
+fn draw_realism_card(ui: &mut Ui, state: &mut MissionConfigState) {
+    draw_card_frame(ui, "SYSTEMS REALISM", |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Fidelity Preset")
+                    .size(11.0_f32)
+                    .color(TEXT_MUTED),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ComboBox::from_id_salt("cfg_realism_preset")
+                    .selected_text(state.realism_preset.label())
+                    .width(136.0_f32)
+                    .show_ui(ui, |ui| {
+                        for preset in sim::systems::RealismPreset::ALL {
+                            ui.selectable_value(
+                                &mut state.realism_preset,
+                                preset,
+                                preset.label(),
+                            )
+                            .on_hover_text(preset.description());
+                        }
+                    });
+            });
+        });
+        ui.add_space(2.0_f32);
+        ui.label(
+            egui::RichText::new(state.realism_preset.description())
+                .monospace()
+                .size(9.0_f32)
+                .color(TEXT_MUTED),
+        );
     });
 }
 

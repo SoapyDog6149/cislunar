@@ -654,6 +654,34 @@ fn draw_camera_hud_tab(ui: &mut Ui, state: &mut SettingsState) {
             state.dirty = true;
         }
     });
+
+    setting_section(ui, "SPACECRAFT SYSTEMS REALISM");
+
+    setting_row(
+        ui,
+        "Systems Realism",
+        state.draft.realism_preset.description(),
+        |ui| {
+            ComboBox::from_id_salt("set_systems_realism")
+                .selected_text(state.draft.realism_preset.label())
+                .width(160.0_f32)
+                .show_ui(ui, |ui| {
+                    for preset in sim::systems::RealismPreset::ALL {
+                        if ui
+                            .selectable_value(
+                                &mut state.draft.realism_preset,
+                                preset,
+                                preset.label(),
+                            )
+                            .on_hover_text(preset.description())
+                            .changed()
+                        {
+                            state.dirty = true;
+                        }
+                    }
+                });
+        },
+    );
 }
 
 fn draw_audio_tab(ui: &mut Ui, state: &mut SettingsState) {

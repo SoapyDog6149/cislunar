@@ -367,6 +367,12 @@ pub struct LiveSimLanderPose {
     pub rcs_mask: u16,
     /// Simulation clock (s) for ballistic PSI advection & subtle chamber flicker.
     pub sim_time_s: f32,
+    /// Active cryogenic PRV boiloff vent wisp intensity [0, 1].
+    pub prv_vent_intensity: f32,
+    /// EPS bus power multiplier [0, 1] (dims exterior status beacon during brownout/blackout).
+    pub bus_power_level: f32,
+    /// Whether the exterior status beacon is enabled (false in parity/legacy shots).
+    pub beacon_enabled: bool,
 }
 
 pub struct LookdevRequest<'a> {
@@ -6083,12 +6089,17 @@ impl LookdevSession {
             None
         };
 
-        // Phase 4A: Vacuum lunar PSI dust + far-field plume + RCS gas jets (strictly gated off in llo/Orbital).
-        let pri_dust_draw = if matches!(req.view, LookdevView::Orbital | LookdevView::EarthLimb) {
+        // Phase 4A/5: Vacuum lunar PSI dust + far-field plume + RCS gas jets + PRV boiloff wisps + EPS beacon
+        // (strictly gated off in llo/Orbital/EarthLimb so parity renders remain bit-identical).
+        let pri_dust_draw = if is_llo_parity || matches!(req.view, LookdevView::Orbital | LookdevView::EarthLimb) {
             None
         } else if let Some(ref sp) = req.live_sim_pose {
+            let need_prv = sp.prv_vent_intensity > 0.01 && self.runtime_settings.fx_psi_dust;
+            let need_beacon = sp.beacon_enabled && sp.bus_power_level > 0.02;
             let need_pri = (sp.hat_m < 50.0 && (sp.throttle > 0.02 || sp.time_since_cutoff_s < 2.2))
-                || sp.rcs_mask != 0;
+                || sp.rcs_mask != 0
+                || need_prv
+                || need_beacon;
             if need_pri {
                 let lo = DVec3::from_array(sp.lander_origin_mci);
                 let ldir = lo.normalize();
@@ -6129,6 +6140,32 @@ impl LookdevSession {
                         }
                     }
                 }
+                let mut prv_vents = Vec::new();
+                if need_prv {
+                    for side in [-1.0_f32, 1.0_f32] {
+                        let v_orig = Vec3::from_array(model_to_camera_relative_pad(
+                            [0.62 * side, 2.25, 0.0], be, bn, bu, lo, eye_out,
+                        ));
+                        let v_dir = Vec3::from_array(model_normal_to_world(
+                            [1.0 * side, 0.15, 0.0], be, bn, bu,
+                        )).normalize_or(Vec3::X * side);
+                        prv_vents.push(crate::pri_dust::PrvVentVisual {
+                            origin_cam: v_orig,
+                            dir_world: v_dir,
+                            intensity: sp.prv_vent_intensity.clamp(0.0, 1.0),
+                        });
+                    }
+                }
+                let mut beacons = Vec::new();
+                if need_beacon {
+                    let b_orig = Vec3::from_array(model_to_camera_relative_pad(
+                        [0.0, 4.18, -0.05], be, bn, bu, lo, eye_out,
+                    ));
+                    beacons.push(crate::pri_dust::BeaconVisual {
+                        origin_cam: b_orig,
+                        power_level: sp.bus_power_level.clamp(0.0, 1.0),
+                    });
+                }
                 let pri_exp = if is_llo_parity { exposure } else { -1.0_f32 };
                 let state = crate::pri_dust::PriDustState {
                     hat_m: sp.hat_m as f32,
@@ -6147,10 +6184,12 @@ impl LookdevSession {
                     lander_origin_cam: lo_cam,
                     lander_up: body_up,
                     rcs_jets,
+                    prv_vents,
+                    beacons,
                 };
                 uniforms.pri_glow_params[0] = state.ground_glow_intensity();
                 uniforms.pri_glow_params[1] = state.scour_pressure();
-                if self.runtime_settings.fx_psi_dust || sp.rcs_mask != 0 {
+                if self.runtime_settings.fx_psi_dust || sp.rcs_mask != 0 || sp.beacon_enabled {
                     self.pri_dust_renderer.prepare_frame(device, queue, view_proj, &state)
                 } else {
                     None
@@ -6188,6 +6227,8 @@ impl LookdevSession {
                 lander_origin_cam: hit_cam + up_v * hat_m,
                 lander_up: up_v,
                 rcs_jets: Vec::new(),
+                prv_vents: Vec::new(),
+                beacons: Vec::new(),
             };
             uniforms.pri_glow_params[0] = state.ground_glow_intensity();
             uniforms.pri_glow_params[1] = state.scour_pressure();

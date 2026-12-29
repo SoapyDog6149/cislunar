@@ -401,6 +401,9 @@ fn build_preset(
             bell_heat,
             rcs_mask: 0,
             sim_time_s: 42.0,
+            prv_vent_intensity: 0.0,
+            bus_power_level: 1.0,
+            beacon_enabled: false,
         });
     }
     (view, camera_override, live_sim_pose, epoch_jd)
