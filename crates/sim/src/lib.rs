@@ -25,6 +25,7 @@ pub mod rcs_layout;
 pub mod contact;
 pub mod pdi_sim;
 pub mod servo;
+pub mod systems;
 pub mod terrain_eval;
 
 pub use actuators::{
@@ -41,7 +42,7 @@ pub use config::{
 };
 pub use dynamics::{
     angular_momentum_mci, main_thrust_n, mass_properties, step, step_with_external_torque,
-    ActuatorCommand, InertiaDiag, MassProperties, Vehicle, VehicleState,
+    step_with_mass_props, ActuatorCommand, InertiaDiag, MassProperties, Vehicle, VehicleState,
 };
 pub use frames::{
     attitude_from_body_z_x, torque_from, AngularRate, Attitude, Body, BodyAttitude, Force, Frame,
@@ -63,6 +64,10 @@ pub use rcs_layout::{
     approximate_nova_c_rcs_layout, RCS_QUAD_ARM_M, RCS_QUAD_Z_M, RCS_THRUSTER_THRUST_N,
 };
 pub use servo::ActuatorLagState;
+pub use systems::{
+    AnomalyEvent, FaultCommand, MassLedger, RealismPreset, ResourceId, VehicleSystemsConfig,
+    VehicleSystemsState,
+};
 
 #[cfg(test)]
 mod tests;

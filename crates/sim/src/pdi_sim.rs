@@ -21,13 +21,14 @@ use crate::contact::{
     BoulderCollider, ContactProbe, LanderContactState, LocalSurfaceQuery, RegolithContactParams,
     TerrainEvalEnuSurface,
 };
-use crate::dynamics::{main_thrust_n, step, ActuatorCommand, Vehicle, VehicleState};
+use crate::dynamics::{main_thrust_n, step, step_with_mass_props, ActuatorCommand, Vehicle, VehicleState};
 use crate::ephemeris::{lunar_sky, DEFAULT_EPOCH_JD_UTC};
 use crate::frames::{
     attitude_from_body_z_x, AngularRate, BodyAttitude, MoonCentered, Position, Vec3, Velocity,
 };
 use crate::gravity::GravityModel;
 use crate::orbit::propagate_kepler;
+use crate::systems::{RealismPreset, VehicleSystemsConfig, VehicleSystemsInput, VehicleSystemsState};
 use crate::terrain_eval::{TerrainEval, TileHeightProvider};
 
 /// Flight phase of the closed-loop 6-DOF PDI -> Touchdown simulation.
@@ -367,6 +368,11 @@ pub struct PdiDescentSim<P: TileHeightProvider> {
     rcah_int_err: [f64; 3],
     rcah_prev_key: (RcahHoldMode, VelRefFrame, bool),
     manual_gimbal_state: GimbalAngles,
+    /// Opt-in spacecraft systems graph (`None` preserves bit-identical legacy benchmarks).
+    systems: Option<VehicleSystemsState>,
+    last_systems_step_ms: f64,
+    last_parasitic_force_body_n: [f64; 3],
+    last_parasitic_torque_body_nm: [f64; 3],
 }
 
 impl<P: TileHeightProvider> PdiDescentSim<P> {
@@ -500,6 +506,10 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             rcah_int_err: [0.0; 3],
             rcah_prev_key: (RcahHoldMode::Hold, VelRefFrame::Surface, true),
             manual_gimbal_state: GimbalAngles::default(),
+            systems: None,
+            last_systems_step_ms: 0.0,
+            last_parasitic_force_body_n: [0.0; 3],
+            last_parasitic_torque_body_nm: [0.0; 3],
         }
     }
 
@@ -699,6 +709,37 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
         self.manual_input.active = false;
     }
 
+    /// Enable the opt-in spacecraft systems graph (cryogenics, pressurization, EPS, thermal, comms, wear).
+    /// Legacy headless benchmarks leave this disabled (`None`) for bit-identical parity.
+    pub fn enable_vehicle_systems(&mut self, cfg: VehicleSystemsConfig) {
+        let mut sys = VehicleSystemsState::new(cfg);
+        sys.last_jd_utc = self.current_jd_utc();
+        self.state.main_prop_kg = sys.mass_ledger.main_prop_total_kg();
+        self.state.he_kg = sys.mass_ledger.he_and_rcs_total_kg();
+        self.systems = Some(sys);
+        self.last_systems_step_ms = 0.0;
+        self.last_parasitic_force_body_n = [0.0; 3];
+        self.last_parasitic_torque_body_nm = [0.0; 3];
+    }
+
+    pub fn set_systems_realism(&mut self, preset: RealismPreset) {
+        if let Some(ref mut sys) = self.systems {
+            sys.config.preset = preset;
+        }
+    }
+
+    pub fn vehicle_systems(&self) -> Option<&VehicleSystemsState> {
+        self.systems.as_ref()
+    }
+
+    pub fn vehicle_systems_mut(&mut self) -> Option<&mut VehicleSystemsState> {
+        self.systems.as_mut()
+    }
+
+    pub fn last_systems_step_ms(&self) -> f64 {
+        self.last_systems_step_ms
+    }
+
     /// Set the mission UTC epoch (Julian date) used by the ephemeris sun/terminator model.
     pub fn set_epoch_jd_utc(&mut self, jd_utc: f64) {
         self.epoch_jd_utc = jd_utc;
@@ -774,6 +815,36 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             .acos()
             .to_degrees();
         let q = self.state.attitude;
+
+        if self.systems.is_some() && dt_s > 0.0 {
+            let jd_utc = self.current_jd_utc();
+            let sun_dir_mci = lunar_sky(jd_utc).sun_dir;
+            let t0 = std::time::Instant::now();
+            let sys = self.systems.as_mut().expect("systems checked Some");
+            let out = sys.step(
+                dt_s,
+                &VehicleSystemsInput {
+                    jd_utc,
+                    pos_mci: r1,
+                    sun_dir_mci,
+                    quat_body_to_mci: [q.w, q.x, q.y, q.z],
+                    omega_body: [0.0; 3],
+                    alt_agl_m: hat_m,
+                    axial_accel_m_s2: 0.0,
+                    main_throttle: 0.0,
+                    gimbal_activity: 0.0,
+                    active_rcs_mask: 0,
+                    settling_rcs_active: false,
+                    footpad_normal_forces_n: [0.0; 6],
+                },
+            );
+            self.last_systems_step_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.last_parasitic_force_body_n = out.parasitic_force_body_n;
+            self.last_parasitic_torque_body_nm = out.parasitic_torque_body_nm;
+            self.state.main_prop_kg = sys.mass_ledger.main_prop_total_kg();
+            self.state.he_kg = sys.mass_ledger.he_and_rcs_total_kg();
+        }
+
         let telem = PdiTelemetry {
             t_s: self.state.t_s,
             phase: self.phase,
@@ -813,11 +884,17 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
     }
 
     pub fn state_rcs_prop_kg(&self) -> f64 {
-        self.state.he_kg
+        self.systems
+            .as_ref()
+            .map(|s| s.propulsion.rcs_prop_kg)
+            .unwrap_or(self.state.he_kg)
     }
 
     pub fn state_mass_kg(&self) -> f64 {
-        self.state.mass_properties().mass_kg
+        self.systems
+            .as_ref()
+            .map(|s| s.mass_ledger.total_wet_kg)
+            .unwrap_or_else(|| self.state.mass_properties().mass_kg)
     }
 
     /// Advance by `dt_s` seconds of simulation time (in exact 200 Hz fixed steps).
@@ -863,7 +940,11 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
         throttle: f64,
     ) -> (Vec<f64>, u16, GimbalAngles) {
         let inp = self.manual_input;
-        let mp = self.state.mass_properties();
+        let mp = self
+            .systems
+            .as_ref()
+            .map(|s| s.mass_ledger.to_mass_properties())
+            .unwrap_or_else(|| self.state.mass_properties());
         let scale = if inp.precision_mode { 0.30 } else { 1.0 };
 
         // Reset integrator and re-latch attitude target whenever mode/frame/enable changes.
@@ -879,7 +960,17 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
         }
 
         // True plant thrust (respecting VR900 40% minimum floor when firing).
-        let thrust_n = if self.state.main_prop_kg > 0.01 && throttle > 0.0 {
+        let blackout_realistic = self
+            .systems
+            .as_ref()
+            .is_some_and(|s| matches!(s.config.preset, RealismPreset::Realistic) && s.eps.bus_blackout);
+        let main_avail = !blackout_realistic
+            && self
+                .systems
+                .as_ref()
+                .map(|s| s.propulsion.usable_main_prop_kg(s.config.preset) > 0.01)
+                .unwrap_or(self.state.main_prop_kg > 0.01);
+        let thrust_n = if main_avail && throttle > 0.0 {
             main_thrust_n(throttle)
         } else {
             0.0
@@ -889,7 +980,12 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
         let lever_abs = lever_z.abs().max(0.5);
 
         // Live control authority per body axis.
-        let rcs_avail = inp.rcs_enabled && self.state.he_kg > 1e-4;
+        let rcs_prop = self
+            .systems
+            .as_ref()
+            .map(|s| s.propulsion.rcs_prop_kg)
+            .unwrap_or(self.state.he_kg);
+        let rcs_avail = !blackout_realistic && inp.rcs_enabled && rcs_prop > 1e-4;
         let rcs_arm_z = (1.15 - mp.cg_body.0.z).abs();
         let tau_rcs_xy: f64 = if rcs_avail { 4.0 * 4.45 * rcs_arm_z } else { 0.0 };
         let tau_rcs_z: f64 = if rcs_avail { 4.0 * 4.45 * 0.95 } else { 0.0 };
@@ -1183,36 +1279,158 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
 
         // Opt-in real 6-DOF manual / RCAH flight path (autopilot completely disconnected).
         if self.manual_input.active {
-            let throttle = if self.state.main_prop_kg > 0.01 {
-                self.manual_input.throttle.clamp(0.0, 1.0)
+            let throttle_cmd = self.manual_input.throttle.clamp(0.0, 1.0);
+            let omega = self.state_omega_body();
+            let q_now = self.state.attitude;
+            let (mut rcs_throttle, mut rcs_mask, gimbal) =
+                self.compute_manual_actuators(q_now, omega, throttle_cmd);
+            let mut throttle = if self.state.main_prop_kg > 0.01 {
+                throttle_cmd
             } else {
                 0.0
             };
-            let omega = self.state_omega_body();
-            let q_now = self.state.attitude;
-            let (rcs_throttle, rcs_mask, gimbal) =
-                self.compute_manual_actuators(q_now, omega, throttle);
-            self.last_rcs_mask = rcs_mask;
-            self.last_gimbal_rad = (gimbal.delta_p_rad, gimbal.delta_y_rad);
-            let rcs_firing = rcs_mask.count_ones() as usize;
 
-            // Deplete cold-gas helium RCS propellant during manual firing
-            let mut rcs_f_sum = 0.0_f64;
-            for (i, t) in self.vehicle.rcs.thrusters.iter().enumerate() {
-                if i < rcs_throttle.len() && rcs_throttle[i] > 0.0 {
-                    rcs_f_sum += rcs_throttle[i] * t.max_thrust_n;
+            if self.systems.is_some() {
+                let jd_utc = self.current_jd_utc();
+                let sun_dir_mci = lunar_sky(jd_utc).sun_dir;
+                let mut max_f = [4.45_f64; 16];
+                for (i, t) in self.vehicle.rcs.thrusters.iter().enumerate().take(16) {
+                    max_f[i] = t.max_thrust_n;
                 }
+                let prev_gimbal = self.last_gimbal_rad;
+                let gimbal_activity = ((gimbal.delta_p_rad - prev_gimbal.0).abs()
+                    + (gimbal.delta_y_rad - prev_gimbal.1).abs())
+                    / PHYSICS_DT_S;
+                let prev_f_ext = self.last_parasitic_force_body_n;
+                let prev_tau_ext = self.last_parasitic_torque_body_nm;
+
+                let t0 = std::time::Instant::now();
+                let sys = self.systems.as_mut().expect("systems checked Some");
+                let preset = sys.config.preset;
+                let blackout = sys.eps.bus_blackout;
+                let chamber_t = sys.thermal.temp_k(crate::systems::ThermalNodeId::Vr900Chamber);
+                let mp = sys.mass_ledger.to_mass_properties();
+
+                let (filt_mask, _rcs_f_sum, pulses) = sys.propulsion.filter_and_consume_rcs(
+                    &mut rcs_throttle,
+                    &max_f,
+                    PHYSICS_DT_S,
+                    preset,
+                    blackout,
+                );
+                sys.health.wear.rcs_pulses += pulses;
+                rcs_mask = filt_mask;
+
+                let burn = sys.propulsion.consume_main_engine(
+                    throttle_cmd,
+                    PHYSICS_DT_S,
+                    preset,
+                    chamber_t,
+                    blackout,
+                );
+                if burn.ignition_event {
+                    sys.health.wear.engine_ignitions += 1;
+                }
+                throttle = burn.actual_throttle;
+                let eff_thrust = burn.actual_throttle * sys.propulsion.main_max_thrust_n;
+                let f_main_v = tvc_thrust_body(eff_thrust, gimbal);
+                let r_gimbal_v = self.vehicle.tvc.lever_arm_from_cg(mp.cg_body);
+                let tau_main_v = tvc_torque_body(r_gimbal_v, f_main_v);
+                let axial_accel = (eff_thrust / mp.mass_kg.max(1.0)).max(0.0);
+                sys.recompute_mass_ledger();
+                let mp_dyn = sys.mass_ledger.to_mass_properties();
+                let sys_elapsed_pre = t0.elapsed();
+
+                let cmd = ActuatorCommand {
+                    main_throttle: 0.0,
+                    gimbal,
+                    rcs_throttle,
+                };
+                step_with_mass_props(
+                    &self.vehicle,
+                    &mut self.state,
+                    &cmd,
+                    &self.gravity,
+                    mp_dyn,
+                    Vec3::new(
+                        f_main_v.0.x + prev_f_ext[0],
+                        f_main_v.0.y + prev_f_ext[1],
+                        f_main_v.0.z + prev_f_ext[2],
+                    ),
+                    Vec3::new(
+                        tau_main_v.0.x + prev_tau_ext[0],
+                        tau_main_v.0.y + prev_tau_ext[1],
+                        tau_main_v.0.z + prev_tau_ext[2],
+                    ),
+                );
+                self.last_rcs_mask = rcs_mask;
+                self.last_gimbal_rad = (gimbal.delta_p_rad, gimbal.delta_y_rad);
+
+                let t1 = std::time::Instant::now();
+                let p2 = self.state.position_mci.0;
+                let q2 = self.state.attitude;
+                let w2 = self.state.omega_body.0;
+                let r2_n = p2.norm().max(1.0);
+                let r2_h = [p2.x / r2_n, p2.y / r2_n, p2.z / r2_n];
+                let lg2 = self.terrain_eval.eval_height_only_m(r2_h).0 as f64;
+                let hat_sys = (r2_n - (MOON_RADIUS_M + lg2) - 2.08).max(0.0);
+                let sys = self.systems.as_mut().expect("systems checked Some");
+                let settling_rcs = self.manual_input.trans_body[2] > 0.05
+                    && self.manual_input.rcs_enabled
+                    && sys.propulsion.rcs_prop_kg > 1e-4
+                    && !(matches!(sys.config.preset, RealismPreset::Realistic) && sys.eps.bus_blackout)
+                    && sys.propulsion.rcs_quad_valves.iter().any(|v| v.is_passing());
+                if (settling_rcs || sys.propulsion.settling_pulse_timer_s > 0.0)
+                    && !matches!(sys.config.preset, RealismPreset::Simplified)
+                {
+                    let dm = (0.010 * PHYSICS_DT_S).min(sys.propulsion.rcs_prop_kg);
+                    sys.propulsion.rcs_prop_kg = (sys.propulsion.rcs_prop_kg - dm).max(0.0);
+                }
+                let out = sys.step(
+                    PHYSICS_DT_S,
+                    &VehicleSystemsInput {
+                        jd_utc,
+                        pos_mci: [p2.x, p2.y, p2.z],
+                        sun_dir_mci,
+                        quat_body_to_mci: [q2.w, q2.x, q2.y, q2.z],
+                        omega_body: [w2.x, w2.y, w2.z],
+                        alt_agl_m: hat_sys,
+                        axial_accel_m_s2: axial_accel,
+                        main_throttle: throttle,
+                        gimbal_activity,
+                        active_rcs_mask: rcs_mask,
+                        settling_rcs_active: settling_rcs,
+                        footpad_normal_forces_n: [0.0; 6],
+                    },
+                );
+                self.last_systems_step_ms = (sys_elapsed_pre + t1.elapsed()).as_secs_f64() * 1000.0;
+                self.last_parasitic_force_body_n = out.parasitic_force_body_n;
+                self.last_parasitic_torque_body_nm = out.parasitic_torque_body_nm;
+                self.state.main_prop_kg = sys.mass_ledger.main_prop_total_kg();
+                self.state.he_kg = sys.mass_ledger.he_and_rcs_total_kg();
+            } else {
+                self.last_rcs_mask = rcs_mask;
+                self.last_gimbal_rad = (gimbal.delta_p_rad, gimbal.delta_y_rad);
+
+                // Deplete cold-gas helium RCS propellant during manual firing
+                let mut rcs_f_sum = 0.0_f64;
+                for (i, t) in self.vehicle.rcs.thrusters.iter().enumerate() {
+                    if i < rcs_throttle.len() && rcs_throttle[i] > 0.0 {
+                        rcs_f_sum += rcs_throttle[i] * t.max_thrust_n;
+                    }
+                }
+                if rcs_f_sum > 0.0 {
+                    let mdot_rcs = rcs_f_sum / (RCS_HE_ISP_S * G0_M_S2);
+                    self.state.he_kg = (self.state.he_kg - mdot_rcs * PHYSICS_DT_S).max(0.0);
+                }
+                let cmd = ActuatorCommand {
+                    main_throttle: throttle,
+                    gimbal,
+                    rcs_throttle,
+                };
+                step(&self.vehicle, &mut self.state, &cmd, &self.gravity);
             }
-            if rcs_f_sum > 0.0 {
-                let mdot_rcs = rcs_f_sum / (RCS_HE_ISP_S * G0_M_S2);
-                self.state.he_kg = (self.state.he_kg - mdot_rcs * PHYSICS_DT_S).max(0.0);
-            }
-            let cmd = ActuatorCommand {
-                main_throttle: throttle,
-                gimbal,
-                rcs_throttle,
-            };
-            step(&self.vehicle, &mut self.state, &cmd, &self.gravity);
+            let rcs_firing = rcs_mask.count_ones() as usize;
 
             // Recompute HAT after physics step and hand off to 400 Hz contact solver near surface
             let r2 = self.state.position_mci.0;
@@ -1262,7 +1480,11 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
         // Gravity vector at current r
         let g_mag = MOON_MU_M3_S2 / (r_norm * r_norm);
 
-        let mp = self.state.mass_properties();
+        let mp = self
+            .systems
+            .as_ref()
+            .map(|s| s.mass_ledger.to_mass_properties())
+            .unwrap_or_else(|| self.state.mass_properties());
         let a_max = VR900_MAX_THRUST_N / mp.mass_kg;
 
         // Closed-loop guidance acceleration command (MCI)
@@ -1399,15 +1621,116 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             body_x_hint_mci: Vec3::new(self.site_north[0], self.site_north[1], self.site_north[2]),
         };
         let tau_body = attitude_torque_cmd(&self.state, att_cmd.as_quaternion(), self.gains, mp.inertia);
-        let rcs_throttle = allocate_rcs_torque(&self.vehicle.rcs, tau_body, mp.cg_body);
-        let rcs_firing = rcs_throttle.iter().filter(|&&x| x > 0.01).count();
+        let mut rcs_throttle = allocate_rcs_torque(&self.vehicle.rcs, tau_body, mp.cg_body);
+        let (actual_throttle, rcs_firing) = if self.systems.is_some() {
+            let jd_utc = self.current_jd_utc();
+            let sun_dir_mci = lunar_sky(jd_utc).sun_dir;
+            let mut max_f = [4.45_f64; 16];
+            for (i, t) in self.vehicle.rcs.thrusters.iter().enumerate().take(16) {
+                max_f[i] = t.max_thrust_n;
+            }
+            let prev_f_ext = self.last_parasitic_force_body_n;
+            let prev_tau_ext = self.last_parasitic_torque_body_nm;
 
-        let cmd = ActuatorCommand {
-            main_throttle: throttle,
-            gimbal: GimbalAngles::default(),
-            rcs_throttle,
+            let t0 = std::time::Instant::now();
+            let sys = self.systems.as_mut().expect("systems checked Some");
+            let preset = sys.config.preset;
+            let blackout = sys.eps.bus_blackout;
+            let chamber_t = sys.thermal.temp_k(crate::systems::ThermalNodeId::Vr900Chamber);
+            let mp_sys = sys.mass_ledger.to_mass_properties();
+
+            let (filt_mask, _rcs_f_sum, pulses) = sys.propulsion.filter_and_consume_rcs(
+                &mut rcs_throttle,
+                &max_f,
+                PHYSICS_DT_S,
+                preset,
+                blackout,
+            );
+            sys.health.wear.rcs_pulses += pulses;
+
+            let burn = sys.propulsion.consume_main_engine(
+                throttle,
+                PHYSICS_DT_S,
+                preset,
+                chamber_t,
+                blackout,
+            );
+            if burn.ignition_event {
+                sys.health.wear.engine_ignitions += 1;
+            }
+            let eff_thrust = burn.actual_throttle * sys.propulsion.main_max_thrust_n;
+            let f_main_v = tvc_thrust_body(eff_thrust, GimbalAngles::default());
+            let r_gimbal_v = self.vehicle.tvc.lever_arm_from_cg(mp_sys.cg_body);
+            let tau_main_v = tvc_torque_body(r_gimbal_v, f_main_v);
+            let axial_accel = (eff_thrust / mp_sys.mass_kg.max(1.0)).max(0.0);
+            sys.recompute_mass_ledger();
+            let mp_dyn = sys.mass_ledger.to_mass_properties();
+            let sys_elapsed_pre = t0.elapsed();
+
+            let cmd = ActuatorCommand {
+                main_throttle: 0.0,
+                gimbal: GimbalAngles::default(),
+                rcs_throttle,
+            };
+            step_with_mass_props(
+                &self.vehicle,
+                &mut self.state,
+                &cmd,
+                &self.gravity,
+                mp_dyn,
+                Vec3::new(
+                    f_main_v.0.x + prev_f_ext[0],
+                    f_main_v.0.y + prev_f_ext[1],
+                    f_main_v.0.z + prev_f_ext[2],
+                ),
+                Vec3::new(
+                    tau_main_v.0.x + prev_tau_ext[0],
+                    tau_main_v.0.y + prev_tau_ext[1],
+                    tau_main_v.0.z + prev_tau_ext[2],
+                ),
+            );
+            self.last_rcs_mask = filt_mask;
+            self.last_gimbal_rad = (0.0, 0.0);
+
+            let t1 = std::time::Instant::now();
+            let p2 = self.state.position_mci.0;
+            let q2 = self.state.attitude;
+            let w2 = self.state.omega_body.0;
+            let sys = self.systems.as_mut().expect("systems checked Some");
+            let out = sys.step(
+                PHYSICS_DT_S,
+                &VehicleSystemsInput {
+                    jd_utc,
+                    pos_mci: [p2.x, p2.y, p2.z],
+                    sun_dir_mci,
+                    quat_body_to_mci: [q2.w, q2.x, q2.y, q2.z],
+                    omega_body: [w2.x, w2.y, w2.z],
+                    alt_agl_m: hat_m,
+                    axial_accel_m_s2: axial_accel,
+                    main_throttle: burn.actual_throttle,
+                    gimbal_activity: 0.0,
+                    active_rcs_mask: filt_mask,
+                    settling_rcs_active: false,
+                    footpad_normal_forces_n: [0.0; 6],
+                },
+            );
+            self.last_systems_step_ms = (sys_elapsed_pre + t1.elapsed()).as_secs_f64() * 1000.0;
+            self.last_parasitic_force_body_n = out.parasitic_force_body_n;
+            self.last_parasitic_torque_body_nm = out.parasitic_torque_body_nm;
+            self.state.main_prop_kg = sys.mass_ledger.main_prop_total_kg();
+            self.state.he_kg = sys.mass_ledger.he_and_rcs_total_kg();
+            (burn.actual_throttle, filt_mask.count_ones() as usize)
+        } else {
+            let rcs_firing = rcs_throttle.iter().filter(|&&x| x > 0.01).count();
+            let cmd = ActuatorCommand {
+                main_throttle: throttle,
+                gimbal: GimbalAngles::default(),
+                rcs_throttle,
+            };
+            step(&self.vehicle, &mut self.state, &cmd, &self.gravity);
+            (throttle, rcs_firing)
         };
-        step(&self.vehicle, &mut self.state, &cmd, &self.gravity);
+        let throttle = actual_throttle;
 
         // Compute tilt from local vertical
         let bz_mci = self.state.attitude.rotate(Vec3::new(0.0, 0.0, 1.0));
@@ -1480,7 +1803,11 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             self.state.attitude.z,
         ];
         let q_b2e = quat_mul(q_mci_to_enu, q_b2m);
-        let mp = self.state.mass_properties();
+        let mp = self
+            .systems
+            .as_ref()
+            .map(|s| s.mass_ledger.to_mass_properties())
+            .unwrap_or_else(|| self.state.mass_properties());
         self.contact_state = Some(LanderContactState {
             pos_m: pos_enu,
             vel_mps: vel_enu,
@@ -1496,9 +1823,16 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
     }
 
     fn step_contact_200hz(&mut self) -> PdiTelemetry {
+        if let Some(ref sys) = self.systems {
+            let shorten = sys.health.crush_core.leg_shortening_m();
+            for i in 0..6.min(self.contact_probes.len()) {
+                self.contact_probes[i].pos_body_m[2] = FOOTPADS_BODY_M[i][2] + shorten[i];
+            }
+        }
         if self.manual_input.active {
-            let throttle = if self.state.main_prop_kg > 0.01 {
-                self.manual_input.throttle.clamp(0.0, 1.0)
+            let throttle_cmd = self.manual_input.throttle.clamp(0.0, 1.0);
+            let mut throttle = if self.state.main_prop_kg > 0.01 {
+                throttle_cmd
             } else {
                 0.0
             };
@@ -1520,55 +1854,141 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                 q_mci_arr[3],
             )
             .unwrap_or(self.state.attitude);
-            let (rcs_throttle, rcs_mask, gimbal) =
-                self.compute_manual_actuators(q_now, omega_cur, throttle);
+            let (mut rcs_throttle, mut rcs_mask, gimbal) =
+                self.compute_manual_actuators(q_now, omega_cur, throttle_cmd);
+
+            let (f_ext_body, tau_ext_body, mp2, sys_elapsed_pre, axial_accel, gimbal_activity, jd_utc, sun_dir_mci) =
+                if self.systems.is_some() {
+                    let jd_utc = self.current_jd_utc();
+                    let sun_dir_mci = lunar_sky(jd_utc).sun_dir;
+                    let mut max_f = [4.45_f64; 16];
+                    for (i, t) in self.vehicle.rcs.thrusters.iter().enumerate().take(16) {
+                        max_f[i] = t.max_thrust_n;
+                    }
+                    let prev_gimbal = self.last_gimbal_rad;
+                    let gimbal_activity = ((gimbal.delta_p_rad - prev_gimbal.0).abs()
+                        + (gimbal.delta_y_rad - prev_gimbal.1).abs())
+                        / PHYSICS_DT_S;
+                    let prev_f_ext = self.last_parasitic_force_body_n;
+                    let prev_tau_ext = self.last_parasitic_torque_body_nm;
+
+                    let t0 = std::time::Instant::now();
+                    let sys = self.systems.as_mut().expect("systems checked Some");
+                    let preset = sys.config.preset;
+                    let blackout = sys.eps.bus_blackout;
+                    let chamber_t = sys.thermal.temp_k(crate::systems::ThermalNodeId::Vr900Chamber);
+                    let mp = sys.mass_ledger.to_mass_properties();
+
+                    let (filt_mask, _rcs_f_sum, pulses) = sys.propulsion.filter_and_consume_rcs(
+                        &mut rcs_throttle,
+                        &max_f,
+                        PHYSICS_DT_S,
+                        preset,
+                        blackout,
+                    );
+                    sys.health.wear.rcs_pulses += pulses;
+                    rcs_mask = filt_mask;
+
+                    let burn = sys.propulsion.consume_main_engine(
+                        throttle_cmd,
+                        PHYSICS_DT_S,
+                        preset,
+                        chamber_t,
+                        blackout,
+                    );
+                    if burn.ignition_event {
+                        sys.health.wear.engine_ignitions += 1;
+                    }
+                    throttle = burn.actual_throttle;
+                    let eff_thrust = burn.actual_throttle * sys.propulsion.main_max_thrust_n;
+                    let f_main_v = tvc_thrust_body(eff_thrust, gimbal);
+                    let r_gimbal_v = self.vehicle.tvc.lever_arm_from_cg(mp.cg_body);
+                    let tau_main_v = tvc_torque_body(r_gimbal_v, f_main_v);
+                    let mut f_ext = [
+                        f_main_v.0.x + prev_f_ext[0],
+                        f_main_v.0.y + prev_f_ext[1],
+                        f_main_v.0.z + prev_f_ext[2],
+                    ];
+                    let mut tau_ext = [
+                        tau_main_v.0.x + prev_tau_ext[0],
+                        tau_main_v.0.y + prev_tau_ext[1],
+                        tau_main_v.0.z + prev_tau_ext[2],
+                    ];
+                    for (i, t) in self.vehicle.rcs.thrusters.iter().enumerate() {
+                        let u = rcs_throttle[i].clamp(0.0, 1.0);
+                        if u > 0.0 {
+                            let fmag = u * t.max_thrust_n;
+                            let fi = [
+                                t.thrust_direction_body.x * fmag,
+                                t.thrust_direction_body.y * fmag,
+                                t.thrust_direction_body.z * fmag,
+                            ];
+                            let ri = [
+                                t.position_body.0.x - mp.cg_body.0.x,
+                                t.position_body.0.y - mp.cg_body.0.y,
+                                t.position_body.0.z - mp.cg_body.0.z,
+                            ];
+                            let ti = cross3(ri, fi);
+                            for k in 0..3 {
+                                f_ext[k] += fi[k];
+                                tau_ext[k] += ti[k];
+                            }
+                        }
+                    }
+                    let axial_accel = (eff_thrust / mp.mass_kg.max(1.0)).max(0.0);
+                    sys.recompute_mass_ledger();
+                    let mp2 = sys.mass_ledger.to_mass_properties();
+                    (f_ext, tau_ext, mp2, t0.elapsed(), axial_accel, gimbal_activity, jd_utc, sun_dir_mci)
+                } else {
+                    // Real main engine force, TVC torque, and propellant depletion (shared plant helpers).
+                    let mp = self.state.mass_properties();
+                    let thrust_n = main_thrust_n(throttle);
+                    if thrust_n > 0.0 {
+                        let mdot = thrust_n / (VR900_ISP_S * G0_M_S2);
+                        self.state.main_prop_kg = (self.state.main_prop_kg - mdot * PHYSICS_DT_S).max(0.0);
+                    }
+                    let f_main_v = tvc_thrust_body(thrust_n, gimbal);
+                    let r_gimbal_v = self.vehicle.tvc.lever_arm_from_cg(mp.cg_body);
+                    let tau_main_v = tvc_torque_body(r_gimbal_v, f_main_v);
+                    let mut f_ext_body = [f_main_v.0.x, f_main_v.0.y, f_main_v.0.z];
+                    let mut tau_ext_body = [tau_main_v.0.x, tau_main_v.0.y, tau_main_v.0.z];
+
+                    // Real 16-thruster RCS force, torque, and helium depletion
+                    let mut rcs_thrust_sum = 0.0_f64;
+                    for (i, t) in self.vehicle.rcs.thrusters.iter().enumerate() {
+                        let u = rcs_throttle[i].clamp(0.0, 1.0);
+                        if u > 0.0 {
+                            let fmag = u * t.max_thrust_n;
+                            rcs_thrust_sum += fmag;
+                            let fi = [
+                                t.thrust_direction_body.x * fmag,
+                                t.thrust_direction_body.y * fmag,
+                                t.thrust_direction_body.z * fmag,
+                            ];
+                            let ri = [
+                                t.position_body.0.x - mp.cg_body.0.x,
+                                t.position_body.0.y - mp.cg_body.0.y,
+                                t.position_body.0.z - mp.cg_body.0.z,
+                            ];
+                            let ti = cross3(ri, fi);
+                            for k in 0..3 {
+                                f_ext_body[k] += fi[k];
+                                tau_ext_body[k] += ti[k];
+                            }
+                        }
+                    }
+                    if rcs_thrust_sum > 0.0 {
+                        let mdot_rcs = rcs_thrust_sum / (RCS_HE_ISP_S * G0_M_S2);
+                        self.state.he_kg = (self.state.he_kg - mdot_rcs * PHYSICS_DT_S).max(0.0);
+                    }
+                    let mp2 = self.state.mass_properties();
+                    (f_ext_body, tau_ext_body, mp2, std::time::Duration::ZERO, 0.0, 0.0, 0.0, [1.0, 0.0, 0.0])
+                };
+
             self.last_rcs_mask = rcs_mask;
             self.last_gimbal_rad = (gimbal.delta_p_rad, gimbal.delta_y_rad);
             let rcs_firing = rcs_mask.count_ones() as usize;
 
-            // Real main engine force, TVC torque, and propellant depletion (shared plant helpers).
-            let mp = self.state.mass_properties();
-            let thrust_n = main_thrust_n(throttle);
-            if thrust_n > 0.0 {
-                let mdot = thrust_n / (VR900_ISP_S * G0_M_S2);
-                self.state.main_prop_kg = (self.state.main_prop_kg - mdot * PHYSICS_DT_S).max(0.0);
-            }
-            let f_main_v = tvc_thrust_body(thrust_n, gimbal);
-            let r_gimbal_v = self.vehicle.tvc.lever_arm_from_cg(mp.cg_body);
-            let tau_main_v = tvc_torque_body(r_gimbal_v, f_main_v);
-            let mut f_ext_body = [f_main_v.0.x, f_main_v.0.y, f_main_v.0.z];
-            let mut tau_ext_body = [tau_main_v.0.x, tau_main_v.0.y, tau_main_v.0.z];
-
-            // Real 16-thruster RCS force, torque, and helium depletion
-            let mut rcs_thrust_sum = 0.0_f64;
-            for (i, t) in self.vehicle.rcs.thrusters.iter().enumerate() {
-                let u = rcs_throttle[i].clamp(0.0, 1.0);
-                if u > 0.0 {
-                    let fmag = u * t.max_thrust_n;
-                    rcs_thrust_sum += fmag;
-                    let fi = [
-                        t.thrust_direction_body.x * fmag,
-                        t.thrust_direction_body.y * fmag,
-                        t.thrust_direction_body.z * fmag,
-                    ];
-                    let ri = [
-                        t.position_body.0.x - mp.cg_body.0.x,
-                        t.position_body.0.y - mp.cg_body.0.y,
-                        t.position_body.0.z - mp.cg_body.0.z,
-                    ];
-                    let ti = cross3(ri, fi);
-                    for k in 0..3 {
-                        f_ext_body[k] += fi[k];
-                        tau_ext_body[k] += ti[k];
-                    }
-                }
-            }
-            if rcs_thrust_sum > 0.0 {
-                let mdot_rcs = rcs_thrust_sum / (RCS_HE_ISP_S * G0_M_S2);
-                self.state.he_kg = (self.state.he_kg - mdot_rcs * PHYSICS_DT_S).max(0.0);
-            }
-
-            let mp2 = self.state.mass_properties();
             let surface = TerrainEvalEnuSurface::new(
                 &&self.terrain_eval,
                 self.site_lat_deg,
@@ -1635,6 +2055,49 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             let range_m = cs.pos_m[0].hypot(cs.pos_m[1]);
             let v_vert = cs.vel_mps[2];
             let v_horiz = cs.vel_mps[0].hypot(cs.vel_mps[1]);
+
+            if self.systems.is_some() {
+                let t1 = std::time::Instant::now();
+                let omega_now = cs.omega_body;
+                let sys = self.systems.as_mut().expect("systems checked Some");
+                let settling_rcs = self.manual_input.trans_body[2] > 0.05
+                    && self.manual_input.rcs_enabled
+                    && sys.propulsion.rcs_prop_kg > 1e-4
+                    && !(matches!(sys.config.preset, RealismPreset::Realistic) && sys.eps.bus_blackout)
+                    && sys.propulsion.rcs_quad_valves.iter().any(|v| v.is_passing());
+                if (settling_rcs || sys.propulsion.settling_pulse_timer_s > 0.0)
+                    && !matches!(sys.config.preset, RealismPreset::Simplified)
+                {
+                    let dm = (0.010 * PHYSICS_DT_S).min(sys.propulsion.rcs_prop_kg);
+                    sys.propulsion.rcs_prop_kg = (sys.propulsion.rcs_prop_kg - dm).max(0.0);
+                }
+                let out = sys.step(
+                    PHYSICS_DT_S,
+                    &VehicleSystemsInput {
+                        jd_utc,
+                        pos_mci,
+                        sun_dir_mci,
+                        quat_body_to_mci: q_b2m,
+                        omega_body: omega_now,
+                        alt_agl_m: hat_m,
+                        axial_accel_m_s2: axial_accel.max(1.62 * (st.active_contacts > 0) as u8 as f64),
+                        main_throttle: throttle,
+                        gimbal_activity,
+                        active_rcs_mask: rcs_mask,
+                        settling_rcs_active: settling_rcs,
+                        footpad_normal_forces_n: st.footpad_normal_forces_n,
+                    },
+                );
+                self.last_systems_step_ms = (sys_elapsed_pre + t1.elapsed()).as_secs_f64() * 1000.0;
+                self.last_parasitic_force_body_n = out.parasitic_force_body_n;
+                self.last_parasitic_torque_body_nm = out.parasitic_torque_body_nm;
+                self.state.main_prop_kg = sys.mass_ledger.main_prop_total_kg();
+                self.state.he_kg = sys.mass_ledger.he_and_rcs_total_kg();
+                let shorten = sys.health.crush_core.leg_shortening_m();
+                for i in 0..6.min(self.contact_probes.len()) {
+                    self.contact_probes[i].pos_body_m[2] = FOOTPADS_BODY_M[i][2] + shorten[i];
+                }
+            }
 
             // Seamless liftoff transition when player fires main engine and clears the regolith!
             if hat_m > 0.65 && st.active_contacts == 0 && v_vert > 0.15 {
@@ -1734,12 +2197,50 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                 + self.site_dir[2] * cs.vel_mps[2],
         ];
         let q_b2m = quat_mul(self.q_enu_to_mci, cs.quat);
+        let omega_now = cs.omega_body;
+        let cs_vel = cs.vel_mps;
+        let cs_quat = cs.quat;
+        let has_contact = st.active_contacts > 0;
+        let footpad_f = st.footpad_normal_forces_n;
 
         let (gz_c, _) = surface.query_enu(cs.pos_m[0], cs.pos_m[1]);
         let hat_m = (cs.pos_m[2] - 2.08 - gz_c).max(0.0);
         let range_m = cs.pos_m[0].hypot(cs.pos_m[1]);
 
-        if !(pos_mci[0].is_finite() && cs.vel_mps[0].is_finite() && cs.quat[0].is_finite()) {
+        if self.systems.is_some() {
+            let jd_utc = self.current_jd_utc();
+            let sun_dir_mci = lunar_sky(jd_utc).sun_dir;
+            let t0 = std::time::Instant::now();
+            let sys = self.systems.as_mut().expect("systems checked Some");
+            let out = sys.step(
+                PHYSICS_DT_S,
+                &VehicleSystemsInput {
+                    jd_utc,
+                    pos_mci,
+                    sun_dir_mci,
+                    quat_body_to_mci: q_b2m,
+                    omega_body: omega_now,
+                    alt_agl_m: hat_m,
+                    axial_accel_m_s2: 1.62 * (has_contact as u8 as f64),
+                    main_throttle: 0.0,
+                    gimbal_activity: 0.0,
+                    active_rcs_mask: 0,
+                    settling_rcs_active: false,
+                    footpad_normal_forces_n: footpad_f,
+                },
+            );
+            self.last_systems_step_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.last_parasitic_force_body_n = out.parasitic_force_body_n;
+            self.last_parasitic_torque_body_nm = out.parasitic_torque_body_nm;
+            self.state.main_prop_kg = sys.mass_ledger.main_prop_total_kg();
+            self.state.he_kg = sys.mass_ledger.he_and_rcs_total_kg();
+            let shorten = sys.health.crush_core.leg_shortening_m();
+            for i in 0..6.min(self.contact_probes.len()) {
+                self.contact_probes[i].pos_body_m[2] = FOOTPADS_BODY_M[i][2] + shorten[i];
+            }
+        }
+
+        if !(pos_mci[0].is_finite() && cs_vel[0].is_finite() && cs_quat[0].is_finite()) {
             self.any_non_finite = true;
         }
         let telem = PdiTelemetry {
@@ -1747,8 +2248,8 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             phase: self.phase,
             alt_agl_m: hat_m,
             hat_m,
-            v_vert_mps: cs.vel_mps[2],
-            v_horiz_mps: cs.vel_mps[0].hypot(cs.vel_mps[1]),
+            v_vert_mps: cs_vel[2],
+            v_horiz_mps: cs_vel[0].hypot(cs_vel[1]),
             range_to_site_m: range_m,
             throttle: 0.0,
             main_prop_kg: self.state.main_prop_kg,

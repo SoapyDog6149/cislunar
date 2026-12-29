@@ -457,6 +457,65 @@ pub fn step_with_external_torque(
     state.t_s += dt;
 }
 
+/// Opt-in 6-DOF RK4 step driven by an external auditable `MassProperties` ledger
+/// (live mass, `r_com`, and inertia tensor) plus parasitic body forces/torques (e.g. PRV venting).
+/// Legacy `dynamics::step()` stays completely untouched for benchmark bit-identity.
+pub fn step_with_mass_props(
+    vehicle: &Vehicle,
+    state: &mut VehicleState,
+    cmd: &ActuatorCommand,
+    gravity: &GravityModel,
+    mp: MassProperties,
+    f_extra_body: Vec3<Body>,
+    tau_extra_body: Vec3<Body>,
+) {
+    let dt = vehicle.dt_s;
+    let s0 = state.clone();
+    let (burn_scale, _) = step_burn_scale(&s0, cmd, dt);
+
+    let deriv = |s: &VehicleState| {
+        let (f_mci, tau, mdot) = forces_torques(vehicle, s, cmd, &mp, burn_scale);
+        let f_tot = f_mci.0 + s.attitude.rotate(f_extra_body);
+        let tau_tot = Torque(tau.0 + tau_extra_body);
+        let g = gravity.acceleration(s.position_mci.0, s.t_s);
+        let a = g + f_tot.scale(1.0 / mp.mass_kg.max(1.0));
+        let tr = TranslationalDeriv {
+            v: s.velocity_mci.0,
+            a,
+        };
+        let at = attitude_deriv(s, &mp, tau_tot);
+        (tr, at, mdot)
+    };
+
+    let (tr1, at1, mdot1) = deriv(&s0);
+    let mut s2 = s0.clone();
+    apply_euler(&mut s2, &tr1, &at1, mdot1, 0.5 * dt);
+    let (tr2, at2, mdot2) = deriv(&s2);
+    let mut s3 = s0.clone();
+    apply_euler(&mut s3, &tr2, &at2, mdot2, 0.5 * dt);
+    let (tr3, at3, mdot3) = deriv(&s3);
+    let mut s4 = s0.clone();
+    apply_euler(&mut s4, &tr3, &at3, mdot3, dt);
+    let (tr4, at4, _) = deriv(&s4);
+
+    let a_sum = tr1.a + tr2.a.scale(2.0) + tr3.a.scale(2.0) + tr4.a;
+    let v_sum = tr1.v + tr2.v.scale(2.0) + tr3.v.scale(2.0) + tr4.v;
+    state.position_mci = Position(s0.position_mci.0 + v_sum.scale(dt / 6.0));
+    state.velocity_mci = Velocity(s0.velocity_mci.0 + a_sum.scale(dt / 6.0));
+    state.attitude.w =
+        s0.attitude.w + (at1.qw + 2.0 * at2.qw + 2.0 * at3.qw + at4.qw) * (dt / 6.0);
+    state.attitude.x =
+        s0.attitude.x + (at1.qx + 2.0 * at2.qx + 2.0 * at3.qx + at4.qx) * (dt / 6.0);
+    state.attitude.y =
+        s0.attitude.y + (at1.qy + 2.0 * at2.qy + 2.0 * at3.qy + at4.qy) * (dt / 6.0);
+    state.attitude.z =
+        s0.attitude.z + (at1.qz + 2.0 * at2.qz + 2.0 * at3.qz + at4.qz) * (dt / 6.0);
+    state.attitude.renormalize();
+    let alpha_sum = at1.alpha + at2.alpha.scale(2.0) + at3.alpha.scale(2.0) + at4.alpha;
+    state.omega_body = AngularRate(s0.omega_body.0 + alpha_sum.scale(dt / 6.0));
+    state.t_s += dt;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

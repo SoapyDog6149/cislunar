@@ -1,0 +1,938 @@
+//! Opt-in spacecraft systems simulation: resources, cryogenics, pressurization, EPS,
+//! 12-node thermal network, Earth-Moon comms/SSR, GNC sensor states, crush-core wear,
+//! fault injection, and campaign data contracts.
+//!
+//! Legacy headless benchmarks leave `PdiDescentSim::systems == None` for bit-identical parity.
+
+pub mod campaign_contract;
+pub mod comms;
+pub mod eps;
+pub mod health;
+pub mod propulsion_sys;
+pub mod sensors;
+pub mod thermal;
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+pub use campaign_contract::{
+    AnomalyCategory, AnomalyEvent, AnomalySeverity, MissionClockEpoch, ResourceId,
+    ResourceSnapshot, ResourceTransferPort, ScienceBuffer, VehicleSpec,
+};
+pub use comms::{AntennaMode, CommsState, CommsTxMode, LinkState};
+pub use eps::{
+    BatteryPack, BreakerState, EpsState, EpsStepInput, PowerBranchId, PowerGenerator,
+    PowerGeneratorKind, SolarPanelSpec,
+};
+pub use health::{CrushCoreState, FaultCommand, HealthState, SubsystemHealth, SubsystemId, WearCounters};
+pub use propulsion_sys::{
+    CryoSpecies, CryoTank, MainBurnResult, PressurizationSystem, PropulsionSystem, Valve, ValveState,
+};
+pub use sensors::{AltimeterTrnState, ImuState, SensorKind, SensorsState, StarTrackerState};
+pub use thermal::{ThermalNode, ThermalNodeId, ThermalState, ThermalStepInput};
+
+use crate::dynamics::{InertiaDiag, MassProperties};
+use crate::ephemeris::lunar_solar_visibility;
+use crate::frames::{Position, Vec3};
+use crate::pdi_sim::SimStartSituation;
+
+/// Selectable spacecraft systems fidelity preset (persisted in OS `config.toml`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RealismPreset {
+    /// Infinite power/pressurant, zero boiloff/ullage/chilldown/faults.
+    Simplified,
+    /// Live EPS, comms, boiloff, trapped residuals, and chilldown advisories without blocking ignition.
+    Standard,
+    /// Full cryo boiloff/PRV venting, mandatory ullage settling & chilldown, igniter budget,
+    /// He pressurization, battery wear/brownout/cold-lockout, thermal lockouts, and wear/faults.
+    #[default]
+    Realistic,
+}
+
+impl RealismPreset {
+    pub const ALL: [RealismPreset; 3] = [
+        RealismPreset::Simplified,
+        RealismPreset::Standard,
+        RealismPreset::Realistic,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            RealismPreset::Simplified => "Simplified",
+            RealismPreset::Standard => "Standard",
+            RealismPreset::Realistic => "Realistic",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            RealismPreset::Simplified => "Infinite EPS/He; zero boiloff, ullage, chilldown, or faults",
+            RealismPreset::Standard => "Live EPS, comms, boiloff, residuals & chilldown advisories",
+            RealismPreset::Realistic => "Full cryo PRV, ullage, chilldown, igniters, brownout & faults",
+        }
+    }
+}
+
+/// Configuration used to initialize `VehicleSystemsState` for interactive/campaign runs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VehicleSystemsConfig {
+    pub preset: RealismPreset,
+    pub spec: VehicleSpec,
+    pub start_chilled: bool,
+    pub start_settled: bool,
+}
+
+impl Default for VehicleSystemsConfig {
+    fn default() -> Self {
+        Self {
+            preset: RealismPreset::Realistic,
+            spec: VehicleSpec::nova_c_im3(),
+            start_chilled: true,
+            start_settled: true,
+        }
+    }
+}
+
+impl VehicleSystemsConfig {
+    pub fn for_situation(preset: RealismPreset, situation: SimStartSituation) -> Self {
+        let is_orbit = matches!(situation, SimStartSituation::Orbit { .. });
+        Self {
+            preset,
+            spec: VehicleSpec::nova_c_im3(),
+            // Powered descent situations spawn pre-chilled & settled so terminal flight stays ready;
+            // orbital coast spawns unchilled/unsettled in Realistic so players perform pre-burn conditioning.
+            start_chilled: !is_orbit || !matches!(preset, RealismPreset::Realistic),
+            start_settled: !is_orbit || !matches!(preset, RealismPreset::Realistic),
+        }
+    }
+}
+
+/// Auditable instantaneous mass, CoM, and diagonal inertia ledger feeding 6-DOF dynamics.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MassLedger {
+    pub dry_kg: f64,
+    pub lox_liquid_kg: f64,
+    pub lox_vapor_kg: f64,
+    pub lch4_liquid_kg: f64,
+    pub lch4_vapor_kg: f64,
+    pub copv_he_kg: f64,
+    pub ullage_he_kg: f64,
+    pub rcs_prop_kg: f64,
+    pub total_wet_kg: f64,
+    pub cg_body_m: [f64; 3],
+    pub inertia_diag: [f64; 3],
+}
+
+impl MassLedger {
+    pub fn sum_components(&self) -> f64 {
+        self.dry_kg
+            + self.lox_liquid_kg
+            + self.lox_vapor_kg
+            + self.lch4_liquid_kg
+            + self.lch4_vapor_kg
+            + self.copv_he_kg
+            + self.ullage_he_kg
+            + self.rcs_prop_kg
+    }
+
+    pub fn main_prop_total_kg(&self) -> f64 {
+        self.lox_liquid_kg + self.lox_vapor_kg + self.lch4_liquid_kg + self.lch4_vapor_kg
+    }
+
+    pub fn he_and_rcs_total_kg(&self) -> f64 {
+        self.copv_he_kg + self.ullage_he_kg + self.rcs_prop_kg
+    }
+
+    pub fn to_mass_properties(&self) -> MassProperties {
+        MassProperties {
+            mass_kg: self.total_wet_kg.max(1.0),
+            cg_body: Position(Vec3::new(self.cg_body_m[0], self.cg_body_m[1], self.cg_body_m[2])),
+            inertia: InertiaDiag {
+                ixx: self.inertia_diag[0].max(1.0),
+                iyy: self.inertia_diag[1].max(1.0),
+                izz: self.inertia_diag[2].max(1.0),
+            },
+        }
+    }
+}
+
+/// External kinematic/environment inputs for one spacecraft-systems update step.
+#[derive(Clone, Copy, Debug)]
+pub struct VehicleSystemsInput {
+    pub jd_utc: f64,
+    pub pos_mci: [f64; 3],
+    pub sun_dir_mci: [f64; 3],
+    pub quat_body_to_mci: [f64; 4],
+    pub omega_body: [f64; 3],
+    pub alt_agl_m: f64,
+    pub axial_accel_m_s2: f64,
+    pub main_throttle: f64,
+    pub gimbal_activity: f64,
+    pub active_rcs_mask: u16,
+    pub settling_rcs_active: bool,
+    pub footpad_normal_forces_n: [f64; 6],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VehicleSystemsStepOutput {
+    pub parasitic_force_body_n: [f64; 3],
+    pub parasitic_torque_body_nm: [f64; 3],
+    pub prv_vent_intensity: f32,
+    pub bus_power_level: f32,
+    pub crush_core_yielded: bool,
+}
+
+/// Full `serde`-serializable spacecraft systems graph.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VehicleSystemsState {
+    pub config: VehicleSystemsConfig,
+    pub propulsion: PropulsionSystem,
+    pub eps: EpsState,
+    pub thermal: ThermalState,
+    pub comms: CommsState,
+    pub sensors: SensorsState,
+    pub health: HealthState,
+    pub ssr: ScienceBuffer,
+    pub transfer_ports: Vec<ResourceTransferPort>,
+    pub anomalies: Vec<AnomalyEvent>,
+    pub mass_ledger: MassLedger,
+    pub met_s: f64,
+    pub last_jd_utc: f64,
+    prev_in_eclipse: bool,
+    prev_occulted: bool,
+    prev_bus_blackout: bool,
+    prev_load_shed: bool,
+    prev_low_voltage: bool,
+    prev_thermal_warn: bool,
+    prev_ullage_warn: bool,
+}
+
+impl VehicleSystemsState {
+    pub fn new(config: VehicleSystemsConfig) -> Self {
+        let propulsion = PropulsionSystem::from_spec(
+            &config.spec,
+            config.start_chilled,
+            config.start_settled,
+        );
+        let eps = EpsState::from_spec(&config.spec);
+        let thermal = ThermalState::nova_c_nominal();
+        let transfer_ports = config.spec.default_transfer_ports();
+        let mut s = Self {
+            config,
+            propulsion,
+            eps,
+            thermal,
+            comms: CommsState::default(),
+            sensors: SensorsState::default(),
+            health: HealthState::default(),
+            ssr: ScienceBuffer::default(),
+            transfer_ports,
+            anomalies: Vec::new(),
+            mass_ledger: MassLedger {
+                dry_kg: 0.0,
+                lox_liquid_kg: 0.0,
+                lox_vapor_kg: 0.0,
+                lch4_liquid_kg: 0.0,
+                lch4_vapor_kg: 0.0,
+                copv_he_kg: 0.0,
+                ullage_he_kg: 0.0,
+                rcs_prop_kg: 0.0,
+                total_wet_kg: 0.0,
+                cg_body_m: [0.0; 3],
+                inertia_diag: [2200.0, 2200.0, 800.0],
+            },
+            met_s: 0.0,
+            last_jd_utc: crate::ephemeris::DEFAULT_EPOCH_JD_UTC,
+            prev_in_eclipse: false,
+            prev_occulted: false,
+            prev_bus_blackout: false,
+            prev_load_shed: false,
+            prev_low_voltage: false,
+            prev_thermal_warn: false,
+            prev_ullage_warn: false,
+        };
+        s.recompute_mass_ledger();
+        s
+    }
+
+    /// Recompute exact auditable mass ledger, dynamic CoM `r_com`, and principal inertia tensor.
+    pub fn recompute_mass_ledger(&mut self) -> MassLedger {
+        let spec = &self.config.spec;
+        let dry = spec.dry_mass_kg;
+        let lox_l = self.propulsion.lox.liquid_kg.max(0.0);
+        let lox_v = self.propulsion.lox.vapor_kg.max(0.0);
+        let lch4_l = self.propulsion.lch4.liquid_kg.max(0.0);
+        let lch4_v = self.propulsion.lch4.vapor_kg.max(0.0);
+        let copv_he = self.propulsion.pressurization.copv_he_kg.max(0.0);
+        let ullage_he = self.propulsion.total_ullage_he_kg().max(0.0);
+        let rcs_p = self.propulsion.rcs_prop_kg.max(0.0);
+        let wet = dry + lox_l + lox_v + lch4_l + lch4_v + copv_he + ullage_he + rcs_p;
+
+        let lox_tot = lox_l + lox_v;
+        let lch4_tot = lch4_l + lch4_v;
+        let p_lox = spec.lox_tank_pos_body_m;
+        let p_lch4 = spec.lch4_tank_pos_body_m;
+        let p_copv = spec.copv_pos_body_m;
+        let p_rcs = spec.rcs_pos_body_m;
+
+        let inv_m = 1.0 / wet.max(1.0);
+        let cg_x = (lox_tot * p_lox[0]
+            + lch4_tot * p_lch4[0]
+            + self.propulsion.lox.ullage_he_kg * p_lox[0]
+            + self.propulsion.lch4.ullage_he_kg * p_lch4[0]
+            + copv_he * p_copv[0]
+            + rcs_p * p_rcs[0])
+            * inv_m;
+        let cg_y = (lox_tot * p_lox[1]
+            + lch4_tot * p_lch4[1]
+            + self.propulsion.lox.ullage_he_kg * p_lox[1]
+            + self.propulsion.lch4.ullage_he_kg * p_lch4[1]
+            + copv_he * p_copv[1]
+            + rcs_p * p_rcs[1])
+            * inv_m;
+        let cg_z = (dry * spec.z_dry_m
+            + lox_tot * p_lox[2]
+            + lch4_tot * p_lch4[2]
+            + self.propulsion.lox.ullage_he_kg * p_lox[2]
+            + self.propulsion.lch4.ullage_he_kg * p_lch4[2]
+            + copv_he * p_copv[2]
+            + rcs_p * p_rcs[2])
+            * inv_m;
+
+        let main_frac = ((lox_tot + lch4_tot) / spec.main_prop_initial_kg.max(1.0)).clamp(0.0, 1.0);
+        let t_dry = 1.0 - main_frac;
+        let lerp = |a: f64, b: f64| a + (b - a) * t_dry;
+        let inertia_diag = [
+            lerp(spec.inertia_wet[0], spec.inertia_dry[0]),
+            lerp(spec.inertia_wet[1], spec.inertia_dry[1]),
+            lerp(spec.inertia_wet[2], spec.inertia_dry[2]),
+        ];
+
+        let ledger = MassLedger {
+            dry_kg: dry,
+            lox_liquid_kg: lox_l,
+            lox_vapor_kg: lox_v,
+            lch4_liquid_kg: lch4_l,
+            lch4_vapor_kg: lch4_v,
+            copv_he_kg: copv_he,
+            ullage_he_kg: ullage_he,
+            rcs_prop_kg: rcs_p,
+            total_wet_kg: wet,
+            cg_body_m: [cg_x, cg_y, cg_z],
+            inertia_diag,
+        };
+        self.mass_ledger = ledger;
+        ledger
+    }
+
+    pub fn resource_snapshot(&self) -> ResourceSnapshot {
+        let mut resources = BTreeMap::new();
+        resources.insert(ResourceId::Lox, self.propulsion.lox.total_prop_kg());
+        resources.insert(ResourceId::Lch4, self.propulsion.lch4.total_prop_kg());
+        resources.insert(ResourceId::Helium, self.propulsion.total_he_budget_kg());
+        resources.insert(ResourceId::RcsProp, self.propulsion.rcs_prop_kg);
+        resources.insert(ResourceId::ElectricityWh, self.eps.battery.stored_wh());
+        resources.insert(ResourceId::IgniterCharge, self.propulsion.igniters_remaining as f64);
+        resources.insert(ResourceId::DataBufferMb, self.ssr.used_mb());
+        ResourceSnapshot {
+            resources,
+            wet_mass_kg: self.mass_ledger.total_wet_kg,
+            dry_mass_kg: self.mass_ledger.dry_kg,
+            usable_prop_kg: self.propulsion.usable_main_prop_kg(self.config.preset),
+            residual_prop_kg: self.propulsion.residual_main_prop_kg(),
+        }
+    }
+
+    pub fn mission_clock(&self, epoch_jd_utc: f64) -> MissionClockEpoch {
+        MissionClockEpoch::from_jd(epoch_jd_utc, self.met_s)
+    }
+
+    pub fn active_anomalies(&self) -> impl Iterator<Item = &AnomalyEvent> {
+        self.anomalies.iter().filter(|e| e.active)
+    }
+
+    pub fn active_anomaly_counts(&self) -> (usize, usize) {
+        let mut caut = 0usize;
+        let mut warn = 0usize;
+        for e in &self.anomalies {
+            if !e.active {
+                continue;
+            }
+            match e.severity {
+                AnomalySeverity::Caution => caut += 1,
+                AnomalySeverity::Warning => warn += 1,
+                AnomalySeverity::Info => {}
+            }
+        }
+        (caut, warn)
+    }
+
+    fn log_anomaly(
+        &mut self,
+        severity: AnomalySeverity,
+        category: AnomalyCategory,
+        code: &str,
+        message: impl Into<String>,
+    ) {
+        // Deduplicate active identical anomaly codes so 200 Hz ticks never flood the log.
+        if self.anomalies.iter().any(|e| e.active && e.code == code) {
+            return;
+        }
+        self.anomalies.push(AnomalyEvent {
+            t_s: self.met_s,
+            jd_utc: self.last_jd_utc,
+            severity,
+            category,
+            code: code.to_owned(),
+            message: message.into(),
+            active: true,
+        });
+        if self.anomalies.len() > 64 {
+            let overflow = self.anomalies.len() - 64;
+            self.anomalies.drain(0..overflow);
+        }
+    }
+
+    fn resolve_anomaly(&mut self, code: &str) {
+        for e in &mut self.anomalies {
+            if e.code == code {
+                e.active = false;
+            }
+        }
+    }
+
+    /// Advance all coupled spacecraft subsystems by `dt_s`.
+    /// Safe across both 200 Hz (`dt = 0.005 s`) descent physics and 1000x / 28-day soak steps.
+    pub fn step(&mut self, dt_s: f64, inp: &VehicleSystemsInput) -> VehicleSystemsStepOutput {
+        self.met_s += dt_s.max(0.0);
+        self.last_jd_utc = inp.jd_utc;
+        let preset = self.config.preset;
+        let allow_cryo = !matches!(preset, RealismPreset::Simplified);
+        let allow_prv = !matches!(preset, RealismPreset::Simplified);
+
+        // 1. Solar eclipse visibility & body-frame sun direction
+        let eclipse_vis = lunar_solar_visibility(inp.pos_mci, inp.sun_dir_mci);
+        let sun_dir_body = quat_inv_rotate(inp.quat_body_to_mci, inp.sun_dir_mci);
+
+        // 2. Heater & cryocooler demand
+        let heaters_powered = self.eps.branch_powered(PowerBranchId::Heaters)
+            || (self.eps.solar_w >= 65.0 && self.thermal.battery_cold_lockout());
+        let heater_demand_w = self.thermal.compute_heater_demand(heaters_powered, preset);
+        let cryo_brk_closed = self.eps.branch_powered(PowerBranchId::Cryocooler);
+        let cryo_pwr_w = self.propulsion.active_cryocooler_power_w(cryo_brk_closed);
+        let cryo_cool_w = self.propulsion.active_cryocooler_cooling_w(cryo_brk_closed);
+
+        // 3. 12-node Thermal Control System step
+        let rcs_quads = [
+            (inp.active_rcs_mask & 0x000F) != 0,
+            (inp.active_rcs_mask & 0x00F0) != 0,
+            (inp.active_rcs_mask & 0x0F00) != 0,
+            (inp.active_rcs_mask & 0xF000) != 0,
+        ];
+        self.thermal.step(
+            dt_s,
+            preset,
+            ThermalStepInput {
+                pos_mci: inp.pos_mci,
+                sun_dir_mci: inp.sun_dir_mci,
+                eclipse_vis,
+                avionics_waste_w: self.eps.waste_heat_avionics_w,
+                battery_joule_w: self.eps.battery.joule_heat_w,
+                main_throttle: inp.main_throttle,
+                rcs_active_quads: rcs_quads,
+                heaters_powered,
+                lox_temp_k: self.propulsion.lox.temp_k,
+                lch4_temp_k: self.propulsion.lch4.temp_k,
+                cryocooler_w: cryo_cool_w,
+            },
+        );
+
+        // 4. Pressurization regulation (COPV He -> ullages) & Cryo Boiloff / PRV venting
+        let cg = self.mass_ledger.cg_body_m;
+        let reg_on = !matches!(preset, RealismPreset::Simplified);
+        self.propulsion
+            .pressurization
+            .copv_temp_k = self.thermal.temp_k(ThermalNodeId::CopvHe);
+        self.propulsion
+            .pressurization
+            .regulate_tank(&mut self.propulsion.lox, dt_s, reg_on);
+        self.propulsion
+            .pressurization
+            .regulate_tank(&mut self.propulsion.lch4, dt_s, reg_on);
+
+        let v_lox = self.propulsion.lox.step_thermo_and_prv(
+            self.thermal.q_in_lox_w,
+            cryo_cool_w * 0.65,
+            dt_s,
+            allow_cryo,
+            allow_prv,
+            cg,
+        );
+        let v_lch4 = self.propulsion.lch4.step_thermo_and_prv(
+            self.thermal.q_in_lch4_w,
+            cryo_cool_w * 0.35,
+            dt_s,
+            allow_cryo,
+            allow_prv,
+            cg,
+        );
+        if v_lox.prv_opened_edge || v_lch4.prv_opened_edge {
+            self.health.wear.prv_vents += 1;
+            self.log_anomaly(
+                AnomalySeverity::Caution,
+                AnomalyCategory::Cryo,
+                "PRV_VENT",
+                "Tank PRV cracked open — venting boiloff vapor",
+            );
+        } else if !self.propulsion.any_prv_open() {
+            self.resolve_anomaly("PRV_VENT");
+        }
+
+        let omega_norm = (inp.omega_body[0] * inp.omega_body[0]
+            + inp.omega_body[1] * inp.omega_body[1]
+            + inp.omega_body[2] * inp.omega_body[2])
+            .sqrt();
+        self.propulsion.update_conditioning(
+            dt_s,
+            preset,
+            inp.axial_accel_m_s2,
+            omega_norm,
+            inp.settling_rcs_active,
+            self.thermal.temp_k(ThermalNodeId::OuterHullMli),
+            self.thermal.temp_k(ThermalNodeId::Vr900Chamber),
+            inp.main_throttle > 0.01,
+        );
+
+        // Sync tank bulk temps back into thermal nodes
+        self.thermal.nodes[ThermalNodeId::LoxTank as usize].temp_k = self.propulsion.lox.temp_k;
+        self.thermal.nodes[ThermalNodeId::Lch4Tank as usize].temp_k = self.propulsion.lch4.temp_k;
+
+        // 5. EPS step
+        self.eps.step(
+            dt_s,
+            preset,
+            EpsStepInput {
+                sun_dir_body,
+                eclipse_vis,
+                array_temp_k: self.thermal.temp_k(ThermalNodeId::SolarArrays),
+                battery_temp_k: self.thermal.temp_k(ThermalNodeId::BatteryPack),
+                heater_demand_w,
+                cryocooler_demand_w: cryo_pwr_w,
+                comms_mode: self.comms.tx_mode,
+                alt_agl_m: inp.alt_agl_m,
+                active_rcs_count: inp.active_rcs_mask.count_ones() as usize,
+                main_thrusting: inp.main_throttle > 0.01,
+                gimbal_activity: inp.gimbal_activity,
+                met_s: self.met_s,
+            },
+        );
+
+        // 6. Comms & SSR step
+        let avn_powered = !self.eps.bus_blackout;
+        let comms_powered = self.eps.branch_powered(PowerBranchId::Comms);
+        let payload_powered = self.eps.branch_powered(PowerBranchId::Payload);
+        self.ssr.record(dt_s, avn_powered, payload_powered);
+        self.comms.step(
+            dt_s,
+            inp.jd_utc,
+            inp.pos_mci,
+            inp.quat_body_to_mci,
+            comms_powered,
+            self.eps.load_shed_active,
+            &mut self.ssr,
+        );
+
+        // 7. GNC sensors
+        let trn_powered = self.eps.branch_powered(PowerBranchId::NavTrn);
+        self.sensors.step(
+            dt_s,
+            avn_powered,
+            trn_powered,
+            inp.alt_agl_m,
+            inp.pos_mci,
+            inp.sun_dir_mci,
+            inp.quat_body_to_mci,
+        );
+
+        // 8. Crush-core permanent wear & subsystem health/anomalies
+        let crush_yielded = self
+            .health
+            .crush_core
+            .record_contact(inp.footpad_normal_forces_n, dt_s);
+        if crush_yielded {
+            self.health.wear.hard_landings += 1;
+            self.health.set(SubsystemId::LandingGear, SubsystemHealth::Degraded);
+            self.log_anomaly(
+                AnomalySeverity::Warning,
+                AnomalyCategory::Structure,
+                "CRUSH_CORE",
+                format!(
+                    "Landing leg crush-core yielded ({:.0}% max stroke)",
+                    self.health.crush_core.max_stroke_frac() * 100.0
+                ),
+            );
+        }
+        self.health.wear.battery_cycles = self.eps.battery.equivalent_cycles;
+        self.health.wear.thermal_cycles = self.thermal.thermal_cycles_count;
+
+        self.update_status_anomalies(eclipse_vis);
+        self.recompute_mass_ledger();
+
+        VehicleSystemsStepOutput {
+            parasitic_force_body_n: [
+                v_lox.force_body_n[0] + v_lch4.force_body_n[0],
+                v_lox.force_body_n[1] + v_lch4.force_body_n[1],
+                v_lox.force_body_n[2] + v_lch4.force_body_n[2],
+            ],
+            parasitic_torque_body_nm: [
+                v_lox.torque_body_nm[0] + v_lch4.torque_body_nm[0],
+                v_lox.torque_body_nm[1] + v_lch4.torque_body_nm[1],
+                v_lox.torque_body_nm[2] + v_lch4.torque_body_nm[2],
+            ],
+            prv_vent_intensity: self.propulsion.prv_vent_intensity(),
+            bus_power_level: self.eps.bus_power_level(),
+            crush_core_yielded: crush_yielded,
+        }
+    }
+
+    fn update_status_anomalies(&mut self, eclipse_vis: f64) {
+        let in_eclipse = eclipse_vis < 0.05;
+        if in_eclipse && !self.prev_in_eclipse {
+            self.log_anomaly(
+                AnomalySeverity::Info,
+                AnomalyCategory::Eps,
+                "ECLIPSE",
+                "Entered lunar umbra — solar array output 0 W",
+            );
+        } else if !in_eclipse && self.prev_in_eclipse {
+            self.resolve_anomaly("ECLIPSE");
+            self.log_anomaly(
+                AnomalySeverity::Info,
+                AnomalyCategory::Eps,
+                "ECLIPSE_EXIT",
+                "Exited lunar umbra — solar generation restored",
+            );
+            self.resolve_anomaly("ECLIPSE_EXIT");
+        }
+        self.prev_in_eclipse = in_eclipse;
+
+        let occ = self.comms.earth_occulted;
+        if occ && !self.prev_occulted {
+            self.log_anomaly(
+                AnomalySeverity::Caution,
+                AnomalyCategory::Comms,
+                "EARTH_LOS",
+                "Earth occulted by Moon — far-side DSN blackout",
+            );
+        } else if !occ && self.prev_occulted {
+            self.resolve_anomaly("EARTH_LOS");
+        }
+        self.prev_occulted = occ;
+
+        let low_v = self.eps.battery.bus_voltage_v < 24.6;
+        if low_v && !self.prev_low_voltage {
+            self.log_anomaly(
+                AnomalySeverity::Caution,
+                AnomalyCategory::Eps,
+                "LOW_BUS_V",
+                format!("Low bus voltage ({:.1} V)", self.eps.battery.bus_voltage_v),
+            );
+        } else if !low_v && self.prev_low_voltage {
+            self.resolve_anomaly("LOW_BUS_V");
+        }
+        self.prev_low_voltage = low_v;
+
+        if self.eps.load_shed_active && !self.prev_load_shed {
+            self.log_anomaly(
+                AnomalySeverity::Caution,
+                AnomalyCategory::Eps,
+                "LOAD_SHED",
+                "Priority load shed engaged to protect battery bus",
+            );
+        } else if !self.eps.load_shed_active && self.prev_load_shed {
+            self.resolve_anomaly("LOAD_SHED");
+        }
+        self.prev_load_shed = self.eps.load_shed_active;
+
+        if self.eps.bus_blackout && !self.prev_bus_blackout {
+            self.log_anomaly(
+                AnomalySeverity::Warning,
+                AnomalyCategory::Eps,
+                "BLACKOUT",
+                "Main bus blackout — authority suspended until solar charge",
+            );
+        } else if !self.eps.bus_blackout && self.prev_bus_blackout {
+            self.resolve_anomaly("BLACKOUT");
+        }
+        self.prev_bus_blackout = self.eps.bus_blackout;
+
+        let th_warn = self.thermal.battery_overheat()
+            || self.thermal.avionics_overheat()
+            || self.thermal.vr900_overheat()
+            || self.thermal.battery_cold_lockout();
+        if th_warn && !self.prev_thermal_warn {
+            self.log_anomaly(
+                AnomalySeverity::Warning,
+                AnomalyCategory::Thermal,
+                "THERMAL_LIMIT",
+                "Thermal node exceeded operational temperature limit",
+            );
+        } else if !th_warn && self.prev_thermal_warn {
+            self.resolve_anomaly("THERMAL_LIMIT");
+        }
+        self.prev_thermal_warn = th_warn;
+
+        if self.propulsion.cavitation_warning && !self.prev_ullage_warn {
+            self.log_anomaly(
+                AnomalySeverity::Warning,
+                AnomalyCategory::Propulsion,
+                "ULLAGE_CAVIT",
+                "Unsettled ullage or low pressure — thrust derated",
+            );
+        } else if !self.propulsion.cavitation_warning && self.prev_ullage_warn {
+            self.resolve_anomaly("ULLAGE_CAVIT");
+        }
+        self.prev_ullage_warn = self.propulsion.cavitation_warning;
+    }
+
+    // --------------------------------------------------------- interactive commands
+
+    pub fn command_manual_vent(&mut self, vent_on: bool) {
+        self.propulsion.lox.manual_vent = vent_on;
+        self.propulsion.lch4.manual_vent = vent_on;
+    }
+
+    pub fn command_chilldown(&mut self, active: bool) {
+        self.propulsion.chilldown_active = active;
+    }
+
+    pub fn command_settling_pulse(&mut self, duration_s: f64) {
+        self.propulsion.settling_pulse_timer_s = duration_s.clamp(0.0, 30.0);
+    }
+
+    pub fn set_rcs_quad_valve(&mut self, quad_idx: usize, open: bool) {
+        if let Some(v) = self.propulsion.rcs_quad_valves.get_mut(quad_idx) {
+            v.set_commanded_open(open);
+            let sub = match quad_idx {
+                0 => SubsystemId::RcsQuad0,
+                1 => SubsystemId::RcsQuad1,
+                2 => SubsystemId::RcsQuad2,
+                _ => SubsystemId::RcsQuad3,
+            };
+            if !open {
+                self.health.set(sub, SubsystemHealth::Isolated);
+            } else if matches!(v.state, ValveState::Open) {
+                self.health.set(sub, SubsystemHealth::Nominal);
+            }
+        }
+    }
+
+    pub fn set_he_regulator_valve(&mut self, open: bool) {
+        self.propulsion.pressurization.regulator_valve.set_commanded_open(open);
+        self.health.set(
+            SubsystemId::Pressurization,
+            if open { SubsystemHealth::Nominal } else { SubsystemHealth::Isolated },
+        );
+    }
+
+    pub fn set_cryocooler(&mut self, enabled: bool) {
+        if !self.propulsion.cryocooler_equipped {
+            self.propulsion.cryocooler_equipped = true;
+        }
+        self.propulsion.cryocooler_enabled = enabled;
+    }
+
+    pub fn set_breaker(&mut self, id: PowerBranchId, closed: bool) {
+        self.eps.set_breaker_closed(id, closed);
+    }
+
+    pub fn set_antenna_mode(&mut self, mode: AntennaMode) {
+        self.comms.antenna_mode = mode;
+    }
+
+    pub fn set_tx_mode(&mut self, mode: CommsTxMode) {
+        self.comms.tx_mode = mode;
+    }
+
+    /// Deterministic Apollo-style fault injection & recovery commands.
+    pub fn inject_fault(&mut self, cmd: FaultCommand) {
+        match cmd {
+            FaultCommand::RcsQuadStuckOpen(q) => {
+                let qi = (q as usize).min(3);
+                self.propulsion.rcs_quad_stuck_open[qi] = true;
+                let sub = [
+                    SubsystemId::RcsQuad0,
+                    SubsystemId::RcsQuad1,
+                    SubsystemId::RcsQuad2,
+                    SubsystemId::RcsQuad3,
+                ][qi];
+                self.health.set(sub, SubsystemHealth::Failed);
+                self.log_anomaly(
+                    AnomalySeverity::Warning,
+                    AnomalyCategory::Fault,
+                    "FLT_RCS_OPEN",
+                    format!("Fault: RCS Quad {qi} stuck open — close latch valve to isolate"),
+                );
+            }
+            FaultCommand::RcsQuadStuckClosed(q) => {
+                let qi = (q as usize).min(3);
+                self.propulsion.rcs_quad_valves[qi].state = ValveState::StuckClosed;
+                let sub = [
+                    SubsystemId::RcsQuad0,
+                    SubsystemId::RcsQuad1,
+                    SubsystemId::RcsQuad2,
+                    SubsystemId::RcsQuad3,
+                ][qi];
+                self.health.set(sub, SubsystemHealth::Failed);
+                self.log_anomaly(
+                    AnomalySeverity::Caution,
+                    AnomalyCategory::Fault,
+                    "FLT_RCS_CLOSED",
+                    format!("Fault: RCS Quad {qi} stuck closed"),
+                );
+            }
+            FaultCommand::LatchValveLeak(q) => {
+                let qi = (q as usize).min(3);
+                self.propulsion.rcs_quad_valves[qi].state = ValveState::Leaking;
+                let sub = [
+                    SubsystemId::RcsQuad0,
+                    SubsystemId::RcsQuad1,
+                    SubsystemId::RcsQuad2,
+                    SubsystemId::RcsQuad3,
+                ][qi];
+                self.health.set(sub, SubsystemHealth::Degraded);
+                self.log_anomaly(
+                    AnomalySeverity::Warning,
+                    AnomalyCategory::Fault,
+                    "FLT_VALVE_LEAK",
+                    format!("Fault: RCS Quad {qi} manifold leaking — close valve to isolate"),
+                );
+            }
+            FaultCommand::BatteryStringDrop => {
+                if self.eps.battery.strings_active > 1 {
+                    self.eps.battery.strings_active -= 1;
+                    self.health.set(SubsystemId::EpsBattery, SubsystemHealth::Degraded);
+                    self.log_anomaly(
+                        AnomalySeverity::Warning,
+                        AnomalyCategory::Fault,
+                        "FLT_BAT_DROP",
+                        format!(
+                            "Fault: Battery string dropped ({}/{} active)",
+                            self.eps.battery.strings_active, self.eps.battery.strings_total
+                        ),
+                    );
+                }
+            }
+            FaultCommand::RadiatorDamage(frac) => {
+                self.thermal.radiator_damage_frac = frac.clamp(0.0, 0.90);
+                self.health.set(SubsystemId::ThermalRadiator, SubsystemHealth::Degraded);
+                self.log_anomaly(
+                    AnomalySeverity::Warning,
+                    AnomalyCategory::Fault,
+                    "FLT_RAD_DMG",
+                    format!("Fault: Radiator efficiency reduced by {:.0}%", frac.clamp(0.0, 0.90) * 100.0),
+                );
+            }
+            FaultCommand::StuckPrvOpen(res) => match res {
+                ResourceId::Lox => {
+                    self.propulsion.lox.prv_fault_stuck_open = true;
+                    self.health.set(SubsystemId::CryoLox, SubsystemHealth::Failed);
+                    self.log_anomaly(
+                        AnomalySeverity::Warning,
+                        AnomalyCategory::Fault,
+                        "FLT_PRV_LOX",
+                        "Fault: LOX PRV stuck open — continuous vapor vent",
+                    );
+                }
+                ResourceId::Lch4 => {
+                    self.propulsion.lch4.prv_fault_stuck_open = true;
+                    self.health.set(SubsystemId::CryoLch4, SubsystemHealth::Failed);
+                    self.log_anomaly(
+                        AnomalySeverity::Warning,
+                        AnomalyCategory::Fault,
+                        "FLT_PRV_LCH4",
+                        "Fault: LCH4 PRV stuck open — continuous vapor vent",
+                    );
+                }
+                _ => {}
+            },
+            FaultCommand::HgaGimbalJam => {
+                self.comms.hga_gimbal_jammed = true;
+                self.health.set(SubsystemId::CommsHga, SubsystemHealth::Degraded);
+                self.log_anomaly(
+                    AnomalySeverity::Caution,
+                    AnomalyCategory::Fault,
+                    "FLT_HGA_JAM",
+                    "Fault: HGA dish gimbal jammed to body +X",
+                );
+            }
+            FaultCommand::SensorDropout(kind) => {
+                match kind {
+                    SensorKind::Imu => {
+                        self.sensors.imu.healthy = false;
+                        self.health.set(SubsystemId::SensorImu, SubsystemHealth::Failed);
+                    }
+                    SensorKind::StarTracker => {
+                        self.sensors.star_tracker.healthy = false;
+                        self.health.set(SubsystemId::SensorStarTracker, SubsystemHealth::Failed);
+                    }
+                    SensorKind::AltimeterTrn => {
+                        self.sensors.altimeter_trn.healthy = false;
+                        self.health.set(SubsystemId::SensorTrn, SubsystemHealth::Failed);
+                    }
+                }
+                self.log_anomaly(
+                    AnomalySeverity::Caution,
+                    AnomalyCategory::Fault,
+                    "FLT_SENSOR",
+                    format!("Fault: Sensor dropout ({kind:?})"),
+                );
+            }
+            FaultCommand::ClearAll => {
+                for q in &mut self.propulsion.rcs_quad_valves {
+                    q.state = ValveState::Open;
+                }
+                self.propulsion.rcs_quad_stuck_open = [false; 4];
+                self.propulsion.lox.prv_fault_stuck_open = false;
+                self.propulsion.lch4.prv_fault_stuck_open = false;
+                self.propulsion.lox.manual_vent = false;
+                self.propulsion.lch4.manual_vent = false;
+                self.propulsion.pressurization.regulator_valve.state = ValveState::Open;
+                self.eps.battery.strings_active = self.eps.battery.strings_total;
+                self.thermal.radiator_damage_frac = 0.0;
+                self.comms.hga_gimbal_jammed = false;
+                self.sensors.imu.healthy = true;
+                self.sensors.star_tracker.healthy = true;
+                self.sensors.altimeter_trn.healthy = true;
+                for id in SubsystemId::ALL {
+                    if id != SubsystemId::LandingGear {
+                        self.health.set(id, SubsystemHealth::Nominal);
+                    }
+                }
+                for e in &mut self.anomalies {
+                    if e.category == AnomalyCategory::Fault || e.code == "PRV_VENT" {
+                        e.active = false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn quat_inv_rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let qc = [q[0], -q[1], -q[2], -q[3]];
+    let t = [
+        2.0 * (qc[2] * v[2] - qc[3] * v[1]),
+        2.0 * (qc[3] * v[0] - qc[1] * v[2]),
+        2.0 * (qc[1] * v[1] - qc[2] * v[0]),
+    ];
+    [
+        v[0] + qc[0] * t[0] + (qc[2] * t[2] - qc[3] * t[1]),
+        v[1] + qc[0] * t[1] + (qc[3] * t[0] - qc[1] * t[2]),
+        v[2] + qc[0] * t[2] + (qc[1] * t[1] - qc[2] * t[0]),
+    ]
+}
+
+#[cfg(test)]
+mod tests;

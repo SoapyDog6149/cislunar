@@ -1,0 +1,979 @@
+//! Multi-species cryogenic propellant tanks (LOX/LCH4), two-phase thermodynamics,
+//! PRV hysteresis venting, COPV helium pressurization, microgravity ullage settling,
+//! feedline chilldown, igniter budget, and 4-quad RCS manifold isolation valves.
+
+use serde::{Deserialize, Serialize};
+
+use crate::constants::G0_M_S2;
+use crate::systems::campaign_contract::{ResourceId, VehicleSpec};
+use crate::systems::RealismPreset;
+
+const R_UNIVERSAL: f64 = 8.314_462_618;
+const M_HE_KG_MOL: f64 = 0.004_002_602;
+const PA_PER_BAR: f64 = 100_000.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ValveState {
+    Open,
+    Closed,
+    StuckOpen,
+    StuckClosed,
+    Leaking,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Valve {
+    pub id: String,
+    pub state: ValveState,
+}
+
+impl Valve {
+    pub fn open(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            state: ValveState::Open,
+        }
+    }
+
+    pub fn is_passing(&self) -> bool {
+        matches!(
+            self.state,
+            ValveState::Open | ValveState::StuckOpen | ValveState::Leaking
+        )
+    }
+
+    pub fn is_forced_open(&self) -> bool {
+        matches!(self.state, ValveState::StuckOpen)
+    }
+
+    pub fn is_leaking(&self) -> bool {
+        matches!(self.state, ValveState::Leaking)
+    }
+
+    pub fn set_commanded_open(&mut self, open: bool) -> bool {
+        match self.state {
+            ValveState::StuckOpen | ValveState::StuckClosed => false,
+            ValveState::Leaking => {
+                // Closing an upstream latch valve isolates a leaking manifold.
+                if !open {
+                    self.state = ValveState::Closed;
+                }
+                true
+            }
+            ValveState::Open | ValveState::Closed => {
+                self.state = if open {
+                    ValveState::Open
+                } else {
+                    ValveState::Closed
+                };
+                true
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CryoSpecies {
+    Lox,
+    Lch4,
+    Lh2,
+}
+
+impl CryoSpecies {
+    pub const fn resource_id(self) -> ResourceId {
+        match self {
+            CryoSpecies::Lox => ResourceId::Lox,
+            CryoSpecies::Lch4 => ResourceId::Lch4,
+            CryoSpecies::Lh2 => ResourceId::Lh2,
+        }
+    }
+
+    pub const fn t_boil_1atm_k(self) -> f64 {
+        match self {
+            CryoSpecies::Lox => 90.19,
+            CryoSpecies::Lch4 => 111.66,
+            CryoSpecies::Lh2 => 20.27,
+        }
+    }
+
+    pub const fn t_triple_k(self) -> f64 {
+        match self {
+            CryoSpecies::Lox => 54.36,
+            CryoSpecies::Lch4 => 90.69,
+            CryoSpecies::Lh2 => 13.80,
+        }
+    }
+
+    pub const fn t_crit_k(self) -> f64 {
+        match self {
+            CryoSpecies::Lox => 154.58,
+            CryoSpecies::Lch4 => 190.56,
+            CryoSpecies::Lh2 => 32.94,
+        }
+    }
+
+    pub const fn h_fg_ref_j_kg(self) -> f64 {
+        match self {
+            CryoSpecies::Lox => 213_000.0,
+            CryoSpecies::Lch4 => 510_000.0,
+            CryoSpecies::Lh2 => 446_000.0,
+        }
+    }
+
+    pub const fn rho_liq_kg_m3(self) -> f64 {
+        match self {
+            CryoSpecies::Lox => 1_141.0,
+            CryoSpecies::Lch4 => 422.4,
+            CryoSpecies::Lh2 => 70.85,
+        }
+    }
+
+    pub const fn cp_liq_j_kg_k(self) -> f64 {
+        match self {
+            CryoSpecies::Lox => 1_700.0,
+            CryoSpecies::Lch4 => 3_480.0,
+            CryoSpecies::Lh2 => 9_700.0,
+        }
+    }
+
+    pub const fn molar_mass_kg_mol(self) -> f64 {
+        match self {
+            CryoSpecies::Lox => 0.031_998_8,
+            CryoSpecies::Lch4 => 0.016_042_5,
+            CryoSpecies::Lh2 => 0.002_015_9,
+        }
+    }
+
+    /// Monotone Clausius-Clapeyron saturation pressure (bar) at temperature `t_k`.
+    pub fn p_sat_bar(self, t_k: f64) -> f64 {
+        let t = t_k.clamp(self.t_triple_k(), self.t_crit_k());
+        let p_ref = 1.013_25;
+        let t_ref = self.t_boil_1atm_k();
+        let coeff = self.h_fg_ref_j_kg() * self.molar_mass_kg_mol() / R_UNIVERSAL;
+        (p_ref * (coeff * (1.0 / t_ref - 1.0 / t)).exp()).clamp(0.01, 50.0)
+    }
+
+    /// Analytical inverse Clausius-Clapeyron saturation temperature `T_sat(P)` (K).
+    pub fn t_sat_k(self, p_bar: f64) -> f64 {
+        let p = p_bar.clamp(0.01, 50.0);
+        let p_ref = 1.013_25;
+        let t_ref = self.t_boil_1atm_k();
+        let coeff = self.h_fg_ref_j_kg() * self.molar_mass_kg_mol() / R_UNIVERSAL;
+        let inv_t = 1.0 / t_ref - (p / p_ref).ln() / coeff;
+        (1.0 / inv_t.max(1e-6)).clamp(self.t_triple_k(), self.t_crit_k())
+    }
+
+    /// Watson latent heat of vaporization `h_fg(T)` (J/kg).
+    pub fn h_fg_j_kg(self, t_k: f64) -> f64 {
+        let tc = self.t_crit_k();
+        let t_ref = self.t_boil_1atm_k();
+        let t = t_k.clamp(self.t_triple_k(), tc - 0.5);
+        let num = ((tc - t) / tc).max(1e-4);
+        let den = ((tc - t_ref) / tc).max(1e-4);
+        (self.h_fg_ref_j_kg() * (num / den).powf(0.38)).max(20_000.0)
+    }
+}
+
+/// Two-phase cryogenic storage tank with Dalton ullage pressure and PRV hysteresis venting.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CryoTank {
+    pub id: String,
+    pub species: CryoSpecies,
+    pub liquid_kg: f64,
+    pub vapor_kg: f64,
+    pub ullage_he_kg: f64,
+    pub residual_trapped_kg: f64,
+    pub tank_volume_m3: f64,
+    pub temp_k: f64,
+    pub pressure_bar: f64,
+    pub prv_crack_bar: f64,
+    pub prv_reseat_bar: f64,
+    pub prv_open: bool,
+    pub manual_vent: bool,
+    pub prv_fault_stuck_open: bool,
+    pub boiloff_rate_kg_s: f64,
+    pub vent_rate_kg_s: f64,
+    pub cumulative_boiloff_kg: f64,
+    pub cumulative_vented_kg: f64,
+    pub pos_body_m: [f64; 3],
+    pub vent_dir_body: [f64; 3],
+    pub last_q_net_w: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VentStepOutput {
+    pub vented_kg: f64,
+    pub vented_he_kg: f64,
+    pub force_body_n: [f64; 3],
+    pub torque_body_nm: [f64; 3],
+    pub prv_opened_edge: bool,
+}
+
+impl CryoTank {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: &str,
+        species: CryoSpecies,
+        total_prop_kg: f64,
+        initial_vapor_kg: f64,
+        initial_ullage_he_kg: f64,
+        residual_trapped_kg: f64,
+        tank_volume_m3: f64,
+        temp_k: f64,
+        pos_body_m: [f64; 3],
+        vent_dir_body: [f64; 3],
+    ) -> Self {
+        let vapor_kg = initial_vapor_kg.clamp(0.0, total_prop_kg * 0.25);
+        let liquid_kg = (total_prop_kg - vapor_kg).max(0.0);
+        let mut tank = Self {
+            id: id.to_owned(),
+            species,
+            liquid_kg,
+            vapor_kg,
+            ullage_he_kg: initial_ullage_he_kg.max(0.0),
+            residual_trapped_kg: residual_trapped_kg.max(0.0),
+            tank_volume_m3: tank_volume_m3.max(0.05),
+            temp_k,
+            pressure_bar: 1.0,
+            prv_crack_bar: 4.20,
+            prv_reseat_bar: 3.85,
+            prv_open: false,
+            manual_vent: false,
+            prv_fault_stuck_open: false,
+            boiloff_rate_kg_s: 0.0,
+            vent_rate_kg_s: 0.0,
+            cumulative_boiloff_kg: 0.0,
+            cumulative_vented_kg: 0.0,
+            pos_body_m,
+            vent_dir_body,
+            last_q_net_w: 0.0,
+        };
+        tank.recompute_pressure();
+        tank
+    }
+
+    pub fn total_prop_kg(&self) -> f64 {
+        self.liquid_kg + self.vapor_kg
+    }
+
+    pub fn usable_liquid_kg(&self, enforce_residuals: bool) -> f64 {
+        if enforce_residuals {
+            (self.liquid_kg - self.residual_trapped_kg).max(0.0)
+        } else {
+            self.liquid_kg.max(0.0)
+        }
+    }
+
+    pub fn ullage_volume_m3(&self) -> f64 {
+        let v_liq = self.liquid_kg.max(0.0) / self.species.rho_liq_kg_m3();
+        (self.tank_volume_m3 - v_liq).max(0.015 * self.tank_volume_m3)
+    }
+
+    pub fn fill_fraction(&self) -> f64 {
+        let v_liq = self.liquid_kg.max(0.0) / self.species.rho_liq_kg_m3();
+        (v_liq / self.tank_volume_m3).clamp(0.0, 1.0)
+    }
+
+    pub fn t_sat_k(&self) -> f64 {
+        self.species.t_sat_k(self.pressure_bar)
+    }
+
+    pub fn recompute_pressure(&mut self) {
+        let v_u = self.ullage_volume_m3();
+        let n_vap = self.vapor_kg.max(0.0) / self.species.molar_mass_kg_mol();
+        let n_he = self.ullage_he_kg.max(0.0) / M_HE_KG_MOL;
+        let t_gas = self.temp_k.max(self.species.t_triple_k());
+        let p_vap_bar = (n_vap * R_UNIVERSAL * t_gas / v_u) / PA_PER_BAR;
+        let p_he_bar = (n_he * R_UNIVERSAL * t_gas / v_u) / PA_PER_BAR;
+        let p_sat_floor = if self.liquid_kg > 1e-4 {
+            self.species.p_sat_bar(self.temp_k) * 0.25
+        } else {
+            0.0
+        };
+        self.pressure_bar = (p_vap_bar + p_he_bar).max(p_sat_floor).clamp(0.0, 60.0);
+    }
+
+    /// Advance two-phase tank thermodynamics, boiloff, and PRV hysteresis venting conservatively.
+    /// Stable for both 5 ms (200 Hz) and multi-hour (1000× warp / 28-day soak) steps.
+    pub fn step_thermo_and_prv(
+        &mut self,
+        q_in_w: f64,
+        q_cool_w: f64,
+        dt_s: f64,
+        allow_boiloff: bool,
+        allow_prv: bool,
+        cg_body_m: [f64; 3],
+    ) -> VentStepOutput {
+        let mut out = VentStepOutput::default();
+        if dt_s <= 0.0 {
+            self.recompute_pressure();
+            return out;
+        }
+        let q_net = q_in_w - q_cool_w;
+        self.last_q_net_w = q_net;
+
+        if allow_boiloff {
+            // Substep internally during huge warp jumps so pressure/saturation remain smooth.
+            let n_sub = (dt_s / 30.0).ceil().clamp(1.0, 128.0) as usize;
+            let h = dt_s / n_sub as f64;
+            let mut total_boil = 0.0;
+            let mut total_vent_prop = 0.0;
+            let mut total_vent_he = 0.0;
+            let mut prv_edge = false;
+
+            for _ in 0..n_sub {
+                self.recompute_pressure();
+                let t_sat = self.species.t_sat_k(self.pressure_bar);
+                let cp = self.species.cp_liq_j_kg_k();
+                let m_liq = self.liquid_kg.max(0.0);
+                let h_fg = self.species.h_fg_j_kg(self.temp_k);
+
+                if q_net >= 0.0 {
+                    let energy_j = q_net * h;
+                    if m_liq > 1e-6 {
+                        if self.temp_k < t_sat {
+                            let c_liq = m_liq * cp;
+                            let e_to_sat = c_liq * (t_sat - self.temp_k);
+                            if energy_j <= e_to_sat {
+                                self.temp_k += energy_j / c_liq.max(1.0);
+                            } else {
+                                self.temp_k = t_sat;
+                                let excess_j = energy_j - e_to_sat;
+                                let dm = (excess_j / h_fg).min(m_liq);
+                                self.liquid_kg -= dm;
+                                self.vapor_kg += dm;
+                                total_boil += dm;
+                            }
+                        } else {
+                            // T >= T_sat(P): excess heat vaporizes liquid at Q_net / h_fg.
+                            let dm = (energy_j / h_fg).min(m_liq);
+                            self.liquid_kg -= dm;
+                            self.vapor_kg += dm;
+                            total_boil += dm;
+                        }
+                    } else {
+                        // Dry/vapor-only tank sensible heating
+                        let c_vap = (self.vapor_kg * 1_100.0 + self.ullage_he_kg * 5_193.0).max(50.0);
+                        self.temp_k = (self.temp_k + energy_j / c_vap).min(380.0);
+                    }
+                } else {
+                    // Net cooling (active cryocooler > heat leak): recondense vapor or subcool liquid.
+                    let cool_j = (-q_net) * h;
+                    if self.vapor_kg > 0.01 && self.temp_k >= t_sat - 0.5 {
+                        let dm_cond = (cool_j / h_fg).min((self.vapor_kg - 0.01).max(0.0));
+                        self.vapor_kg -= dm_cond;
+                        self.liquid_kg += dm_cond;
+                        let rem_j = (cool_j - dm_cond * h_fg).max(0.0);
+                        if rem_j > 0.0 {
+                            let c_liq = (self.liquid_kg * cp).max(50.0);
+                            self.temp_k = (self.temp_k - rem_j / c_liq).max(self.species.t_triple_k() + 2.0);
+                        }
+                    } else {
+                        let c_liq = (self.liquid_kg * cp).max(50.0);
+                        self.temp_k = (self.temp_k - cool_j / c_liq).max(self.species.t_triple_k() + 2.0);
+                    }
+                }
+
+                self.recompute_pressure();
+
+                // PRV hysteresis venting
+                if allow_prv {
+                    let was_open = self.prv_open;
+                    let force_open = self.manual_vent || self.prv_fault_stuck_open;
+                    if force_open || self.pressure_bar >= self.prv_crack_bar {
+                        self.prv_open = true;
+                    } else if self.pressure_bar <= self.prv_reseat_bar {
+                        self.prv_open = false;
+                    }
+                    if self.prv_open && !was_open {
+                        prv_edge = true;
+                    }
+
+                    if self.prv_open {
+                        let m_gas = self.vapor_kg + self.ullage_he_kg;
+                        if m_gas > 1e-7 {
+                            let target_p = if force_open {
+                                0.25
+                            } else {
+                                self.prv_reseat_bar
+                            };
+                            let frac_excess = ((self.pressure_bar - target_p) / self.pressure_bar.max(0.05)).clamp(0.0, 0.99);
+                            let vent_frac_max = 1.0 - (-0.35 * h).exp(); // stable relaxation
+                            let vent_frac = if force_open {
+                                (1.0 - (-0.08 * h).exp()).min(0.95)
+                            } else {
+                                frac_excess.min(vent_frac_max)
+                            };
+                            let dm_prop_v = (self.vapor_kg * vent_frac).min(self.vapor_kg);
+                            let dm_he_v = (self.ullage_he_kg * vent_frac).min(self.ullage_he_kg);
+                            self.vapor_kg = (self.vapor_kg - dm_prop_v).max(0.0);
+                            self.ullage_he_kg = (self.ullage_he_kg - dm_he_v).max(0.0);
+                            total_vent_prop += dm_prop_v;
+                            total_vent_he += dm_he_v;
+                            self.recompute_pressure();
+                            if !force_open && self.pressure_bar <= self.prv_reseat_bar + 1e-4 {
+                                self.prv_open = false;
+                            }
+                        } else {
+                            self.prv_open = false;
+                        }
+                    }
+                } else {
+                    self.prv_open = false;
+                }
+            }
+
+            self.boiloff_rate_kg_s = total_boil / dt_s;
+            self.vent_rate_kg_s = (total_vent_prop + total_vent_he) / dt_s;
+            self.cumulative_boiloff_kg += total_boil;
+            self.cumulative_vented_kg += total_vent_prop + total_vent_he;
+            out.vented_kg = total_vent_prop;
+            out.vented_he_kg = total_vent_he;
+            out.prv_opened_edge = prv_edge;
+
+            // Parasitic reaction force & torque from vented vapor (v_eff ~ 320 m/s cold vapor).
+            if self.vent_rate_kg_s > 1e-8 {
+                let f_mag = self.vent_rate_kg_s * 320.0;
+                // Thrust is opposite vent exhaust direction.
+                let f = [
+                    -self.vent_dir_body[0] * f_mag,
+                    -self.vent_dir_body[1] * f_mag,
+                    -self.vent_dir_body[2] * f_mag,
+                ];
+                let r = [
+                    self.pos_body_m[0] - cg_body_m[0],
+                    self.pos_body_m[1] - cg_body_m[1],
+                    self.pos_body_m[2] - cg_body_m[2],
+                ];
+                out.force_body_n = f;
+                out.torque_body_nm = [
+                    r[1] * f[2] - r[2] * f[1],
+                    r[2] * f[0] - r[0] * f[2],
+                    r[0] * f[1] - r[1] * f[0],
+                ];
+            }
+        } else {
+            self.boiloff_rate_kg_s = 0.0;
+            self.vent_rate_kg_s = 0.0;
+            self.prv_open = false;
+            self.recompute_pressure();
+        }
+        out
+    }
+}
+
+/// High-pressure COPV helium pressurization feeding both cryo tank ullages via regulator.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PressurizationSystem {
+    pub copv_he_kg: f64,
+    pub copv_volume_m3: f64,
+    pub copv_temp_k: f64,
+    pub copv_pressure_bar: f64,
+    pub regulator_target_bar: f64,
+    pub min_feed_bar: f64,
+    pub regulator_valve: Valve,
+    /// Hook for future autogenous pressurization vehicles (e.g. Starship HLS / Blue Moon).
+    pub autogenous_enabled: bool,
+    pub pos_body_m: [f64; 3],
+}
+
+impl PressurizationSystem {
+    pub fn from_spec(spec: &VehicleSpec) -> Self {
+        let mut p = Self {
+            copv_he_kg: spec.copv_he_initial_kg,
+            copv_volume_m3: spec.copv_volume_m3,
+            copv_temp_k: 280.0,
+            copv_pressure_bar: 270.0,
+            regulator_target_bar: 3.20,
+            min_feed_bar: 1.80,
+            regulator_valve: Valve::open("he_reg_main"),
+            autogenous_enabled: false,
+            pos_body_m: spec.copv_pos_body_m,
+        };
+        p.recompute_copv_pressure();
+        p
+    }
+
+    pub fn recompute_copv_pressure(&mut self) {
+        let n = self.copv_he_kg.max(0.0) / M_HE_KG_MOL;
+        self.copv_pressure_bar =
+            ((n * R_UNIVERSAL * self.copv_temp_k.max(50.0)) / self.copv_volume_m3.max(1e-3)
+                / PA_PER_BAR)
+                .clamp(0.0, 450.0);
+    }
+
+    /// Pressurize tank ullage from COPV He when below `regulator_target_bar`.
+    /// Strictly conserves total helium mass (`copv_he_kg + tank.ullage_he_kg`).
+    pub fn regulate_tank(&mut self, tank: &mut CryoTank, dt_s: f64, enabled: bool) -> f64 {
+        self.recompute_copv_pressure();
+        if !enabled || !self.regulator_valve.is_passing() || self.copv_he_kg <= 1e-6 || dt_s <= 0.0
+        {
+            return 0.0;
+        }
+        tank.recompute_pressure();
+        let deficit_bar = self.regulator_target_bar - tank.pressure_bar;
+        if deficit_bar <= 0.005 || self.copv_pressure_bar <= tank.pressure_bar + 0.1 {
+            return 0.0;
+        }
+        let v_u = tank.ullage_volume_m3();
+        let t_gas = tank.temp_k.max(tank.species.t_triple_k());
+        let dn_needed = (deficit_bar * PA_PER_BAR * v_u) / (R_UNIVERSAL * t_gas);
+        let dm_needed = dn_needed * M_HE_KG_MOL;
+        // Max transfer rate capped smoothly at 0.08 kg/s across regulator orifice.
+        let dm = dm_needed
+            .min(0.08 * dt_s)
+            .min(self.copv_he_kg);
+        if dm > 0.0 {
+            self.copv_he_kg -= dm;
+            tank.ullage_he_kg += dm;
+            self.recompute_copv_pressure();
+            tank.recompute_pressure();
+        }
+        dm
+    }
+}
+
+/// Complete propulsion, cryogenic conditioning, ullage, chilldown, and RCS manifold state.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PropulsionSystem {
+    pub lox: CryoTank,
+    pub lch4: CryoTank,
+    pub pressurization: PressurizationSystem,
+    pub rcs_prop_kg: f64,
+    pub rcs_tank_volume_m3: f64,
+    pub rcs_pos_body_m: [f64; 3],
+    pub rcs_isp_s: f64,
+    pub rcs_quad_valves: [Valve; 4],
+    /// Separate stuck-open thruster solenoid flag so closing the upstream quad latch valve isolates it.
+    pub rcs_quad_stuck_open: [bool; 4],
+    pub nominal_of_ratio: f64,
+    pub live_of_ratio: f64,
+    pub ullage_settled: f64,
+    pub settling_pulse_timer_s: f64,
+    pub feedline_temp_k: f64,
+    pub feedline_chilled_threshold_k: f64,
+    pub chilldown_active: bool,
+    pub igniters_remaining: u32,
+    pub igniters_max: u32,
+    pub engine_was_lit: bool,
+    pub main_max_thrust_n: f64,
+    pub main_isp_s: f64,
+    pub thrust_derate_factor: f64,
+    pub cavitation_warning: bool,
+    pub thermal_lockout: bool,
+    pub cryocooler_equipped: bool,
+    pub cryocooler_enabled: bool,
+    pub cryocooler_cooling_w: f64,
+    pub cryocooler_power_w: f64,
+    pub last_burn_reason: String,
+    pub last_main_mdot_kg_s: f64,
+    pub last_rcs_mdot_kg_s: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MainBurnResult {
+    pub actual_throttle: f64,
+    pub thrust_scale: f64,
+    pub mdot_lox_kg_s: f64,
+    pub mdot_lch4_kg_s: f64,
+    pub ignition_event: bool,
+    pub flameout: bool,
+    pub cavitation: bool,
+    pub thermal_lockout: bool,
+}
+
+impl PropulsionSystem {
+    pub fn from_spec(spec: &VehicleSpec, start_chilled: bool, start_settled: bool) -> Self {
+        let lox_tot = spec.initial_lox_total_kg();
+        let lch4_tot = spec.initial_lch4_total_kg();
+        let lox = CryoTank::new(
+            "lox_main",
+            CryoSpecies::Lox,
+            lox_tot,
+            spec.lox_initial_vapor_kg,
+            spec.lox_ullage_he_initial_kg,
+            lox_tot * spec.residual_fraction,
+            spec.lox_volume_m3,
+            92.0,
+            spec.lox_tank_pos_body_m,
+            [1.0, 0.0, 0.0], // vented via opposing starboard/port ports (net torque ~0 unless asymmetric)
+        );
+        let lch4 = CryoTank::new(
+            "lch4_main",
+            CryoSpecies::Lch4,
+            lch4_tot,
+            spec.lch4_initial_vapor_kg,
+            spec.lch4_ullage_he_initial_kg,
+            lch4_tot * spec.residual_fraction,
+            spec.lch4_volume_m3,
+            113.0,
+            spec.lch4_tank_pos_body_m,
+            [-1.0, 0.0, 0.0],
+        );
+        Self {
+            lox,
+            lch4,
+            pressurization: PressurizationSystem::from_spec(spec),
+            rcs_prop_kg: spec.rcs_prop_initial_kg,
+            rcs_tank_volume_m3: spec.rcs_tank_volume_m3,
+            rcs_pos_body_m: spec.rcs_pos_body_m,
+            rcs_isp_s: spec.rcs_isp_s,
+            rcs_quad_valves: [
+                Valve::open("rcs_q0"),
+                Valve::open("rcs_q1"),
+                Valve::open("rcs_q2"),
+                Valve::open("rcs_q3"),
+            ],
+            rcs_quad_stuck_open: [false; 4],
+            nominal_of_ratio: spec.nominal_of_ratio,
+            live_of_ratio: spec.nominal_of_ratio,
+            ullage_settled: if start_settled { 1.0 } else { 0.25 },
+            settling_pulse_timer_s: 0.0,
+            feedline_temp_k: if start_chilled { 112.0 } else { 225.0 },
+            feedline_chilled_threshold_k: 125.0,
+            chilldown_active: false,
+            igniters_remaining: spec.igniters_initial,
+            igniters_max: spec.igniters_initial,
+            engine_was_lit: false,
+            main_max_thrust_n: spec.main_max_thrust_n,
+            main_isp_s: spec.main_isp_s,
+            thrust_derate_factor: 1.0,
+            cavitation_warning: false,
+            thermal_lockout: false,
+            cryocooler_equipped: spec.cryocooler_equipped,
+            cryocooler_enabled: spec.cryocooler_equipped,
+            cryocooler_cooling_w: spec.cryocooler_cooling_w,
+            cryocooler_power_w: spec.cryocooler_power_w,
+            last_burn_reason: "READY".to_owned(),
+            last_main_mdot_kg_s: 0.0,
+            last_rcs_mdot_kg_s: 0.0,
+        }
+    }
+
+    /// O/F-limited usable main propellant (excludes trapped residuals in Standard/Realistic).
+    pub fn usable_main_prop_kg(&self, preset: RealismPreset) -> f64 {
+        let enforce_res = !matches!(preset, RealismPreset::Simplified);
+        let lox_u = self.lox.usable_liquid_kg(enforce_res);
+        let lch4_u = self.lch4.usable_liquid_kg(enforce_res);
+        let of = self.nominal_of_ratio;
+        let by_lox = lox_u * (of + 1.0) / of;
+        let by_lch4 = lch4_u * (of + 1.0);
+        by_lox.min(by_lch4).max(0.0)
+    }
+
+    pub fn residual_main_prop_kg(&self) -> f64 {
+        self.lox.residual_trapped_kg + self.lch4.residual_trapped_kg
+    }
+
+    pub fn total_ullage_he_kg(&self) -> f64 {
+        self.lox.ullage_he_kg + self.lch4.ullage_he_kg
+    }
+
+    pub fn total_he_budget_kg(&self) -> f64 {
+        self.pressurization.copv_he_kg + self.total_ullage_he_kg()
+    }
+
+    pub fn any_prv_open(&self) -> bool {
+        self.lox.prv_open || self.lch4.prv_open
+    }
+
+    pub fn prv_vent_intensity(&self) -> f32 {
+        let rate = self.lox.vent_rate_kg_s + self.lch4.vent_rate_kg_s;
+        if self.any_prv_open() {
+            (0.35 + (rate * 28.0) as f32).clamp(0.35, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn is_chilled(&self) -> bool {
+        self.feedline_temp_k <= self.feedline_chilled_threshold_k
+    }
+
+    pub fn update_conditioning(
+        &mut self,
+        dt_s: f64,
+        preset: RealismPreset,
+        axial_accel_m_s2: f64,
+        omega_norm_rad_s: f64,
+        settling_rcs_active: bool,
+        hull_temp_k: f64,
+        chamber_temp_k: f64,
+        engine_firing: bool,
+    ) {
+        if dt_s <= 0.0 {
+            return;
+        }
+        // 1. Settling pulse countdown & ullage dynamics
+        if self.settling_pulse_timer_s > 0.0 {
+            self.settling_pulse_timer_s = (self.settling_pulse_timer_s - dt_s).max(0.0);
+        }
+        let eff_accel = axial_accel_m_s2 + if settling_rcs_active || self.settling_pulse_timer_s > 0.0 { 0.08 } else { 0.0 };
+        if matches!(preset, RealismPreset::Simplified) {
+            self.ullage_settled = 1.0;
+        } else if eff_accel >= 0.005 {
+            let tau_settle = (6.0 / (eff_accel / 0.05).sqrt().clamp(0.5, 4.0)).max(1.5);
+            self.ullage_settled = 1.0 - (1.0 - self.ullage_settled) * (-dt_s / tau_settle).exp();
+        } else {
+            // Sloshes unsettled faster when vehicle tumbles/slews in zero-g.
+            let tau_unsettle = (180.0 / (1.0 + 18.0 * omega_norm_rad_s)).max(15.0);
+            self.ullage_settled *= (-dt_s / tau_unsettle).exp();
+        }
+
+        // 2. Feedline chilldown bleed vs ambient/soakback warming
+        if matches!(preset, RealismPreset::Simplified) {
+            self.feedline_temp_k = 110.0;
+            self.chilldown_active = false;
+        } else if engine_firing {
+            // Cryo prop flowing rapidly keeps feedline chilled near bulk LOX/LCH4 mean.
+            let target = 0.5 * (self.lox.temp_k + self.lch4.temp_k);
+            self.feedline_temp_k += (target - self.feedline_temp_k) * (1.0 - (-dt_s / 1.5).exp());
+            self.chilldown_active = false;
+        } else if self.chilldown_active {
+            let bleed_tot_rate = 0.18_f64; // kg/s combined bleed
+            let of = self.nominal_of_ratio;
+            let dm_lox = (bleed_tot_rate * of / (of + 1.0) * dt_s).min(self.lox.usable_liquid_kg(true));
+            let dm_lch4 = (bleed_tot_rate / (of + 1.0) * dt_s).min(self.lch4.usable_liquid_kg(true));
+            if dm_lox > 1e-6 && dm_lch4 > 1e-6 {
+                self.lox.liquid_kg -= dm_lox;
+                self.lch4.liquid_kg -= dm_lch4;
+                let target = 108.0;
+                self.feedline_temp_k += (target - self.feedline_temp_k) * (1.0 - (-dt_s / 3.8).exp());
+                if self.feedline_temp_k <= 115.0 {
+                    self.chilldown_active = false;
+                }
+            } else {
+                self.chilldown_active = false;
+            }
+        } else {
+            let soak_target = (0.75 * hull_temp_k + 0.25 * chamber_temp_k.min(480.0)).clamp(110.0, 320.0);
+            self.feedline_temp_k += (soak_target - self.feedline_temp_k) * (1.0 - (-dt_s / 600.0).exp());
+        }
+
+        // 3. Engine chamber restart thermal lockout hysteresis
+        if matches!(preset, RealismPreset::Realistic) {
+            if chamber_temp_k > 1950.0 {
+                self.thermal_lockout = true;
+            } else if chamber_temp_k < 1650.0 {
+                self.thermal_lockout = false;
+            }
+        } else {
+            self.thermal_lockout = false;
+        }
+    }
+
+    /// Evaluate and optionally consume LOX/LCH4 for a VR900 burn step.
+    pub fn consume_main_engine(
+        &mut self,
+        cmd_throttle: f64,
+        dt_s: f64,
+        preset: RealismPreset,
+        chamber_temp_k: f64,
+        bus_blackout: bool,
+    ) -> MainBurnResult {
+        let mut res = MainBurnResult {
+            actual_throttle: 0.0,
+            thrust_scale: 1.0,
+            mdot_lox_kg_s: 0.0,
+            mdot_lch4_kg_s: 0.0,
+            ignition_event: false,
+            flameout: false,
+            cavitation: false,
+            thermal_lockout: self.thermal_lockout,
+        };
+        let cmd = cmd_throttle.clamp(0.0, 1.0);
+        if cmd <= 0.005 || dt_s <= 0.0 {
+            self.engine_was_lit = false;
+            self.last_main_mdot_kg_s = 0.0;
+            self.cavitation_warning = false;
+            self.thrust_derate_factor = 1.0;
+            self.last_burn_reason = if self.thermal_lockout {
+                "THERMAL LOCK".to_owned()
+            } else {
+                "READY".to_owned()
+            };
+            return res;
+        }
+
+        if matches!(preset, RealismPreset::Realistic) && bus_blackout {
+            self.engine_was_lit = false;
+            self.last_burn_reason = "BUS BLACKOUT".to_owned();
+            return res;
+        }
+
+        if matches!(preset, RealismPreset::Realistic) && (self.thermal_lockout || chamber_temp_k > 1950.0) {
+            self.thermal_lockout = true;
+            self.engine_was_lit = false;
+            res.thermal_lockout = true;
+            self.last_burn_reason = "THERMAL LOCK".to_owned();
+            return res;
+        }
+
+        let enforce_res = !matches!(preset, RealismPreset::Simplified);
+        let lox_avail = self.lox.usable_liquid_kg(enforce_res);
+        let lch4_avail = self.lch4.usable_liquid_kg(enforce_res);
+        if lox_avail <= 1e-4 || lch4_avail <= 1e-4 {
+            self.engine_was_lit = false;
+            res.flameout = true;
+            self.last_burn_reason = "PROP DEPLETED".to_owned();
+            return res;
+        }
+
+        // Igniter budget on rising edge
+        if !self.engine_was_lit {
+            if matches!(preset, RealismPreset::Realistic) {
+                if self.igniters_remaining == 0 {
+                    res.flameout = true;
+                    self.last_burn_reason = "NO IGNITERS".to_owned();
+                    return res;
+                }
+                self.igniters_remaining -= 1;
+            }
+            res.ignition_event = true;
+            self.engine_was_lit = true;
+        }
+
+        // Derates: ullage settling, feedline chilldown, tank pressure
+        let mut derate = 1.0_f64;
+        let mut reason = "NOMINAL";
+        if matches!(preset, RealismPreset::Realistic) {
+            if self.ullage_settled < 0.35 {
+                res.cavitation = true;
+                self.cavitation_warning = true;
+                derate *= (0.25 + 1.5 * self.ullage_settled).clamp(0.25, 0.78);
+                reason = "ULLAGE CAVIT";
+            } else {
+                self.cavitation_warning = false;
+            }
+            if !self.is_chilled() {
+                let warm_excess = ((self.feedline_temp_k - self.feedline_chilled_threshold_k) / 100.0).clamp(0.0, 1.0);
+                derate *= 1.0 - 0.35 * warm_excess;
+                reason = "WARM FEEDLINE";
+            }
+            let p_min = self.lox.pressure_bar.min(self.lch4.pressure_bar);
+            if p_min < self.pressurization.min_feed_bar {
+                let p_fac = (p_min / self.pressurization.min_feed_bar).clamp(0.35, 1.0);
+                derate *= p_fac;
+                res.cavitation = true;
+                self.cavitation_warning = true;
+                reason = "LOW ULLAGE P";
+            }
+        } else {
+            self.cavitation_warning = false;
+        }
+
+        self.thrust_derate_factor = derate;
+        self.last_burn_reason = reason.to_owned();
+
+        let clamped_cmd = cmd.clamp(crate::constants::VR900_THROTTLE_MIN, 1.0);
+        let eff_thrust = clamped_cmd * self.main_max_thrust_n * derate;
+        let mdot_tot = eff_thrust / (self.main_isp_s * G0_M_S2);
+        let of = self.nominal_of_ratio;
+        let mdot_lox_req = mdot_tot * of / (of + 1.0);
+        let mdot_lch4_req = mdot_tot / (of + 1.0);
+
+        let scale_lox = if mdot_lox_req * dt_s > lox_avail {
+            lox_avail / (mdot_lox_req * dt_s)
+        } else {
+            1.0
+        };
+        let scale_lch4 = if mdot_lch4_req * dt_s > lch4_avail {
+            lch4_avail / (mdot_lch4_req * dt_s)
+        } else {
+            1.0
+        };
+        let scale = scale_lox.min(scale_lch4).clamp(0.0, 1.0);
+
+        let dm_lox = mdot_lox_req * dt_s * scale;
+        let dm_lch4 = mdot_lch4_req * dt_s * scale;
+        self.lox.liquid_kg = (self.lox.liquid_kg - dm_lox).max(0.0);
+        self.lch4.liquid_kg = (self.lch4.liquid_kg - dm_lch4).max(0.0);
+        if dm_lch4 > 1e-12 {
+            self.live_of_ratio = dm_lox / dm_lch4;
+        }
+        self.last_main_mdot_kg_s = (dm_lox + dm_lch4) / dt_s;
+
+        res.actual_throttle = clamped_cmd * derate * scale;
+        res.thrust_scale = derate * scale;
+        res.mdot_lox_kg_s = dm_lox / dt_s;
+        res.mdot_lch4_kg_s = dm_lch4 / dt_s;
+        res.flameout = scale < 0.01;
+        res
+    }
+
+    /// Filter 16-thruster RCS commands through the 4-quad latch valves (isolation & stuck-open faults)
+    /// and consume cold-gas helium propellant.
+    pub fn filter_and_consume_rcs(
+        &mut self,
+        rcs_throttle: &mut [f64],
+        max_thrust_per_nozzle_n: &[f64],
+        dt_s: f64,
+        preset: RealismPreset,
+        bus_blackout: bool,
+    ) -> (u16, f64, u64) {
+        let mut mask = 0u16;
+        let mut f_sum = 0.0_f64;
+        let mut pulses = 0u64;
+
+        for (i, u) in rcs_throttle.iter_mut().enumerate() {
+            let quad = (i / 4).min(3);
+            let valve = &self.rcs_quad_valves[quad];
+            if !valve.is_passing() || self.rcs_prop_kg <= 1e-6 {
+                *u = 0.0;
+                continue;
+            }
+            if (valve.is_forced_open() || self.rcs_quad_stuck_open[quad]) && i % 4 == 0 {
+                // Stuck-open thruster keeps firing even through blackout until its quad latch valve is closed.
+                *u = 1.0;
+            } else if matches!(preset, RealismPreset::Realistic) && bus_blackout {
+                *u = 0.0;
+            }
+            *u = u.clamp(0.0, 1.0);
+            if *u > 0.01 {
+                mask |= 1u16 << i;
+                pulses += 1;
+                let f_nozzle = max_thrust_per_nozzle_n.get(i).copied().unwrap_or(4.45);
+                f_sum += *u * f_nozzle;
+            }
+        }
+
+        // Leak flow when a quad manifold has a leak fault and its latch valve hasn't been closed.
+        let mut leak_mdot = 0.0_f64;
+        for q in &self.rcs_quad_valves {
+            if q.is_leaking() {
+                leak_mdot += 0.008; // 8 g/s leak until isolated
+            }
+        }
+
+        let thrust_mdot = if !matches!(preset, RealismPreset::Simplified) && f_sum > 0.0 {
+            f_sum / (self.rcs_isp_s * G0_M_S2)
+        } else {
+            0.0
+        };
+        let total_mdot = thrust_mdot + leak_mdot;
+        if dt_s > 0.0 && total_mdot > 0.0 {
+            let dm = (total_mdot * dt_s).min(self.rcs_prop_kg);
+            self.rcs_prop_kg = (self.rcs_prop_kg - dm).max(0.0);
+            self.last_rcs_mdot_kg_s = dm / dt_s;
+        } else {
+            self.last_rcs_mdot_kg_s = 0.0;
+        }
+        (mask, f_sum, pulses)
+    }
+
+    pub fn active_cryocooler_power_w(&self, breaker_closed: bool) -> f64 {
+        if self.cryocooler_equipped && self.cryocooler_enabled && breaker_closed {
+            self.cryocooler_power_w
+        } else {
+            0.0
+        }
+    }
+
+    pub fn active_cryocooler_cooling_w(&self, breaker_closed: bool) -> f64 {
+        if self.cryocooler_equipped && self.cryocooler_enabled && breaker_closed {
+            self.cryocooler_cooling_w
+        } else {
+            0.0
+        }
+    }
+}
