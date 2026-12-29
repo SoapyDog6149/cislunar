@@ -482,13 +482,186 @@ fn draw_fov_cone_3d(
     }
 }
 
-/// Render subtle 3D hover/selected wireframe highlights and (when enabled) the
-/// `Hardpoints & Gizmos` 3D debug overlay directly onto the flight viewport.
+/// Compact, readable gizmo label tag for F8 Hardpoints & Gizmos overlay.
+fn compact_gizmo_tag(id: &str) -> String {
+    match id {
+        "tank_lox" | "tank_lox_main" => "LOX".to_owned(),
+        "tank_lch4" | "tank_lch4_main" => "LCH4".to_owned(),
+        "copv_he" | "copv_he_press" => "He".to_owned(),
+        "tank_rcs_he" => "GHe".to_owned(),
+        "rcs_q0" => "Q0".to_owned(),
+        "rcs_q1" => "Q1".to_owned(),
+        "rcs_q2" => "Q2".to_owned(),
+        "rcs_q3" => "Q3".to_owned(),
+        "lidar_trn" => "LiDAR".to_owned(),
+        "radar_alt" => "Radar".to_owned(),
+        "cam_hazard" => "HazCam".to_owned(),
+        "cam_scalpss" => "SCALPSS".to_owned(),
+        "st_a" | "star_tracker_a" => "ST-A".to_owned(),
+        "st_b" | "star_tracker_b" => "ST-B".to_owned(),
+        "rad_bus" | "radiator_aft" => "RAD-B".to_owned(),
+        "rad_wing_stbd" => "RAD-W".to_owned(),
+        "mli_stbd_dorsal" => "MLI+XD".to_owned(),
+        "mli_stbd_ventral" => "MLI+XV".to_owned(),
+        "mli_ventral_upper" => "MLI-YU".to_owned(),
+        "mli_top" => "MLI+Z".to_owned(),
+        "mli_aft" => "MLI-Z".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Check if an exterior normal in body frame faces toward the camera (true = front hemisphere / visible).
+fn faces_camera(
+    pos_body: [f64; 3],
+    normal_body: [f64; 3],
+    flight: &LiveFlightSession,
+) -> bool {
+    let (be, bn, bu) = flight.last_craft_basis;
+    let pw = [
+        flight.last_craft_pos_mci[0] + be[0] * pos_body[0] + bn[0] * pos_body[1] + bu[0] * pos_body[2],
+        flight.last_craft_pos_mci[1] + be[1] * pos_body[0] + bn[1] * pos_body[1] + bu[1] * pos_body[2],
+        flight.last_craft_pos_mci[2] + be[2] * pos_body[0] + bn[2] * pos_body[1] + bu[2] * pos_body[2],
+    ];
+    let to_eye = DVec3::new(
+        flight.last_eye_mci[0] - pw[0],
+        flight.last_eye_mci[1] - pw[1],
+        flight.last_eye_mci[2] - pw[2],
+    )
+    .normalize_or_zero();
+    let nw = DVec3::new(
+        be[0] * normal_body[0] + bn[0] * normal_body[1] + bu[0] * normal_body[2],
+        be[1] * normal_body[0] + bn[1] * normal_body[1] + bu[1] * normal_body[2],
+        be[2] * normal_body[0] + bn[2] * normal_body[1] + bu[2] * normal_body[2],
+    )
+    .normalize_or_zero();
+    nw.dot(to_eye) > -0.12
+}
+
+/// Place a compact gizmo label with greedy 2D non-overlapping box avoidance + leader line.
+fn place_decluttered_label(
+    painter: &egui::Painter,
+    placed: &mut Vec<Rect>,
+    viewport_rect: Rect,
+    anchor: Pos2,
+    text: &str,
+    font_size: f32,
+    col: Color32,
+    allow_drop: bool,
+) {
+    let char_w = font_size * 0.65;
+    let box_w = (text.len() as f32 * char_w + 8.0).max(22.0);
+    let box_h = font_size + 4.0;
+    let offsets = [
+        Vec2::new(12.0, -box_h * 0.5 - 3.0),
+        Vec2::new(12.0, 6.0),
+        Vec2::new(-box_w - 12.0, -box_h * 0.5 - 3.0),
+        Vec2::new(-box_w - 12.0, 6.0),
+        Vec2::new(-box_w * 0.5, -box_h - 14.0),
+        Vec2::new(-box_w * 0.5, 14.0),
+        Vec2::new(26.0, -box_h - 12.0),
+        Vec2::new(-box_w - 26.0, -box_h - 12.0),
+        Vec2::new(26.0, 16.0),
+        Vec2::new(-box_w - 26.0, 16.0),
+        Vec2::new(42.0, -box_h * 0.5),
+        Vec2::new(-box_w - 42.0, -box_h * 0.5),
+    ];
+    let safe_vp = viewport_rect.shrink2(Vec2::new(8.0, 36.0));
+    let mut chosen: Option<Rect> = None;
+    for off in offsets {
+        let r = Rect::from_min_size(anchor + off, Vec2::new(box_w, box_h));
+        if !safe_vp.contains_rect(r) {
+            continue;
+        }
+        let expanded = r.expand(4.0);
+        if !placed.iter().any(|p| p.intersects(expanded)) {
+            chosen = Some(r);
+            break;
+        }
+    }
+    let Some(r) = chosen.or_else(|| {
+        if allow_drop {
+            None
+        } else {
+            Some(Rect::from_min_size(
+                anchor + Vec2::new(10.0, -box_h * 0.5),
+                Vec2::new(box_w, box_h),
+            ))
+        }
+    }) else {
+        return;
+    };
+    placed.push(r);
+
+    // Subtle dark pill backing + leader line back to anchor when shifted > 10 px.
+    let nearest = Pos2::new(
+        anchor.x.clamp(r.left(), r.right()),
+        anchor.y.clamp(r.top(), r.bottom()),
+    );
+    if (nearest - anchor).length() > 8.0 {
+        painter.line_segment(
+            [anchor, nearest],
+            Stroke::new(0.85, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 145)),
+        );
+    }
+    painter.rect_filled(
+        r,
+        CornerRadius::same(1),
+        Color32::from_rgba_unmultiplied(20, 22, 20, 185),
+    );
+    painter.text(
+        Pos2::new(r.left() + 3.0, r.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::monospace(font_size),
+        col,
+    );
+}
+
+fn thermal_heatmap_color(t_k: f64) -> Color32 {
+    let t = t_k.clamp(80.0, 460.0);
+    if t < 160.0 {
+        let u = ((t - 80.0) / 80.0) as f32;
+        Color32::from_rgb(
+            (58.0 + u * 30.0) as u8,
+            (132.0 + u * 90.0) as u8,
+            246,
+        )
+    } else if t < 270.0 {
+        let u = ((t - 160.0) / 110.0) as f32;
+        Color32::from_rgb(
+            (88.0 + u * 32.0) as u8,
+            (222.0 - u * 10.0) as u8,
+            (246.0 - u * 110.0) as u8,
+        )
+    } else if t < 350.0 {
+        let u = ((t - 270.0) / 80.0) as f32;
+        Color32::from_rgb(
+            (120.0 + u * 124.0) as u8,
+            (212.0 - u * 44.0) as u8,
+            (136.0 - u * 72.0) as u8,
+        )
+    } else {
+        let u = ((t - 350.0) / 110.0) as f32;
+        Color32::from_rgb(
+            (244.0 + u * 11.0).min(255.0) as u8,
+            (168.0 - u * 104.0).max(52.0) as u8,
+            (64.0 - u * 20.0).max(40.0) as u8,
+        )
+    }
+}
+
+/// Render subtle 3D hover/selected wireframe highlights and optional debug overlays:
+/// - `F8`: `Hardpoints & Gizmos` (outward RCS arrows, CoM, tanks, HGA, sensor FOVs, de-cluttered labels)
+/// - `F6`: `Force / Torque Vectors` (main thrust, RCS net force/torque, CoM, gravity)
+/// - `F7`: `Thermal Heatmap` (color-coded node wireframes & temperature badges)
+#[allow(clippy::too_many_arguments)]
 pub fn draw_3d_overlays(
     painter: &egui::Painter,
     viewport_rect: Rect,
     flight: &LiveFlightSession,
     show_hardpoint_gizmos: bool,
+    show_force_torque_vectors: bool,
+    show_thermal_overlay: bool,
     hovered_id: Option<&str>,
     selected_id: Option<&str>,
     selected_show_fov_cone: bool,
@@ -577,20 +750,219 @@ pub fn draw_3d_overlays(
         }
     }
 
+    let mut placed_labels: Vec<Rect> = Vec::with_capacity(40);
+
+    // 2. F6 — Force / Torque Vector Overlay.
+    if show_force_torque_vectors {
+        let live_cg = flight
+            .sim
+            .vehicle_systems()
+            .map(|s| s.mass_ledger.cg_body_m)
+            .unwrap_or([0.0, 0.0, 0.12]);
+        let telem = flight.current_telem();
+        let thrust_n: f64 = telem.throttle * pkg.systems.engine.max_thrust_n;
+        if let Some((sp, _)) = project_body_point(
+            live_cg,
+            flight.last_craft_pos_mci,
+            flight.last_craft_basis,
+            flight.last_eye_mci,
+            flight.last_view_proj,
+            viewport_rect,
+        ) {
+            let c = Color32::from_rgb(112, 232, 138);
+            painter.circle_stroke(sp, 7.0, Stroke::new(1.8, c));
+            place_decluttered_label(painter, &mut placed_labels, viewport_rect, sp, "CoM", 9.5, c, false);
+        }
+        // Main engine thrust force vector (+Z body direction scaled by throttle).
+        if thrust_n > 1.0 {
+            let len_m = (0.7 + (thrust_n / 4_000.0) * 1.9).clamp(0.7, 2.8);
+            draw_arrow_3d(
+                painter,
+                live_cg,
+                [0.0, 0.0, 1.0],
+                len_m,
+                flight,
+                viewport_rect,
+                Stroke::new(2.2, Color32::from_rgb(248, 152, 66)),
+            );
+            if let Some((tip, _)) = project_body_point(
+                [live_cg[0], live_cg[1], live_cg[2] + len_m],
+                flight.last_craft_pos_mci,
+                flight.last_craft_basis,
+                flight.last_eye_mci,
+                flight.last_view_proj,
+                viewport_rect,
+            ) {
+                place_decluttered_label(
+                    painter,
+                    &mut placed_labels,
+                    viewport_rect,
+                    tip,
+                    &format!("F_main {:.2} kN", thrust_n * 1e-3),
+                    9.0,
+                    Color32::from_rgb(248, 172, 92),
+                    false,
+                );
+            }
+        }
+        // Net RCS force & torque vector from currently firing thrusters.
+        let rcs_mask = flight.rcs_pulse.active_mask;
+        let mut net_f = DVec3::ZERO;
+        let mut net_tau = DVec3::ZERO;
+        let cg_v = DVec3::from_array(live_cg);
+        for (idx, th) in pkg.systems.rcs_thrusters.iter().enumerate() {
+            if idx < 16 && ((rcs_mask >> idx) & 1) != 0 {
+                let f = DVec3::from_array(th.thrust_dir_body) * th.max_thrust_n;
+                let r = DVec3::from_array(th.pos_body_m) - cg_v;
+                net_f += f;
+                net_tau += r.cross(f);
+            }
+        }
+        if net_f.length() > 0.1 {
+            let d = net_f.normalize();
+            let len = (0.5 + net_f.length() * 0.04).clamp(0.5, 2.0);
+            draw_arrow_3d(
+                painter,
+                live_cg,
+                d.to_array(),
+                len,
+                flight,
+                viewport_rect,
+                Stroke::new(2.0, Color32::from_rgb(108, 224, 248)),
+            );
+            if let Some((tip, _)) = project_body_point(
+                (cg_v + d * len).to_array(),
+                flight.last_craft_pos_mci,
+                flight.last_craft_basis,
+                flight.last_eye_mci,
+                flight.last_view_proj,
+                viewport_rect,
+            ) {
+                place_decluttered_label(
+                    painter,
+                    &mut placed_labels,
+                    viewport_rect,
+                    tip,
+                    &format!("F_rcs {:.1} N", net_f.length()),
+                    9.0,
+                    Color32::from_rgb(108, 224, 248),
+                    false,
+                );
+            }
+        }
+        if net_tau.length() > 0.1 {
+            let d = net_tau.normalize();
+            let len = (0.5 + net_tau.length() * 0.03).clamp(0.5, 1.8);
+            draw_arrow_3d(
+                painter,
+                live_cg,
+                d.to_array(),
+                len,
+                flight,
+                viewport_rect,
+                Stroke::new(1.8, Color32::from_rgb(220, 128, 246)),
+            );
+            if let Some((tip, _)) = project_body_point(
+                (cg_v + d * len).to_array(),
+                flight.last_craft_pos_mci,
+                flight.last_craft_basis,
+                flight.last_eye_mci,
+                flight.last_view_proj,
+                viewport_rect,
+            ) {
+                place_decluttered_label(
+                    painter,
+                    &mut placed_labels,
+                    viewport_rect,
+                    tip,
+                    &format!("τ {:.1} N·m", net_tau.length()),
+                    9.0,
+                    Color32::from_rgb(220, 128, 246),
+                    false,
+                );
+            }
+        }
+        // Gravity vector (downward in MCI projected into craft body frame).
+        let (be, bn, bu) = flight.last_craft_basis;
+        let g_mci = (-DVec3::from_array(flight.last_craft_pos_mci)).normalize_or_zero();
+        let g_body = [
+            g_mci.dot(DVec3::from_array(be)),
+            g_mci.dot(DVec3::from_array(bn)),
+            g_mci.dot(DVec3::from_array(bu)),
+        ];
+        draw_arrow_3d(
+            painter,
+            live_cg,
+            g_body,
+            1.25,
+            flight,
+            viewport_rect,
+            Stroke::new(1.4, Color32::from_rgba_unmultiplied(180, 186, 194, 210)),
+        );
+    }
+
+    // 3. F7 — Thermal Heatmap Overlay.
+    if show_thermal_overlay {
+        if let Some(sys) = flight.sim.vehicle_systems() {
+            let thermal_anchors: &[(&str, ThermalNodeId, [f64; 3], [f64; 3])] = &[
+                ("LOX", ThermalNodeId::LoxTank, [0.0, 0.25, 0.10], [0.35, 0.35, 0.55]),
+                ("LCH4", ThermalNodeId::Lch4Tank, [0.0, -0.25, 0.10], [0.35, 0.35, 0.55]),
+                ("He", ThermalNodeId::CopvHe, [0.32, 0.0, 0.65], [0.18, 0.18, 0.22]),
+                ("AVIONICS", ThermalNodeId::AvionicsBay, [0.0, 0.0, 1.05], [0.36, 0.36, 0.22]),
+                ("BAT", ThermalNodeId::BatteryPack, [-0.30, 0.0, 0.90], [0.20, 0.20, 0.18]),
+                ("SOLAR", ThermalNodeId::SolarArrays, [0.0, 0.0, 1.72], [0.65, 0.65, 0.08]),
+                ("VR900", ThermalNodeId::Vr900Chamber, pkg.systems.engine.exit_body_m, [0.24, 0.24, 0.34]),
+                ("HULL", ThermalNodeId::OuterHullMli, [0.75, 0.0, 0.25], [0.16, 0.42, 0.65]),
+            ];
+            for &(lbl, node_id, pos, half) in thermal_anchors {
+                let t_k = sys.thermal.temp_k(node_id);
+                let col = thermal_heatmap_color(t_k);
+                draw_wireframe_box_3d(
+                    painter,
+                    pos,
+                    half,
+                    flight,
+                    viewport_rect,
+                    Stroke::new(1.4, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 210)),
+                );
+                if let Some((sp, _)) = project_body_point(
+                    pos,
+                    flight.last_craft_pos_mci,
+                    flight.last_craft_basis,
+                    flight.last_eye_mci,
+                    flight.last_view_proj,
+                    viewport_rect,
+                ) {
+                    place_decluttered_label(
+                        painter,
+                        &mut placed_labels,
+                        viewport_rect,
+                        sp,
+                        &format!("{lbl} {:.0}K", t_k),
+                        9.0,
+                        col,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
     if !show_hardpoint_gizmos {
         return;
     }
 
-    // 2. Full `Hardpoints & Gizmos` 3D debug overlay (anchored 1:1 to hardpoints.toml / systems.toml).
+    // 4. F8 — Full `Hardpoints & Gizmos` 3D debug overlay (anchored 1:1 to hardpoints.toml / systems.toml,
+    //    with outward-only RCS nozzles, back-hemisphere culling, and greedy label de-overlap).
     let rcs_mask = flight.rcs_pulse.active_mask;
 
-    // 2a. RCS nozzle dots + outward plume/thrust arrows (light up brighter when firing).
+    // 4a. RCS nozzle dots + outward plume/thrust arrows (light up brighter when firing).
     for (idx, th) in pkg.systems.rcs_thrusters.iter().enumerate() {
         let firing = idx < 16 && ((rcs_mask >> idx) & 1) != 0;
         let col = if firing {
             Color32::from_rgb(255, 216, 92)
         } else {
-            Color32::from_rgba_unmultiplied(128, 214, 246, 210)
+            Color32::from_rgba_unmultiplied(128, 214, 246, 215)
         };
         if let Some((sp, _)) = project_body_point(
             th.pos_body_m,
@@ -612,13 +984,17 @@ pub fn draw_3d_overlays(
             painter,
             th.pos_body_m,
             exhaust_dir,
-            if firing { 0.62 } else { 0.34 },
+            if firing { 0.62 } else { 0.36 },
             flight,
             viewport_rect,
-            Stroke::new(if firing { 2.0 } else { 1.15 }, col),
+            Stroke::new(if firing { 2.0 } else { 1.2 }, col),
         );
     }
     for qcomp in pkg.hardpoints.by_category(ComponentCategory::RcsQuad) {
+        let outward_hint = [qcomp.pos_body_m[0], qcomp.pos_body_m[1], 0.0];
+        if !faces_camera(qcomp.pos_body_m, outward_hint, flight) {
+            continue;
+        }
         if let Some((sp, _)) = project_body_point(
             qcomp.pos_body_m,
             flight.last_craft_pos_mci,
@@ -627,41 +1003,26 @@ pub fn draw_3d_overlays(
             flight.last_view_proj,
             viewport_rect,
         ) {
-            painter.text(
-                sp + Vec2::new(6.0, -5.0),
-                Align2::LEFT_BOTTOM,
-                &qcomp.id,
-                FontId::monospace(9.5),
+            place_decluttered_label(
+                painter,
+                &mut placed_labels,
+                viewport_rect,
+                sp,
+                &compact_gizmo_tag(&qcomp.id),
+                9.0,
                 Color32::from_rgb(166, 224, 248),
+                true,
             );
         }
     }
 
-    // 2b. Live CoM (green crosshair) vs Dry CoM (muted grey) + internal tank centroid spheres.
+    // 4b. Live CoM (green crosshair) vs Dry CoM (muted grey) + internal tank centroid spheres.
     let dry_cg = [0.0, 0.0, pkg.manifest.z_dry_m];
     let live_cg = flight
         .sim
         .vehicle_systems()
         .map(|s| s.mass_ledger.cg_body_m)
         .unwrap_or([0.0, 0.0, 0.12]);
-    if let Some((sp, _)) = project_body_point(
-        dry_cg,
-        flight.last_craft_pos_mci,
-        flight.last_craft_basis,
-        flight.last_eye_mci,
-        flight.last_view_proj,
-        viewport_rect,
-    ) {
-        let c = Color32::from_rgba_unmultiplied(180, 184, 190, 190);
-        painter.circle_stroke(sp, 5.5, Stroke::new(1.1, c));
-        painter.text(
-            sp + Vec2::new(7.0, 6.0),
-            Align2::LEFT_TOP,
-            "Dry CoM",
-            FontId::monospace(9.0),
-            c,
-        );
-    }
     if let Some((sp, _)) = project_body_point(
         live_cg,
         flight.last_craft_pos_mci,
@@ -674,13 +1035,19 @@ pub fn draw_3d_overlays(
         painter.circle_stroke(sp, 6.5, Stroke::new(1.6, c));
         painter.line_segment([sp + Vec2::new(-9.0, 0.0), sp + Vec2::new(9.0, 0.0)], Stroke::new(1.3, c));
         painter.line_segment([sp + Vec2::new(0.0, -9.0), sp + Vec2::new(0.0, 9.0)], Stroke::new(1.3, c));
-        painter.text(
-            sp + Vec2::new(9.0, -6.0),
-            Align2::LEFT_BOTTOM,
-            "CoM",
-            FontId::monospace(10.0),
-            c,
-        );
+        place_decluttered_label(painter, &mut placed_labels, viewport_rect, sp, "CoM", 9.5, c, false);
+    }
+    if let Some((sp, _)) = project_body_point(
+        dry_cg,
+        flight.last_craft_pos_mci,
+        flight.last_craft_basis,
+        flight.last_eye_mci,
+        flight.last_view_proj,
+        viewport_rect,
+    ) {
+        let c = Color32::from_rgba_unmultiplied(180, 184, 190, 190);
+        painter.circle_stroke(sp, 5.0, Stroke::new(1.1, c));
+        place_decluttered_label(painter, &mut placed_labels, viewport_rect, sp, "DryCoM", 8.5, c, true);
     }
     for comp in pkg.hardpoints.components.iter().filter(|c| {
         matches!(c.category, ComponentCategory::Tank | ComponentCategory::Copv)
@@ -694,25 +1061,28 @@ pub fn draw_3d_overlays(
             viewport_rect,
         ) {
             let col = if comp.id.contains("lox") {
-                Color32::from_rgba_unmultiplied(92, 196, 246, 200)
+                Color32::from_rgba_unmultiplied(92, 196, 246, 215)
             } else if comp.id.contains("lch4") {
-                Color32::from_rgba_unmultiplied(244, 154, 72, 200)
+                Color32::from_rgba_unmultiplied(244, 154, 72, 215)
             } else {
-                Color32::from_rgba_unmultiplied(198, 146, 236, 195)
+                Color32::from_rgba_unmultiplied(198, 146, 236, 210)
             };
-            painter.circle_stroke(sp, 8.0, Stroke::new(1.2, col));
+            painter.circle_stroke(sp, 7.5, Stroke::new(1.2, col));
             painter.circle_filled(sp, 2.2, col);
-            painter.text(
-                sp + Vec2::new(9.0, 0.0),
-                Align2::LEFT_CENTER,
-                &comp.id,
-                FontId::monospace(9.0),
+            place_decluttered_label(
+                painter,
+                &mut placed_labels,
+                viewport_rect,
+                sp,
+                &compact_gizmo_tag(&comp.id),
+                8.5,
                 col,
+                true,
             );
         }
     }
 
-    // 2c. Main Engine nozzle + PRV vent arrows.
+    // 4c. Main Engine nozzle + PRV vent arrows.
     draw_arrow_3d(
         painter,
         pkg.systems.engine.exit_body_m,
@@ -736,7 +1106,7 @@ pub fn draw_3d_overlays(
         }
     }
 
-    // 2d. HGA boresight line + dish marker.
+    // 4d. HGA boresight line + dish marker.
     let hga_pos = pkg.systems.comms.hga_pos_body_m;
     let hga_bore = pkg.systems.comms.hga_boresight_body;
     draw_arrow_3d(
@@ -757,16 +1127,10 @@ pub fn draw_3d_overlays(
         viewport_rect,
     ) {
         painter.circle_stroke(sp, 5.0, Stroke::new(1.4, ACCENT_ICE));
-        painter.text(
-            sp + Vec2::new(7.0, -6.0),
-            Align2::LEFT_BOTTOM,
-            "HGA",
-            FontId::monospace(9.5),
-            ACCENT_ICE,
-        );
+        place_decluttered_label(painter, &mut placed_labels, viewport_rect, sp, "HGA", 9.0, ACCENT_ICE, false);
     }
 
-    // 2e. Sensor FOV cones (LiDAR, Radar, Optical Cameras, Star Trackers).
+    // 4e. Sensor FOV cones (LiDAR, Radar, Optical Cameras, Star Trackers) with front-face label filter.
     for s in &pkg.systems.sensors {
         if s.kind == sim::craft::SensorDefKind::Imu {
             continue;
@@ -788,25 +1152,30 @@ pub fn draw_3d_overlays(
             viewport_rect,
             col,
         );
-        if let Some((sp, _)) = project_body_point(
-            s.pos_body_m,
-            flight.last_craft_pos_mci,
-            flight.last_craft_basis,
-            flight.last_eye_mci,
-            flight.last_view_proj,
-            viewport_rect,
-        ) {
-            painter.text(
-                sp + Vec2::new(4.0, 4.0),
-                Align2::LEFT_TOP,
-                &s.id,
-                FontId::monospace(8.5),
-                col,
-            );
+        if faces_camera(s.pos_body_m, s.boresight_body, flight) {
+            if let Some((sp, _)) = project_body_point(
+                s.pos_body_m,
+                flight.last_craft_pos_mci,
+                flight.last_craft_basis,
+                flight.last_eye_mci,
+                flight.last_view_proj,
+                viewport_rect,
+            ) {
+                place_decluttered_label(
+                    painter,
+                    &mut placed_labels,
+                    viewport_rect,
+                    sp,
+                    &compact_gizmo_tag(&s.id),
+                    8.5,
+                    col,
+                    true,
+                );
+            }
         }
     }
 
-    // 2f. Solar panel outward normals.
+    // 4f. Solar panel outward normals.
     for sp_def in &pkg.systems.solar_panels {
         draw_arrow_3d(
             painter,
@@ -819,10 +1188,15 @@ pub fn draw_3d_overlays(
         );
     }
 
-    // 2g. Subtle MLI / Radiator face tags + landing footpad dots.
+    // 4g. Subtle MLI / Radiator face tags (front-facing only, dropped if crowded) + landing footpad dots.
     for comp in &pkg.hardpoints.components {
         match comp.category {
             ComponentCategory::MliFace | ComponentCategory::Radiator => {
+                if let Some(dir) = comp.dir_body {
+                    if !faces_camera(comp.pos_body_m, dir, flight) {
+                        continue;
+                    }
+                }
                 if let Some((sp, _)) = project_body_point(
                     comp.pos_body_m,
                     flight.last_craft_pos_mci,
@@ -832,17 +1206,20 @@ pub fn draw_3d_overlays(
                     viewport_rect,
                 ) {
                     let col = if comp.category == ComponentCategory::Radiator {
-                        Color32::from_rgba_unmultiplied(154, 216, 238, 180)
+                        Color32::from_rgba_unmultiplied(154, 216, 238, 195)
                     } else {
-                        Color32::from_rgba_unmultiplied(228, 192, 118, 155)
+                        Color32::from_rgba_unmultiplied(228, 192, 118, 175)
                     };
                     painter.circle_filled(sp, 2.0, col);
-                    painter.text(
-                        sp + Vec2::new(4.0, -3.0),
-                        Align2::LEFT_BOTTOM,
-                        &comp.id,
-                        FontId::monospace(8.0),
+                    place_decluttered_label(
+                        painter,
+                        &mut placed_labels,
+                        viewport_rect,
+                        sp,
+                        &compact_gizmo_tag(&comp.id),
+                        8.0,
                         col,
+                        true,
                     );
                 }
             }
@@ -1255,7 +1632,10 @@ fn draw_category_telemetry(
                 let rcs_kg = sys_opt.map(|s| s.propulsion.rcs_prop_kg).unwrap_or(14.0);
                 let th_def = pkg.systems.rcs_thrusters.iter().find(|t| t.quad_index as usize == q);
                 let f_n = th_def.map(|t| t.max_thrust_n).unwrap_or(22.0);
-                let isp = th_def.map(|t| t.isp_s).unwrap_or(160.0);
+                let isp = sys_opt
+                    .map(|s| s.propulsion.rcs_live_isp_s)
+                    .or_else(|| th_def.map(|t| t.isp_s))
+                    .unwrap_or(160.0);
                 let cg = sys_opt
                     .map(|s| s.mass_ledger.cg_body_m)
                     .unwrap_or([0.0, 0.0, 0.12]);
@@ -1332,12 +1712,13 @@ fn draw_category_telemetry(
             let thr = flight.effective_throttle();
             let gp = flight.tvc.pitch_rad.to_degrees();
             let gy = flight.tvc.yaw_rad.to_degrees();
-            let (thrust_n, of_r, isp, bell_k, feed_k, ign_left, ign_max, starts, tvc_w, chilled) =
+            let (thrust_n, of_r, isp, bell_k, feed_k, ign_left, ign_max, starts, tvc_w, chilled, pc_bar, tc_k, c_star, eta_c, mdot) =
                 if let Some(sys) = flight.sim.vehicle_systems() {
+                    let comb = &sys.propulsion.last_combustion;
                     (
                         thr as f64 * sys.propulsion.main_max_thrust_n * sys.propulsion.thrust_derate_factor,
                         sys.propulsion.live_of_ratio,
-                        sys.propulsion.main_isp_s,
+                        comb.isp_s.max(sys.propulsion.main_isp_s * 0.5),
                         sys.thermal.temp_k(ThermalNodeId::Vr900Chamber),
                         sys.propulsion.feedline_temp_k,
                         sys.propulsion.igniters_remaining,
@@ -1345,6 +1726,11 @@ fn draw_category_telemetry(
                         sys.health.wear.engine_ignitions,
                         sys.eps.tvc_actuation_w,
                         sys.propulsion.is_chilled(),
+                        sys.propulsion.chamber_pressure_bar,
+                        comb.t_chamber_k,
+                        comb.c_star_m_s,
+                        comb.eta_c_star,
+                        sys.propulsion.last_main_mdot_kg_s,
                     )
                 } else {
                     (
@@ -1358,6 +1744,11 @@ fn draw_category_telemetry(
                         0,
                         0.0,
                         true,
+                        0.0,
+                        3450.0,
+                        1825.0,
+                        0.97,
+                        0.0,
                     )
                 };
             kv_row(
@@ -1366,7 +1757,9 @@ fn draw_category_telemetry(
                 &format!("{:.0}% · {:.2} kN", thr * 100.0, thrust_n / 1000.0),
                 if thr > 0.01 { ACCENT_WARN } else { TEXT_HI },
             );
-            kv_row(ui, "O/F · Isp", &format!("{:.2} · {:.0} s", of_r, isp), TEXT_HI);
+            kv_row(ui, "O/F · Isp · ṁ", &format!("{:.2} · {:.0}s · {:.2}kg/s", of_r, isp, mdot), TEXT_HI);
+            kv_row(ui, "CEA Pc / Tc", &format!("{:.1} bar · {:.0} K", pc_bar, tc_k), ACCENT_ICE);
+            kv_row(ui, "c* / η_c*", &format!("{:.0} m/s · {:.1}%", c_star, eta_c * 100.0), TEXT_MID);
             kv_row(
                 ui,
                 "TVC P/Y · Draw",

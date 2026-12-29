@@ -1037,7 +1037,7 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
         let mut t = self.last_telem;
         for _ in 0..n {
             t = self.step_200hz();
-            if self.phase == PdiPhase::Crashed || (self.phase == PdiPhase::LandedRest && !self.manual_input.active) {
+            if self.phase == PdiPhase::LandedRest && !self.manual_input.active {
                 break;
             }
         }
@@ -2203,6 +2203,9 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             self.last_telem.rcs_firing = 0;
             self.last_telem.pos_mci = p;
             self.last_telem.vel_mci = [0.0; 3];
+        }
+        if let Some(ref mut sys) = self.systems {
+            sys.flight_computer.current_situation = "LOSS OF VEHICLE".to_owned();
         }
         self.last_telem
     }

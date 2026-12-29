@@ -610,6 +610,164 @@ impl Default for AudioProfile {
     }
 }
 
+/// Spectral mode for a simulated onboard camera sensor (`sensors.toml`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraSpectralMode {
+    Mono,
+    Rgb,
+    Lwir,
+}
+
+/// Per-camera optical & detector specification loaded from `crafts/<id>/sensors.toml`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CameraOpticalProfile {
+    pub id: String,
+    pub hardpoint_id: String,
+    pub label: String,
+    pub res_w: u32,
+    pub res_h: u32,
+    pub hfov_deg: f64,
+    pub vfov_deg: f64,
+    pub pixel_pitch_um: f64,
+    pub spectral_mode: CameraSpectralMode,
+    pub quantum_efficiency: f64,
+    pub read_noise_e: f64,
+    pub full_well_e: f64,
+    pub dark_current_ref_e_s: f64,
+    pub dark_current_ref_temp_k: f64,
+    pub dynamic_range_db: f64,
+    pub auto_exposure: bool,
+    pub k1_distortion: f64,
+    pub k2_distortion: f64,
+    pub chromatic_aberration_px: f64,
+    pub vignetting: f64,
+    pub hot_pixel_frac: f64,
+    pub dead_pixel_frac: f64,
+    pub sun_bloom_keepout_deg: f64,
+    pub dust_backscatter_alt_m: f64,
+}
+
+/// Per-craft IMU noise & drift parameters (`sensors.toml`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImuNoiseProfile {
+    pub gyro_bias_deg_hr: f64,
+    pub gyro_arw_deg_sqrt_hr: f64,
+    pub accel_bias_mg: f64,
+    pub accel_vrw_mps_sqrt_hr: f64,
+    pub quantization_rad_s: f64,
+    pub temp_drift_ppm_k: f64,
+    pub lever_arm_body_m: [f64; 3],
+}
+
+impl Default for ImuNoiseProfile {
+    fn default() -> Self {
+        Self {
+            gyro_bias_deg_hr: 0.08,
+            gyro_arw_deg_sqrt_hr: 0.015,
+            accel_bias_mg: 0.12,
+            accel_vrw_mps_sqrt_hr: 0.025,
+            quantization_rad_s: 1.5e-5,
+            temp_drift_ppm_k: 18.0,
+            lever_arm_body_m: [0.06, -0.05, 0.92],
+        }
+    }
+}
+
+/// Per-craft LiDAR/Radar noise & plume-dust dropout thresholds (`sensors.toml`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RangeSensorNoiseProfile {
+    pub lidar_noise_m_at_1km: f64,
+    pub radar_noise_m_at_1km: f64,
+    pub dust_dropout_alt_m: f64,
+    pub dust_dropout_throttle: f64,
+}
+
+impl Default for RangeSensorNoiseProfile {
+    fn default() -> Self {
+        Self {
+            lidar_noise_m_at_1km: 0.18,
+            radar_noise_m_at_1km: 0.65,
+            dust_dropout_alt_m: 20.0,
+            dust_dropout_throttle: 0.18,
+        }
+    }
+}
+
+/// Root structure of `crafts/<craft_id>/sensors.toml`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SensorsProfileFile {
+    #[serde(default)]
+    pub imu: ImuNoiseProfile,
+    #[serde(default)]
+    pub range: RangeSensorNoiseProfile,
+    #[serde(default)]
+    pub cameras: Vec<CameraOpticalProfile>,
+}
+
+impl Default for SensorsProfileFile {
+    fn default() -> Self {
+        Self {
+            imu: ImuNoiseProfile::default(),
+            range: RangeSensorNoiseProfile::default(),
+            cameras: vec![
+                CameraOpticalProfile {
+                    id: "cam_hazard".to_owned(),
+                    hardpoint_id: "cam_hazard".to_owned(),
+                    label: "Hazard Nav Cam (Mono)".to_owned(),
+                    res_w: 1024,
+                    res_h: 1024,
+                    hfov_deg: 68.0,
+                    vfov_deg: 54.0,
+                    pixel_pitch_um: 5.5,
+                    spectral_mode: CameraSpectralMode::Mono,
+                    quantum_efficiency: 0.64,
+                    read_noise_e: 11.0,
+                    full_well_e: 14_500.0,
+                    dark_current_ref_e_s: 3.2,
+                    dark_current_ref_temp_k: 293.0,
+                    dynamic_range_db: 62.0,
+                    auto_exposure: true,
+                    k1_distortion: -0.14,
+                    k2_distortion: 0.03,
+                    chromatic_aberration_px: 0.4,
+                    vignetting: 0.28,
+                    hot_pixel_frac: 0.0012,
+                    dead_pixel_frac: 0.0005,
+                    sun_bloom_keepout_deg: 24.0,
+                    dust_backscatter_alt_m: 20.0,
+                },
+                CameraOpticalProfile {
+                    id: "cam_scalpss".to_owned(),
+                    hardpoint_id: "cam_scalpss".to_owned(),
+                    label: "SCALPSS Plume Cam (RGB)".to_owned(),
+                    res_w: 1280,
+                    res_h: 960,
+                    hfov_deg: 82.0,
+                    vfov_deg: 62.0,
+                    pixel_pitch_um: 3.75,
+                    spectral_mode: CameraSpectralMode::Rgb,
+                    quantum_efficiency: 0.56,
+                    read_noise_e: 8.5,
+                    full_well_e: 11_000.0,
+                    dark_current_ref_e_s: 4.5,
+                    dark_current_ref_temp_k: 293.0,
+                    dynamic_range_db: 59.0,
+                    auto_exposure: true,
+                    k1_distortion: -0.22,
+                    k2_distortion: 0.06,
+                    chromatic_aberration_px: 1.6,
+                    vignetting: 0.34,
+                    hot_pixel_frac: 0.0015,
+                    dead_pixel_frac: 0.0006,
+                    sun_bloom_keepout_deg: 28.0,
+                    dust_backscatter_alt_m: 24.0,
+                },
+            ],
+        }
+    }
+}
+
 /// Fully loaded and validated craft package from `crafts/<craft_id>/`.
 #[derive(Clone, Debug)]
 pub struct CraftPackage {
@@ -619,6 +777,7 @@ pub struct CraftPackage {
     pub systems: SystemsFile,
     pub audio: AudioProfile,
     pub flight_computer: crate::flight_computer::FlightComputerFile,
+    pub sensors_profile: SensorsProfileFile,
     pub model_abs: PathBuf,
     pub thumbnail_abs: Option<PathBuf>,
 }
@@ -651,6 +810,12 @@ impl CraftPackage {
         } else {
             crate::flight_computer::FlightComputerFile::default()
         };
+        let sensors_path = dir.join("sensors.toml");
+        let sensors_profile = if sensors_path.is_file() {
+            read_toml(&sensors_path)?
+        } else {
+            SensorsProfileFile::default()
+        };
 
         let model_candidate = dir.join(&manifest.model_path);
         let model_abs = if model_candidate.is_file() {
@@ -675,6 +840,7 @@ impl CraftPackage {
             systems,
             audio,
             flight_computer,
+            sensors_profile,
             model_abs,
             thumbnail_abs,
         };

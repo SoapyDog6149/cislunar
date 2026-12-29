@@ -937,6 +937,117 @@ impl MissionConfigState {
         }
     }
 
+    pub fn current_epoch_jd(&self) -> f64 {
+        sim::ephemeris::julian_day_utc(
+            self.epoch_year,
+            self.epoch_month,
+            self.epoch_day,
+            self.epoch_hour,
+            self.epoch_minute,
+            0.0,
+        )
+    }
+
+    pub fn set_epoch_from_jd(&mut self, jd_utc: f64) {
+        // Meeus Julian Date -> Gregorian calendar UTC (exact for 1900..2199).
+        let jd = jd_utc + 0.5;
+        let z = jd.floor() as i64;
+        let f = jd - (z as f64);
+        let a = if z < 2_299_161 {
+            z
+        } else {
+            let alpha = (((z as f64) - 1_867_216.25) / 36_524.25).floor() as i64;
+            z + 1 + alpha - alpha / 4
+        };
+        let b = a + 1524;
+        let c = (((b as f64) - 122.1) / 365.25).floor() as i64;
+        let d = (365.25 * (c as f64)).floor() as i64;
+        let e = (((b - d) as f64) / 30.6001).floor() as i64;
+        let day = (b - d - (30.6001 * (e as f64)).floor() as i64) as u32;
+        let month = if e < 14 { (e - 1) as u32 } else { (e - 13) as u32 };
+        let year = if month > 2 { (c - 4716) as i32 } else { (c - 4715) as i32 };
+        let total_mins = (f * 1440.0).round() as u32;
+        let hour = (total_mins / 60).min(23);
+        let minute = total_mins % 60;
+        self.epoch_year = year.clamp(1959, 2100);
+        self.epoch_month = month.clamp(1, 12);
+        self.epoch_day = day.clamp(1, 31);
+        self.epoch_hour = hour;
+        self.epoch_minute = minute;
+        self.illum_manual_override = false;
+        self.recompute_solar_elevation();
+    }
+
+    pub fn apply_epoch_now(&mut self) {
+        let unix_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(1_773_461_520.0);
+        self.set_epoch_from_jd(2_440_587.5 + unix_s / 86_400.0);
+    }
+
+    pub fn apply_epoch_artemis_ii(&mut self) {
+        self.epoch_year = 2026;
+        self.epoch_month = 4;
+        self.epoch_day = 6;
+        self.epoch_hour = 18;
+        self.epoch_minute = 0;
+        self.illum_manual_override = false;
+        self.recompute_solar_elevation();
+    }
+
+    /// Search one lunar synodic cycle from the current JD for local Dawn / Noon / Dusk / Night / Full Earth.
+    pub fn apply_epoch_quick_search(&mut self, mode: &str) {
+        let base_jd = self.current_epoch_jd();
+        let lat_r = self.manual_lat_deg.to_radians();
+        let lon_r = self.manual_lon_deg.to_radians();
+        let site_up = [
+            lat_r.cos() * lon_r.cos(),
+            lat_r.sin(),
+            lat_r.cos() * lon_r.sin(),
+        ];
+        let mut best_jd = base_jd;
+        let mut best_score = f64::NEG_INFINITY;
+        let steps = 296; // ~2.4 h resolution across 29.53 d
+        let mut prev_elev = None;
+        for i in 0..=steps {
+            let jd = base_jd + (i as f64 / steps as f64) * 29.5306;
+            let sky = sim::ephemeris::lunar_sky(jd);
+            let dot = (sky.sun_dir[0] * site_up[0]
+                + sky.sun_dir[1] * site_up[1]
+                + sky.sun_dir[2] * site_up[2])
+                .clamp(-1.0, 1.0);
+            let elev_deg = dot.asin().to_degrees();
+            let rising = prev_elev.map(|p| elev_deg >= p).unwrap_or(true);
+            prev_elev = Some(elev_deg);
+            let score = match mode {
+                "dawn" => {
+                    if rising {
+                        -(elev_deg - 12.0).abs()
+                    } else {
+                        -1_000.0 - (elev_deg - 12.0).abs()
+                    }
+                }
+                "noon" => elev_deg,
+                "dusk" => {
+                    if !rising {
+                        -(elev_deg - 12.0).abs()
+                    } else {
+                        -1_000.0 - (elev_deg - 12.0).abs()
+                    }
+                }
+                "night" => -elev_deg,
+                "full_earth" => sky.earth_illuminated_fraction,
+                _ => elev_deg,
+            };
+            if score > best_score {
+                best_score = score;
+                best_jd = jd;
+            }
+        }
+        self.set_epoch_from_jd(best_jd);
+    }
+
     pub fn epoch_utc_string(&self) -> String {
         format!(
             "{:04}-{:02}-{:02} {:02}:{:02} UTC",
@@ -945,13 +1056,8 @@ impl MissionConfigState {
     }
 
     pub fn lunar_solar_time_string(&self) -> String {
-        let jd = utc_to_julian_date(
-            self.epoch_year,
-            self.epoch_month,
-            self.epoch_day,
-            self.epoch_hour,
-            self.epoch_minute,
-        );
+        let jd = self.current_epoch_jd();
+        let sky = sim::ephemeris::lunar_sky(jd);
         const SYNODIC_DAYS: f64 = 29.530_588_853;
         const REF_NEW_MOON_JD: f64 = 2_451_550.259_72;
         let phase = ((jd - REF_NEW_MOON_JD) / SYNODIC_DAYS).rem_euclid(1.0);
@@ -959,8 +1065,54 @@ impl MissionConfigState {
         let lst_hours = (12.0 + (self.manual_lon_deg - subsolar_lon) / 15.0).rem_euclid(24.0);
         let h = lst_hours.floor() as u32;
         let m = ((lst_hours - h as f64) * 60.0).round() as u32 % 60;
-        let phase_pct = (0.5 * (1.0 - (phase * std::f64::consts::TAU).cos()) * 100.0).round();
-        format!("LST {h:02}:{m:02}  ·  {phase_pct:.0}% Illum")
+        let moon_pct = (sky.moon_illuminated_fraction * 100.0).round();
+        let earth_pct = (sky.earth_illuminated_fraction * 100.0).round();
+        format!(
+            "LST {h:02}:{m:02} · Moon {moon_pct:.0}% ({}) · Earth {earth_pct:.0}% ({})",
+            sky.moon_phase_name(),
+            sky.earth_phase_name(),
+        )
+    }
+
+    /// Preview currently visible DSN ground station for the selected site and UTC epoch.
+    pub fn dsn_visibility_preview(&self) -> (String, bool) {
+        let jd = self.current_epoch_jd();
+        let sky = sim::ephemeris::lunar_sky(jd);
+        let lat_r = self.manual_lat_deg.to_radians();
+        let lon_r = self.manual_lon_deg.to_radians();
+        let r = sim::constants::MOON_RADIUS_M + 100_000.0;
+        let pos_mci = [
+            r * lat_r.cos() * lon_r.cos(),
+            r * lat_r.sin(),
+            r * lat_r.cos() * lon_r.sin(),
+        ];
+        // Nearside vs farside quick lunar-horizon check at selected site altitude.
+        let earth_dir = glam::DVec3::from_array(sky.earth_dir);
+        let site_up = glam::DVec3::from_array(pos_mci).normalize();
+        if site_up.dot(earth_dir) < -0.15 {
+            return ("DSN: LUNAR OCCULTED (Far Side)".to_owned(), false);
+        }
+        let dsn_eval = sim::systems::dsn::select_best_station_with_sky(
+            &sky,
+            pos_mci,
+            sim::systems::dsn::CommBand::X,
+            10.0,
+            24.0,
+            0.0,
+            false,
+            "",
+        );
+        if let Some(st) = dsn_eval {
+            (
+                format!(
+                    "DSN: {} ({}, {:.0}m) · el {:.1}° · margin {:+.1} dB",
+                    st.id, st.complex, st.dish_diameter_m, st.elevation_deg, st.link_margin_db
+                ),
+                true,
+            )
+        } else {
+            ("DSN: NO STATION ABOVE MASK".to_owned(), false)
+        }
     }
 
     pub fn build_scenario_manifest(&self) -> ScenarioManifest {
@@ -3521,6 +3673,34 @@ fn draw_epoch_card(ui: &mut Ui, state: &mut MissionConfigState) {
             state.apply_preset(p);
         }
 
+        ui.add_space(4.0_f32);
+        // 7 Quick UTC Presets (Now, Local Dawn, Local Noon, Local Dusk, Lunar Night, Full Earth, Artemis II)
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0_f32, 3.0_f32);
+            let chips: [(&str, &str); 7] = [
+                ("Now", "now"),
+                ("Local Dawn", "dawn"),
+                ("Local Noon", "noon"),
+                ("Local Dusk", "dusk"),
+                ("Lunar Night", "night"),
+                ("Full Earth", "full_earth"),
+                ("Artemis II", "artemis_ii"),
+            ];
+            for (lbl, key) in chips {
+                let btn = ui.add(
+                    egui::Button::new(egui::RichText::new(lbl).monospace().size(9.5_f32).color(TEXT_PRIMARY))
+                        .min_size(Vec2::new(0.0, 19.0)),
+                );
+                if btn.clicked() {
+                    match key {
+                        "now" => state.apply_epoch_now(),
+                        "artemis_ii" => state.apply_epoch_artemis_ii(),
+                        mode => state.apply_epoch_quick_search(mode),
+                    }
+                }
+            }
+        });
+
         ui.add_space(5.0_f32);
 
         let mut changed = false;
@@ -3551,12 +3731,23 @@ fn draw_epoch_card(ui: &mut Ui, state: &mut MissionConfigState) {
             state.recompute_solar_elevation();
         }
 
-        ui.add_space(2.0_f32);
+        ui.add_space(3.0_f32);
         ui.label(
             egui::RichText::new(state.lunar_solar_time_string())
                 .monospace()
-                .size(10.0_f32)
+                .size(9.5_f32)
                 .color(TEXT_MUTED),
+        );
+        let (dsn_str, dsn_ok) = state.dsn_visibility_preview();
+        ui.label(
+            egui::RichText::new(dsn_str)
+                .monospace()
+                .size(9.5_f32)
+                .color(if dsn_ok {
+                    Color32::from_rgb(120, 204, 142)
+                } else {
+                    Color32::from_rgb(230, 174, 78)
+                }),
         );
     });
 }

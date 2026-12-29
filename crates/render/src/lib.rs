@@ -36,10 +36,10 @@ pub use camera::{look_at_camera_relative, perspective_reversed_z};
 pub use gpu::{GpuContext, GpuInitError};
 pub use lander::{load_lander, DISCARDED_GROUND_NODE};
 pub use lookdev::{
-    compute_camera_view_proj, CompletedReadback, FrameStageTimings, LiveFrameResult,
-    LiveSimLanderPose, lookdev_includes_nac_for_band, render_lookdev_frame, render_lookdev_png,
-    LookdevCameraPose, LookdevError, LookdevFrame, LookdevRequest, LookdevRuntimeSettings,
-    LookdevSession, LookdevView,
+    compute_camera_view_proj, CompletedReadback, CrashRenderState, FrameStageTimings,
+    LiveFrameResult, LiveSimLanderPose, lookdev_includes_nac_for_band, render_lookdev_frame,
+    render_lookdev_png, LookdevCameraPose, LookdevError, LookdevFrame, LookdevRequest,
+    LookdevRuntimeSettings, LookdevSession, LookdevView,
 };
 pub use descent_path::{recommended_bake_frames, sample_descent, sample_descent_at, DescentSite, DescentTelemetry};
 pub use telem_overlay::{burn_pdi_telemetry, burn_telemetry, render_legacy_hud_box, render_pdi_hud_box};

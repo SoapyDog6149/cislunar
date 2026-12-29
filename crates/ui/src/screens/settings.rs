@@ -759,8 +759,9 @@ fn draw_controls_tab(ui: &mut Ui) {
         ("Orbital Map View", "M Toggle Map View · Tab Focus Moon/Craft · RMB Orbit · Scroll Zoom"),
         ("Free Camera", "RMB Drag Orbit (unclamped) · MMB Drag Pan · Double-MMB Reset CG · Scroll Zoom"),
         ("Camera Presets", "V Cycle · 1–5 Presets · ` Reset Camera · Arrow Keys Orbit"),
-        ("Time Warp", ", Decrease · . Increase · / Immediate Stop (1×) · Space/P Pause"),
-        ("Display & UI", "F2 Hide/Show HUD · F11 / Alt+Enter Fullscreen · Esc Pause Modal · F5 Revert Flight"),
+        ("Time Warp", ", / . On-Rails Warp · Alt+, / Alt+. Physics Warp (2×–4×) · / Stop (1×) · Space/P Pause"),
+        ("Debug Overlays", "F6 Force/Torque Vectors · F7 Thermal Heatmap · F8 Hardpoints & Gizmos"),
+        ("Display & UI", "F2 Hide/Show HUD · F11 / Alt+Enter Fullscreen · Esc Pause Modal"),
     ];
     for (k, v) in rows {
         setting_row(ui, k, "Active binding", |ui| {

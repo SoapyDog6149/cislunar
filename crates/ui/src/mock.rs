@@ -635,6 +635,14 @@ pub fn epoch_presets() -> Vec<EpochPreset> {
             minute: 12,
         },
         EpochPreset {
+            label: "Artemis II Flyby · 2026-04-06 18:00 UTC",
+            year: 2026,
+            month: 4,
+            day: 6,
+            hour: 18,
+            minute: 0,
+        },
+        EpochPreset {
             label: "Apollo 11 PDI · 1969-07-20 20:05 UTC",
             year: 1969,
             month: 7,

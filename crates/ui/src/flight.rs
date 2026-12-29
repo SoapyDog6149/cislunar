@@ -436,6 +436,7 @@ pub struct CommsLinkStatus {
     pub link_state: sim::systems::LinkState,
     pub antenna_mode: sim::systems::AntennaMode,
     pub snr_db: f32,
+    pub link_margin_db: f32,
     pub bitrate_kbps: f32,
     pub rtt_s: f32,
     pub ssr_used_mb: f32,
@@ -453,6 +454,7 @@ impl Default for CommsLinkStatus {
             link_state: sim::systems::LinkState::HgaLock,
             antenna_mode: sim::systems::AntennaMode::Hga,
             snr_db: 28.0,
+            link_margin_db: 18.0,
             bitrate_kbps: 1024.0,
             rtt_s: 2.56,
             ssr_used_mb: 0.0,
@@ -594,6 +596,9 @@ pub struct LiveFlightSession {
     pub cutoff_t_s: Option<f64>,
     pub paused: bool,
     pub manual_warp: f64,
+    /// Phase 7: Explicit Physics Warp (`1` = off, `2..=4` via `Alt+,` / `Alt+.`), keeping
+    /// manual/RCAH/autopilot, RCS, TVC, plumbing, and sensors live at full 200 Hz substeps.
+    pub physics_warp: u8,
     pub active_warp: f64,
     pub show_hud: bool,
     pub show_prop_panel: bool,
@@ -636,6 +641,10 @@ impl LiveFlightSession {
         ) || self.sim.last_telem.footpad_contacts > 0
     }
 
+    pub fn is_physics_warp(&self) -> bool {
+        self.physics_warp > 1
+    }
+
     pub fn current_warp_tiers(&self) -> &'static [f64] {
         regime_warp_tiers(
             self.sim.last_telem.hat_m,
@@ -649,6 +658,7 @@ impl LiveFlightSession {
     }
 
     pub fn increase_warp(&mut self) {
+        self.physics_warp = 1;
         let tiers = self.current_warp_tiers();
         for &w in tiers {
             if w > self.manual_warp + 0.01 {
@@ -660,6 +670,7 @@ impl LiveFlightSession {
     }
 
     pub fn decrease_warp(&mut self) {
+        self.physics_warp = 1;
         let tiers = self.current_warp_tiers();
         for &w in tiers.iter().rev() {
             if w < self.manual_warp - 0.01 {
@@ -670,9 +681,30 @@ impl LiveFlightSession {
         self.manual_warp = 1.0;
     }
 
-    /// Immediately stop time warp back to `1x` (bound to `/`).
+    /// Increase explicit Physics Warp (`1x -> 2x -> 3x -> 4x`), bound to `Alt + .`.
+    pub fn increase_physics_warp(&mut self) {
+        self.manual_warp = 1.0;
+        self.physics_warp = match self.physics_warp {
+            0 | 1 => 2,
+            2 => 3,
+            _ => 4,
+        };
+    }
+
+    /// Decrease explicit Physics Warp (`4x -> 3x -> 2x -> 1x`), bound to `Alt + ,`.
+    pub fn decrease_physics_warp(&mut self) {
+        self.manual_warp = 1.0;
+        self.physics_warp = match self.physics_warp {
+            4 => 3,
+            3 => 2,
+            _ => 1,
+        };
+    }
+
+    /// Immediately stop both on-rails and physics time warp back to `1x` (bound to `/`).
     pub fn stop_warp(&mut self) {
         self.manual_warp = 1.0;
+        self.physics_warp = 1;
     }
 
     pub fn set_realtime_1x(&mut self) {
@@ -757,18 +789,24 @@ impl LiveFlightSession {
     pub fn step_and_render(&mut self, wall_dt_s: f32) {
         let mut telem = self.sim.last_telem;
 
-        // Regime-gated time warp enforcement: immediately drop on thrust/RCS input or downward crossing.
+        // Regime-gated time warp enforcement vs explicit Physics Warp (`Alt+,` / `Alt+.`).
         let powered_or_rcs = self.is_powered_or_rcs();
         let landed = self.is_landed();
-        let max_warp = *regime_warp_tiers(telem.hat_m, powered_or_rcs, landed)
-            .last()
-            .unwrap_or(&1.0);
-        if self.manual_warp > 4.0 && (powered_or_rcs || landed || telem.hat_m < 5_000.0) {
+        let physics_warp_active = self.physics_warp > 1;
+        let warp = if physics_warp_active {
             self.manual_warp = 1.0;
-        } else if self.manual_warp > max_warp {
-            self.manual_warp = max_warp;
-        }
-        let warp = self.manual_warp.clamp(1.0, max_warp);
+            (self.physics_warp.clamp(1, 4)) as f64
+        } else {
+            let max_warp = *regime_warp_tiers(telem.hat_m, powered_or_rcs, landed)
+                .last()
+                .unwrap_or(&1.0);
+            if self.manual_warp > 4.0 && (powered_or_rcs || landed || telem.hat_m < 5_000.0) {
+                self.manual_warp = 1.0;
+            } else if self.manual_warp > max_warp {
+                self.manual_warp = max_warp;
+            }
+            self.manual_warp.clamp(1.0, max_warp)
+        };
         self.active_warp = if self.paused { 0.0 } else { warp };
 
         if !self.paused {
@@ -792,7 +830,12 @@ impl LiveFlightSession {
             });
 
             let sim_dt = (wall_dt_s.clamp(1.0 / 120.0, 0.05) as f64) * warp;
-            telem = if warp > 4.0 && !powered_or_rcs && !landed && telem.hat_m >= 5_000.0 {
+            telem = if !physics_warp_active
+                && warp > 4.0
+                && !powered_or_rcs
+                && !landed
+                && telem.hat_m >= 5_000.0
+            {
                 // Analytic on-rails Keplerian propagation for high-speed coast warp (5x..1000x).
                 let t = self.sim.advance_on_rails_s(sim_dt);
                 // Auto-drop if crossing below regime ceiling during on-rails step.
@@ -802,6 +845,7 @@ impl LiveFlightSession {
                 }
                 t
             } else {
+                // Full 200 Hz physics substeps (used for 1x..4x including explicit Alt+Warp physics warp).
                 self.sim.advance_sim_s(sim_dt)
             };
 
@@ -880,6 +924,15 @@ impl LiveFlightSession {
         // Sync live sim UTC epoch into renderer (Sun disc, starfield, Earth phase, terminator).
         let live_jd_utc = self.sim.current_jd_utc();
         self.session.runtime_settings.epoch_jd_utc = Some(live_jd_utc);
+        // Sync Phase 7 post-impact crash debris field & vacuum flash into renderer (None in intact flight).
+        self.session.set_crash_render_state(
+            self.sim
+                .crash_field
+                .as_ref()
+                .map(|field| render::CrashRenderState {
+                    field: field.clone(),
+                }),
+        );
 
         if let Some(sys) = self.sim.vehicle_systems() {
             self.bell_thermal.heat = sys.thermal.vr900_bell_heat();
@@ -893,6 +946,7 @@ impl LiveFlightSession {
                 link_state: sys.comms.link_state,
                 antenna_mode: sys.comms.antenna_mode,
                 snr_db: sys.comms.snr_db as f32,
+                link_margin_db: sys.comms.dsn.link_margin_db as f32,
                 bitrate_kbps: sys.comms.downlink_kbps as f32,
                 rtt_s: sys.comms.rtt_s as f32,
                 ssr_used_mb: sys.ssr.used_mb() as f32,
@@ -929,7 +983,41 @@ impl LiveFlightSession {
             true,
             &self.session,
         );
-        let cam = self.camera.build_pose(&telem, live_pose.lander_origin_mci, live_jd_utc);
+        let ground_r_at_dir = |up: DVec3| -> f64 {
+            let lat_deg = up.y.clamp(-1.0, 1.0).asin().to_degrees();
+            let lon_deg = up.z.atan2(up.x).to_degrees();
+            MOON_RADIUS_M + self.session.sample_ground_h_m(lat_deg, lon_deg)
+        };
+        let cam_anchor_mci = if let Some(ref field) = self.sim.crash_field {
+            // Keep camera anchored cleanly above the impact site / primary core fragment.
+            field
+                .fragments
+                .first()
+                .map(|f| {
+                    let fp = DVec3::from_array(f.pos_mci);
+                    let up = fp.normalize();
+                    let min_r = ground_r_at_dir(up);
+                    let r = fp.length().max(min_r + 0.4);
+                    (up * r).to_array()
+                })
+                .unwrap_or(field.summary.impact_pos_mci)
+        } else {
+            live_pose.lander_origin_mci
+        };
+        let mut cam = self.camera.build_pose(&telem, cam_anchor_mci, live_jd_utc);
+        if self.sim.phase == sim::pdi_sim::PdiPhase::Crashed {
+            // Enforce non-clipping post-crash camera eye altitude >= +1.5 m above local lunar terrain.
+            let eye_up = cam.eye.normalize();
+            let min_eye_r = ground_r_at_dir(eye_up) + 1.5;
+            if cam.eye.length() < min_eye_r {
+                cam.eye = eye_up * min_eye_r;
+            }
+            let tgt_up = cam.target.normalize();
+            let min_tgt_r = ground_r_at_dir(tgt_up) + 0.6;
+            if cam.target.length() < min_tgt_r {
+                cam.target = tgt_up * min_tgt_r;
+            }
+        }
         let (vp, eye_mci) = render::compute_camera_view_proj(cam, self.width, self.height);
         self.last_view_proj = vp;
         self.last_eye_mci = eye_mci;
@@ -1367,6 +1455,7 @@ impl RealScenarioLoader {
                     cutoff_t_s: None,
                     paused: false,
                     manual_warp: 1.0,
+                    physics_warp: 1,
                     active_warp: 1.0,
                     show_hud: true,
                     show_prop_panel: false,

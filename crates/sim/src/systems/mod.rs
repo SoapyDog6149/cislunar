@@ -827,6 +827,29 @@ impl VehicleSystemsState {
         self.update_status_anomalies(eclipse_vis);
         self.recompute_mass_ledger();
 
+        let fc_frame = crate::flight_computer::FlightTelemetryFrame {
+            phase_tag: if ext.landed_contacts > 0 {
+                "landed".to_owned()
+            } else if inp.main_throttle > 0.02 {
+                "powered".to_owned()
+            } else {
+                "coast".to_owned()
+            },
+            hat_m: inp.alt_agl_m,
+            v_vert_mps: 0.0,
+            v_horiz_mps: 0.0,
+            throttle: inp.main_throttle,
+            omega_body: inp.omega_body,
+            rcs_mask: inp.active_rcs_mask,
+            bus_voltage_v: self.eps.battery.bus_voltage_v,
+            min_bus_v: 21.5,
+            battery_soc: self.eps.battery.soc,
+            pc_bar: self.propulsion.chamber_pressure_bar,
+            of_ratio: self.propulsion.live_of_ratio,
+            crashed: false,
+        };
+        self.flight_computer.step(dt_s, &fc_frame);
+
         VehicleSystemsStepOutput {
             parasitic_force_body_n: [
                 v_lox.force_body_n[0] + v_lch4.force_body_n[0],

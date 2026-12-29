@@ -1,0 +1,42 @@
+# Synthetic test probe optical & IMU sensor profiles.
+
+[imu]
+gyro_bias_deg_hr = 0.15
+gyro_arw_deg_sqrt_hr = 0.03
+accel_bias_mg = 0.25
+accel_vrw_mps_sqrt_hr = 0.04
+quantization_rad_s = 0.00003
+temp_drift_ppm_k = 25.0
+lever_arm_body_m = [0.04, 0.02, 0.35]
+
+[range]
+lidar_noise_m_at_1km = 0.25
+radar_noise_m_at_1km = 0.85
+dust_dropout_alt_m = 15.0
+dust_dropout_throttle = 0.20
+
+[[cameras]]
+id = "cam_nav"
+hardpoint_id = "lidar_main"
+label = "Probe Optical Nav (Mono)"
+res_w = 512
+res_h = 512
+hfov_deg = 60.0
+vfov_deg = 60.0
+pixel_pitch_um = 6.5
+spectral_mode = "mono"
+quantum_efficiency = 0.60
+read_noise_e = 14.0
+full_well_e = 12000.0
+dark_current_ref_e_s = 5.0
+dark_current_ref_temp_k = 293.0
+dynamic_range_db = 58.0
+auto_exposure = true
+k1_distortion = -0.18
+k2_distortion = 0.04
+chromatic_aberration_px = 0.5
+vignetting = 0.30
+hot_pixel_frac = 0.0018
+dead_pixel_frac = 0.0008
+sun_bloom_keepout_deg = 25.0
+dust_backscatter_alt_m = 15.0

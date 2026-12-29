@@ -457,8 +457,8 @@ impl CommsState {
         };
         self.signal_bars = crate::systems::dsn::signal_bars_from_margin(link_margin_db, kbps > 0.1);
 
-        // Refresh upcoming 12-hour complex rise/set handovers every ~5 minutes of sim time.
-        let upcoming = if (jd_utc - self.last_handover_jd_utc).abs() > (300.0 / 86_400.0)
+        // Refresh upcoming 12-hour complex rise/set handovers every ~30 minutes of sim time.
+        let upcoming = if (jd_utc - self.last_handover_jd_utc).abs() > (1800.0 / 86_400.0)
             || self.dsn.upcoming_handovers.is_empty()
         {
             self.last_handover_jd_utc = jd_utc;

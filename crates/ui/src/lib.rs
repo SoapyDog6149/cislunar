@@ -12,6 +12,7 @@ pub mod live_settings;
 pub mod map_view;
 pub mod mock;
 pub mod screens;
+pub mod sensor_feed;
 pub mod theme;
 
 use std::path::PathBuf;
@@ -108,8 +109,8 @@ impl CislunarUiApp {
         settings_state.sync_from_live(&live_settings);
         let borderless_fullscreen = live_settings.borderless_fullscreen;
         let audio_engine = AudioEngine::try_init(&PathBuf::from("assets"));
-        let mut hud_state = screens::hud::HudState::default();
-        hud_state.show_hardpoint_gizmos = live_settings.show_hardpoint_gizmos;
+        // Phase 7: `show_hardpoint_gizmos` always defaults to `false` on fresh launch (toggle via `F8`).
+        let hud_state = screens::hud::HudState::default();
 
         Self {
             state: AppState::BootLoading,
