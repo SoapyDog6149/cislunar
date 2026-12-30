@@ -84,7 +84,7 @@ def draw_panel(draw, box, title, xlabel, ylabel, series, xlim, ylim, vspans=None
         draw.text((lx + 34, ly), name, fill=TEXT_HI, font=F_LEG)
 
     draw.text(((px0 + px1) * 0.5 - 60, y1 - 32), xlabel, fill=TEXT_MID, font=F_AXIS)
-    draw.text((x0 + 16, y0 + 50), ylabel, fill=TEXT_MID, font=F_LEG)
+    draw.text((px0 + 4, y0 + 36), ylabel, fill=TEXT_MID, font=F_LEG)
 
 
 def render_plot_01(out_dir):
@@ -133,7 +133,7 @@ def render_plot_01(out_dir):
                  [r["isp"] for r in rows if r["species"] == "GN2" and r["p"] == 280.0], PALETTE[2]),
                 ("GN2 50 bar", [r["t"] for r in rows if r["species"] == "GN2" and r["p"] == 50.0],
                  [r["isp"] for r in rows if r["species"] == "GN2" and r["p"] == 50.0], PALETTE[3])],
-               (90, 320), (35, 195))
+               (90, 320), (15, 195))
 
     out_png = os.path.join(out_dir, "plot_01_eos_real_gas_check.png")
     img.resize((1920, 1080), Image.Resampling.LANCZOS).save(out_png)

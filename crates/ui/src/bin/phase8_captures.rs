@@ -700,6 +700,10 @@ fn main() {
         }
         reset_hud_windows(&mut hud_state);
         hud_state.map_view.active = true;
+        hud_state.map_view.reset_framing(far_pos, far_vel, jd_sunlit);
+        let (map_pose, _) = hud_state.map_view.build_camera(far_pos, jd_sunlit);
+        flight.map_camera_override = Some(map_pose);
+        flight.render_current_frame_now();
         hud_state.dsn_popup_open = true;
         hud_state.win_orbit_info = true;
         run_egui_capture(
@@ -713,6 +717,7 @@ fn main() {
                 let _ = hud::show(ctx, ui, &vehicle, &scenario, &mut flight, &mut hud_state, &mut live_settings, &mut viewport_tex);
             },
         );
+        flight.map_camera_override = None;
         hud_state.map_view.active = false;
         hud_state.dsn_popup_open = false;
     }

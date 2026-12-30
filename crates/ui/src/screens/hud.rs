@@ -1135,18 +1135,34 @@ fn draw_top_left_bar(
                             Stroke::new(1.0_f32, ztheme_border()),
                         );
 
-                        let comms = flight.control.comms;
-                        let connected = !comms.occulted
+                        let mut comms = flight.control.comms;
+                        if let Some(s) = flight.sim.vehicle_systems() {
+                            comms.occulted = s.comms.earth_occulted;
+                            comms.link_state = s.comms.link_state;
+                            comms.link_margin_db = s.comms.dsn.link_margin_db as f32;
+                            comms.bitrate_kbps = s.comms.downlink_kbps as f32;
+                            comms.signal_bars = s.comms.signal_bars;
+                        }
+                        let (comms_occulted, comms_link_state, comms_margin_db) = flight
+                            .sim
+                            .vehicle_systems()
+                            .map(|s| (s.comms.earth_occulted, s.comms.link_state, s.comms.dsn.link_margin_db))
+                            .unwrap_or((
+                                flight.control.comms.occulted,
+                                flight.control.comms.link_state,
+                                flight.control.comms.link_margin_db as f64,
+                            ));
+                        let connected = !comms_occulted
                             && matches!(
-                                comms.link_state,
+                                comms_link_state,
                                 sim::systems::LinkState::HgaLock | sim::systems::LinkState::OmniLock
                             );
                         let margin_bars = sim::systems::dsn::signal_bars_from_margin(
-                            comms.link_margin_db as f64,
+                            comms_margin_db,
                             connected,
                         );
                         let bar_col = if !connected || margin_bars == 0 {
-                            if comms.occulted { ACCENT_ERR } else { TEXT_DIM }
+                            if comms_occulted { ACCENT_ERR } else { TEXT_DIM }
                         } else if margin_bars == 1 {
                             ACCENT_ERR
                         } else if margin_bars == 2 {
@@ -1154,7 +1170,7 @@ fn draw_top_left_bar(
                         } else {
                             ACCENT_OK
                         };
-                        let link_lbl = match comms.link_state {
+                        let link_lbl = match comms_link_state {
                             sim::systems::LinkState::HgaLock => "HGA",
                             sim::systems::LinkState::OmniLock => "OMNI",
                             sim::systems::LinkState::Occulted => "OCC",
