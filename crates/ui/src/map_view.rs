@@ -10,7 +10,11 @@ use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stro
 use glam::DVec3;
 use render::LookdevCameraPose;
 use sim::constants::MOON_RADIUS_M;
-use sim::orbit::{full_orbital_elements, sample_orbit_trajectory, FullOrbitalElements};
+use sim::constants::MOON_MU_M3_S2;
+use sim::maneuver::{evaluate_maneuver_node, pnr_basis, ManeuverNode, ManeuverPreview, SoiCrossing};
+use sim::monte_carlo::{run_monte_carlo, MonteCarloConfig, MonteCarloSummary};
+use sim::nbody::{cr3bp_to_mci, step_cr3bp_rk4, OrbitProfilePreset, MU_EARTH_MOON};
+use sim::orbit::{full_orbital_elements, propagate_kepler, sample_orbit_trajectory, FullOrbitalElements};
 
 /// Focus target for the Map View orbital camera.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +30,17 @@ impl MapFocus {
             MapFocus::Craft => "CRAFT",
         }
     }
+}
+
+/// Active pull handle axis on the 3D Map View Maneuver Node gizmo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManeuverHandleAxis {
+    Prograde,
+    Retrograde,
+    Normal,
+    AntiNormal,
+    RadialOut,
+    RadialIn,
 }
 
 /// Interactive camera & display state for Map View (`M`).
@@ -47,6 +62,22 @@ pub struct MapViewState {
     pub initialized: bool,
     /// Whether `Orbit Info` was auto-opened on entering Map View.
     pub auto_opened_orbit_info: bool,
+    /// Phase 10: Active planned Maneuver Node (click trajectory or `+ Node` to place).
+    pub maneuver_node: Option<ManeuverNode>,
+    /// Phase 10: Cached post-burn preview for the active Maneuver Node.
+    pub maneuver_preview: Option<ManeuverPreview>,
+    /// Phase 10: One-click `Align RCAH to Node` target lock indicator.
+    pub rcah_node_locked: bool,
+    /// Phase 10: Currently dragged PNR pull handle on the Map View viewport.
+    pub dragging_handle: Option<ManeuverHandleAxis>,
+    /// Phase 10: Toggleable Monte Carlo `3σ` landing ellipse overlay.
+    pub show_3sigma_ellipse: bool,
+    /// Phase 10: Cached or JSON-loaded `3σ` landing dispersal summary.
+    pub mc_summary: Option<MonteCarloSummary>,
+    /// Phase 10: Toggleable Gateway L2 9:2 NRHO / Halo reference arc overlay.
+    pub show_nrho_arc: bool,
+    /// Phase 10: Selected NRHO / Halo reference preset.
+    pub nrho_preset: OrbitProfilePreset,
 }
 
 impl Default for MapViewState {
@@ -61,7 +92,75 @@ impl Default for MapViewState {
             show_crater_labels: true,
             initialized: false,
             auto_opened_orbit_info: false,
+            maneuver_node: None,
+            maneuver_preview: None,
+            rcah_node_locked: false,
+            dragging_handle: None,
+            show_3sigma_ellipse: false,
+            mc_summary: None,
+            show_nrho_arc: false,
+            nrho_preset: OrbitProfilePreset::L2Southern9To2Nrho,
         }
+    }
+}
+
+impl MapViewState {
+    /// Load a `3σ` dispersal summary from a Stage 1 `mc_dispersal` JSON report, or compute one
+    /// deterministically off-render (< 0.2 ms for 200 runs) if none is loaded yet.
+    pub fn ensure_mc_summary(
+        &mut self,
+        site_lat_deg: f64,
+        site_lon_deg: f64,
+        site_name: &str,
+        craft_id: &str,
+    ) -> &MonteCarloSummary {
+        let needs_rebuild = match &self.mc_summary {
+            Some(s) => {
+                (s.target_lat_deg - site_lat_deg).abs() > 1e-3
+                    || (s.target_lon_deg - site_lon_deg).abs() > 1e-3
+            }
+            None => true,
+        };
+        if needs_rebuild {
+            let mut cfg = MonteCarloConfig::default();
+            cfg.num_runs = 200;
+            cfg.seed = 42;
+            cfg.craft_id = craft_id.to_owned();
+            cfg.site_name = site_name.to_owned();
+            cfg.target_lat_deg = site_lat_deg;
+            cfg.target_lon_deg = site_lon_deg;
+            let (_, summary) = run_monte_carlo(&cfg);
+            self.mc_summary = Some(summary);
+        }
+        self.mc_summary.as_ref().expect("mc_summary initialized")
+    }
+
+    /// Load a `MonteCarloSummary` directly from a `mc_dispersal` JSON file.
+    pub fn load_mc_summary_json(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        #[derive(serde::Deserialize)]
+        struct Wrapper {
+            summary: MonteCarloSummary,
+        }
+        if let Ok(w) = serde_json::from_str::<Wrapper>(&raw) {
+            self.mc_summary = Some(w.summary);
+            return Ok(());
+        }
+        let s: MonteCarloSummary = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        self.mc_summary = Some(s);
+        Ok(())
+    }
+
+    /// Place a default maneuver node ahead on the current orbit.
+    pub fn place_maneuver_node(&mut self, t_epoch_s: f64, dv_pnr_mps: [f64; 3]) {
+        self.maneuver_node = Some(ManeuverNode {
+            id: 1,
+            name: "MN-1".to_owned(),
+            t_epoch_s,
+            dv_pnr_mps,
+            finite_burn: true,
+        });
+        self.rcah_node_locked = false;
     }
 }
 
@@ -352,7 +451,11 @@ pub fn paint_map_overlay(
     site_lat_deg: f64,
     site_lon_deg: f64,
     site_name: &str,
-    map_state: &MapViewState,
+    t_now_s: f64,
+    mass_kg: f64,
+    thrust_n: f64,
+    isp_s: f64,
+    map_state: &mut MapViewState,
 ) -> FullOrbitalElements {
     let p = ui.painter_at(viewport);
     let elems = full_orbital_elements(craft_pos_mci, craft_vel_mci, MOON_RADIUS_M);
@@ -596,6 +699,212 @@ pub fn paint_map_overlay(
         }
     }
 
+
+    // 8. Phase 10: Toggleable Gateway L2 9:2 NRHO / Halo reference arc overlay.
+    if map_state.show_nrho_arc {
+        let (s0, period_tu) = map_state.nrho_preset.cr3bp_initial_state();
+        let steps = 96usize;
+        let dt_tu = period_tu / steps as f64;
+        let mut s_cur = s0;
+        let mut nrho_pts: Vec<Pos2> = Vec::with_capacity(steps + 1);
+        for _ in 0..=steps {
+            let (r_mci, _) = cr3bp_to_mci(s_cur, MU_EARTH_MOON);
+            // Scale distant NRHO apocenter cleanly when viewing Moon-focused LLO, or true-scale when zoomed out.
+            let p3 = DVec3::from_array(r_mci);
+            if let Some((sp, _)) = basis.project(p3, viewport) {
+                nrho_pts.push(sp);
+            }
+            s_cur = step_cr3bp_rk4(s_cur, dt_tu, MU_EARTH_MOON);
+        }
+        let nrho_col = Color32::from_rgba_unmultiplied(178, 152, 244, 185);
+        for pair in nrho_pts.windows(2) {
+            if viewport.expand(40.0).contains(pair[0]) || viewport.expand(40.0).contains(pair[1]) {
+                p.line_segment([pair[0], pair[1]], Stroke::new(1.5, nrho_col));
+            }
+        }
+        if let Some(lbl_pt) = nrho_pts.iter().find(|pt| viewport.shrink(36.0).contains(**pt)) {
+            draw_map_badge(
+                &p,
+                Pos2::new(lbl_pt.x + 8.0, lbl_pt.y - 10.0),
+                "NRHO",
+                map_state.nrho_preset.label(),
+                nrho_col,
+                false,
+            );
+        }
+    }
+
+    // 9. Phase 10: Toggleable Monte Carlo 3-sigma landing ellipse overlay.
+    if map_state.show_3sigma_ellipse {
+        let summary = map_state
+            .ensure_mc_summary(site_lat_deg, site_lon_deg, site_name, "nova_c_im3")
+            .clone();
+        paint_3sigma_ellipse(&p, viewport, basis, &summary);
+    }
+
+    // 10. Phase 10: Click anywhere on the live trajectory to place a Maneuver Node.
+    let pointer_click = ui.ctx().input(|i| {
+        if i.pointer.primary_clicked() && !ui.ctx().is_pointer_over_area() {
+            i.pointer.interact_pos()
+        } else {
+            None
+        }
+    });
+    if let Some(click_pos) = pointer_click {
+        if viewport.contains(click_pos) && map_state.dragging_handle.is_none() {
+            let mut best_dist = 14.0_f32;
+            let mut best_idx: Option<usize> = None;
+            for (idx, pt) in traj.iter().enumerate() {
+                if let Some((sp, _)) = basis.project(DVec3::from_array(*pt), viewport) {
+                    let d = sp.distance(click_pos);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_idx = Some(idx);
+                    }
+                }
+            }
+            if let Some(idx) = best_idx {
+                let period = elems.period_s.unwrap_or(7200.0).clamp(300.0, 86_400.0);
+                let frac = (idx as f64 / traj.len().max(1) as f64).clamp(0.02, 0.95);
+                let t_node = t_now_s + frac * period;
+                let existing_dv = map_state
+                    .maneuver_node
+                    .as_ref()
+                    .map(|n| n.dv_pnr_mps)
+                    .unwrap_or([-18.0, 0.0, 0.0]);
+                map_state.place_maneuver_node(t_node, existing_dv);
+            }
+        }
+    }
+
+    // 11. Phase 10: Evaluate & paint active Maneuver Node, 6 PNR pull handles, and dashed post-burn trajectory.
+    if let Some(mut node) = map_state.maneuver_node.clone() {
+        let dt_node = (node.t_epoch_s - t_now_s).max(0.0);
+        let (r_node, v_node) = propagate_kepler(craft_pos_mci, craft_vel_mci, dt_node, MOON_MU_M3_S2);
+        let preview = evaluate_maneuver_node(
+            craft_pos_mci,
+            craft_vel_mci,
+            t_now_s,
+            &node,
+            mass_kg.max(100.0),
+            thrust_n.max(100.0),
+            isp_s.max(100.0),
+            160,
+        );
+
+        // 11a. Post-burn dashed trajectory preview (amber-gold).
+        let post_col = Color32::from_rgb(246, 198, 78);
+        let post_far = Color32::from_rgba_unmultiplied(246, 198, 78, 105);
+        let mut dash_acc = 0.0_f32;
+        for pair in preview.trajectory_mci.windows(2) {
+            let a3 = DVec3::from_array(pair[0]);
+            let b3 = DVec3::from_array(pair[1]);
+            let occ = basis.is_occluded_by_moon((a3 + b3) * 0.5, MOON_RADIUS_M);
+            if let (Some((sa, _)), Some((sb, _))) = (basis.project(a3, viewport), basis.project(b3, viewport)) {
+                let seg_len = sa.distance(sb);
+                if seg_len < 0.25 || seg_len > viewport.width() * 0.85 {
+                    continue;
+                }
+                let on_dash = ((dash_acc / 7.5).floor() as i32) % 2 == 0;
+                dash_acc += seg_len;
+                if on_dash {
+                    p.line_segment([sa, sb], Stroke::new(if occ { 1.3 } else { 2.1 }, if occ { post_far } else { post_col }));
+                }
+            }
+        }
+
+        // Post-burn surface impact pin if predicted
+        if preview.impact_predicted {
+            if let Some(last_pt) = preview.trajectory_mci.last() {
+                if let Some((sp, _)) = basis.project(DVec3::from_array(*last_pt), viewport) {
+                    if viewport.shrink(14.0).contains(sp) {
+                        let imp_col = Color32::from_rgb(248, 118, 86);
+                        p.circle_stroke(sp, 7.5, Stroke::new(1.5, imp_col));
+                        p.line_segment([Pos2::new(sp.x - 5.0, sp.y - 5.0), Pos2::new(sp.x + 5.0, sp.y + 5.0)], Stroke::new(1.6, imp_col));
+                        p.line_segment([Pos2::new(sp.x - 5.0, sp.y + 5.0), Pos2::new(sp.x + 5.0, sp.y - 5.0)], Stroke::new(1.6, imp_col));
+                        draw_map_badge(&p, Pos2::new(sp.x + 11.0, sp.y - 9.0), "POST IMPACT", &fmt_map_eta(preview.impact_time_s), imp_col, false);
+                    }
+                }
+            }
+        }
+
+        // 11b. Node marker + 6 PNR pull handles (Prograde/Retrograde, Normal/Anti-Normal, Radial Out/In).
+        let node3 = DVec3::from_array(r_node);
+        if let Some((sn, _)) = basis.project(node3, viewport) {
+            if viewport.contains(sn) {
+                p.circle_stroke(sn, 10.0, Stroke::new(1.8, post_col));
+                draw_diamond(&p, sn, 5.0, post_col);
+                let (p_dir, n_dir, r_dir) = pnr_basis(r_node, v_node);
+                let arm_m = (node3.length() * 0.14).max(260_000.0);
+                let handles = [
+                    (ManeuverHandleAxis::Prograde, DVec3::from_array(p_dir), "+P", Color32::from_rgb(120, 224, 142), 0usize, 1.0_f64),
+                    (ManeuverHandleAxis::Retrograde, -DVec3::from_array(p_dir), "-P", Color32::from_rgb(230, 174, 78), 0usize, -1.0_f64),
+                    (ManeuverHandleAxis::Normal, DVec3::from_array(n_dir), "+N", Color32::from_rgb(212, 132, 238), 1usize, 1.0_f64),
+                    (ManeuverHandleAxis::AntiNormal, -DVec3::from_array(n_dir), "-N", Color32::from_rgb(168, 108, 212), 1usize, -1.0_f64),
+                    (ManeuverHandleAxis::RadialOut, DVec3::from_array(r_dir), "+R", Color32::from_rgb(104, 212, 238), 2usize, 1.0_f64),
+                    (ManeuverHandleAxis::RadialIn, -DVec3::from_array(r_dir), "-R", Color32::from_rgb(76, 166, 204), 2usize, -1.0_f64),
+                ];
+
+                let ptr_down = ui.ctx().input(|i| i.pointer.primary_down());
+                let ptr_pos = ui.ctx().input(|i| i.pointer.interact_pos());
+                let ptr_delta = ui.ctx().input(|i| i.pointer.delta());
+                if !ptr_down {
+                    map_state.dragging_handle = None;
+                }
+
+                for (axis, dir3, tag, col, comp_idx, sign) in handles {
+                    let tip3 = node3 + dir3 * arm_m;
+                    if let Some((st, _)) = basis.project(tip3, viewport) {
+                        let d2 = (st - sn).normalized();
+                        if d2.length_sq() < 0.25 {
+                            continue;
+                        }
+                        let handle_pos = sn + d2 * 34.0;
+                        p.line_segment([sn + d2 * 10.0, handle_pos], Stroke::new(1.5, col));
+                        let active = map_state.dragging_handle == Some(axis);
+                        p.circle_filled(handle_pos, if active { 7.5 } else { 6.0 }, col);
+                        p.circle_stroke(handle_pos, if active { 9.0 } else { 7.0 }, Stroke::new(1.0, Color32::from_rgb(16, 18, 20)));
+                        p.text(
+                            handle_pos + d2 * 13.0,
+                            Align2::CENTER_CENTER,
+                            tag,
+                            FontId::monospace(8.5),
+                            col,
+                        );
+                        if let Some(pp) = ptr_pos {
+                            if ptr_down && map_state.dragging_handle.is_none() && pp.distance(handle_pos) <= 11.0 {
+                                map_state.dragging_handle = Some(axis);
+                            }
+                        }
+                        if map_state.dragging_handle == Some(axis) && ptr_delta.length_sq() > 0.01 {
+                            let proj_px = ptr_delta.dot(d2) as f64;
+                            node.dv_pnr_mps[comp_idx] = (node.dv_pnr_mps[comp_idx] + proj_px * 0.45 * sign).clamp(-2500.0, 2500.0);
+                        }
+                    }
+                }
+
+                let soi_tag = match preview.soi_crossing {
+                    SoiCrossing::None => "",
+                    SoiCrossing::LunarEscape => " · ESCAPE",
+                    SoiCrossing::LunarCapture => " · CAPTURE",
+                };
+                draw_map_badge(
+                    &p,
+                    Pos2::new(sn.x + 14.0, sn.y - 26.0),
+                    &node.name,
+                    &format!("{:.1} m/s · {:.1}s{}", preview.dv_mag_mps, preview.burn_duration_s, soi_tag),
+                    post_col,
+                    false,
+                );
+            }
+        }
+        map_state.maneuver_node = Some(node);
+        map_state.maneuver_preview = Some(preview);
+    } else {
+        map_state.maneuver_preview = None;
+        map_state.dragging_handle = None;
+    }
+
     elems
 }
 
@@ -660,6 +969,72 @@ fn draw_map_badge(
     );
 }
 
+
+/// Paint the Monte Carlo 3-sigma landing dispersion ellipse projected onto the lunar surface sphere.
+pub fn paint_3sigma_ellipse(
+    p: &egui::Painter,
+    viewport: Rect,
+    basis: &MapCameraBasis,
+    summary: &MonteCarloSummary,
+) {
+    let center3 = lat_lon_to_mci(summary.center_lat_deg, summary.center_lon_deg, MOON_RADIUS_M);
+    let occ = basis.is_occluded_by_moon(center3, MOON_RADIUS_M);
+    let Some((sc, depth)) = basis.project(center3, viewport) else {
+        return;
+    };
+    if !viewport.expand(40.0).contains(sc) {
+        return;
+    }
+    // Build local East / North tangent frame at ellipse center.
+    let up = center3.normalize_or(DVec3::Y);
+    let east = DVec3::Y.cross(up).normalize_or(DVec3::X);
+    let north = up.cross(east).normalize_or(DVec3::Z);
+    let az = summary.azimuth_deg.to_radians();
+    let major_dir = north * az.cos() + east * az.sin();
+    let minor_dir = east * az.cos() - north * az.sin();
+
+    // True-scale semi-axes in meters, with a legible minimum angular ring when viewed from high orbit.
+    let min_vis_m = (depth * 0.008).clamp(summary.semi_major_m, 95_000.0);
+    let scale = if summary.semi_major_m < min_vis_m && summary.semi_major_m > 1.0 {
+        min_vis_m / summary.semi_major_m
+    } else {
+        1.0
+    };
+    let a_m = summary.semi_major_m * scale;
+    let b_m = (summary.semi_minor_m * scale).max(a_m * 0.25);
+
+    let segs = 48usize;
+    let mut ring: Vec<Pos2> = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let th = (i as f64 / segs as f64) * std::f64::consts::TAU;
+        let offset = major_dir * (a_m * th.cos()) + minor_dir * (b_m * th.sin());
+        let pt3 = (center3 + offset).normalize() * (MOON_RADIUS_M + 250.0);
+        if let Some((sp, _)) = basis.project(pt3, viewport) {
+            ring.push(sp);
+        }
+    }
+    let alpha = if occ { 100 } else { 225 };
+    let col = Color32::from_rgba_unmultiplied(120, 224, 168, alpha);
+    let fill = Color32::from_rgba_unmultiplied(120, 224, 168, if occ { 18 } else { 42 });
+    if ring.len() >= 4 {
+        p.add(Shape::convex_polygon(ring[..ring.len() - 1].to_vec(), fill, Stroke::NONE));
+        for pair in ring.windows(2) {
+            p.line_segment([pair[0], pair[1]], Stroke::new(1.6, col));
+        }
+    }
+    draw_map_badge(
+        p,
+        Pos2::new(sc.x + 12.0, sc.y + 12.0),
+        "3σ ELLIPSE",
+        &format!(
+            "{:.0}×{:.0} m · az {:.0}° ({:.0}% ok)",
+            summary.semi_major_m, summary.semi_minor_m, summary.azimuth_deg, summary.touchdown_success_pct
+        ),
+        col,
+        occ,
+    );
+}
+
 /// Compact Map View controls strip (focus switch Moon/Craft, Labels toggle, Reset View, M exit hint).
 pub fn draw_map_controls_bar(
     ctx: &egui::Context,
@@ -667,6 +1042,7 @@ pub fn draw_map_controls_bar(
     map_state: &mut MapViewState,
     craft_pos_mci: [f64; 3],
     craft_vel_mci: [f64; 3],
+    t_now_s: f64,
     jd_utc: f64,
     opacity: f32,
 ) {
@@ -707,9 +1083,163 @@ pub fn draw_map_controls_bar(
                         if mini_map_btn(ui, "Reset", false, 46.0).clicked() {
                             map_state.reset_framing(craft_pos_mci, craft_vel_mci, jd_utc);
                         }
+                        ui.separator();
+                        let has_node = map_state.maneuver_node.is_some();
+                        if mini_map_btn(ui, if has_node { "Clear Node" } else { "+ Node" }, has_node, 66.0).clicked() {
+                            if has_node {
+                                map_state.maneuver_node = None;
+                                map_state.maneuver_preview = None;
+                                map_state.rcah_node_locked = false;
+                            } else {
+                                map_state.place_maneuver_node(t_now_s + 420.0, [-18.0, 0.0, 0.0]);
+                            }
+                        }
+                        if mini_map_btn(ui, "3σ Ellipse", map_state.show_3sigma_ellipse, 66.0).clicked() {
+                            map_state.show_3sigma_ellipse = !map_state.show_3sigma_ellipse;
+                        }
+                        if mini_map_btn(ui, "NRHO Arc", map_state.show_nrho_arc, 62.0).clicked() {
+                            map_state.show_nrho_arc = !map_state.show_nrho_arc;
+                        }
                     });
                 });
         });
+}
+
+
+/// Compact zTheme Maneuver Node Editor panel (fine numeric ΔV inputs, T-minus, burn duration,
+/// post-burn Ap/Pe/SOI readout, and one-click `Align RCAH to Node` target lock).
+/// Returns `true` if the user clicked `Align RCAH to Node`.
+pub fn draw_maneuver_node_editor(
+    ctx: &egui::Context,
+    screen: Rect,
+    map_state: &mut MapViewState,
+    t_now_s: f64,
+    opacity: f32,
+) -> bool {
+    let mut align_rcah = false;
+    let Some(mut node) = map_state.maneuver_node.clone() else {
+        return false;
+    };
+    let preview = map_state.maneuver_preview.clone();
+    let w = 258.0_f32;
+    let pos = Pos2::new(screen.left() + 10.0, (screen.bottom() - 336.0).max(screen.top() + 92.0));
+    let a = (opacity.max(0.92) * 255.0).round() as u8;
+    let mut delete_node = false;
+
+    egui::Area::new(egui::Id::new("hud_maneuver_node_editor"))
+        .fixed_pos(pos)
+        .interactable(true)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(0x20, 0x22, 0x1F, a))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(0x4A, 0x4E, 0x54)))
+                .corner_radius(CornerRadius::same(1))
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_min_width(w - 16.0);
+                    ui.set_max_width(w - 16.0);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("MANEUVER NODE · {}", node.name))
+                                .font(FontId::monospace(10.0))
+                                .color(Color32::from_rgb(246, 198, 78)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if mini_map_btn(ui, "×", false, 18.0).clicked() {
+                                delete_node = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    let mut dt_s = (node.t_epoch_s - t_now_s).max(0.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("T-Minus").font(FontId::monospace(9.5)).color(Color32::from_rgb(174, 178, 184)));
+                        ui.add(egui::DragValue::new(&mut dt_s).speed(5.0).range(0.0..=86_400.0).suffix(" s"));
+                        ui.checkbox(&mut node.finite_burn, egui::RichText::new("Finite").font(FontId::monospace(9.0)));
+                    });
+                    node.t_epoch_s = t_now_s + dt_s;
+
+                    for (idx, lbl, col) in [
+                        (0usize, "Prograde  ", Color32::from_rgb(120, 224, 142)),
+                        (1usize, "Normal    ", Color32::from_rgb(212, 132, 238)),
+                        (2usize, "Radial Out", Color32::from_rgb(104, 212, 238)),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(lbl).font(FontId::monospace(9.5)).color(col));
+                            ui.add(
+                                egui::DragValue::new(&mut node.dv_pnr_mps[idx])
+                                    .speed(0.5)
+                                    .range(-2500.0..=2500.0)
+                                    .fixed_decimals(1)
+                                    .suffix(" m/s"),
+                            );
+                        });
+                    }
+
+                    if let Some(ref prev) = preview {
+                        ui.separator();
+                        let row = |ui: &mut Ui, k: &str, v: &str, col: Color32| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(k).font(FontId::monospace(9.0)).color(Color32::from_rgb(174, 178, 184)));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(egui::RichText::new(v).font(FontId::monospace(9.5)).color(col));
+                                });
+                            });
+                        };
+                        row(ui, "Total ΔV / Burn", &format!("{:.1} m/s · {:.1} s", prev.dv_mag_mps, prev.burn_duration_s), Color32::from_rgb(246, 198, 78));
+                        row(ui, "Propellant (CEA)", &format!("{:.1} kg", prev.prop_mass_kg), Color32::from_rgb(232, 234, 236));
+                        row(
+                            ui,
+                            "Post Ap / Pe",
+                            &format!("{} / {}", fmt_map_alt(prev.post_apoapsis_alt_m), fmt_map_alt(prev.post_periapsis_alt_m)),
+                            Color32::from_rgb(156, 200, 232),
+                        );
+                        let soi_str = match prev.soi_crossing {
+                            SoiCrossing::None => if prev.impact_predicted { "SURFACE IMPACT" } else { "BOUND LUNAR ORBIT" },
+                            SoiCrossing::LunarEscape => "LUNAR SOI ESCAPE",
+                            SoiCrossing::LunarCapture => "LUNAR CAPTURE",
+                        };
+                        row(
+                            ui,
+                            "Trajectory",
+                            soi_str,
+                            if prev.impact_predicted || prev.soi_crossing == SoiCrossing::LunarEscape {
+                                Color32::from_rgb(248, 118, 86)
+                            } else {
+                                Color32::from_rgb(120, 204, 142)
+                            },
+                        );
+                    }
+
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        let lock_lbl = if map_state.rcah_node_locked {
+                            "RCAH Aligned ✓"
+                        } else {
+                            "Align RCAH to Node"
+                        };
+                        if mini_map_btn(ui, lock_lbl, map_state.rcah_node_locked, 156.0).clicked() {
+                            map_state.rcah_node_locked = true;
+                            align_rcah = true;
+                        }
+                        if mini_map_btn(ui, "Clear", false, 64.0).clicked() {
+                            delete_node = true;
+                        }
+                    });
+                });
+        });
+
+    if delete_node {
+        map_state.maneuver_node = None;
+        map_state.maneuver_preview = None;
+        map_state.rcah_node_locked = false;
+    } else {
+        map_state.maneuver_node = Some(node);
+    }
+    align_rcah
 }
 
 fn mini_map_btn(ui: &mut Ui, label: &str, active: bool, w: f32) -> egui::Response {

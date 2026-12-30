@@ -109,6 +109,8 @@ pub struct HudState {
     pub vp_drag_active: bool,
     pub last_mmb_click_t: Option<f64>,
     pub map_view: crate::map_view::MapViewState,
+    /// Phase 10: Interactive 3D Virtual Cockpit / Switchboard View (C key).
+    pub cockpit: crate::cockpit::VirtualCockpitState,
     /// Phase 6/7: 3D `Hardpoints & Gizmos` debug overlay (defaults `false` on fresh launch; toggle `F8`).
     pub show_hardpoint_gizmos: bool,
     /// Phase 7: `F6` 3D Force / Torque / CoM vectors overlay.
@@ -178,6 +180,7 @@ impl Default for HudState {
             vp_drag_active: false,
             last_mmb_click_t: None,
             map_view: crate::map_view::MapViewState::default(),
+            cockpit: crate::cockpit::VirtualCockpitState::default(),
             show_hardpoint_gizmos: false,
             show_force_torque_vectors: false,
             show_thermal_overlay: false,
@@ -500,6 +503,15 @@ pub fn show(
             hud.map_view.reset_framing(live_telem.pos_mci, live_telem.vel_mci, live_jd_utc);
         }
         let (_map_pose, map_basis) = hud.map_view.build_camera(live_telem.pos_mci, live_jd_utc);
+        let (mass_kg, thrust_n, isp_s) = if let Some(sys) = flight.sim.vehicle_systems() {
+            (
+                flight.sim.state_mass_kg().max(100.0),
+                sys.config.spec.main_max_thrust_n.max(100.0),
+                sys.propulsion.last_combustion.isp_s.max(200.0),
+            )
+        } else {
+            (flight.sim.state_mass_kg().max(100.0), 4_000.0, 345.0)
+        };
         let _ = crate::map_view::paint_map_overlay(
             ui,
             rect,
@@ -509,8 +521,14 @@ pub fn show(
             flight.site_lat_deg,
             flight.site_lon_deg,
             &scenario.target_site,
-            &hud.map_view,
+            live_telem.t_s,
+            mass_kg,
+            thrust_n,
+            isp_s,
+            &mut hud.map_view,
         );
+    } else if hud.cockpit.active {
+        crate::cockpit::show_virtual_cockpit(ui, rect, &mut hud.cockpit, flight, live_settings);
     }
 
     // 2. KSP-Style Free Camera / Map View mouse controls + Phase 6 RMB short-click 3D component pick.
@@ -597,6 +615,7 @@ pub fn show(
         let hat_m = flight.current_telem().hat_m;
         let dt_s = ctx.input(|i| i.unstable_dt.clamp(1.0 / 120.0, 0.05));
         let mut toggle_map_view = false;
+        let mut toggle_cockpit = false;
         let mut toggle_map_focus = false;
         let mut reset_map_view = false;
         let (f6_p, f7_p, f8_p, slash_p, comma_p, period_p, alt_held) = ctx.input(|i| {
@@ -605,6 +624,9 @@ pub fn show(
             }
             if i.key_pressed(egui::Key::M) {
                 toggle_map_view = true;
+            }
+            if i.key_pressed(egui::Key::C) {
+                toggle_cockpit = true;
             }
             if hud.map_view.active && i.key_pressed(egui::Key::Tab) {
                 toggle_map_focus = true;
@@ -730,9 +752,16 @@ pub fn show(
                     (flight.control.manual_throttle - 0.55 * dt_s).clamp(0.0, 1.0);
             }
         });
+        if toggle_cockpit && crate::cockpit::is_cockpit_available(flight, live_settings) {
+            hud.cockpit.active = !hud.cockpit.active;
+            if hud.cockpit.active {
+                hud.map_view.active = false;
+            }
+        }
         if toggle_map_view {
             hud.map_view.active = !hud.map_view.active;
             if hud.map_view.active {
+                hud.cockpit.active = false;
                 if !hud.map_view.initialized {
                     hud.map_view.reset_framing(live_telem.pos_mci, live_telem.vel_mci, live_jd_utc);
                 }
@@ -784,7 +813,7 @@ pub fn show(
     }
 
     if flight.show_hud {
-        draw_top_left_bar(ctx, rect, flight, hud, opacity);
+        draw_top_left_bar(ctx, rect, flight, hud, live_settings, opacity);
         draw_rolling_altimeter(ctx, rect, scenario, flight, hud, opacity);
         draw_top_right_tools(ctx, rect, hud, opacity);
         if hud.map_view.active {
@@ -794,12 +823,25 @@ pub fn show(
                 &mut hud.map_view,
                 live_telem.pos_mci,
                 live_telem.vel_mci,
+                live_telem.t_s,
                 live_jd_utc,
                 opacity,
             );
+            if crate::map_view::draw_maneuver_node_editor(
+                ctx,
+                rect,
+                &mut hud.map_view,
+                live_telem.t_s,
+                opacity,
+            ) {
+                flight.control.rcah_enabled = true;
+                flight.control.rcah_mode = RcahHoldMode::Target;
+            }
         }
-        draw_navball_cluster(ctx, rect, flight, hud, opacity);
-        draw_control_input_bars(ctx, rect, flight, opacity);
+        if !hud.cockpit.active {
+            draw_navball_cluster(ctx, rect, flight, hud, opacity);
+            draw_control_input_bars(ctx, rect, flight, opacity);
+        }
         draw_floating_windows(
             ctx,
             rect,
@@ -952,31 +994,40 @@ fn draw_vehicle_destroyed_modal(
                     if let Some(ref field) = flight.sim.crash_field {
                         let sum = &field.summary;
                         let settled_n = field.fragments.iter().filter(|f| f.settled).count();
-                        kv_row(
+                        let bright_lbl = Color32::from_rgb(225, 228, 232);
+                        let bright_row = |ui: &mut Ui, k: &str, v: &str, vcol: Color32| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(k).font(FontId::monospace(10.0)).color(bright_lbl));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(egui::RichText::new(v).font(FontId::monospace(10.5)).color(vcol));
+                                });
+                            });
+                        };
+                        bright_row(
                             ui,
                             "Impact Vn / Vt",
                             &format!("{:.1} / {:.1} m/s", sum.impact_vn_mps, sum.impact_vt_mps),
-                            ACCENT_ERR,
+                            Color32::from_rgb(255, 134, 124),
                         );
-                        kv_row(
+                        bright_row(
                             ui,
                             "Peak Decel",
                             &format!("{:.1} G", sum.peak_g),
-                            ACCENT_WARN,
+                            Color32::from_rgb(248, 198, 92),
                         );
                         let breached = if sum.breached_tanks.is_empty() {
                             "NONE".to_owned()
                         } else {
                             sum.breached_tanks.join(", ")
                         };
-                        kv_row(ui, "Breached Tanks", &breached, ACCENT_WARN);
-                        kv_row(
+                        bright_row(ui, "Breached Tanks", &breached, Color32::from_rgb(248, 198, 92));
+                        bright_row(
                             ui,
                             "Debris Field",
                             &format!("{} frags ({settled_n} settled)", field.fragments.len()),
-                            ACCENT_ICE,
+                            Color32::from_rgb(174, 218, 248),
                         );
-                        kv_row(
+                        bright_row(
                             ui,
                             "Deflagration",
                             if sum.deflagration_yield > 0.05 {
@@ -984,7 +1035,7 @@ fn draw_vehicle_destroyed_modal(
                             } else {
                                 "KINETIC EJECTA"
                             },
-                            TEXT_MID,
+                            Color32::from_rgb(225, 228, 232),
                         );
                     }
                     ui.add_space(5.0);
@@ -1073,6 +1124,7 @@ fn draw_top_left_bar(
     screen: Rect,
     flight: &mut LiveFlightSession,
     hud: &mut HudState,
+    live_settings: &mut LiveSimSettings,
     opacity: f32,
 ) {
     let telem = flight.current_telem();
@@ -1413,6 +1465,21 @@ fn draw_top_left_bar(
                                 hga_st,
                                 if hga_st == "HGA LOCKED" { ACCENT_OK } else { ACCENT_WARN },
                             );
+                            // Phase 10: Live Light-Time Command Queue & Voice Loop controls
+                            ui.separator();
+                            let t_now = flight.current_telem().t_s;
+                            let cq = &sys.comms.cmd_queue;
+                            let (cq_lbl, cq_col) = if cq.direct_local_override {
+                                ("DIRECT LOCAL (0.00s)".to_owned(), ACCENT_OK)
+                            } else if let Some(first) = cq.in_flight.first() {
+                                let rem = (first.deliver_at_s - t_now).max(0.0);
+                                (format!("IN FLIGHT T-{rem:.2}s ({})", cq.in_flight.len()), ACCENT_WARN)
+                            } else if sys.comms.earth_occulted {
+                                ("BLOCKED — OCCULTED".to_owned(), ACCENT_ERR)
+                            } else {
+                                (format!("QUEUED 0 · {} deliv", cq.delivered_count), ACCENT_ICE)
+                            };
+                            kv_row(ui, "Cmd Queue", &cq_lbl, cq_col);
                             if !dsn.upcoming_handovers.is_empty() {
                                 ui.separator();
                                 ui.label(
@@ -1434,6 +1501,42 @@ fn draw_top_left_bar(
                             kv_row(ui, "Status", "SYSTEMS DISABLED", TEXT_DIM);
                         }
                         ui.add_space(3.0);
+                        let direct_on = flight
+                            .sim
+                            .vehicle_systems()
+                            .is_some_and(|s| s.comms.cmd_queue.direct_local_override);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let half_w = (pop_w - 20.0) * 0.5;
+                            if ztheme_btn(
+                                ui,
+                                if direct_on { "Direct Local ✓" } else { "Direct Local" },
+                                direct_on,
+                                half_w,
+                                17.0,
+                                opacity,
+                            )
+                            .clicked()
+                            {
+                                if let Some(sys_m) = flight.sim.vehicle_systems_mut() {
+                                    sys_m.comms.cmd_queue.direct_local_override = !direct_on;
+                                }
+                            }
+                            let voice_on = !live_settings.audio_voice_muted;
+                            if ztheme_btn(
+                                ui,
+                                if voice_on { "Voice: LIVE" } else { "Voice: MUTED" },
+                                voice_on,
+                                half_w,
+                                17.0,
+                                opacity,
+                            )
+                            .clicked()
+                            {
+                                live_settings.audio_voice_muted = voice_on;
+                            }
+                        });
+                        ui.add_space(2.0);
                         if ztheme_btn(ui, "Open Comms & Systems", false, pop_w - 16.0, 18.0, opacity)
                             .clicked()
                         {
@@ -3157,12 +3260,14 @@ fn draw_floating_windows(
             kv_row(ui, "Sys CPU p50/p95", &format!("{sp50:.3}/{sp95:.3} ms"), ACCENT_ICE);
             kv_row(ui, "Realism", live_settings.realism_preset.label(), ACCENT_WARN);
             kv_row(ui, "Viewport", &format!("{}x{} px", flight.width, flight.height), TEXT_HI);
-            let warp_str = if flight.is_physics_warp() {
+            let warp_str = if flight.paused {
+                format!("PAUSED / {:.0}x", flight.max_warp_for_state())
+            } else if flight.is_physics_warp() {
                 format!("PHYS {}x (max 4x)", flight.physics_warp)
             } else {
                 format!("{:.0}x / {:.0}x", flight.active_warp, flight.max_warp_for_state())
             };
-            kv_row(ui, "Warp / Max", &warp_str, if flight.is_physics_warp() { ACCENT_WARN } else { TEXT_HI });
+            kv_row(ui, "Warp / Max", &warp_str, if flight.paused || flight.is_physics_warp() { ACCENT_WARN } else { TEXT_HI });
 
             ui.separator();
             ui.horizontal(|ui| {
@@ -3377,6 +3482,26 @@ fn draw_floating_windows(
                     TEXT_MID
                 },
             );
+            kv_row(
+                ui,
+                "Strat / Ullage",
+                &format!(
+                    "Tu {:.0}K · ΔP {:+.2}b",
+                    sys.propulsion.lox.ullage_temp_k.max(sys.propulsion.lox.temp_k),
+                    sys.propulsion.lox.last_strat_mix_dp_bar
+                ),
+                TEXT_HI,
+            );
+            kv_row(
+                ui,
+                "Valve / Cav",
+                if sys.propulsion.cavitation_warning {
+                    "CAVITATION WARN"
+                } else {
+                    "RAMP NOMINAL"
+                },
+                if sys.propulsion.cavitation_warning { ACCENT_ERR } else { ACCENT_OK },
+            );
             mini_bar(
                 ui,
                 sys.propulsion.ullage_settled as f32,
@@ -3495,6 +3620,24 @@ fn draw_floating_windows(
             kv_row(ui, "Load / Net", &format!("{:.0} / {:+.0} W", sys.eps.total_load_w, sys.eps.net_w), if sys.eps.net_w >= 0.0 { ACCENT_OK } else { ACCENT_WARN });
             let blown_fuses = sys.eps.breakers.values().filter(|b| b.fuse != sim::systems::FuseState::Intact).count();
             let harness_loss_w: f64 = sys.eps.breakers.values().map(|b| b.harness_loss_w).sum();
+            let bus_tie_lbl = if sys.eps.bus_tie_closed { "TIE" } else { "SPLIT" };
+            kv_row(
+                ui,
+                "Bus A/B / Tie",
+                &format!(
+                    "{:.1}V / {:.1}V · {bus_tie_lbl}",
+                    if sys.eps.bus_a_online { sys.eps.bus_a_voltage_v } else { 0.0 },
+                    if sys.eps.bus_b_online { sys.eps.bus_b_voltage_v } else { 0.0 },
+                ),
+                if sys.eps.bus_a_online && sys.eps.bus_b_online { ACCENT_OK } else { ACCENT_WARN },
+            );
+            let rc_sag_v = -(sys.eps.battery.v_rc1_v + sys.eps.battery.v_rc2_v);
+            kv_row(
+                ui,
+                "2-RC Sag",
+                &format!("{rc_sag_v:+.2} V (R1/R2)"),
+                if rc_sag_v.abs() > 1.2 { ACCENT_WARN } else { ACCENT_ICE },
+            );
             kv_row(
                 ui,
                 "Harness / Fuse",
@@ -4159,7 +4302,12 @@ fn draw_floating_windows(
                 sim::flight_computer::FlightComputerBackend::YoctoLinux => ACCENT_ICE,
                 sim::flight_computer::FlightComputerBackend::VintageAsmVm | sim::flight_computer::FlightComputerBackend::YaAgc => ACCENT_WARN,
             };
-            kv_row(ui, "Arch (Locked)", &elide_text(badge, 30), badge_col);
+            let arch_display = if live_settings.hil_bridge_enabled {
+                format!("{badge} · HIL")
+            } else {
+                badge.to_owned()
+            };
+            kv_row(ui, "Arch (Locked)", &elide_text(&arch_display, 30), badge_col);
             kv_row(ui, "Unit", &elide_text(&sys.flight_computer.name, 28), TEXT_HI);
             kv_row(ui, "Situation", &elide_text(&sys.flight_computer.current_situation, 24), ACCENT_ICE);
             let bus = &sys.flight_computer.bus;
@@ -4181,6 +4329,41 @@ fn draw_floating_windows(
                 "Pkts / CRC",
                 &format!("{} tx · {} err · {} drop", bus.packets_tx, bus.crc_errors, bus.dropped_packets),
                 if bus.crc_errors > 0 { ACCENT_WARN } else { TEXT_MID },
+            );
+            let ekf = &sys.flight_computer.ekf.est;
+            let dr_m = ((ekf.pos_mci_m[0] - telem.pos_mci[0]).powi(2)
+                + (ekf.pos_mci_m[1] - telem.pos_mci[1]).powi(2)
+                + (ekf.pos_mci_m[2] - telem.pos_mci[2]).powi(2))
+            .sqrt();
+            let ekf_dr = if ekf.updates_st == 0 && ekf.updates_lidar == 0 {
+                ekf.pos_sigma_m
+            } else {
+                dr_m.min(99_999.0)
+            };
+            kv_row(
+                ui,
+                "EKF Est vs Truth",
+                &format!(
+                    "{:.1} m · {}",
+                    ekf_dr,
+                    if ekf.star_tracker_locked { "ST LOCK" } else { "ST BLIND" }
+                ),
+                if ekf.star_tracker_locked { ACCENT_OK } else { ACCENT_WARN },
+            );
+            kv_row(
+                ui,
+                "EDAC CE / UE",
+                &format!(
+                    "{} CE · {} UE ({} rbt)",
+                    bus.edac.ce_count, bus.edac.ue_count, bus.edac.reboot_count
+                ),
+                if bus.edac.ue_count > 0 {
+                    ACCENT_ERR
+                } else if bus.edac.ce_count > 0 {
+                    ACCENT_WARN
+                } else {
+                    TEXT_MID
+                },
             );
             ui.horizontal(|ui| {
                 let bw = if is_yocto_fc { 142.0 } else { 112.0 };
@@ -4246,6 +4429,7 @@ fn draw_floating_windows(
                                 ("ps", "ps"),
                                 ("/dev", dev_ls.as_str()),
                                 ("status", "fswctl status"),
+                                ("reload", "fswctl reload"),
                                 ("dmesg", "dmesg"),
                                 ("uptime", "uptime"),
                                 ("reboot", "reboot"),

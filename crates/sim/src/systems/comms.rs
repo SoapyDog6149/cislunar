@@ -131,6 +131,9 @@ pub struct CommsState {
     pub dsn: crate::systems::dsn::DsnLinkSnapshot,
     #[serde(default)]
     pub last_handover_jd_utc: f64,
+    /// Phase 10: Live Earth -> Moon light-time ground command queue.
+    #[serde(default)]
+    pub cmd_queue: GroundCommandQueue,
 }
 
 fn default_hga_pos() -> [f64; 3] {
@@ -368,6 +371,7 @@ impl Default for CommsState {
             band: crate::systems::dsn::CommBand::X,
             dsn: crate::systems::dsn::DsnLinkSnapshot::default(),
             last_handover_jd_utc: 0.0,
+            cmd_queue: GroundCommandQueue::default(),
         }
     }
 }

@@ -573,6 +573,16 @@ fn draw_graphics_tab(ui: &mut Ui, state: &mut SettingsState) {
             state.dirty = true;
         }
     });
+
+    setting_row(ui, "NAC Regional Patches", "Stream 0.5-2 m/px LROC NAC regional cutouts (LRU-capped, global fallback)", |ui| {
+        let on = state.draft.nac_patches_enabled;
+        if ui
+            .checkbox(&mut state.draft.nac_patches_enabled, if on { "Enabled" } else { "Global Only" })
+            .changed()
+        {
+            state.dirty = true;
+        }
+    });
 }
 
 fn draw_camera_hud_tab(ui: &mut Ui, state: &mut SettingsState) {
@@ -682,10 +692,107 @@ fn draw_camera_hud_tab(ui: &mut Ui, state: &mut SettingsState) {
                 });
         },
     );
+
+    setting_section(ui, "PHASE 10 ASTRODYNAMICS, HIL & VIRTUAL COCKPIT");
+
+    setting_row(
+        ui,
+        "Gravity Model / Harmonics Degree",
+        "Truncated lunar spherical harmonics + mascons (0 = Keplerian parity, 2 / 8 / 20)",
+        |ui| {
+            let deg_lbl = match state.draft.gravity_harmonics_degree {
+                0 => "0 (Keplerian Parity)",
+                2 => "2 (J2 / C22 / S22)",
+                8 => "8 (Low-Deg + Mascons)",
+                _ => "20 (GRGM1200 + Mascons)",
+            };
+            ComboBox::from_id_salt("set_gravity_harmonics")
+                .selected_text(deg_lbl)
+                .width(180.0_f32)
+                .show_ui(ui, |ui| {
+                    for (deg, lbl) in [
+                        (0u8, "0 (Keplerian Parity)"),
+                        (2u8, "2 (J2 / C22 / S22)"),
+                        (8u8, "8 (Low-Deg + Mascons)"),
+                        (20u8, "20 (GRGM1200 + Mascons)"),
+                    ] {
+                        if ui
+                            .selectable_value(&mut state.draft.gravity_harmonics_degree, deg, lbl)
+                            .changed()
+                        {
+                            state.dirty = true;
+                        }
+                    }
+                });
+        },
+    );
+
+    setting_row(
+        ui,
+        "CR3BP / N-Body Mode",
+        "Opt-in Earth-Moon CR3BP or Earth-Moon-Sun Ephemeris N-Body + SRP",
+        |ui| {
+            ComboBox::from_id_salt("set_nbody_mode")
+                .selected_text(state.draft.nbody_mode.label())
+                .width(180.0_f32)
+                .show_ui(ui, |ui| {
+                    for mode in crate::live_settings::NbodySetting::ALL {
+                        if ui
+                            .selectable_value(&mut state.draft.nbody_mode, mode, mode.label())
+                            .changed()
+                        {
+                            state.dirty = true;
+                        }
+                    }
+                });
+        },
+    );
+
+    setting_row(
+        ui,
+        "HIL Bridge (localhost opt-in)",
+        "Bind 127.0.0.1 authenticated NDJSON HIL server for external flight software",
+        |ui| {
+            let on = state.draft.hil_bridge_enabled;
+            if ui
+                .checkbox(&mut state.draft.hil_bridge_enabled, if on { "Enabled (127.0.0.1)" } else { "Disabled" })
+                .changed()
+            {
+                state.dirty = true;
+            }
+        },
+    );
+
+    setting_row(
+        ui,
+        "Virtual Cockpit (IVA Override)",
+        "Enable 3D switchboard / DSKY view (C key) on all craft (always on for crewed landers)",
+        |ui| {
+            let on = state.draft.virtual_cockpit_override;
+            if ui
+                .checkbox(&mut state.draft.virtual_cockpit_override, if on { "All Craft" } else { "Crewed Only" })
+                .changed()
+            {
+                state.dirty = true;
+            }
+        },
+    );
 }
 
 fn draw_audio_tab(ui: &mut Ui, state: &mut SettingsState) {
     setting_section(ui, "AUDIO MIXER (LIVE WIRED — ORBITAL MUSIC + VACUUM RCS & VR900 SFX)");
+
+    setting_row(ui, "Radio Voice Loop", "Delayed (~1.28 s / RTT) Apollo/Artemis mission callouts (muted when occulted)", |ui| {
+        let mut active = !state.draft.audio_voice_muted;
+        let lbl = if active { "Enabled" } else { "Muted" };
+        if ui
+            .checkbox(&mut active, lbl)
+            .changed()
+        {
+            state.draft.audio_voice_muted = !active;
+            state.dirty = true;
+        }
+    });
 
     setting_row(ui, "Mute All Audio", "Immediately mutes orbital soundtrack and spacecraft SFX", |ui| {
         let muted = state.draft.audio_muted;
@@ -758,7 +865,8 @@ fn draw_controls_tab(ui: &mut Ui) {
         ("RCS Translation", "H/N Forward/Back · J/L Left/Right · I/K Down/Up"),
         ("Orbital Map View", "M Toggle Map View · Tab Focus Moon/Craft · RMB Orbit · Scroll Zoom"),
         ("Free Camera", "RMB Drag Orbit (unclamped) · MMB Drag Pan · Double-MMB Reset CG · Scroll Zoom"),
-        ("Camera Presets", "V Cycle · 1–5 Presets · ` Reset Camera · Arrow Keys Orbit"),
+        ("Virtual Cockpit (IVA)", "C Toggle 3D Switchboard / DSKY View (Crewed Landers)"),
+        ("Camera Reset", "` Reset CG Orbit · Arrow Keys Orbit"),
         ("Time Warp", ", / . On-Rails Warp · Alt+, / Alt+. Physics Warp (2×–4×) · / Stop (1×) · Space/P Pause"),
         ("Debug Overlays", "F6 Force/Torque Vectors · F7 Thermal Heatmap · F8 Hardpoints & Gizmos"),
         ("Display & UI", "F2 Hide/Show HUD · F11 / Alt+Enter Fullscreen · Esc Pause Modal"),

@@ -12,11 +12,11 @@ use crate::rcs_layout::couples;
 /// Pilot / autopilot mode (handoff §4.2 B). No UI — sim-level only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PilotMode {
-    /// Guidance selects burn attitude + throttle (AUTO PVG path).
+    /// Guidance selects burn attitude + throttle (Guided PVG path).
     AutoPvg,
     /// Operator supplies rate/gimbal/throttle commands.
     Manual,
-    /// Rate damping only (SAS).
+    /// Rate damping only (RCAH).
     Sas,
     /// Direct RCS couple commands (normalized L/M/N in [-1, 1]).
     Rcs,
@@ -125,7 +125,7 @@ pub fn attitude_torque_cmd(
     tau
 }
 
-/// Rate-damp only (SAS): τ = −Kd ω.
+/// Rate-damp only (RCAH): τ = −Kd ω.
 pub fn rate_damp_torque(state: &VehicleState, k_rate: f64) -> Vec3<Body> {
     state.omega_body.0.scale(-k_rate)
 }

@@ -4,6 +4,30 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum NbodySetting {
+    #[default]
+    Keplerian,
+    Cr3bp,
+    EphemerisNbody,
+}
+
+impl NbodySetting {
+    pub const ALL: [NbodySetting; 3] = [
+        NbodySetting::Keplerian,
+        NbodySetting::Cr3bp,
+        NbodySetting::EphemerisNbody,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            NbodySetting::Keplerian => "Keplerian (Legacy Parity)",
+            NbodySetting::Cr3bp => "Earth-Moon CR3BP",
+            NbodySetting::EphemerisNbody => "Earth-Moon-Sun N-Body + SRP",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct FloatingWindowState {
@@ -41,6 +65,18 @@ pub struct LiveSimSettings {
     pub audio_voice_muted: bool,
     #[serde(default = "default_true")]
     pub nac_patches_enabled: bool,
+    /// Phase 10: Lunar spherical harmonics degree/order (0 = Keplerian parity, 2, 8, 20).
+    #[serde(default)]
+    pub gravity_harmonics_degree: u8,
+    /// Phase 10: Orbital propagation model (Keplerian / CR3BP / Ephemeris N-Body).
+    #[serde(default)]
+    pub nbody_mode: NbodySetting,
+    /// Phase 10: Opt-in localhost HIL TCP/NDJSON bridge (disabled by default).
+    #[serde(default)]
+    pub hil_bridge_enabled: bool,
+    /// Phase 10: Allow 3D Virtual Cockpit (C key) even on uncrewed craft.
+    #[serde(default)]
+    pub virtual_cockpit_override: bool,
     pub realism_preset: sim::systems::RealismPreset,
     #[serde(default = "default_selected_craft_id")]
     pub selected_craft_id: String,
@@ -83,6 +119,10 @@ impl Default for LiveSimSettings {
             audio_muted: false,
             audio_voice_muted: false,
             nac_patches_enabled: true,
+            gravity_harmonics_degree: 0,
+            nbody_mode: NbodySetting::Keplerian,
+            hil_bridge_enabled: false,
+            virtual_cockpit_override: false,
             realism_preset: sim::systems::RealismPreset::Realistic,
             selected_craft_id: default_selected_craft_id(),
             show_hardpoint_gizmos: false,
@@ -172,6 +212,13 @@ impl LiveSimSettings {
         s.audio_master = s.audio_master.clamp(0.0, 1.0);
         s.audio_music = s.audio_music.clamp(0.0, 1.0);
         s.audio_sfx = s.audio_sfx.clamp(0.0, 1.0);
+        s.gravity_harmonics_degree = match s.gravity_harmonics_degree {
+            0 | 2 | 8 | 20 => s.gravity_harmonics_degree,
+            d if d < 2 => 0,
+            d if d < 8 => 2,
+            d if d < 20 => 8,
+            _ => 20,
+        };
         s
     }
 }

@@ -9,6 +9,7 @@ pub mod contracts;
 pub mod flight;
 pub mod inspector;
 pub mod live_settings;
+pub mod cockpit;
 pub mod map_view;
 pub mod mock;
 pub mod screens;
