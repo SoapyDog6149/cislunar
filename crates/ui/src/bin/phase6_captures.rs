@@ -308,6 +308,7 @@ fn run_phase6_cpu_benchmark() {
         terrain_ground_h_m: -120.0,
         landed_contacts: 0,
         rw_torque_req_body_nm: [0.0; 3],
+        sim_phase_tag: None,
     };
 
     // 200 Hz descent physics (dt = 0.005 s)
@@ -568,6 +569,7 @@ fn main() {
                         terrain_ground_h_m: 0.0,
                         landed_contacts: 0,
                         rw_torque_req_body_nm: [0.0; 3],
+                        sim_phase_tag: None,
                     },
                 );
             }

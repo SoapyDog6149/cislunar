@@ -990,6 +990,7 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                     terrain_ground_h_m: local_g,
                     landed_contacts: 0,
                     rw_torque_req_body_nm: [0.0; 3],
+                    sim_phase_tag: Some(self.phase.label()),
                 },
             );
             self.last_systems_step_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1598,6 +1599,7 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                         terrain_ground_h_m: lg2,
                         landed_contacts: 0,
                         rw_torque_req_body_nm: [0.0; 3],
+                        sim_phase_tag: Some(self.phase.label()),
                     },
                 );
                 self.last_systems_step_ms = (sys_elapsed_pre + t1.elapsed()).as_secs_f64() * 1000.0;
@@ -1925,6 +1927,7 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                     terrain_ground_h_m: self.cached_ground_h_m,
                     landed_contacts: 0,
                     rw_torque_req_body_nm: [0.0; 3],
+                    sim_phase_tag: Some(self.phase.label()),
                 },
             );
             self.last_systems_step_ms = (sys_elapsed_pre + t1.elapsed()).as_secs_f64() * 1000.0;
@@ -2526,6 +2529,7 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                         terrain_ground_h_m: gz_c,
                         landed_contacts: st.active_contacts,
                         rw_torque_req_body_nm: [0.0; 3],
+                        sim_phase_tag: Some(self.phase.label()),
                     },
                 );
                 self.last_systems_step_ms = (sys_elapsed_pre + t1.elapsed()).as_secs_f64() * 1000.0;
@@ -2679,6 +2683,7 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                     terrain_ground_h_m: gz_c,
                     landed_contacts: st.active_contacts,
                     rw_torque_req_body_nm: [0.0; 3],
+                    sim_phase_tag: Some(self.phase.label()),
                 },
             );
             self.last_systems_step_ms = t0.elapsed().as_secs_f64() * 1000.0;

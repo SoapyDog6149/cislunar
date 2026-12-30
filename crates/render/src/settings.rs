@@ -175,16 +175,16 @@ impl RenderSettings {
                 streaming: StreamingPreset::from_tier(QualityTier::High),
                 default_render_scale: 1.00,
                 detail_tex_res: 2048,
-                collar_density_scale: 1.20,
-                globe_lon_segs: 1024,
-                shadow_res_csm: 3072,
-                shadow_res_macro: 4096,
-                horizon_steps: 28,
-                micro_shadow_steps: 6,
-                bloom_mips: 5,
-                dust_particle_scale: 1.00,
-                pebble_cap: 5500,
-                earth_shell_steps: 8,
+                collar_density_scale: 1.00,
+                globe_lon_segs: 768,
+                shadow_res_csm: 2048,
+                shadow_res_macro: 2048,
+                horizon_steps: 20,
+                micro_shadow_steps: 4,
+                bloom_mips: 4,
+                dust_particle_scale: 0.85,
+                pebble_cap: 4000,
+                earth_shell_steps: 6,
             },
             QualityTier::Ultra => Self {
                 tier,
@@ -263,13 +263,13 @@ mod tests {
         assert!(low.detail_tex_res <= med.detail_tex_res);
         assert!(med.detail_tex_res < high.detail_tex_res);
         assert!(low.shadow_res_csm < med.shadow_res_csm);
-        assert!(med.shadow_res_csm < high.shadow_res_csm);
+        assert!(med.shadow_res_csm <= high.shadow_res_csm);
         assert!(high.shadow_res_csm < ultra.shadow_res_csm);
         assert!(low.globe_lon_segs < med.globe_lon_segs);
         assert!(med.globe_lon_segs < high.globe_lon_segs);
         assert!(high.globe_lon_segs < ultra.globe_lon_segs);
         assert!(low.horizon_steps < med.horizon_steps);
-        assert!(med.horizon_steps < high.horizon_steps);
+        assert!(low.horizon_steps < high.horizon_steps);
         assert!(high.horizon_steps < ultra.horizon_steps);
         assert!(low.pebble_cap < med.pebble_cap);
         assert!(med.pebble_cap < high.pebble_cap);

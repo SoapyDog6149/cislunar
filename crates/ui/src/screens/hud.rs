@@ -937,14 +937,14 @@ fn draw_vehicle_destroyed_modal(
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("VEHICLE DESTROYED")
-                                .font(FontId::monospace(13.0))
-                                .color(ACCENT_ERR),
+                                .font(FontId::monospace(14.5))
+                                .color(Color32::from_rgb(255, 118, 108)),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 egui::RichText::new("LOSS OF VEHICLE")
-                                    .font(FontId::monospace(8.5))
-                                    .color(TEXT_DIM),
+                                    .font(FontId::monospace(9.5))
+                                    .color(Color32::from_rgb(225, 228, 232)),
                             );
                         });
                     });
@@ -2986,7 +2986,12 @@ fn draw_floating_windows(
         ctx, "autopilot", "Autopilot Settings", &mut hud.win_autopilot, &mut hud.col_autopilot,
         ap_pos, win_w, screen, opacity,
         |ui| {
-            kv_row(ui, "Phase", telem.phase.as_str(), ACCENT_ICE);
+            let auth_sit = flight
+                .sim
+                .vehicle_systems()
+                .map(|s| s.flight_computer.current_situation.as_str())
+                .unwrap_or_else(|| telem.phase.as_str());
+            kv_row(ui, "Situation", &elide_text(auth_sit, 20), ACCENT_ICE);
             kv_row(ui, "Site", &elide_text(&scenario.target_site, 16), TEXT_HI);
             kv_row(
                 ui,
@@ -3017,7 +3022,12 @@ fn draw_floating_windows(
         fl_pos, win_w, screen, opacity,
         |ui| {
             kv_row(ui, "Physics / Contact", "200 / 400 Hz", TEXT_HI);
-            kv_row(ui, "Guidance Phase", telem.phase.label(), ACCENT_ICE);
+            let fl_sit = flight
+                .sim
+                .vehicle_systems()
+                .map(|s| s.flight_computer.current_situation.as_str())
+                .unwrap_or_else(|| telem.phase.label());
+            kv_row(ui, "Situation", &elide_text(fl_sit, 20), ACCENT_ICE);
             kv_row(ui, "Throttle Cmd", &format!("{:5.1}%", throttle * 100.0), ACCENT_WARN);
             kv_row(ui, "Tilt Error", &format!("{:5.2} deg", telem.tilt_deg), TEXT_HI);
             kv_row(ui, "Range to Site", &fmt_alt_m(telem.range_to_site_m), TEXT_HI);
@@ -3331,8 +3341,25 @@ fn draw_floating_windows(
             kv_row(
                 ui,
                 "Feedline / Eng",
-                &format!("{:.0}K · {} ({})", sys.propulsion.feedline_temp_k, sys.propulsion.ignition_state.label(), if sys.propulsion.ignition_failure_cause != sim::systems::IgnitionFailureCause::None { sys.propulsion.ignition_failure_cause.label() } else { sys.propulsion.last_burn_reason.as_str() }),
+                &format!("{:.0}K", sys.propulsion.feedline_temp_k),
                 if sys.propulsion.is_chilled() { ACCENT_OK } else { ACCENT_WARN },
+            );
+            let ign_cause = if sys.propulsion.ignition_failure_cause != sim::systems::IgnitionFailureCause::None {
+                sys.propulsion.ignition_failure_cause.label()
+            } else {
+                sys.propulsion.last_burn_reason.as_str()
+            };
+            kv_row(
+                ui,
+                "Ignition State",
+                sys.propulsion.ignition_state.label(),
+                if sys.propulsion.ignition_failure_cause != sim::systems::IgnitionFailureCause::None { ACCENT_WARN } else { ACCENT_ICE },
+            );
+            kv_row(
+                ui,
+                "Failure Cause",
+                ign_cause,
+                if sys.propulsion.ignition_failure_cause != sim::systems::IgnitionFailureCause::None { ACCENT_WARN } else { TEXT_MID },
             );
             kv_row(
                 ui,
@@ -3664,10 +3691,11 @@ fn draw_floating_windows(
     );
 
     // 12. Comms & Systems (+ collapsed-by-default Fault Test drawer & Hardpoints toggle)
+    let cm_default_x = (screen.right() - 306.0 - sys_w - 22.0).max(screen.left() + 260.0);
     let cm_pos = saved_win_pos(
         live_settings,
         "comms_sys",
-        Pos2::new(sys_right_x, screen.top() + 394.0),
+        Pos2::new(cm_default_x, screen.top() + 118.0),
         [sys_w, 340.0],
         screen,
     );
@@ -4211,11 +4239,12 @@ fn draw_floating_windows(
                     });
                     if hud.yocto_console_open {
                         let mut queued_cmd: Option<String> = None;
+                        let dev_ls = format!("ls {}", sys.flight_computer.vm_cfg.dev_dir);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
                             for (chip, cmd) in [
                                 ("ps", "ps"),
-                                ("/dev", "ls /dev/cislunar"),
+                                ("/dev", dev_ls.as_str()),
                                 ("status", "fswctl status"),
                                 ("dmesg", "dmesg"),
                                 ("uptime", "uptime"),
@@ -4233,11 +4262,12 @@ fn draw_floating_windows(
                             .show(ui, |ui| {
                                 egui::ScrollArea::vertical()
                                     .id_salt("yocto_ttyama0_scroll")
-                                    .max_height(132.0)
+                                    .max_height(360.0)
+                                    .min_scrolled_height(320.0)
                                     .stick_to_bottom(true)
                                     .show(ui, |ui| {
                                         let lines = sys.flight_computer.yocto_console_lines();
-                                        let start = lines.len().saturating_sub(18);
+                                        let start = lines.len().saturating_sub(36);
                                         for line in &lines[start..] {
                                             let prompt_prefix = format!("{}@{}", sys.flight_computer.vm_cfg.active_user(), sys.flight_computer.vm_cfg.hostname);
                                             let col = if line.starts_with(&prompt_prefix) || line.starts_with("root@") {
@@ -4265,7 +4295,7 @@ fn draw_floating_windows(
                                 egui::TextEdit::singleline(&mut hud.yocto_console_input)
                                     .desired_width(222.0)
                                     .font(FontId::monospace(9.0))
-                                    .hint_text("ps | ls /dev/cislunar | fswctl status"),
+                                    .hint_text("ps | ls <dev_dir> | fswctl status"),
                             );
                             let send_clicked = ztheme_btn(ui, "Send", false, 44.0, 17.0, opacity).clicked();
                             if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || send_clicked {

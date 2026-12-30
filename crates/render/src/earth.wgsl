@@ -81,10 +81,10 @@ const SUN_STEPS: i32 = 6;
 // Radiance scales. Tuned on software look-dev frames against docs/refs.
 const SUN_E: f32 = 9.0;
 const ATMO_GAIN: f32 = 1.0;
-const CLOUD_ALBEDO: f32 = 0.80;
-const CLOUD_SKY: f32 = 0.03;
-const CLOUD_GAMMA: f32 = 1.35;
-const MS_AMBIENT: f32 = 0.035;
+const CLOUD_ALBEDO: f32 = 0.78;
+const CLOUD_SKY: f32 = 0.015;
+const CLOUD_GAMMA: f32 = 1.55;
+const MS_AMBIENT: f32 = 0.018;
 
 struct Density {
     r: f32,
@@ -229,7 +229,7 @@ fn evolved_cloud_coverage(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> f32 {
     let lon = uv.x * 6.2831853;
     let evo = sin(lon * 2.0 + days * 0.31) * sin(lat_n * 2.4 - days * 0.17);
     cov = cov * (1.0 + 0.07 * evo * sin(days * 0.23));
-    cov = clamp(cov + 0.025 * evo * (0.5 - 0.5 * cos(days * 0.19)), 0.0, 1.0);
+    cov = clamp(cov, 0.0, 1.0);
     return cov;
 }
 
@@ -283,44 +283,55 @@ fn fs_earth(in: VsOut) -> FsOut {
         uv.x = fract(uv.x);
 
         let ndotl = dot(n, l);
-        // 1. Cloud-free surface, narrow terminator, no night fill.
-        let albedo = textureSampleGrad(surface_tex, earth_samp, uv, dx, dy).rgb;
+        // 1. Cloud-free surface with Apollo royal-blue ocean saturation & crisp dark twilight terminator.
+        let raw_albedo = textureSampleGrad(surface_tex, earth_samp, uv, dx, dy).rgb;
+        let ocean_mask = smoothstep(0.01, 0.08, raw_albedo.b - max(raw_albedo.r, raw_albedo.g * 0.92));
+        let ocean_deep = vec3<f32>(raw_albedo.r * 0.42, raw_albedo.g * 0.72, min(raw_albedo.b * 1.45, 0.85));
+        let albedo = mix(raw_albedo, ocean_deep, ocean_mask);
         let day = smoothstep(-0.02, 0.06, ndotl) * max(ndotl, 0.0);
         let surface_lit = albedo * day * sun_scale * SUN_E / 9.0;
 
-        // 2. Separate white clouds, KSA 0.65 Lambertian blend + small sky term.
-        var cov = evolved_cloud_coverage(uv, dx, dy);
+        // 2. Patchy, broken alpha-masked Earth weather systems (~35-50% cover exposing deep oceans & continents).
+        var cov = smoothstep(0.24, 0.88, evolved_cloud_coverage(uv, dx, dy));
         cov = pow(cov, CLOUD_GAMMA);
-        // KSA blend mix(1, lambertian, 0.65), with lambertian = N.L faded
-        // through a soft terminator that reaches 0 just past N.L = 0.
-        let cloud_term = smoothstep(-0.06, 0.04, ndotl);
+        let cloud_term = smoothstep(-0.04, 0.05, ndotl);
         let lambert_cloud = max(ndotl, 0.0) * cloud_term;
         let sun_t = exp(-sun_optical_depth(hit + n * (3.0 / KM), l, c));
-        let cloud_light = mix(1.0, lambert_cloud, 0.65) * cloud_term;
-        let sky = CLOUD_SKY * smoothstep(-0.15, 0.05, ndotl);
+        let cloud_light = mix(0.14, lambert_cloud, 0.86) * cloud_term;
+        let sky = CLOUD_SKY * smoothstep(-0.10, 0.06, ndotl);
         let cloud_lit = vec3<f32>(CLOUD_ALBEDO) * (cloud_light * sun_t + vec3<f32>(sky)) * sun_scale;
         let combined = mix(surface_lit, cloud_lit, cov);
 
-        // 3. Atmosphere over the disk: transmittance then in-scatter.
+        // 3. Atmosphere over the disk: crisp Rayleigh blue rim, reduced milky veil over oceans.
         let sc = integrate(c, dir, l, t_enter, t, VIEW_STEPS);
-        // Small multiple-scattering fill, faded out on the night side.
-        let ms = BETA_R / (BETA_R + vec3<f32>(BETA_M)) * MS_AMBIENT * smoothstep(-0.3, 0.1, ndotl) * sun_scale;
-        let lit = combined * sc.trans + sc.inscat + ms * (vec3<f32>(1.0) - sc.trans);
+        let view_cos = max(dot(n, -dir), 0.0);
+        let rim_factor = pow(1.0 - view_cos, 2.6);
+        let atmo_disc = sc.inscat * mix(0.32, 0.92, rim_factor) * vec3<f32>(0.72, 0.88, 1.18);
+        let ms = BETA_R / (BETA_R + vec3<f32>(BETA_M)) * MS_AMBIENT * smoothstep(-0.2, 0.1, ndotl) * sun_scale;
+        let lit = combined * sc.trans + atmo_disc + ms * (vec3<f32>(1.0) - sc.trans);
 
         let clip = earth.view_proj * vec4<f32>(hit * radius, 1.0);
         out.depth = clip.z / clip.w;
-        let out_c = select(tonemap_filmic(lit * exposure), lit * (-exposure), exposure < 0.0);
+        // Phase 9: Soft-cap Earth HDR radiance strictly below Karis bloom knee (0.90) so Earth
+        // exhibits a razor-sharp Apollo disc edge with zero wide white bloom blowout.
+        let hdr_raw = lit * (-exposure);
+        let hdr_max = max(hdr_raw.r, max(hdr_raw.g, hdr_raw.b));
+        let hdr_cap = select(hdr_raw, hdr_raw * ((0.90 * (hdr_max / (hdr_max + 0.55))) / max(hdr_max, 1e-5)), hdr_max > 0.55);
+        let out_c = select(tonemap_filmic(lit * exposure), min(hdr_cap, vec3<f32>(0.90)), exposure < 0.0);
         out.color = vec4<f32>(out_c * coverage, coverage);
         return out;
     }
 
-    // ---- Limb shell: rays that miss the ground but cross the atmosphere.
+    // ---- Limb shell: thin 1-2 px Apollo atmospheric blue Rayleigh rim (capped below bloom knee).
     let steps = i32(earth.params.w);
     let sc = integrate(c, dir, l, t_enter, top.z, steps);
-    let lit = sc.inscat;
+    let limb_falloff = pow(clamp((RT - perp) / max(RT - RG, 1e-5), 0.0, 1.0), 1.8);
+    let lit = sc.inscat * vec3<f32>(0.55, 0.82, 1.25) * limb_falloff;
     let clip = earth.view_proj * vec4<f32>(dir * t_enter * radius, 1.0);
     out.depth = clip.z / clip.w;
-    let out_l = select(tonemap_filmic(lit * exposure), lit * (-exposure), exposure < 0.0);
+    let hdr_l_raw = lit * (-exposure);
+    let hdr_l_cap = min(hdr_l_raw / (vec3<f32>(1.0) + hdr_l_raw * 0.85), vec3<f32>(0.85));
+    let out_l = select(tonemap_filmic(lit * exposure), hdr_l_cap, exposure < 0.0);
     out.color = vec4<f32>(out_l * coverage, coverage);
     return out;
 }

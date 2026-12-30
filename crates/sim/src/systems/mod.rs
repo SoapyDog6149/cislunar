@@ -208,6 +208,7 @@ pub struct VehicleSystemsExtInput {
     pub terrain_ground_h_m: f64,
     pub landed_contacts: usize,
     pub rw_torque_req_body_nm: [f64; 3],
+    pub sim_phase_tag: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

@@ -6617,7 +6617,8 @@ impl LookdevSession {
         Err(_) => is_llo_parity || self.runtime_settings.fx_shadows,
     };
     let active_frame_bg = if shadows_wanted {
-        if let Some((center, half)) = shadow_volume {
+        let cam_alt_for_shadow_m = (eye.length() - crate::MOON_RADIUS_M).max(0.0);
+        if let Some((center, half)) = shadow_volume.filter(|_| cam_alt_for_shadow_m <= 500_000.0) {
         // Depth slack: pad needs lander+nearby craters; close/near need NAC relief
         // (~133 m) plus margin for sun-oblique paths through the volume.
         let depth_slack = match req.view {

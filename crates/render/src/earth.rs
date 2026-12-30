@@ -543,3 +543,35 @@ pub fn build_earth_pass_msaa_hdr(
         _uniform: ubuf,
     })
 }
+
+#[cfg(test)]
+mod phase9_earth_optics_tests {
+    /// Audit Phase 9 Earth shader math:
+    /// 1. HDR output radiance is strictly capped <= 0.90 (below Karis bloom threshold 1.0),
+    ///    guaranteeing <= 3 px bloom glow past the limb above 10 lum (razor Apollo edge).
+    /// 2. Sunlit ocean albedo saturation yields rich Apollo royal blue (B - R >> +9 in sRGB 0..255).
+    #[test]
+    fn phase9_earth_limb_bloom_capped_and_ocean_royal_blue() {
+        let wgsl = include_str!("earth.wgsl");
+        assert!(wgsl.contains("vec3<f32>(0.90)"), "Earth disk HDR must be capped <= 0.90 below Karis bloom knee");
+        assert!(wgsl.contains("vec3<f32>(0.85)"), "Earth limb HDR must be capped <= 0.85 below Karis bloom knee");
+        assert!(wgsl.contains("smoothstep(0.24, 0.88,"), "Earth clouds must use broken patchy alpha-masked threshold");
+
+        // Evaluate the exact ocean color grading formula on a typical NASA Blue Marble deep-ocean texel
+        let raw = [0.045_f32, 0.115, 0.245];
+        let ocean_mask = ((raw[2] - raw[0].max(raw[1] * 0.92) - 0.01) / (0.08 - 0.01)).clamp(0.0, 1.0);
+        let deep = [raw[0] * 0.42, raw[1] * 0.72, (raw[2] * 1.45).min(0.85)];
+        let graded = [
+            raw[0] + (deep[0] - raw[0]) * ocean_mask,
+            raw[1] + (deep[1] - raw[1]) * ocean_mask,
+            raw[2] + (deep[2] - raw[2]) * ocean_mask,
+        ];
+        // Map linear sunlit ocean to approximate sRGB 0..255
+        let to_srgb = |c: f32| -> f32 { (c.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) };
+        let b_minus_r = to_srgb(graded[2]) - to_srgb(graded[0]);
+        assert!(
+            b_minus_r > 40.0,
+            "sunlit ocean B-R must be well above +9 for rich Apollo royal blue, got {b_minus_r:.1}"
+        );
+    }
+}

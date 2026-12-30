@@ -1858,6 +1858,20 @@ fn draw_category_telemetry(
                 &format!("{}/{} · {} burns", ign_left, ign_max, starts),
                 TEXT_HI,
             );
+            if let Some(sys) = flight.sim.vehicle_systems() {
+                let cause = if sys.propulsion.ignition_failure_cause != sim::systems::IgnitionFailureCause::None {
+                    sys.propulsion.ignition_failure_cause.label()
+                } else {
+                    sys.propulsion.last_burn_reason.as_str()
+                };
+                let ign_col = if sys.propulsion.ignition_failure_cause != sim::systems::IgnitionFailureCause::None {
+                    ACCENT_WARN
+                } else {
+                    ACCENT_ICE
+                };
+                kv_row(ui, "Ignition State", sys.propulsion.ignition_state.label(), ign_col);
+                kv_row(ui, "Failure Cause", cause, ign_col);
+            }
             if !chilled {
                 if mini_btn(ui, "Start Feedline Chilldown", false, 220.0, 18.0, opacity).clicked() {
                     if let Some(sys) = flight.sim.vehicle_systems_mut() {
