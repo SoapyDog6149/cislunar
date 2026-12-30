@@ -618,9 +618,13 @@ impl MissionConfigState {
         // Discover data-driven craft packages from `crafts/*/` first (visible crafts only).
         if let Ok(reg) = sim::craft::CraftRegistry::discover_default() {
             let mut discovered: Vec<&sim::craft::CraftPackage> = reg.visible_crafts();
-            // Guarantee `nova_c_im3` stays at index 0 as the default launch craft.
+            // Guarantee `nova_c_im3` stays at index 0 and `nova_c_im3_yocto` right beside it at index 1.
             discovered.sort_by_key(|p| {
-                let prio = if p.manifest.id == "nova_c_im3" { 0u8 } else { 1u8 };
+                let prio = match p.manifest.id.as_str() {
+                    "nova_c_im3" => 0u8,
+                    "nova_c_im3_yocto" => 1u8,
+                    _ => 2u8,
+                };
                 (prio, p.manifest.id.clone())
             });
             for pkg in discovered {
@@ -1563,7 +1567,7 @@ fn draw_vehicle_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState) {
                                 StrokeKind::Inside,
                             );
 
-                            // Title + compact package badge when backed by `crafts/<id>/`.
+                            // Title + locked pre-launch Flight Computer architecture badge.
                             cp.text(
                                 Pos2::new(card_rect.left() + 10.0_f32, card_rect.top() + 8.0_f32),
                                 Align2::LEFT_TOP,
@@ -1571,15 +1575,20 @@ fn draw_vehicle_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState) {
                                 FontId::proportional(12.5_f32),
                                 TEXT_PRIMARY,
                             );
-                            if entry.craft_id.is_some() {
-                                cp.text(
-                                    Pos2::new(card_rect.right() - 10.0_f32, card_rect.top() + 10.0_f32),
-                                    Align2::RIGHT_TOP,
-                                    format!("{} RCS", entry.rcs_count),
-                                    FontId::monospace(9.0_f32),
-                                    ACCENT_SOFT,
-                                );
-                            }
+                            let fc_col = if entry.flight_computer_short.contains("YOCTO") {
+                                Color32::from_rgb(132, 206, 242)
+                            } else if entry.flight_computer_short.contains("AGC") {
+                                Color32::from_rgb(230, 178, 92)
+                            } else {
+                                ACCENT_SOFT
+                            };
+                            cp.text(
+                                Pos2::new(card_rect.right() - 10.0_f32, card_rect.top() + 10.0_f32),
+                                Align2::RIGHT_TOP,
+                                &entry.flight_computer_short,
+                                FontId::monospace(8.5_f32),
+                                fc_col,
+                            );
 
                             // Real 3D model render thumbnail when available, else minimal orthographic placeholder.
                             let art_rect = Rect::from_min_max(
@@ -1592,7 +1601,7 @@ fn draw_vehicle_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState) {
                                 paint_lander_silhouette(&cp, art_rect, entry.silhouette, selected);
                             }
 
-                            // Chemical propulsion + starting delta-V + power/comms summary at bottom-left.
+                            // Chemical propulsion + starting delta-V + locked FCC / power summary at bottom-left.
                             let dv = entry.starting_delta_v_mps().max(0.0).round() as u64;
                             let text_right = if selected {
                                 (card_rect.right() - 84.0_f32).max(card_rect.left() + 60.0_f32)
@@ -1607,14 +1616,14 @@ fn draw_vehicle_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState) {
                             tp.text(
                                 Pos2::new(card_rect.left() + 10.0_f32, card_rect.bottom() - 22.0_f32),
                                 Align2::LEFT_BOTTOM,
-                                format!("{} · ΔV {} m/s", entry.propulsion, format_thousands(dv)),
-                                FontId::monospace(9.5_f32),
+                                format!("{} · ΔV {} m/s · {} RCS", entry.propulsion, format_thousands(dv), entry.rcs_count),
+                                FontId::monospace(9.0_f32),
                                 TEXT_MUTED,
                             );
                             tp.text(
                                 Pos2::new(card_rect.left() + 10.0_f32, card_rect.bottom() - 9.0_f32),
                                 Align2::LEFT_BOTTOM,
-                                &entry.power_comms_summary,
+                                format!("FCC: {}", entry.flight_computer_label),
                                 FontId::monospace(8.5_f32),
                                 Color32::from_rgb(138, 152, 168),
                             );

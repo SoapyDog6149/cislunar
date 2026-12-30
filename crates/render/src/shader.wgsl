@@ -1400,11 +1400,13 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
         metallic = 0.82;
         roughness = 0.42;
     } else if (is_footpad_zone > 0.02) {
-        // Footpads -> brushed silver/aluminum (strictly restricted to footpad base plane outside bell).
-        let silver_pad = vec3<f32>(0.68, 0.70, 0.74);
-        albedo = mix(albedo, silver_pad, is_footpad_zone);
-        metallic = mix(metallic, 0.78, is_footpad_zone);
-        roughness = mix(roughness, 0.32, is_footpad_zone);
+        // Footpads -> anodized titanium/aluminum with solid silhouette contrast against bright lunar regolith.
+        let pad_base = select(vec3<f32>(0.68, 0.70, 0.74), vec3<f32>(0.38, 0.40, 0.44), geo.params0.x > 0.5);
+        let pad_met = select(0.78, 0.56, geo.params0.x > 0.5);
+        let pad_rough = select(0.32, 0.38, geo.params0.x > 0.5);
+        albedo = mix(albedo, pad_base, is_footpad_zone);
+        metallic = mix(metallic, pad_met, is_footpad_zone);
+        roughness = mix(roughness, pad_rough, is_footpad_zone);
     } else if (is_yellow_gold > 0.01) {
         // Crinkled metallic Kapton gold foil on spherical tanks & upper gold brackets.
         let gold_foil_albedo = vec3<f32>(0.72, 0.46, 0.10);
@@ -1438,12 +1440,15 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
         roughness = mix(roughness, 0.56, white_hull_w);
     }
 
-    // Silver brushed-aluminum landing leg struts outside the bus.
+    // Brushed-alloy landing leg struts outside the bus (crisp dark-vs-lit separation over regolith).
     let strut_w = select(1.0, 0.0, is_engine_bell) * (1.0 - is_bus_panel_zone) * (1.0 - is_yellow_gold) * (1.0 - is_footpad_zone) * smoothstep(0.28, 0.60, albedo_lum_in);
     if (strut_w > 0.01) {
-        albedo = mix(albedo, vec3<f32>(0.76, 0.78, 0.81), strut_w * 0.65);
-        metallic = mix(metallic, 0.80, strut_w);
-        roughness = mix(roughness, 0.28, strut_w);
+        let strut_base = select(vec3<f32>(0.76, 0.78, 0.81), vec3<f32>(0.52, 0.55, 0.60), geo.params0.x > 0.5);
+        let strut_met = select(0.80, 0.64, geo.params0.x > 0.5);
+        let strut_rough = select(0.28, 0.34, geo.params0.x > 0.5);
+        albedo = mix(albedo, strut_base, strut_w * 0.68);
+        metallic = mix(metallic, strut_met, strut_w);
+        roughness = mix(roughness, strut_rough, strut_w);
     }
 
     let albedo_lum = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -3767,7 +3772,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             lit += albedo * min(glow_col, vec3<f32>(0.015));
         }
         if (geo.params0.x > 0.5) {
-            return vec4<f32>(max(lit, vec3<f32>(0.0)), tex.a);
+            // Phase 8: Keep grazing sunlit lunar horizon peaks crisp without pinpoint white bloom beads
+            // (passive lunar regolith carries restrained HDR bloom alpha while Sun/bell/plume stay 1.0).
+            let graze_v = smoothstep(0.02, 0.24, max(dot(geom_n, view_dir), 0.0));
+            let lit_clamped = max(lit, vec3<f32>(0.0));
+            let lit_limb = mix(lit_clamped / (vec3<f32>(1.0) + lit_clamped * 0.42), lit_clamped, graze_v);
+            let terrain_bloom_a = mix(0.08, 0.30, graze_v) * tex.a;
+            return vec4<f32>(lit_limb, terrain_bloom_a);
         }
         let color = tonemap_filmic(lit * frame.exposure);
         return vec4<f32>(color, tex.a);

@@ -980,7 +980,7 @@ impl LiveFlightSession {
             self.rcs_pulse.active_mask,
             prv_vent_intensity,
             bus_power_level,
-            true,
+            false,
             &self.session,
         );
         let ground_r_at_dir = |up: DVec3| -> f64 {
@@ -1387,7 +1387,7 @@ impl RealScenarioLoader {
                     0,
                     0.0,
                     1.0,
-                    true,
+                    false,
                     &sess,
                 );
                 let init_cam = camera.build_pose(&init_telem, init_pose.lander_origin_mci, sim.current_jd_utc());

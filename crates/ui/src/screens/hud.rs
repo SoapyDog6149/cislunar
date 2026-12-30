@@ -127,6 +127,9 @@ pub struct HudState {
     pub inspector_pos: Option<Pos2>,
     pub inspector_fault_open: bool,
     pub inspector_show_fov_cone: bool,
+    /// Phase 8: Interactive serial console drawer (`ttyAMA0`) for Yocto Linux crafts.
+    pub yocto_console_open: bool,
+    pub yocto_console_input: String,
 }
 
 impl Default for HudState {
@@ -188,6 +191,8 @@ impl Default for HudState {
             inspector_pos: None,
             inspector_fault_open: false,
             inspector_show_fov_cone: false,
+            yocto_console_open: true,
+            yocto_console_input: String::new(),
         }
     }
 }
@@ -1320,7 +1325,10 @@ fn draw_top_left_bar(
                         ui.separator();
                         if let Some(sys) = flight.sim.vehicle_systems() {
                             let dsn = &sys.comms.dsn;
-                            let sta_str = if dsn.any_station_visible && !dsn.active_station_id.is_empty() {
+                            let link_live = dsn.any_station_visible
+                                && !sys.comms.earth_occulted
+                                && sys.comms.signal_bars > 0;
+                            let sta_str = if link_live && !dsn.active_station_id.is_empty() {
                                 format!("{} ({})", dsn.active_station_id, dsn.active_complex)
                             } else if sys.comms.earth_occulted {
                                 "LUNAR OCCULTED".to_owned()
@@ -1331,29 +1339,41 @@ fn draw_top_left_bar(
                                 ui,
                                 "Active Station",
                                 &sta_str,
-                                if dsn.any_station_visible && !sys.comms.earth_occulted {
-                                    ACCENT_OK
-                                } else {
-                                    ACCENT_ERR
-                                },
+                                if link_live { ACCENT_OK } else { ACCENT_ERR },
                             );
                             kv_row(
                                 ui,
                                 "Dish / Band",
-                                &format!("{:.0} m · {}", dsn.dish_diameter_m, dsn.band.label()),
-                                TEXT_HI,
+                                &if link_live {
+                                    format!("{:.0} m · {}", dsn.dish_diameter_m, dsn.band.label())
+                                } else {
+                                    "--".to_owned()
+                                },
+                                if link_live { TEXT_HI } else { TEXT_DIM },
                             );
                             kv_row(
                                 ui,
                                 "Elev / Range",
-                                &format!("{:.1}° · {:.0} km", dsn.elevation_deg, dsn.slant_range_m * 1e-3),
-                                TEXT_HI,
+                                &if link_live {
+                                    format!("{:.1}° · {:.0} km", dsn.elevation_deg, dsn.slant_range_m * 1e-3)
+                                } else {
+                                    format!("-- · {:.0} km", dsn.slant_range_m * 1e-3)
+                                },
+                                if link_live { TEXT_HI } else { TEXT_DIM },
                             );
                             kv_row(
                                 ui,
                                 "SNR / Margin",
-                                &format!("{:+.1} / {:+.1} dB", dsn.snr_db, dsn.link_margin_db),
-                                if dsn.link_margin_db >= 6.0 {
+                                &if link_live {
+                                    format!("{:+.1} / {:+.1} dB", dsn.snr_db, dsn.link_margin_db)
+                                } else if sys.comms.earth_occulted {
+                                    "-- / OCCULTED".to_owned()
+                                } else {
+                                    "-- / LOS".to_owned()
+                                },
+                                if !link_live {
+                                    ACCENT_ERR
+                                } else if dsn.link_margin_db >= 6.0 {
                                     ACCENT_OK
                                 } else if dsn.link_margin_db > 0.0 {
                                     ACCENT_WARN
@@ -1364,8 +1384,12 @@ fn draw_top_left_bar(
                             kv_row(
                                 ui,
                                 "Up / Downlink",
-                                &format!("{:.1} / {:.0} kbps", dsn.uplink_kbps, dsn.downlink_kbps),
-                                ACCENT_ICE,
+                                &if link_live {
+                                    format!("{:.1} / {:.0} kbps", dsn.uplink_kbps, dsn.downlink_kbps)
+                                } else {
+                                    "0.0 / 0.0 kbps".to_owned()
+                                },
+                                if link_live { ACCENT_ICE } else { ACCENT_ERR },
                             );
                             kv_row(
                                 ui,
@@ -4079,13 +4103,17 @@ fn draw_floating_windows(
         &mut layout_dirty,
     );
 
-    // 14. Flight Computer (Native / PosixFlightOs / VintageAsmVm + VirtualBus + Situation)
-    let fc_w = 248.0_f32;
+    // 14. Flight Computer (Strictly locked per craft: NATIVE-FCC / YOCTO-QEMU / YOCTO-COMPAT / AGC-VM)
+    let is_yocto_fc = flight
+        .sim
+        .vehicle_systems()
+        .is_some_and(|s| s.flight_computer.backend() == sim::flight_computer::FlightComputerBackend::YoctoLinux);
+    let fc_w = if is_yocto_fc { 306.0_f32 } else { 248.0_f32 };
     let fc_pos = saved_win_pos(
         live_settings,
         "flight_computer",
         Pos2::new(screen.right() - fc_w - 10.0, screen.top() + 46.0),
-        [fc_w, 340.0],
+        [fc_w, if is_yocto_fc { 430.0 } else { 320.0 }],
         screen,
     );
     let fc_rect = ztheme_window(
@@ -4110,9 +4138,9 @@ fn draw_floating_windows(
                 sim::flight_computer::FlightComputerBackend::YoctoLinux => ACCENT_ICE,
                 sim::flight_computer::FlightComputerBackend::VintageAsmVm => ACCENT_WARN,
             };
-            kv_row(ui, "Arch (Locked)", &elide_text(badge, 24), badge_col);
-            kv_row(ui, "Unit", &elide_text(&sys.flight_computer.name, 22), TEXT_HI);
-            kv_row(ui, "Situation", &elide_text(&sys.flight_computer.current_situation, 20), ACCENT_ICE);
+            kv_row(ui, "Arch (Locked)", &elide_text(badge, 30), badge_col);
+            kv_row(ui, "Unit", &elide_text(&sys.flight_computer.name, 28), TEXT_HI);
+            kv_row(ui, "Situation", &elide_text(&sys.flight_computer.current_situation, 24), ACCENT_ICE);
             let bus = &sys.flight_computer.bus;
             let fcc_lbl = if bus.active_fcc == 0 { "FCC-A" } else { "FCC-B" };
             kv_row(
@@ -4134,10 +4162,11 @@ fn draw_floating_windows(
                 if bus.crc_errors > 0 { ACCENT_WARN } else { TEXT_MID },
             );
             ui.horizontal(|ui| {
-                if ztheme_btn(ui, "Inject Bus SEU", false, 112.0, 17.0, opacity).clicked() {
+                let bw = if is_yocto_fc { 142.0 } else { 112.0 };
+                if ztheme_btn(ui, "Inject Bus SEU", false, bw, 17.0, opacity).clicked() {
                     sys.flight_computer.bus.inject_seu();
                 }
-                if ztheme_btn(ui, "Force Failover", false, 112.0, 17.0, opacity).clicked() {
+                if ztheme_btn(ui, "Force Failover", false, bw, 17.0, opacity).clicked() {
                     sys.flight_computer.bus.active_fcc = 1 - sys.flight_computer.bus.active_fcc;
                     sys.flight_computer.bus.failover_count = sys.flight_computer.bus.failover_count.saturating_add(1);
                     sys.flight_computer.posix_os.push_log("fcc: manual failover executed");
@@ -4150,36 +4179,112 @@ fn draw_floating_windows(
                     kv_row(ui, "Rules Loaded", &format!("{} situation predicates", sys.flight_computer.situations.len()), TEXT_MID);
                 }
                 sim::flight_computer::FlightComputerBackend::YoctoLinux => {
-                    let os = &sys.flight_computer.posix_os;
+                    let ysnap = sys.flight_computer.yocto_snapshot.clone();
                     kv_row(
                         ui,
-                        "RTOS Load/WD",
-                        &format!("{:.1}% CPU · WD {:.1}s (rst {})", os.cpu_load_pct, os.watchdog_timer_s, os.watchdog_resets),
-                        ACCENT_ICE,
+                        "Transport",
+                        &elide_text(ysnap.mode.badge(), 30),
+                        if ysnap.connected { ACCENT_OK } else { ACCENT_ERR },
                     );
-                    for t in os.tasks.iter().take(4) {
-                        kv_row(
-                            ui,
-                            &format!("p{} {}", t.pid, t.name),
-                            &format!("{:.0}Hz · {:4.1}% · {}", t.rate_hz, t.cpu_pct, t.state),
-                            TEXT_HI,
-                        );
-                    }
-                    ui.separator();
-                    for dev in os.devices.iter().take(3) {
-                        kv_row(
-                            ui,
-                            &dev.path,
-                            &elide_text(&dev.summary, 20),
-                            if dev.healthy { ACCENT_OK } else { ACCENT_ERR },
-                        );
-                    }
-                    if let Some(last_log) = os.boot_log.back() {
-                        ui.label(
-                            egui::RichText::new(elide_text(last_log, 36))
-                                .font(FontId::monospace(8.0))
-                                .color(TEXT_DIM),
-                        );
+                    kv_row(
+                        ui,
+                        "vbus-proto v1",
+                        &format!(
+                            "tx {} · rx {} · crc {} · {}µs",
+                            ysnap.frames_tx, ysnap.frames_rx, ysnap.crc_errors, ysnap.rtt_us
+                        ),
+                        if ysnap.crc_errors > 0 { ACCENT_WARN } else { TEXT_HI },
+                    );
+                    kv_row(
+                        ui,
+                        "fswd CPU / WD",
+                        &format!(
+                            "{:.1}% · up {:.1}s · {}",
+                            ysnap.last_cmd.cpu_load_pct,
+                            ysnap.last_cmd.uptime_s,
+                            if ysnap.last_cmd.watchdog_ok { "WD OK" } else { "WD FAULT" }
+                        ),
+                        if ysnap.last_cmd.watchdog_ok { ACCENT_ICE } else { ACCENT_ERR },
+                    );
+                    ui.horizontal(|ui| {
+                        let lbl = if hud.yocto_console_open {
+                            "▾ Serial Console (ttyAMA0)"
+                        } else {
+                            "▸ Serial Console (ttyAMA0)"
+                        };
+                        if ztheme_btn(ui, lbl, hud.yocto_console_open, 288.0, 17.0, opacity).clicked() {
+                            hud.yocto_console_open = !hud.yocto_console_open;
+                        }
+                    });
+                    if hud.yocto_console_open {
+                        let mut queued_cmd: Option<String> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
+                            for (chip, cmd) in [
+                                ("ps", "ps"),
+                                ("/dev", "ls /dev/cislunar"),
+                                ("status", "fswctl status"),
+                                ("dmesg", "dmesg"),
+                                ("uptime", "uptime"),
+                                ("reboot", "reboot"),
+                            ] {
+                                if ztheme_btn(ui, chip, false, 45.0, 15.0, opacity).clicked() {
+                                    queued_cmd = Some(cmd.to_owned());
+                                }
+                            }
+                        });
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(12, 15, 13, 238))
+                            .stroke(Stroke::new(1.0, ztheme_border()))
+                            .inner_margin(egui::Margin::symmetric(5, 4))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("yocto_ttyama0_scroll")
+                                    .max_height(132.0)
+                                    .stick_to_bottom(true)
+                                    .show(ui, |ui| {
+                                        let lines = sys.flight_computer.yocto_console_lines();
+                                        let start = lines.len().saturating_sub(18);
+                                        for line in &lines[start..] {
+                                            let col = if line.starts_with("root@") {
+                                                ACCENT_ICE
+                                            } else if line.contains("CRC-32") || line.contains("drop") {
+                                                ACCENT_WARN
+                                            } else {
+                                                Color32::from_rgb(164, 214, 172)
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(line)
+                                                    .font(FontId::monospace(8.5))
+                                                    .color(col),
+                                            );
+                                        }
+                                    });
+                            });
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("#")
+                                    .font(FontId::monospace(9.5))
+                                    .color(ACCENT_ICE),
+                            );
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut hud.yocto_console_input)
+                                    .desired_width(222.0)
+                                    .font(FontId::monospace(9.0))
+                                    .hint_text("ps | ls /dev/cislunar | fswctl status"),
+                            );
+                            let send_clicked = ztheme_btn(ui, "Send", false, 44.0, 17.0, opacity).clicked();
+                            if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || send_clicked {
+                                let trimmed = hud.yocto_console_input.trim().to_owned();
+                                if !trimmed.is_empty() {
+                                    queued_cmd = Some(trimmed);
+                                    hud.yocto_console_input.clear();
+                                }
+                            }
+                        });
+                        if let Some(cmd) = queued_cmd {
+                            sys.flight_computer.send_yocto_console_command(&cmd);
+                        }
                     }
                 }
                 sim::flight_computer::FlightComputerBackend::VintageAsmVm => {

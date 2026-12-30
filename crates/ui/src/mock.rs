@@ -272,6 +272,10 @@ pub struct VehicleCatalogEntry {
     pub power_comms_summary: String,
     pub realism_default: String,
     pub rcs_species: String,
+    /// Locked pre-launch flight-computer architecture (e.g. "Native 6-DOF FCC", "Yocto Linux (ARM64) + cislunar-fswd").
+    pub flight_computer_label: String,
+    /// Compact locked FCC badge for craft cards ("NATIVE-FCC", "YOCTO-LINUX", "AGC-VM").
+    pub flight_computer_short: String,
 }
 
 impl VehicleCatalogEntry {
@@ -318,8 +322,10 @@ impl VehicleCatalogEntry {
         } else {
             VehicleSilhouette::Slim
         };
-        let card_title = if m.display_name.contains("Nova-C") {
+        let card_title = if m.id == "nova_c_im3" {
             "Nova-C".to_owned()
+        } else if m.id == "nova_c_im3_yocto" {
+            "Nova-C (Yocto)".to_owned()
         } else {
             m.display_name.clone()
         };
@@ -362,6 +368,8 @@ impl VehicleCatalogEntry {
             power_comms_summary,
             realism_default: m.default_realism.clone(),
             rcs_species: pkg.systems.rcs_propulsion.species.clone(),
+            flight_computer_label: pkg.flight_computer.backend.label().to_owned(),
+            flight_computer_short: pkg.flight_computer.backend.short_label().to_owned(),
         }
     }
 
@@ -390,6 +398,8 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
             power_comms_summary: "2.0m² Solar · 4200Wh · HGA 29dBi".to_owned(),
             realism_default: "Realistic".to_owned(),
             rcs_species: "GHe".to_owned(),
+            flight_computer_label: "Native 6-DOF FCC".to_owned(),
+            flight_computer_short: "NATIVE-FCC".to_owned(),
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -414,6 +424,8 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
             power_comms_summary: "AgZn Batteries · S-Band Steerable".to_owned(),
             realism_default: "Realistic".to_owned(),
             rcs_species: "MMH/NTO".to_owned(),
+            flight_computer_label: "AGC-style VM".to_owned(),
+            flight_computer_short: "AGC-VM".to_owned(),
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -438,6 +450,8 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
             power_comms_summary: "Fuel Cell + Solar · X/Ka-Band".to_owned(),
             realism_default: "Realistic".to_owned(),
             rcs_species: "GOX/GH2".to_owned(),
+            flight_computer_label: "Native 6-DOF FCC".to_owned(),
+            flight_computer_short: "NATIVE-FCC".to_owned(),
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -462,6 +476,8 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
             power_comms_summary: "Body Solar · X-Band HGA".to_owned(),
             realism_default: "Realistic".to_owned(),
             rcs_species: "MMH/NTO".to_owned(),
+            flight_computer_label: "Native 6-DOF FCC".to_owned(),
+            flight_computer_short: "NATIVE-FCC".to_owned(),
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -486,6 +502,8 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
             power_comms_summary: "Wrap Solar · X-Band MGA".to_owned(),
             realism_default: "Realistic".to_owned(),
             rcs_species: "N2H4".to_owned(),
+            flight_computer_label: "Native 6-DOF FCC".to_owned(),
+            flight_computer_short: "NATIVE-FCC".to_owned(),
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -510,6 +528,8 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
             power_comms_summary: "Thin-Film Solar · S-Band".to_owned(),
             realism_default: "Realistic".to_owned(),
             rcs_species: "N2H4".to_owned(),
+            flight_computer_label: "Native 6-DOF FCC".to_owned(),
+            flight_computer_short: "NATIVE-FCC".to_owned(),
         },
     ]
 }

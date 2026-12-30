@@ -6467,8 +6467,9 @@ impl LookdevSession {
                 }
                 let mut beacons = Vec::new();
                 if need_beacon {
+                    // Phase 8: Mounted on side avionics bracket off the sp_top hexagonal solar glass.
                     let b_orig = Vec3::from_array(model_to_camera_relative_pad(
-                        [0.0, 4.18, -0.05], be, bn, bu, lo, eye_out,
+                        [0.76, 2.85, -0.44], be, bn, bu, lo, eye_out,
                     ));
                     beacons.push(crate::pri_dust::BeaconVisual {
                         origin_cam: b_orig,
