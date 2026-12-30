@@ -1,0 +1,203 @@
+# GRGM1200A / LP165P Lunar Spherical Harmonics & Documented Mascons
+# Fully-normalized Stokes coefficients (C_bar_nm, S_bar_nm) at R_ref = 1,738,000 m.
+# Source: NASA PDS GRAIL GRGM1200A (Lemoine et al. / Goossens et al.) & Konopliv LP165P.
+
+mu_m3_s2 = 4.902800066e12
+r_ref_m = 1738000.0
+normalized = true
+
+# Degree 2 (J2 = -sqrt(5)*C20 = 2.032e-4, C22, S22)
+[[harmonics]]
+n = 2
+m = 0
+c = -9.08843393474243e-5
+s = 0.0
+
+[[harmonics]]
+n = 2
+m = 1
+c = -2.387e-10
+s = 0.0
+
+[[harmonics]]
+n = 2
+m = 2
+c = 3.46730964706963e-5
+s = 9.07918983437229e-10
+
+# Degree 3 (J3, sectorial/tesseral)
+[[harmonics]]
+n = 3
+m = 0
+c = -3.19733080846104e-6
+s = 0.0
+
+[[harmonics]]
+n = 3
+m = 1
+c = 2.6335e-5
+s = 5.453e-6
+
+[[harmonics]]
+n = 3
+m = 2
+c = 1.4174e-5
+s = 4.887e-6
+
+[[harmonics]]
+n = 3
+m = 3
+c = 1.2277e-5
+s = -1.775e-6
+
+# Degree 4
+[[harmonics]]
+n = 4
+m = 0
+c = 3.213e-6
+s = 0.0
+
+[[harmonics]]
+n = 4
+m = 1
+c = -5.736e-6
+s = 1.693e-6
+
+[[harmonics]]
+n = 4
+m = 2
+c = -7.068e-6
+s = -6.784e-6
+
+[[harmonics]]
+n = 4
+m = 3
+c = -1.351e-6
+s = -1.344e-5
+
+[[harmonics]]
+n = 4
+m = 4
+c = -6.026e-6
+s = 3.937e-6
+
+# Degree 5
+[[harmonics]]
+n = 5
+m = 0
+c = -2.201e-7
+s = 0.0
+
+[[harmonics]]
+n = 5
+m = 1
+c = -1.007e-6
+s = -4.160e-6
+
+[[harmonics]]
+n = 5
+m = 2
+c = 4.351e-6
+s = 1.326e-6
+
+[[harmonics]]
+n = 5
+m = 3
+c = 4.197e-7
+s = 8.510e-6
+
+# Degree 6
+[[harmonics]]
+n = 6
+m = 0
+c = 3.745e-6
+s = 0.0
+
+[[harmonics]]
+n = 6
+m = 2
+c = -2.290e-6
+s = -1.890e-6
+
+[[harmonics]]
+n = 6
+m = 4
+c = 2.610e-6
+s = -2.770e-6
+
+# Degree 7-8 representative zonal/tesseral terms
+[[harmonics]]
+n = 7
+m = 0
+c = 4.950e-6
+s = 0.0
+
+[[harmonics]]
+n = 8
+m = 0
+c = 2.380e-6
+s = 0.0
+
+[[harmonics]]
+n = 8
+m = 4
+c = 1.840e-6
+s = -1.120e-6
+
+# Documented Lunar Mascon Point-Mass Anomalies (Muller & Sjogren / Konopliv)
+# gm_m3_s2 is the positive subsurface mass-concentration GM perturbation.
+[[mascons]]
+name = "Mare Imbrium"
+lat_deg = 33.0
+lon_deg = -18.0
+depth_m = 65000.0
+gm_m3_s2 = 1.18e8
+
+[[mascons]]
+name = "Mare Serenitatis"
+lat_deg = 26.0
+lon_deg = 18.0
+depth_m = 60000.0
+gm_m3_s2 = 1.02e8
+
+[[mascons]]
+name = "Mare Crisium"
+lat_deg = 17.5
+lon_deg = 59.0
+depth_m = 55000.0
+gm_m3_s2 = 7.6e7
+
+[[mascons]]
+name = "Mare Nectaris"
+lat_deg = -16.0
+lon_deg = 34.0
+depth_m = 50000.0
+gm_m3_s2 = 5.4e7
+
+[[mascons]]
+name = "Mare Humorum"
+lat_deg = -24.0
+lon_deg = -39.5
+depth_m = 50000.0
+gm_m3_s2 = 4.8e7
+
+[[mascons]]
+name = "Mare Orientale"
+lat_deg = -19.5
+lon_deg = -95.0
+depth_m = 60000.0
+gm_m3_s2 = 6.2e7
+
+[[mascons]]
+name = "Mare Smythii"
+lat_deg = -2.0
+lon_deg = 87.0
+depth_m = 55000.0
+gm_m3_s2 = 4.1e7
+
+[[mascons]]
+name = "Mare Moscoviense"
+lat_deg = 27.0
+lon_deg = 148.0
+depth_m = 55000.0
+gm_m3_s2 = 3.5e7

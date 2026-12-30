@@ -21,10 +21,23 @@ pub enum ValveState {
     Leaking,
 }
 
+fn default_valve_pos() -> f64 { 1.0 }
+fn default_valve_open_s() -> f64 { 0.18 }
+fn default_valve_close_s() -> f64 { 0.12 }
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Valve {
     pub id: String,
     pub state: ValveState,
+    /// Normalized mechanical travel [0.0 = closed, 1.0 = open].
+    #[serde(default = "default_valve_pos")]
+    pub position: f64,
+    /// Nominal solenoid/motor open travel time at 293 K (s).
+    #[serde(default = "default_valve_open_s")]
+    pub open_time_s: f64,
+    /// Nominal close travel time at 293 K (s).
+    #[serde(default = "default_valve_close_s")]
+    pub close_time_s: f64,
 }
 
 impl Valve {
@@ -32,7 +45,44 @@ impl Valve {
         Self {
             id: id.to_owned(),
             state: ValveState::Open,
+            position: 1.0,
+            open_time_s: default_valve_open_s(),
+            close_time_s: default_valve_close_s(),
         }
+    }
+
+    /// Cold-soak actuation sluggishness multiplier (>= 1.0; up to 2.5x below 120 K).
+    pub fn cold_sluggishness(temp_k: f64) -> f64 {
+        if temp_k >= 200.0 {
+            1.0
+        } else {
+            (1.0 + ((200.0 - temp_k) / 80.0).clamp(0.0, 1.5)).min(2.5)
+        }
+    }
+
+    /// Advance finite-rate solenoid/motor valve travel toward commanded state.
+    pub fn step_actuation(&mut self, dt_s: f64, temp_k: f64) {
+        if dt_s <= 0.0 {
+            return;
+        }
+        let target = match self.state {
+            ValveState::Open | ValveState::StuckOpen => 1.0,
+            ValveState::Closed | ValveState::StuckClosed => 0.0,
+            ValveState::Leaking => 0.15,
+        };
+        let slug = Self::cold_sluggishness(temp_k);
+        let travel_s = if target > self.position {
+            self.open_time_s.max(1e-3) * slug
+        } else {
+            self.close_time_s.max(1e-3) * slug
+        };
+        let max_delta = dt_s / travel_s;
+        if (target - self.position).abs() <= max_delta {
+            self.position = target;
+        } else {
+            self.position += (target - self.position).signum() * max_delta;
+        }
+        self.position = self.position.clamp(0.0, 1.0);
     }
 
     pub fn is_passing(&self) -> bool {
@@ -200,7 +250,20 @@ pub struct CryoTank {
     pub last_q_net_w: f64,
     #[serde(default)]
     pub surface_film_temp_k: f64,
+    #[serde(default)]
+    pub ullage_temp_k: f64,
+    #[serde(default = "default_h_cond")]
+    pub h_cond_w_m2_k: f64,
+    #[serde(default = "default_interface_area")]
+    pub interface_area_m2: f64,
+    #[serde(default)]
+    pub evap_cond_rate_kg_s: f64,
+    #[serde(default)]
+    pub last_strat_mix_dp_bar: f64,
 }
+
+fn default_h_cond() -> f64 { 260.0 }
+fn default_interface_area() -> f64 { 0.42 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VentStepOutput {
@@ -250,6 +313,11 @@ impl CryoTank {
             vent_dir_body,
             last_q_net_w: 0.0,
             surface_film_temp_k: temp_k,
+            ullage_temp_k: temp_k,
+            h_cond_w_m2_k: default_h_cond(),
+            interface_area_m2: default_interface_area(),
+            evap_cond_rate_kg_s: 0.0,
+            last_strat_mix_dp_bar: 0.0,
         };
         tank.recompute_pressure();
         tank
@@ -302,8 +370,10 @@ impl CryoTank {
         self.pressure_bar = (p_vap_bar + p_he_bar).max(p_sat_floor).clamp(0.0, 60.0);
     }
 
-    /// 2-zone cryo thermal stratification: surface film warms above bulk in zero-g coast
-    /// and mixes back toward bulk under axial settling acceleration.
+    /// Coupled 2-zone cryo liquid + ullage surface-film mass/energy transfer:
+    /// - Zero-g coast warms the surface film & ullage above bulk (self-pressurization).
+    /// - Axial settling acceleration (+H pulse or main burn) triggers convective mixing &
+    ///   finite-rate condensation (h_cond), collapsing stratified ullage pressure.
     pub fn step_stratification(
         &mut self,
         q_in_w: f64,
@@ -316,26 +386,85 @@ impl CryoTank {
         }
         if !allow_boiloff {
             self.surface_film_temp_k = self.temp_k;
+            self.ullage_temp_k = self.temp_k;
+            self.evap_cond_rate_kg_s = 0.0;
+            self.last_strat_mix_dp_bar = 0.0;
             return;
         }
         if self.surface_film_temp_k <= 1.0 {
             self.surface_film_temp_k = self.temp_k;
         }
+        if self.ullage_temp_k <= 1.0 {
+            self.ullage_temp_k = self.surface_film_temp_k;
+        }
+        let p_before = self.pressure_bar;
         let max_t = self.species.t_crit_k() - 1.0;
+        let h_fg = self.species.h_fg_j_kg(self.temp_k).max(50_000.0);
+        let h_cond = self.h_cond_w_m2_k.max(10.0);
+        let area = self.interface_area_m2.max(0.05);
+
         if axial_accel_m_s2 >= 0.05 {
-            // Convective mixing under axial acceleration relaxes film toward bulk temperature.
-            let alpha = 1.0 - (-dt_s / 18.0).exp();
+            // Convective mixing under axial acceleration: warm ullage/film mixes into cold bulk.
+            let mix_tau = (12.0 / (1.0 + 0.4 * axial_accel_m_s2)).clamp(2.5, 18.0);
+            let alpha = 1.0 - (-dt_s / mix_tau).exp();
+            let d_t_film = self.surface_film_temp_k - self.temp_k;
             self.surface_film_temp_k += (self.temp_k - self.surface_film_temp_k) * alpha;
+            self.ullage_temp_k += (self.temp_k - self.ullage_temp_k) * (1.0 - (-dt_s / (mix_tau * 1.4)).exp());
+
+            // Finite-rate condensation collapses excess vapor when warm ullage contacts cold bulk.
+            if d_t_film > 0.05 && self.vapor_kg > 1e-4 {
+                let q_cond_w = h_cond * area * d_t_film * (1.0 + 0.6 * axial_accel_m_s2.min(5.0));
+                let m_dot_cond = (q_cond_w / h_fg).min(self.vapor_kg / dt_s.max(1e-3) * 0.45);
+                let dm = (m_dot_cond * dt_s).min(self.vapor_kg * 0.45);
+                self.vapor_kg = (self.vapor_kg - dm).max(0.0);
+                self.liquid_kg += dm;
+                self.evap_cond_rate_kg_s = -m_dot_cond; // negative = condensation
+            } else {
+                self.evap_cond_rate_kg_s = 0.0;
+            }
         } else {
-            // Zero-g coast stratification drives modest self-pressurization (+2..12 K).
+            // Zero-g coast stratification drives self-pressurization (+2..12 K) & gentle film evaporation.
             let target_delta = (2.0 + 0.08 * q_in_w.max(0.0)).clamp(0.0, 12.0);
             let target = (self.temp_k + target_delta).min(max_t);
             let alpha = 1.0 - (-dt_s / 480.0).exp();
             self.surface_film_temp_k += (target - self.surface_film_temp_k) * alpha;
+            self.ullage_temp_k += (self.surface_film_temp_k + 1.5 - self.ullage_temp_k).min(max_t - self.ullage_temp_k) * alpha;
+
+            let d_t = (self.surface_film_temp_k - self.temp_k).max(0.0);
+            let q_evap_w = 0.15 * h_cond * area * d_t;
+            let m_dot_evap = (q_evap_w / h_fg).min(self.liquid_kg / dt_s.max(1e-3) * 1e-3);
+            let dm = (m_dot_evap * dt_s).min(self.liquid_kg * 0.01);
+            self.liquid_kg = (self.liquid_kg - dm).max(0.0);
+            self.vapor_kg += dm;
+            self.evap_cond_rate_kg_s = m_dot_evap;
         }
         self.surface_film_temp_k = self
             .surface_film_temp_k
             .clamp(self.species.t_triple_k(), max_t);
+        self.ullage_temp_k = self
+            .ullage_temp_k
+            .clamp(self.species.t_triple_k(), max_t + 30.0);
+        self.recompute_pressure();
+        self.last_strat_mix_dp_bar = self.pressure_bar - p_before;
+    }
+
+    /// Adiabatic compression/expansion of ullage gas during pressurant inflow or liquid drain.
+    pub fn apply_adiabatic_ullage_change(&mut self, v_ullage_before_m3: f64, dm_he_in_kg: f64) {
+        let v_after = self.ullage_volume_m3().max(1e-4);
+        let v_before = v_ullage_before_m3.max(1e-4);
+        if self.ullage_temp_k <= 1.0 {
+            self.ullage_temp_k = self.temp_k;
+        }
+        // Polytropic gamma ~ 1.45 (He/vapor mix)
+        let ratio = (v_before / v_after).clamp(0.7, 1.4);
+        self.ullage_temp_k *= ratio.powf(0.45);
+        if dm_he_in_kg > 0.0 {
+            // Warm pressurant inflow slightly warms ullage
+            let he_tot = (self.ullage_he_kg + self.vapor_kg).max(1e-3);
+            let frac = (dm_he_in_kg / he_tot).clamp(0.0, 0.2);
+            self.ullage_temp_k += (240.0 - self.ullage_temp_k) * frac * 0.35;
+        }
+        self.ullage_temp_k = self.ullage_temp_k.clamp(self.species.t_triple_k(), 340.0);
     }
 
     /// Advance two-phase tank thermodynamics, boiloff, and PRV hysteresis venting conservatively.
@@ -520,7 +649,16 @@ pub struct PressurizationSystem {
     /// Hook for future autogenous pressurization vehicles (e.g. Starship HLS / Blue Moon).
     pub autogenous_enabled: bool,
     pub pos_body_m: [f64; 3],
+    #[serde(default)]
+    pub copv_pressure_cycles: u32,
+    #[serde(default = "default_copv_max_cycles")]
+    pub copv_max_cycles: u32,
+    #[serde(default = "default_copv_burst_bar")]
+    pub copv_burst_pressure_bar: f64,
 }
+
+fn default_copv_max_cycles() -> u32 { 250 }
+fn default_copv_burst_bar() -> f64 { 620.0 }
 
 impl PressurizationSystem {
     pub fn from_spec(spec: &VehicleSpec) -> Self {
@@ -534,9 +672,23 @@ impl PressurizationSystem {
             regulator_valve: Valve::open("he_reg_main"),
             autogenous_enabled: false,
             pos_body_m: spec.copv_pos_body_m,
+            copv_pressure_cycles: 1,
+            copv_max_cycles: default_copv_max_cycles(),
+            copv_burst_pressure_bar: default_copv_burst_bar(),
         };
         p.recompute_copv_pressure();
         p
+    }
+
+    /// Current COPV burst safety factor (burst_pressure / current_pressure). Nominal >= 2.0.
+    pub fn copv_safety_factor(&self) -> f64 {
+        let eff_burst = self.copv_burst_pressure_bar * (1.0 - 0.18 * self.copv_fatigue_frac());
+        eff_burst / self.copv_pressure_bar.max(1.0)
+    }
+
+    /// Cumulative COPV pressure-cycle fatigue fraction [0, 1].
+    pub fn copv_fatigue_frac(&self) -> f64 {
+        (self.copv_pressure_cycles as f64 / self.copv_max_cycles.max(1) as f64).clamp(0.0, 1.0)
     }
 
     pub fn recompute_copv_pressure(&mut self) {

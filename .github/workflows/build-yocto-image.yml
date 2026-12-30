@@ -1,0 +1,52 @@
+name: Build Yocto ARM64 FSW Image (cislunar-fsw-image)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, "feat/phase*" ]
+    paths:
+      - "yocto/**"
+      - "crates/fc-yocto/**"
+      - "scripts/build_yocto_image.sh"
+      - ".github/workflows/build-yocto-image.yml"
+
+jobs:
+  build-yocto-qemuarm64:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space for Yocto sstate/build
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android || true
+          df -h
+
+      - name: Cache Yocto downloads & sstate-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/yocto/downloads
+            build/yocto/sstate-cache
+          key: yocto-scarthgap-qemuarm64-${{ hashFiles('yocto/meta-cislunar/**', 'crates/fc-yocto/Cargo.toml') }}
+          restore-keys: |
+            yocto-scarthgap-qemuarm64-
+
+      - name: Build cislunar-fsw-image via CROPS Docker
+        env:
+          YOCTO_WORK: ${{ github.workspace }}/build/yocto
+          MACHINE: qemuarm64
+          POKY_BRANCH: scarthgap
+        run: |
+          mkdir -p "$YOCTO_WORK/downloads" "$YOCTO_WORK/sstate-cache"
+          bash scripts/build_yocto_image.sh
+
+      - name: Upload Yocto Kernel + RootFS Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cislunar-yocto-qemuarm64
+          path: |
+            build/yocto/build-qemuarm64/tmp/deploy/images/qemuarm64/Image
+            build/yocto/build-qemuarm64/tmp/deploy/images/qemuarm64/cislunar-fsw-image-qemuarm64.ext4
+          retention-days: 30

@@ -187,6 +187,8 @@ pub struct FswDaemon {
     pub fsw_log: VecDeque<String>,
     pub processes: Vec<FswProcess>,
     pub rules: Vec<FswSituationRule>,
+    pub fsw_reload_count: u32,
+    pub ssr_ring: VecDeque<String>,
 }
 
 impl FswDaemon {
@@ -265,6 +267,8 @@ impl FswDaemon {
                 FswSituationRule { label: "ORBITAL COAST".into(), phase_code: PHASE_ORBIT },
             ],
             vm_cfg,
+            fsw_reload_count: 0,
+            ssr_ring: VecDeque::with_capacity(64),
         };
         d.cold_boot();
         d
@@ -275,6 +279,14 @@ impl FswDaemon {
             self.dmesg.pop_front();
         }
         self.dmesg.push_back(format!("[{:>7.3}] {}", self.uptime_s, msg.into()));
+    }
+
+    pub fn push_ssr_record(&mut self, rec: impl Into<String>) {
+        if self.ssr_ring.len() >= 64 {
+            self.ssr_ring.pop_front();
+        }
+        self.ssr_ring.push_back(rec.into());
+        self.ssr_used_mb = (self.ssr_used_mb + 0.01).min(self.ssr_cap_mb);
     }
 
     pub fn push_fsw_log(&mut self, msg: impl Into<String>) {
@@ -609,6 +621,43 @@ impl FswDaemon {
                 self.push_dmesg("fswctl: restarted cislunar-fswd[42] cleanly (watchdog armed)");
                 self.push_fsw_log("fswctl restart -> PID 42 armed");
                 vec!["cislunar-fswd restarted (PID 42, watchdog OK)".to_owned()]
+            }
+            "fswctl reload" => {
+                self.fsw_reload_count = self.fsw_reload_count.saturating_add(1);
+                let msg = format!(
+                    "fswctl: reloaded craft FSW config from {} (reload #{})",
+                    cfg_dir, self.fsw_reload_count
+                );
+                self.push_dmesg(msg.clone());
+                self.push_fsw_log(msg.clone());
+                self.push_ssr_record(format!(
+                    "FSW_RELOAD #{} host={} user={} alt={:.1}m",
+                    self.fsw_reload_count,
+                    self.vm_cfg.hostname,
+                    self.vm_cfg.active_user(),
+                    self.last_sensor.hat_m
+                ));
+                vec![format!(
+                    "reloaded {}/fswd.toml (reload #{}, active rules={})",
+                    cfg_dir,
+                    self.fsw_reload_count,
+                    self.rules.len()
+                )]
+            }
+            "ssr status" => vec![format!(
+                "ssr0 ({}): {}/{} records | {:.2}/{:.0} MB used",
+                ssr_mnt,
+                self.ssr_ring.len(),
+                64,
+                self.ssr_used_mb,
+                self.ssr_cap_mb
+            )],
+            "ssr dump" => {
+                if self.ssr_ring.is_empty() {
+                    vec!["(ssr0 black-box ring empty)".to_owned()]
+                } else {
+                    self.ssr_ring.iter().rev().take(8).rev().cloned().collect()
+                }
             }
             "reboot" => {
                 self.cold_boot();

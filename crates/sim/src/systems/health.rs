@@ -190,11 +190,118 @@ pub enum FaultCommand {
     ClearAll,
 }
 
+/// Cumulative plume-lofted lunar dust contamination degrading optics, PV arrays, and radiators.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DustContaminationState {
+    /// Cumulative surface dust deposition (g/m^2).
+    pub cumulative_dust_g_m2: f64,
+    /// Optical camera / LiDAR transmission factor [0.35..1.0].
+    pub optical_transmission: f64,
+    /// Solar PV output factor [0.45..1.0].
+    pub pv_output_factor: f64,
+    /// Radiator effective emissivity/absorptivity degradation factor [0.65..1.0].
+    pub radiator_eff_factor: f64,
+}
+
+impl Default for DustContaminationState {
+    fn default() -> Self {
+        Self {
+            cumulative_dust_g_m2: 0.0,
+            optical_transmission: 1.0,
+            pv_output_factor: 1.0,
+            radiator_eff_factor: 1.0,
+        }
+    }
+}
+
+impl DustContaminationState {
+    /// Accumulate plume-impingement dust when firing main engine below 35 m AGL.
+    pub fn step_plume_dust(&mut self, alt_agl_m: f64, thrust_n: f64, dt_s: f64) {
+        if dt_s <= 0.0 || thrust_n <= 50.0 || alt_agl_m > 35.0 {
+            return;
+        }
+        let h_eff = alt_agl_m.max(1.2);
+        let intensity = (thrust_n / 3_500.0) * (12.0 / h_eff).powi(2).min(12.0);
+        let rate_g_m2_s = 0.045 * intensity;
+        self.cumulative_dust_g_m2 = (self.cumulative_dust_g_m2 + rate_g_m2_s * dt_s).clamp(0.0, 250.0);
+        let d = self.cumulative_dust_g_m2;
+        self.optical_transmission = (1.0 - 0.0045 * d).clamp(0.35, 1.0);
+        self.pv_output_factor = (1.0 - 0.0032 * d).clamp(0.45, 1.0);
+        self.radiator_eff_factor = (1.0 - 0.0022 * d).clamp(0.65, 1.0);
+    }
+}
+
+/// Lunar Earthshine flux and dynamic Solar Particle Event (SPE) / cosmic-ray SEU driver.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpaceEnvironmentState {
+    /// Incident Earthshine thermal/optical flux on lunar nightside & craft (W/m^2, 0..0.38).
+    pub earthshine_flux_w_m2: f64,
+    /// True during an active Solar Particle Event (SPE).
+    pub spe_active: bool,
+    /// Proton flux (>10 MeV) in Particle Flux Units (pfu). Quiet ~ 0.5, SPE ~ 1,000-10,000.
+    pub spe_flux_pfu: f64,
+    /// Instantaneous SEU rate on FCC RAM / SSR (events/s).
+    pub seu_rate_per_s: f64,
+    /// Deterministic PRNG state for seeded stochastic SEU generation.
+    pub rng_state: u64,
+    pub total_seu_events: u32,
+}
+
+impl Default for SpaceEnvironmentState {
+    fn default() -> Self {
+        Self {
+            earthshine_flux_w_m2: 0.14,
+            spe_active: false,
+            spe_flux_pfu: 0.5,
+            seu_rate_per_s: 1.0e-5,
+            rng_state: 0xC151_0A2A_2026_0001,
+            total_seu_events: 0,
+        }
+    }
+}
+
+impl SpaceEnvironmentState {
+    /// Update Earthshine flux (from Earth phase illumination in [0,1] and Earth-visible flag)
+    /// and draw a deterministic seeded SEU event for step `dt_s`.
+    pub fn step(&mut self, earth_visible: bool, earth_phase_illum: f64, dt_s: f64) -> bool {
+        self.earthshine_flux_w_m2 = if earth_visible {
+            0.34 * earth_phase_illum.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.seu_rate_per_s = if self.spe_active {
+            (1.0e-5 + 2.5e-6 * self.spe_flux_pfu.max(0.0)).min(0.25)
+        } else {
+            1.0e-5
+        };
+        if dt_s <= 0.0 {
+            return false;
+        }
+        // SplitMix64 step
+        self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let u = ((z ^ (z >> 31)) >> 11) as f64 * (1.0 / ((1u64 << 53) as f64));
+        let p_event = 1.0 - (-self.seu_rate_per_s * dt_s).exp();
+        if u < p_event {
+            self.total_seu_events = self.total_seu_events.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HealthState {
     pub status: BTreeMap<SubsystemId, SubsystemHealth>,
     pub crush_core: CrushCoreState,
     pub wear: WearCounters,
+    #[serde(default)]
+    pub dust: DustContaminationState,
+    #[serde(default)]
+    pub space_env: SpaceEnvironmentState,
 }
 
 impl Default for HealthState {
@@ -207,6 +314,8 @@ impl Default for HealthState {
             status,
             crush_core: CrushCoreState::default(),
             wear: WearCounters::default(),
+            dust: DustContaminationState::default(),
+            space_env: SpaceEnvironmentState::default(),
         }
     }
 }

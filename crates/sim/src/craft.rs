@@ -106,6 +106,8 @@ pub struct CraftManifest {
     pub summary: String,
     #[serde(default)]
     pub hidden_dev_only: bool,
+    #[serde(default)]
+    pub has_virtual_cockpit: bool,
     pub dry_mass_kg: f64,
     pub z_dry_m: f64,
     #[serde(default)]

@@ -18,6 +18,10 @@ pub mod ephemeris;
 pub mod flight_computer;
 pub mod frames;
 pub mod gravity;
+pub mod hil;
+pub mod maneuver;
+pub mod monte_carlo;
+pub mod nbody;
 pub mod guidance;
 pub mod log;
 pub mod lunar_regions;
@@ -75,3 +79,5 @@ pub use systems::{
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod phase10_tests;

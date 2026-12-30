@@ -8,6 +8,7 @@
 //! - `VintageAsmVm`    (`AGC-VM`): AGC-inspired 16-bit register/word VM + DSKY + program alarms
 
 pub mod bus;
+pub mod ekf;
 pub mod native;
 pub mod posix_os;
 pub mod vintage_vm;
@@ -23,7 +24,9 @@ use fc_yocto::protocol::{
 use fc_yocto::{YoctoBridgeSnapshot, YoctoQemuBridge, YoctoTransportMode, YoctoVmConfig};
 use serde::{Deserialize, Serialize};
 
-pub use bus::{VirtualBusConfig, VirtualBusState};
+pub use bus::{BusPriority, EdacState, VirtualBusConfig, VirtualBusState};
+pub use fc_yaagc::{AgcActuatorOutputs, DskyDisplayState, YaAgcAdapter, YaAgcConfig, YaAgcStatus};
+pub use ekf::{FccEstimatedState, ImuPacket, OnboardEkf};
 pub use native::NativeAutopilotState;
 pub use posix_os::{PosixFlightOsState, PosixTaskEntry, VirtualDeviceSnapshot};
 pub use vintage_vm::{assemble, VintageAsmVmState};
@@ -36,6 +39,8 @@ pub enum FlightComputerBackend {
     #[serde(alias = "posix_flight_os")]
     YoctoLinux,
     VintageAsmVm,
+    #[serde(alias = "yaagc")]
+    YaAgc,
 }
 
 impl FlightComputerBackend {
@@ -44,6 +49,7 @@ impl FlightComputerBackend {
             FlightComputerBackend::NativeAutopilot => "Native 6-DOF FCC",
             FlightComputerBackend::YoctoLinux => "Yocto Linux (ARM64) + cislunar-fswd",
             FlightComputerBackend::VintageAsmVm => "AGC-style VM",
+            FlightComputerBackend::YaAgc => "Apollo AGC Block II (yaAGC IPC)",
         }
     }
 
@@ -52,6 +58,7 @@ impl FlightComputerBackend {
             FlightComputerBackend::NativeAutopilot => "NATIVE-FCC",
             FlightComputerBackend::YoctoLinux => "YOCTO-LINUX",
             FlightComputerBackend::VintageAsmVm => "AGC-VM",
+            FlightComputerBackend::YaAgc => "yaAGC",
         }
     }
 }
@@ -179,6 +186,8 @@ pub struct FlightComputerState {
     pub native: NativeAutopilotState,
     pub posix_os: PosixFlightOsState,
     pub vintage_vm: VintageAsmVmState,
+    #[serde(default)]
+    pub ekf: OnboardEkf,
     pub situations: Vec<SituationRule>,
     pub current_situation: String,
     #[serde(default)]
@@ -264,6 +273,7 @@ impl FlightComputerState {
             native: NativeAutopilotState::default(),
             posix_os: PosixFlightOsState::default(),
             vintage_vm: vm,
+            ekf: OnboardEkf::default(),
             situations: cfg.situations.clone(),
             current_situation: cfg
                 .situations
@@ -316,6 +326,7 @@ impl FlightComputerState {
             FlightComputerBackend::NativeAutopilot => "NATIVE-FCC",
             FlightComputerBackend::YoctoLinux => self.yocto_snapshot.mode.badge(),
             FlightComputerBackend::VintageAsmVm => "AGC-VM",
+            FlightComputerBackend::YaAgc => "yaAGC",
         }
     }
 
@@ -325,6 +336,7 @@ impl FlightComputerState {
             FlightComputerBackend::NativeAutopilot => "NATIVE-FCC",
             FlightComputerBackend::YoctoLinux => self.yocto_snapshot.mode.short_badge(),
             FlightComputerBackend::VintageAsmVm => "AGC-VM",
+            FlightComputerBackend::YaAgc => "yaAGC",
         }
     }
 
@@ -434,7 +446,7 @@ impl FlightComputerState {
                     self.current_situation = self.native.active_situation.clone();
                 }
             }
-            FlightComputerBackend::VintageAsmVm => {
+            FlightComputerBackend::VintageAsmVm | FlightComputerBackend::YaAgc => {
                 let overload =
                     self.bus.bandwidth_util_pct > 95.0 || (self.bus.crc_errors > 0 && seu_pending);
                 self.vintage_vm.step(frame, overload);

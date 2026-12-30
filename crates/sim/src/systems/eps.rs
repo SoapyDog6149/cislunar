@@ -169,7 +169,29 @@ pub struct BatteryPack {
     pub current_a: f64,
     pub cold_charge_lockout: bool,
     pub joule_heat_w: f64,
+    /// 2-RC Thevenin fast polarization branch (R1, C1, V_rc1; tau1 ~ 3 s).
+    #[serde(default = "default_r1_ohm")]
+    pub r1_ohm: f64,
+    #[serde(default = "default_c1_f")]
+    pub c1_f: f64,
+    #[serde(default)]
+    pub v_rc1_v: f64,
+    /// 2-RC Thevenin slow diffusion branch (R2, C2, V_rc2; tau2 ~ 60 s).
+    #[serde(default = "default_r2_ohm")]
+    pub r2_ohm: f64,
+    #[serde(default = "default_c2_f")]
+    pub c2_f: f64,
+    #[serde(default)]
+    pub v_rc2_v: f64,
+    /// Per-cell-group voltage imbalance offsets (V) across 4 cell groups.
+    #[serde(default)]
+    pub cell_group_imbalance_v: [f64; 4],
 }
+
+fn default_r1_ohm() -> f64 { 0.045 }
+fn default_c1_f() -> f64 { 65.0 }
+fn default_r2_ohm() -> f64 { 0.065 }
+fn default_c2_f() -> f64 { 900.0 }
 
 impl BatteryPack {
     pub fn from_spec(spec: &VehicleSpec) -> Self {
@@ -189,8 +211,15 @@ impl BatteryPack {
             current_a: 0.0,
             cold_charge_lockout: false,
             joule_heat_w: 0.0,
+            r1_ohm: default_r1_ohm(),
+            c1_f: default_c1_f(),
+            v_rc1_v: 0.0,
+            r2_ohm: default_r2_ohm(),
+            c2_f: default_c2_f(),
+            v_rc2_v: 0.0,
+            cell_group_imbalance_v: [0.004, -0.003, 0.002, -0.003],
         };
-        b.update_electrical_model(0.0);
+        b.update_electrical_model_dt(0.0, 0.0);
         b
     }
 
@@ -204,7 +233,21 @@ impl BatteryPack {
         self.effective_capacity_wh() * self.soc.clamp(0.0, 1.0)
     }
 
-    fn update_electrical_model(&mut self, net_power_w: f64) {
+    pub fn max_cell_imbalance_v(&self) -> f64 {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for v in self.cell_group_imbalance_v {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        (hi - lo).max(0.0)
+    }
+
+    pub fn update_electrical_model(&mut self, net_power_w: f64) {
+        self.update_electrical_model_dt(net_power_w, 0.0);
+    }
+
+    pub fn update_electrical_model_dt(&mut self, net_power_w: f64, dt_s: f64) {
         let s = self.soc.clamp(0.0, 1.0);
         // 7S Li-ion pack: ~22.8 V empty -> 29.4 V full
         let t_corr = ((self.temp_k - 285.0) * 0.012).clamp(-0.8, 0.3);
@@ -215,14 +258,34 @@ impl BatteryPack {
         self.r_int_ohm = (0.21 / str_n) * cold_mult * soc_mult;
         self.cold_charge_lockout = self.temp_k < 273.15;
 
+        let v_eff_oc = (self.v_oc_v - self.v_rc1_v - self.v_rc2_v).max(16.0);
         // Solve V_bus * I = -net_power_w (positive I = discharging)
         let p_dis = -net_power_w;
-        let disc = (self.v_oc_v * self.v_oc_v - 4.0 * self.r_int_ohm * p_dis).max(1.0);
-        let v_bus = 0.5 * (self.v_oc_v + disc.sqrt());
+        let disc = (v_eff_oc * v_eff_oc - 4.0 * self.r_int_ohm * p_dis).max(1.0);
+        let v_bus = 0.5 * (v_eff_oc + disc.sqrt());
         let i_a = p_dis / v_bus.max(1.0);
         self.current_a = i_a;
-        self.bus_voltage_v = (self.v_oc_v - i_a * self.r_int_ohm).clamp(18.0, 30.2);
-        self.joule_heat_w = (i_a * i_a * self.r_int_ohm).clamp(0.0, 180.0);
+
+        // Advance 2-RC Thevenin polarization voltages (exact exponential integration)
+        if dt_s > 0.0 {
+            let r1_eff = (self.r1_ohm / str_n) * cold_mult;
+            let r2_eff = (self.r2_ohm / str_n) * cold_mult;
+            let tau1 = (r1_eff * self.c1_f).max(0.2);
+            let tau2 = (r2_eff * self.c2_f).max(5.0);
+            let e1 = (-dt_s / tau1).exp();
+            let e2 = (-dt_s / tau2).exp();
+            self.v_rc1_v = (self.v_rc1_v * e1 + i_a * r1_eff * (1.0 - e1)).clamp(-1.5, 3.5);
+            self.v_rc2_v = (self.v_rc2_v * e2 + i_a * r2_eff * (1.0 - e2)).clamp(-1.5, 3.5);
+            // Subtle cell-group drift under high discharge current
+            let drift = (i_a.abs() * 1e-6 * dt_s).min(0.002);
+            self.cell_group_imbalance_v[0] = (self.cell_group_imbalance_v[0] + drift * 0.5).clamp(-0.08, 0.08);
+            self.cell_group_imbalance_v[1] = (self.cell_group_imbalance_v[1] - drift * 0.4).clamp(-0.08, 0.08);
+        }
+
+        self.bus_voltage_v =
+            (self.v_oc_v - i_a * self.r_int_ohm - self.v_rc1_v - self.v_rc2_v).clamp(18.0, 30.2);
+        let p_rc = (self.v_rc1_v * i_a).abs() * 0.5 + (self.v_rc2_v * i_a).abs() * 0.5;
+        self.joule_heat_w = (i_a * i_a * self.r_int_ohm + p_rc).clamp(0.0, 220.0);
     }
 }
 
@@ -282,6 +345,9 @@ pub struct BreakerState {
     pub harness_loss_w: f64,
     #[serde(default)]
     pub harness_v_drop_v: f64,
+    /// True for one-shot pyro/glass fuses (cannot be reset once Blown); false for resettable e-breakers.
+    #[serde(default)]
+    pub is_one_shot_fuse: bool,
 }
 
 fn default_harness_r() -> f64 {
@@ -298,6 +364,7 @@ impl Default for BreakerState {
             harness_resistance_ohm: default_harness_r(),
             harness_loss_w: 0.0,
             harness_v_drop_v: 0.0,
+            is_one_shot_fuse: false,
         }
     }
 }
@@ -335,7 +402,20 @@ pub struct EpsState {
     pub hull_z_max_m: f64,
     #[serde(default)]
     pub extra_avionics_load_w: f64,
+    #[serde(default = "default_bus_v")]
+    pub bus_a_voltage_v: f64,
+    #[serde(default = "default_bus_v")]
+    pub bus_b_voltage_v: f64,
+    #[serde(default = "default_bus_on")]
+    pub bus_a_online: bool,
+    #[serde(default = "default_bus_on")]
+    pub bus_b_online: bool,
+    #[serde(default = "default_bus_on")]
+    pub bus_tie_closed: bool,
 }
+
+fn default_bus_v() -> f64 { 28.0 }
+fn default_bus_on() -> bool { true }
 
 fn default_hull_radius() -> f64 {
     0.72
@@ -433,6 +513,11 @@ impl EpsState {
             hull_z_min_m: -1.10,
             hull_z_max_m: 2.05,
             extra_avionics_load_w: 0.0,
+            bus_a_voltage_v: 28.0,
+            bus_b_voltage_v: 28.0,
+            bus_a_online: true,
+            bus_b_online: true,
+            bus_tie_closed: true,
         }
     }
 
@@ -512,11 +597,28 @@ impl EpsState {
     }
 
     pub fn set_breaker_closed(&mut self, id: PowerBranchId, closed: bool) {
+        if id == PowerBranchId::BusTie {
+            self.bus_tie_closed = closed;
+        }
         let entry = self.breakers.entry(id).or_default();
         entry.closed = closed;
         if closed {
             entry.auto_shed = false;
         }
+    }
+
+    /// Attempt to reset a tripped electronic breaker. Refuses to reset a blown one-shot pyro/glass fuse.
+    pub fn reset_breaker(&mut self, id: PowerBranchId) -> bool {
+        if let Some(st) = self.breakers.get_mut(&id) {
+            if st.is_one_shot_fuse && st.fuse == FuseState::Blown {
+                return false;
+            }
+            st.fuse = FuseState::Intact;
+            st.closed = true;
+            st.auto_shed = false;
+            return true;
+        }
+        false
     }
 
     pub fn bus_power_level(&self) -> f32 {
@@ -828,7 +930,30 @@ impl EpsState {
             self.bus_blackout = false;
         }
 
-        self.battery.update_electrical_model(net_w);
+        self.battery.update_electrical_model_dt(net_w, dt_s);
+        // Update diode-ORed redundant Bus A / Bus B rails
+        let v_pack = self.battery.bus_voltage_v;
+        let diode_drop = 0.35;
+        let tie_on = self.bus_tie_closed
+            && self
+                .breakers
+                .get(&PowerBranchId::BusTie)
+                .map(|b| b.closed && b.fuse == FuseState::Intact)
+                .unwrap_or(true);
+        self.bus_a_voltage_v = if self.bus_a_online {
+            v_pack
+        } else if self.bus_b_online && tie_on {
+            (v_pack - diode_drop).max(0.0)
+        } else {
+            0.0
+        };
+        self.bus_b_voltage_v = if self.bus_b_online {
+            v_pack
+        } else if self.bus_a_online && tie_on {
+            (v_pack - diode_drop).max(0.0)
+        } else {
+            0.0
+        };
 
         // 6. Time-to-empty / time-to-full estimates
         let stored_wh = self.battery.stored_wh();

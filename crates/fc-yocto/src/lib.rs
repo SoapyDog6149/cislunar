@@ -12,7 +12,7 @@ pub mod bridge;
 pub mod fswd;
 pub mod protocol;
 
-pub use bridge::{YoctoBridgeSnapshot, YoctoQemuBridge, YoctoTransportMode};
+pub use bridge::{discover_local_yocto_image, LocalYoctoImageDiscovery, YoctoBridgeSnapshot, YoctoQemuBridge, YoctoTransportMode};
 pub use fswd::{FswDaemon, FswSituationRule};
 pub use protocol::{
     decode_frame, encode_frame, ieee_crc32, inject_bitflip, FrameError, MsgKind, VBusActuatorCmd,

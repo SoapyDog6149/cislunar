@@ -129,8 +129,67 @@ impl SharedState {
 }
 
 /// Non-blocking IPC bridge to a Yocto Linux `cislunar-fswd` guest.
+/// Local Yocto QEMU image discovery result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalYoctoImageDiscovery {
+    pub qemu_bin: Option<String>,
+    pub kernel_path: Option<String>,
+    pub rootfs_path: Option<String>,
+}
+
+impl LocalYoctoImageDiscovery {
+    pub fn ready(&self) -> bool {
+        self.qemu_bin.is_some() && self.kernel_path.is_some() && self.rootfs_path.is_some()
+    }
+}
+
+/// Auto-discover local `qemu-system-aarch64` and cached Yocto kernel + rootfs images.
+pub fn discover_local_yocto_image() -> LocalYoctoImageDiscovery {
+    let qemu_bin = std::env::var("PATH").ok().and_then(|p| {
+        std::env::split_paths(&p).find_map(|dir| {
+            let cand = dir.join("qemu-system-aarch64");
+            if cand.is_file() {
+                Some(cand.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        })
+    });
+    let roots = [
+        std::env::var("CISLUNAR_YOCTO_DIR").ok(),
+        Some("yocto/build".to_owned()),
+        Some("build/yocto/build-qemuarm64/tmp/deploy/images/qemuarm64".to_owned()),
+    ];
+    let mut kernel_path = None;
+    let mut rootfs_path = None;
+    for r in roots.into_iter().flatten() {
+        let base = std::path::Path::new(&r);
+        for k in ["Image", "Image-qemuarm64.bin"] {
+            let p = base.join(k);
+            if p.is_file() && kernel_path.is_none() {
+                kernel_path = Some(p.to_string_lossy().into_owned());
+            }
+        }
+        for fs in [
+            "cislunar-fsw-image-qemuarm64.ext4",
+            "core-image-minimal-qemuarm64.ext4",
+        ] {
+            let p = base.join(fs);
+            if p.is_file() && rootfs_path.is_none() {
+                rootfs_path = Some(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    LocalYoctoImageDiscovery {
+        qemu_bin,
+        kernel_path,
+        rootfs_path,
+    }
+}
+
 pub struct YoctoQemuBridge {
     mode: YoctoTransportMode,
+    prompt: String,
     tx: SyncSender<BridgeRequest>,
     shared: Arc<Mutex<SharedState>>,
     shutdown: Arc<AtomicBool>,
@@ -236,8 +295,10 @@ impl YoctoQemuBridge {
         // Kick an initial `dmesg` so the console immediately shows authentic daemon boot output.
         let _ = tx.try_send(BridgeRequest::ConsoleCmd("dmesg".to_owned()));
 
+        let prompt = vm_cfg.render_prompt();
         Ok(Self {
             mode,
+            prompt,
             tx,
             shared,
             shutdown,
@@ -281,7 +342,7 @@ impl YoctoQemuBridge {
             return;
         }
         if let Ok(mut g) = self.shared.lock() {
-            g.push_console(format!("root@cislunar-fcc:~# {trimmed}"));
+            g.push_console(format!("{}{trimmed}", self.prompt));
             g.pending_frames = g.pending_frames.saturating_add(1);
         }
         let _ = self.tx.try_send(BridgeRequest::ConsoleCmd(trimmed.to_owned()));

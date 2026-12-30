@@ -26,7 +26,20 @@ pub struct PlumbingSegmentState {
     pub downstream_bar: f64,
     pub backflow_blocked: bool,
     pub cumulative_leaked_kg: f64,
+    /// Net Positive Suction Head available (m of liquid column).
+    #[serde(default = "default_npsh_avail")]
+    pub npsh_available_m: f64,
+    /// Net Positive Suction Head required to prevent orifice cavitation (m).
+    #[serde(default = "default_npsh_req")]
+    pub npsh_required_m: f64,
+    /// Cavitation discharge-coefficient multiplier [0.25..1.0].
+    #[serde(default = "default_cd_one")]
+    pub cavitation_cd_factor: f64,
 }
+
+fn default_npsh_avail() -> f64 { 15.0 }
+fn default_npsh_req() -> f64 { 2.5 }
+fn default_cd_one() -> f64 { 1.0 }
 
 impl PlumbingSegmentState {
     pub fn from_def(d: &PlumbingEdgeDef) -> Self {
@@ -49,7 +62,24 @@ impl PlumbingSegmentState {
             downstream_bar: 0.0,
             backflow_blocked: false,
             cumulative_leaked_kg: 0.0,
+            npsh_available_m: default_npsh_avail(),
+            npsh_required_m: default_npsh_req(),
+            cavitation_cd_factor: 1.0,
         }
+    }
+
+    /// Update NPSH margin and orifice cavitation Cd factor from upstream tank pressure & vapor pressure.
+    pub fn update_cavitation(&mut self, p_upstream_bar: f64, p_sat_bar: f64, rho_kg_m3: f64) -> f64 {
+        let dp_pa = (p_upstream_bar - p_sat_bar).max(0.0) * 1e5;
+        let denom = (rho_kg_m3.max(50.0) * 9.80665).max(1.0);
+        self.npsh_available_m = dp_pa / denom;
+        if self.npsh_available_m >= self.npsh_required_m {
+            self.cavitation_cd_factor = 1.0;
+        } else {
+            let ratio = (self.npsh_available_m / self.npsh_required_m.max(0.1)).clamp(0.0, 1.0);
+            self.cavitation_cd_factor = 0.25 + 0.75 * ratio.sqrt();
+        }
+        self.cavitation_cd_factor
     }
 
     pub fn is_passing(&self) -> bool {
@@ -135,6 +165,9 @@ impl PlumbingGraph {
                     downstream_bar: 3.2,
                     backflow_blocked: false,
                     cumulative_leaked_kg: 0.0,
+                    npsh_available_m: default_npsh_avail(),
+                    npsh_required_m: default_npsh_req(),
+                    cavitation_cd_factor: 1.0,
                 },
                 PlumbingSegmentState {
                     id: "lox_feed_chk".into(),
@@ -155,6 +188,9 @@ impl PlumbingGraph {
                     downstream_bar: 3.1,
                     backflow_blocked: false,
                     cumulative_leaked_kg: 0.0,
+                    npsh_available_m: default_npsh_avail(),
+                    npsh_required_m: default_npsh_req(),
+                    cavitation_cd_factor: 1.0,
                 },
                 PlumbingSegmentState {
                     id: "lch4_feed_chk".into(),
@@ -175,6 +211,9 @@ impl PlumbingGraph {
                     downstream_bar: 3.1,
                     backflow_blocked: false,
                     cumulative_leaked_kg: 0.0,
+                    npsh_available_m: default_npsh_avail(),
+                    npsh_required_m: default_npsh_req(),
+                    cavitation_cd_factor: 1.0,
                 },
             ],
             total_leaked_kg: 0.0,

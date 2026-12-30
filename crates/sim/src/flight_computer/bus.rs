@@ -4,6 +4,64 @@
 
 use serde::{Deserialize, Serialize};
 
+
+/// ECC/SECDED memory scrubbing state on FCC RAM / SSR.
+/// Single-bit Correctable Errors (CE) scrub silently; Double-bit Uncorrectable Errors (UE)
+/// trigger FCC panic / failover / reboot.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EdacState {
+    pub ce_count: u32,
+    pub ue_count: u32,
+    pub scrub_cycles: u64,
+    pub reboot_count: u32,
+    pub pending_reboot: bool,
+    pub last_event: String,
+    scrub_accum_s: f64,
+}
+
+impl EdacState {
+    /// Inject a single-bit Correctable Error (CE): scrubbed silently without reboot.
+    pub fn inject_ce(&mut self) {
+        self.ce_count = self.ce_count.saturating_add(1);
+        self.last_event = format!("EDAC CE #{} scrubbed (1-bit ECC)", self.ce_count);
+    }
+
+    /// Inject a double-bit Uncorrectable Error (UE): triggers FCC panic / failover / reboot.
+    pub fn inject_ue(&mut self) {
+        self.ue_count = self.ue_count.saturating_add(1);
+        self.reboot_count = self.reboot_count.saturating_add(1);
+        self.pending_reboot = true;
+        self.last_event = format!("EDAC UE #{} PANIC -> FCC failover/reboot", self.ue_count);
+    }
+
+    /// Periodic background memory scrub (default 10 Hz scrub sweep).
+    pub fn step_scrub(&mut self, dt_s: f64) {
+        if dt_s <= 0.0 {
+            return;
+        }
+        self.scrub_accum_s += dt_s;
+        if self.scrub_accum_s >= 0.1 {
+            let cycles = (self.scrub_accum_s / 0.1).floor() as u64;
+            self.scrub_cycles = self.scrub_cycles.saturating_add(cycles);
+            self.scrub_accum_s -= cycles as f64 * 0.1;
+        }
+    }
+
+    pub fn take_pending_reboot(&mut self) -> bool {
+        let r = self.pending_reboot;
+        self.pending_reboot = false;
+        r
+    }
+}
+
+/// Virtual avionics bus arbitration priority (CAN / SpaceWire style).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum BusPriority {
+    Critical = 0,
+    Sensor = 1,
+    Telemetry = 2,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VirtualBusConfig {
     #[serde(default = "default_bus_hz")]
@@ -56,6 +114,12 @@ pub struct VirtualBusState {
     pub packet_accum: f64,
     pub device_status_mask: u16,
     rng_state: u64,
+    #[serde(default)]
+    pub edac: EdacState,
+    #[serde(default)]
+    pub queue_depth: u16,
+    #[serde(default)]
+    pub framing_jitter_ms: f64,
 }
 
 impl Default for VirtualBusState {
@@ -81,11 +145,36 @@ impl VirtualBusState {
             packet_accum: 0.0,
             device_status_mask: 0b0011_1111, // imu0, lidar0, rcs0, tvc0, eps0, plumbing0
             rng_state: 0xC151_0A27_CAFE_BABE,
+            edac: EdacState::default(),
+            queue_depth: 0,
+            framing_jitter_ms: 0.12,
         }
     }
 
     pub fn inject_seu(&mut self) {
         self.pending_seu_inject = true;
+    }
+
+    pub fn inject_edac_ce(&mut self) {
+        self.edac.inject_ce();
+    }
+
+    pub fn inject_edac_ue(&mut self) {
+        self.edac.inject_ue();
+        self.trigger_failover();
+    }
+
+    /// Arbitrate an incoming CAN/SpaceWire frame and return effective delivery latency (ms).
+    pub fn arbitrate_frame(&mut self, priority: BusPriority) -> f64 {
+        let prio_delay = match priority {
+            BusPriority::Critical => 0.0,
+            BusPriority::Sensor => 0.35,
+            BusPriority::Telemetry => 1.10,
+        };
+        self.queue_depth = self.queue_depth.saturating_add(1).min(32);
+        let jitter = 0.08 * (self.queue_depth as f64) + prio_delay;
+        self.framing_jitter_ms = jitter;
+        self.config.base_latency_ms + jitter
     }
 
     pub fn trigger_failover(&mut self) {

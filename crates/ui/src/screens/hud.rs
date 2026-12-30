@@ -4157,7 +4157,7 @@ fn draw_floating_windows(
             let badge_col = match cur_b {
                 sim::flight_computer::FlightComputerBackend::NativeAutopilot => ACCENT_OK,
                 sim::flight_computer::FlightComputerBackend::YoctoLinux => ACCENT_ICE,
-                sim::flight_computer::FlightComputerBackend::VintageAsmVm => ACCENT_WARN,
+                sim::flight_computer::FlightComputerBackend::VintageAsmVm | sim::flight_computer::FlightComputerBackend::YaAgc => ACCENT_WARN,
             };
             kv_row(ui, "Arch (Locked)", &elide_text(badge, 30), badge_col);
             kv_row(ui, "Unit", &elide_text(&sys.flight_computer.name, 28), TEXT_HI);
@@ -4311,7 +4311,7 @@ fn draw_floating_windows(
                         }
                     }
                 }
-                sim::flight_computer::FlightComputerBackend::VintageAsmVm => {
+                sim::flight_computer::FlightComputerBackend::VintageAsmVm | sim::flight_computer::FlightComputerBackend::YaAgc => {
                     let vm = &sys.flight_computer.vintage_vm;
                     kv_row(
                         ui,

@@ -697,6 +697,168 @@ fn quat_rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     add3(add3(v, scale3(t, q[0])), cross3(qv, t))
 }
 
+
+// ---------------------------------------------------------------------------
+// Phase 10: Bekker-Wong Regolith Sinkage, Lateral Plowing & Per-Strut Stress
+// ---------------------------------------------------------------------------
+
+/// Data-driven lunar regolith bearing-strength presets (Apollo / Surveyor soil mechanics).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegolithSoilPreset {
+    /// Loose mare dust (low bearing modulus, higher sinkage).
+    SoftMare,
+    /// Compacted highland regolith (firmer bearing modulus).
+    FirmHighland,
+    /// Coarse crater ejecta blanket (high friction angle, low sinkage).
+    CraterEjecta,
+}
+
+/// Bekker-Wong pressure-sinkage + Janosi-Hanamoto lateral shear plowing parameters.
+/// Pressure-sinkage law: p(z) = (k_c / b + k_phi) * z^n.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BekkerWongParams {
+    pub preset: RegolithSoilPreset,
+    /// Cohesive modulus k_c (N / m^(n+1)).
+    pub k_c: f64,
+    /// Frictional modulus k_phi (N / m^(n+2)).
+    pub k_phi: f64,
+    /// Sinkage exponent n (typically 0.85..1.15 for lunar regolith).
+    pub n_exp: f64,
+    /// Regolith cohesion c (Pa).
+    pub cohesion_pa: f64,
+    /// Internal friction angle phi (deg).
+    pub friction_angle_deg: f64,
+    /// Footpad contact area (m^2).
+    pub footpad_area_m2: f64,
+    /// Footpad characteristic width / diameter b (m).
+    pub footpad_width_m: f64,
+}
+
+impl BekkerWongParams {
+    pub fn from_preset(preset: RegolithSoilPreset) -> Self {
+        match preset {
+            RegolithSoilPreset::SoftMare => Self {
+                preset,
+                k_c: 1_400.0,
+                k_phi: 380_000.0,
+                n_exp: 1.0,
+                cohesion_pa: 520.0,
+                friction_angle_deg: 32.0,
+                footpad_area_m2: 0.0804, // r = 0.16 m circular pad
+                footpad_width_m: 0.32,
+            },
+            RegolithSoilPreset::FirmHighland => Self {
+                preset,
+                k_c: 4_200.0,
+                k_phi: 1_650_000.0,
+                n_exp: 1.05,
+                cohesion_pa: 1_400.0,
+                friction_angle_deg: 41.0,
+                footpad_area_m2: 0.0804,
+                footpad_width_m: 0.32,
+            },
+            RegolithSoilPreset::CraterEjecta => Self {
+                preset,
+                k_c: 6_500.0,
+                k_phi: 2_400_000.0,
+                n_exp: 1.1,
+                cohesion_pa: 1_800.0,
+                friction_angle_deg: 45.0,
+                footpad_area_m2: 0.0804,
+                footpad_width_m: 0.32,
+            },
+        }
+    }
+
+    /// Combined bearing modulus k_eq = k_c / b + k_phi (Pa / m^n).
+    #[inline]
+    pub fn k_eq(&self) -> f64 {
+        self.k_c / self.footpad_width_m.max(0.05) + self.k_phi
+    }
+}
+
+/// Equilibrium Bekker-Wong footpad sinkage z (m) under normal force F_n (N).
+pub fn bekker_wong_sinkage_m(normal_force_n: f64, soil: &BekkerWongParams) -> f64 {
+    if normal_force_n <= 0.0 {
+        return 0.0;
+    }
+    let pressure_pa = normal_force_n / soil.footpad_area_m2.max(1e-3);
+    let k_eq = soil.k_eq().max(1.0);
+    (pressure_pa / k_eq).powf(1.0 / soil.n_exp.max(0.25)).clamp(0.0, 0.45)
+}
+
+/// Bekker-Wong vertical bearing reaction force F_n (N) at sinkage z (m).
+pub fn bekker_wong_normal_force_n(sinkage_m: f64, soil: &BekkerWongParams) -> f64 {
+    if sinkage_m <= 0.0 {
+        return 0.0;
+    }
+    let p_pa = soil.k_eq() * sinkage_m.powf(soil.n_exp.max(0.25));
+    p_pa * soil.footpad_area_m2.max(1e-3)
+}
+
+/// Lateral shear + regolith bulldozing/plowing resistance force (N) at sinkage z (m).
+pub fn bekker_wong_lateral_plowing_n(
+    sinkage_m: f64,
+    normal_force_n: f64,
+    soil: &BekkerWongParams,
+) -> f64 {
+    if sinkage_m <= 0.0 && normal_force_n <= 0.0 {
+        return 0.0;
+    }
+    let phi = soil.friction_angle_deg.to_radians();
+    let shear_max = soil.cohesion_pa * soil.footpad_area_m2 + normal_force_n.max(0.0) * phi.tan();
+    // Passive Rankine bulldozing force on embedded pad rim
+    let kp = ((std::f64::consts::FRAC_PI_4 + 0.5 * phi).tan()).powi(2);
+    let rho_regolith = 1_550.0;
+    let g_moon = 1.625;
+    let plow = 0.5 * rho_regolith * g_moon * sinkage_m * sinkage_m * soil.footpad_width_m * kp;
+    (shear_max + plow).max(0.0)
+}
+
+/// Per-strut live structural stress & safety factor telemetry.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StrutLoadTelemetry {
+    pub axial_force_n: f64,
+    pub lateral_force_n: f64,
+    pub axial_stress_mpa: f64,
+    pub bending_stress_mpa: f64,
+    pub safety_factor: f64,
+    pub sinkage_m: f64,
+}
+
+/// Compute per-pad Bekker-Wong sinkage and per-strut axial/bending stress & safety factor
+/// for a 6-leg lander (6061-T6 / 7075-T6 tubular struts, yield ~ 320 MPa).
+pub fn evaluate_bekker_strut_loads(
+    footpad_normal_forces_n: [f64; 6],
+    lateral_shear_ratio: f64,
+    soil: &BekkerWongParams,
+) -> [StrutLoadTelemetry; 6] {
+    let mut out = [StrutLoadTelemetry::default(); 6];
+    let area_m2 = 2.8e-4; // tubular strut cross-section (~280 mm^2)
+    let section_mod_m3 = 5.2e-6; // tubular section modulus
+    let moment_arm_m = 0.42;
+    let yield_mpa = 320.0;
+
+    for i in 0..6 {
+        let fn_n = footpad_normal_forces_n[i].max(0.0);
+        let z = bekker_wong_sinkage_m(fn_n, soil);
+        let lat_cap = bekker_wong_lateral_plowing_n(z, fn_n, soil);
+        let fl_n = (fn_n * lateral_shear_ratio.abs().clamp(0.0, 1.0)).min(lat_cap);
+        let axial_mpa = (fn_n / area_m2) * 1e-6;
+        let bending_mpa = ((fl_n * moment_arm_m) / section_mod_m3) * 1e-6;
+        let combined = (axial_mpa + bending_mpa).max(1e-3);
+        out[i] = StrutLoadTelemetry {
+            axial_force_n: fn_n,
+            lateral_force_n: fl_n,
+            axial_stress_mpa: axial_mpa,
+            bending_stress_mpa: bending_mpa,
+            safety_factor: (yield_mpa / combined).min(99.9),
+            sinkage_m: z,
+        };
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

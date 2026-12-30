@@ -170,6 +170,167 @@ fn default_comms_hull_zmax() -> f64 {
     2.05
 }
 
+
+// ---------------------------------------------------------------------------
+// Phase 10: Light-Time Delayed Ground Command Queue (Earth -> Moon ~1.28 s)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum GroundCommandKind {
+    Vent(String),
+    Chill,
+    Settle,
+    Isolate(String),
+    Breaker { branch: String, closed: bool },
+    Mode(String),
+    FswReload,
+    HoldVector([f64; 3]),
+    Custom(String),
+}
+
+impl GroundCommandKind {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Vent(t) => format!("VENT {t}"),
+            Self::Chill => "CHILLDOWN".to_owned(),
+            Self::Settle => "ULLAGE SETTLE (+H)".to_owned(),
+            Self::Isolate(v) => format!("ISOLATE {v}"),
+            Self::Breaker { branch, closed } => {
+                format!("BREAKER {branch} {}", if *closed { "CLOSE" } else { "OPEN" })
+            }
+            Self::Mode(m) => format!("MODE {m}"),
+            Self::FswReload => "fswctl reload".to_owned(),
+            Self::HoldVector(_) => "HOLD VECTOR".to_owned(),
+            Self::Custom(s) => s.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommandQueueStatus {
+    InFlight,
+    Delivered,
+    BlockedOcculted,
+    DirectLocal,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueuedGroundCommand {
+    pub id: u64,
+    pub kind: GroundCommandKind,
+    pub sent_at_s: f64,
+    pub deliver_at_s: f64,
+    pub status: CommandQueueStatus,
+}
+
+/// Earth -> Moon light-time command delay queue (~1.28 s nominal one-way),
+/// blocked during MOON OCCULTED / LOS unless Direct Local Override is enabled.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GroundCommandQueue {
+    pub direct_local_override: bool,
+    pub next_id: u64,
+    pub in_flight: Vec<QueuedGroundCommand>,
+    pub recent_log: Vec<QueuedGroundCommand>,
+    pub blocked_count: u32,
+    pub delivered_count: u32,
+}
+
+impl GroundCommandQueue {
+    /// Enqueue a ground command. Returns the queued entry (with status BlockedOcculted if no uplink).
+    pub fn enqueue(
+        &mut self,
+        kind: GroundCommandKind,
+        t_now_s: f64,
+        one_way_light_time_s: f64,
+        link_state: LinkState,
+    ) -> QueuedGroundCommand {
+        self.next_id = self.next_id.saturating_add(1);
+        let id = self.next_id;
+
+        if self.direct_local_override {
+            let entry = QueuedGroundCommand {
+                id,
+                kind,
+                sent_at_s: t_now_s,
+                deliver_at_s: t_now_s,
+                status: CommandQueueStatus::DirectLocal,
+            };
+            self.in_flight.push(entry.clone());
+            return entry;
+        }
+
+        let blocked = matches!(
+            link_state,
+            LinkState::Occulted | LinkState::NoPower | LinkState::Standby
+        );
+        if blocked {
+            self.blocked_count = self.blocked_count.saturating_add(1);
+            let entry = QueuedGroundCommand {
+                id,
+                kind,
+                sent_at_s: t_now_s,
+                deliver_at_s: t_now_s,
+                status: CommandQueueStatus::BlockedOcculted,
+            };
+            self.push_log(entry.clone());
+            return entry;
+        }
+
+        let delay = one_way_light_time_s.clamp(0.05, 5.0);
+        let entry = QueuedGroundCommand {
+            id,
+            kind,
+            sent_at_s: t_now_s,
+            deliver_at_s: t_now_s + delay,
+            status: CommandQueueStatus::InFlight,
+        };
+        self.in_flight.push(entry.clone());
+        entry
+    }
+
+    /// Poll commands whose light-time transit has completed at `t_now_s`.
+    /// If the link becomes occulted before arrival (and Direct Local Override is off),
+    /// the arriving packet is dropped as BlockedOcculted.
+    pub fn poll_ready(&mut self, t_now_s: f64, link_state: LinkState) -> Vec<QueuedGroundCommand> {
+        let mut ready = Vec::new();
+        let mut remaining = Vec::new();
+        let occluded = !self.direct_local_override
+            && matches!(
+                link_state,
+                LinkState::Occulted | LinkState::NoPower | LinkState::Standby
+            );
+        let queued = std::mem::take(&mut self.in_flight);
+        for mut cmd in queued {
+            if t_now_s + 1e-9 >= cmd.deliver_at_s {
+                if occluded && cmd.status != CommandQueueStatus::DirectLocal {
+                    cmd.status = CommandQueueStatus::BlockedOcculted;
+                    self.blocked_count = self.blocked_count.saturating_add(1);
+                    self.push_log(cmd);
+                } else {
+                    if cmd.status != CommandQueueStatus::DirectLocal {
+                        cmd.status = CommandQueueStatus::Delivered;
+                    }
+                    self.delivered_count = self.delivered_count.saturating_add(1);
+                    self.push_log(cmd.clone());
+                    ready.push(cmd);
+                }
+            } else {
+                remaining.push(cmd);
+            }
+        }
+        self.in_flight = remaining;
+        ready
+    }
+
+    fn push_log(&mut self, entry: QueuedGroundCommand) {
+        self.recent_log.push(entry);
+        if self.recent_log.len() > 16 {
+            let drain = self.recent_log.len() - 16;
+            self.recent_log.drain(0..drain);
+        }
+    }
+}
+
 impl Default for CommsState {
     fn default() -> Self {
         Self {

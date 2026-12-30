@@ -1,0 +1,24 @@
+id = "apollo_lm_block2"
+display_name = "Apollo LM Block II (yaAGC)"
+agency = "NASA / Grumman"
+vehicle_class = "Crewed Lunar Module"
+program = "Apollo / Luminary"
+propulsion_label = "Aerozine-50 / N2O4"
+summary = "Crewed Lunar Module profile with interactive 3D Virtual Cockpit (C key), DSKY, and out-of-process yaAGC Block II IPC flight computer adapter."
+hidden_dev_only = false
+has_virtual_cockpit = true
+
+dry_mass_kg = 2200.0
+z_dry_m = -0.25
+payload_mass_kg = 180.0
+inertia_wet_kg_m2 = [5800.0, 5800.0, 3200.0]
+inertia_dry_kg_m2 = [3400.0, 3400.0, 1900.0]
+
+body_origin_y_m = 2.08
+hull_center_xy_body_m = [0.0, 0.031]
+hull_cylinder_radius_m = 0.72
+hull_z_min_m = -1.10
+hull_z_max_m = 2.05
+
+default_realism = "Realistic"
+model_path = "../../assets/lander/model.gltf"
