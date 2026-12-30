@@ -791,21 +791,79 @@ impl RcsPropellantKind {
         R_UNIVERSAL / self.molar_mass_kg_mol()
     }
 
-    /// Second-virial compressibility `Z(P, T)` for cold-gas blowdown tanks.
+    /// Peng-Robinson cubic real-gas compressibility `Z(P, T)` for cold-gas `GHe` / `GN2` tanks.
+    ///
+    /// Uses NIST critical constants `(T_c, P_c, ω)` and solves the cubic EoS
+    /// `Z³ - (1 - B) Z² + (A - 3B² - 2B) Z - (AB - B² - B³) = 0` analytically (selecting
+    /// the physically valid vapor/supercritical or compressed-liquid root with a liquid-packing
+    /// density guard so `GN2` at `280 bar / 90 K` stays physically bounded ~780-815 kg/m³).
     pub fn compressibility_z(self, p_bar: f64, t_k: f64) -> f64 {
         if !self.is_cold_gas() {
             return 1.0;
         }
-        let t = t_k.max(40.0);
-        let b_m3_mol = match self {
-            // He has positive Joule-Thomson inversion (~40 K); B ≈ +11.8 cm³/mol near ambient
-            RcsPropellantKind::ColdGasHe => 11.8e-6,
-            // N2 B(T) ≈ (39 - 14000/T) cm³/mol
-            RcsPropellantKind::ColdGasN2 => (39.0 - 14_000.0 / t) * 1e-6,
-            _ => 0.0,
+        let p_pa = p_bar.max(0.0) * PA_PER_BAR;
+        if p_pa < 1.0 {
+            return 1.0;
+        }
+        let t = t_k.max(25.0);
+        // NIST critical parameters: (T_c [K], P_c [Pa], acentric factor ω, max dense-phase ρ [kg/m³])
+        let (tc, pc, omega, max_rho) = match self {
+            RcsPropellantKind::ColdGasHe => (5.1953, 2.2746e5, -0.390, 150.0),
+            RcsPropellantKind::ColdGasN2 => (126.192, 33.958e5, 0.0372, 815.0),
+            _ => return 1.0,
         };
-        let z = 1.0 + (b_m3_mol * (p_bar.max(0.0) * PA_PER_BAR)) / (R_UNIVERSAL * t);
-        z.clamp(0.75, 1.35)
+        let tr = (t / tc).max(0.15);
+        let kappa = 0.37464 + 1.54226 * omega - 0.26992 * omega * omega;
+        let alpha = (1.0 + kappa * (1.0 - tr.sqrt())).powi(2);
+        let a_pr = 0.457235529 * (R_UNIVERSAL * tc).powi(2) / pc * alpha;
+        let b_pr = 0.077796074 * R_UNIVERSAL * tc / pc;
+
+        let rt = R_UNIVERSAL * t;
+        let a_dim = a_pr * p_pa / (rt * rt);
+        let b_dim = b_pr * p_pa / rt;
+
+        // Solve Z^3 + c2 Z^2 + c1 Z + c0 = 0
+        let c2 = -(1.0 - b_dim);
+        let c1 = a_dim - 3.0 * b_dim * b_dim - 2.0 * b_dim;
+        let c0 = -(a_dim * b_dim - b_dim * b_dim - b_dim * b_dim * b_dim);
+
+        let p_dep = c1 - c2 * c2 / 3.0;
+        let q_dep = 2.0 * c2 * c2 * c2 / 27.0 - c2 * c1 / 3.0 + c0;
+        let disc = 0.25 * q_dep * q_dep + (p_dep / 3.0).powi(3);
+
+        let mut z = if disc >= 0.0 {
+            let s = disc.sqrt();
+            let u = (-0.5 * q_dep + s).cbrt();
+            let v = (-0.5 * q_dep - s).cbrt();
+            u + v - c2 / 3.0
+        } else {
+            let r_c = (-p_dep / 3.0).max(1e-18).sqrt();
+            let cos_arg = (-0.5 * q_dep / (r_c * r_c * r_c)).clamp(-1.0, 1.0);
+            let phi = cos_arg.acos();
+            let mut roots = [
+                2.0 * r_c * (phi / 3.0).cos() - c2 / 3.0,
+                2.0 * r_c * ((phi + std::f64::consts::TAU) / 3.0).cos() - c2 / 3.0,
+                2.0 * r_c * ((phi + 2.0 * std::f64::consts::TAU) / 3.0).cos() - c2 / 3.0,
+            ];
+            roots.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            // Below Tc at high P, compressed liquid is the smallest root > b_dim; above Tc or low P, largest root.
+            if t < tc && p_pa > 0.5 * pc {
+                roots.iter().copied().find(|&r| r > b_dim * 1.02).unwrap_or(roots[2])
+            } else {
+                roots[2]
+            }
+        };
+
+        // Ensure physical hard-sphere covolume bound & dense-phase liquid density ceiling
+        // (prevents unphysical density spikes like 1,400 kg/m³ for GN2 at 280 bar / 90 K).
+        let z_covol = (b_dim * 1.04).max(0.05);
+        let z_rho_min = p_pa / (max_rho * self.r_specific_j_kg_k() * t);
+        z = z.max(z_covol).max(z_rho_min);
+        if !z.is_finite() {
+            1.0
+        } else {
+            z
+        }
     }
 
     /// Approximate Joule-Thomson cooling/warming coefficient (K/bar across regulator).
@@ -1504,7 +1562,9 @@ impl PropulsionSystem {
         self.last_burn_reason = reason.to_owned();
 
         let clamped_cmd = cmd.clamp(self.throttle_min, 1.0);
-        // Couple delivered O/F to upstream tank pressures, fluid density ρ(T), ΔP, & latch throttles.
+        // Phase 8: Forward ΔP orifice flow solver — upstream tank pressure, density ρ(T), and
+        // latch-valve conductance independently set ṁ_ox and ṁ_fuel, which then determine delivered
+        // O/F and steady-state chamber pressure P_c = (ṁ_tot · c* · η_c*) / A_t!
         let dp_ox = (self.lox.pressure_bar - self.main_feed_drop_bar * 0.5).max(0.25);
         let dp_fu = (self.lch4.pressure_bar - self.main_feed_drop_bar * 0.5).max(0.25);
         let rho_ox = (CryoSpecies::Lox.rho_liq_kg_m3() * (1.0 - 0.0042 * (self.lox.temp_k - 90.2)))
@@ -1513,16 +1573,62 @@ impl PropulsionSystem {
             .clamp(300.0, 460.0);
         let ox_cond = self.ox_valve_throttle.clamp(0.05, 1.5) * (dp_ox * rho_ox / (3.1 * 1141.0)).sqrt();
         let fu_cond = self.fuel_valve_throttle.clamp(0.05, 1.5) * (dp_fu * rho_fu / (3.1 * 422.4)).sqrt();
-        let delivered_of = if matches!(preset, RealismPreset::Simplified) {
-            self.nominal_of_ratio
+
+        let nom_of = self.nominal_of_ratio.max(0.5);
+        let mdot_nom_tot = self.main_max_thrust_n / (self.main_isp_s.max(80.0) * G0_M_S2);
+        let mdot_nom_ox = mdot_nom_tot * nom_of / (nom_of + 1.0);
+        let mdot_nom_fu = mdot_nom_tot / (nom_of + 1.0);
+
+        // Choking one leg reduces P_c, slightly raising ΔP on the unchoked leg (weak back-pressure
+        // coupling ~10%) rather than artificially forcing total ṁ constant.
+        let flow_frac_est = (ox_cond * nom_of + fu_cond) / (nom_of + 1.0);
+        let backp_relief = (1.0 + 0.12 * (1.0 - flow_frac_est).clamp(-0.3, 0.5)).clamp(0.92, 1.08);
+        let (mdot_ox_fwd, mdot_fu_fwd, delivered_of) = if matches!(preset, RealismPreset::Simplified) {
+            let mt = mdot_nom_tot * clamped_cmd * derate;
+            (mt * nom_of / (nom_of + 1.0), mt / (nom_of + 1.0), nom_of)
         } else {
-            (self.nominal_of_ratio * (ox_cond / fu_cond.max(0.05))).clamp(1.8, 5.5)
+            let mo = mdot_nom_ox * clamped_cmd * derate * ox_cond * backp_relief;
+            let mf = mdot_nom_fu * clamped_cmd * derate * fu_cond * backp_relief;
+            let of_raw = (mo / mf.max(1e-6)).clamp(1.8, 5.5);
+            (mo, mf, of_raw)
         };
-        let target_pc = self.nominal_pc_bar * clamped_cmd * derate;
+        let mdot_tot_fwd = (mdot_ox_fwd + mdot_fu_fwd).max(1e-6);
+
+        let t_inlet = 0.5 * (self.lox.temp_k + self.lch4.temp_k);
+        // Nominal reference c*·η_c* for chamber pressure scaling P_c ∝ ṁ_tot · c* · η_c*
+        let comb_nom = crate::systems::combustion_db::CombustionDatabase::global().query(
+            &crate::systems::combustion_db::CombustionQuery {
+                mixture_id: &self.mixture_id,
+                of_ratio: nom_of,
+                pc_bar: self.nominal_pc_bar.max(1.0),
+                t_inlet_k: 110.0,
+                eps_area: self.nozzle_expansion_ratio,
+                p_amb_bar: 0.0,
+                mode: self.equilibrium_mode,
+            },
+        );
+        let cstar_eta_nom = (comb_nom.c_star_m_s * comb_nom.eta_c_star).max(100.0);
+        let pc_guess = (self.nominal_pc_bar * (mdot_tot_fwd / mdot_nom_tot.max(1e-6))).clamp(1.0, self.nominal_pc_bar * 1.35);
+        let comb_pre = crate::systems::combustion_db::CombustionDatabase::global().query(
+            &crate::systems::combustion_db::CombustionQuery {
+                mixture_id: &self.mixture_id,
+                of_ratio: delivered_of,
+                pc_bar: pc_guess,
+                t_inlet_k: t_inlet,
+                eps_area: self.nozzle_expansion_ratio,
+                p_amb_bar: 0.0,
+                mode: self.equilibrium_mode,
+            },
+        );
+        let target_pc = if matches!(preset, RealismPreset::Simplified) {
+            self.nominal_pc_bar * clamped_cmd * derate
+        } else {
+            let cstar_ratio = (comb_pre.c_star_m_s * comb_pre.eta_c_star / cstar_eta_nom).clamp(0.55, 1.15);
+            (self.nominal_pc_bar * (mdot_tot_fwd / mdot_nom_tot.max(1e-6)) * cstar_ratio).clamp(0.5, self.nominal_pc_bar * 1.35)
+        };
         let alpha_lstar = 1.0 - (-dt_s / self.chamber_l_star_tau_s.max(0.01)).exp();
         self.chamber_pressure_bar += (target_pc - self.chamber_pressure_bar) * alpha_lstar;
         let pc_eval = self.chamber_pressure_bar.max(1.0);
-        let t_inlet = 0.5 * (self.lox.temp_k + self.lch4.temp_k);
         let comb = crate::systems::combustion_db::CombustionDatabase::global().query(
             &crate::systems::combustion_db::CombustionQuery {
                 mixture_id: &self.mixture_id,
@@ -1548,16 +1654,18 @@ impl PropulsionSystem {
         } else {
             comb.isp_s.max(80.0)
         };
-        let pc_ratio_thrust = (pc_eval / self.nominal_pc_bar.max(1.0)).clamp(0.05, 1.25);
+        let lstar_frac = if target_pc > 0.1 {
+            (self.chamber_pressure_bar / target_pc).clamp(0.05, 1.15)
+        } else {
+            1.0
+        };
         let eff_thrust = if matches!(preset, RealismPreset::Simplified) {
             clamped_cmd * self.main_max_thrust_n * derate
         } else {
-            self.main_max_thrust_n * pc_ratio_thrust * (comb.cf / 1.849).clamp(0.75, 1.15)
+            mdot_tot_fwd * eff_isp * G0_M_S2 * lstar_frac
         };
-        let mdot_tot = eff_thrust / (eff_isp * G0_M_S2);
-        let of = delivered_of;
-        let mdot_lox_req = mdot_tot * of / (of + 1.0);
-        let mdot_lch4_req = mdot_tot / (of + 1.0);
+        let mdot_lox_req = mdot_ox_fwd;
+        let mdot_lch4_req = mdot_fu_fwd;
 
         let scale_lox = if mdot_lox_req * dt_s > lox_avail {
             lox_avail / (mdot_lox_req * dt_s)

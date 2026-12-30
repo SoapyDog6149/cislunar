@@ -846,8 +846,6 @@ fn main() {
     flight.session.runtime_settings.epoch_jd_utc = Some(jd_im3);
     set_craft_state(&mut flight, pos_site, vel_site, q_upright, 500.0);
     if let Some(sys) = flight.sim.vehicle_systems_mut() {
-        sys.flight_computer
-            .set_backend(sim::flight_computer::FlightComputerBackend::PosixFlightOs);
         for _ in 0..20 {
             sys.step_with_ext(
                 0.05,

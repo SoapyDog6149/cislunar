@@ -53,6 +53,13 @@ struct FrameUniforms {
     tor_residency_hi: array<vec4<u32>, 9>,
     // Velocity-led toroidal cache focus point (xyz = world pos, w > 0.5 when active; else camera_pos_world_f32).
     tor_focus_world_f32: vec4<f32>,
+    // Phase 8 dynamic impact crater (strictly zeroed when intact / llo parity):
+    // center_cam.xyz = crater center camera-relative, w = 1.0 active else 0.0
+    crash_crater_center_cam: vec4<f32>,
+    // x = radius_m, y = depth_m, z = rim_height_m, w = scorch_strength
+    crash_crater_params: vec4<f32>,
+    // xyz = downrange horizontal unit impact velocity dir, w = asymmetry [0..1]
+    crash_crater_dir: vec4<f32>,
 };
 
 struct MaterialUniforms {
@@ -447,6 +454,27 @@ fn displace_terrain_cam_rel(in_pos: vec3<f32>) -> vec3<f32> {
                 let r2 = 1.0 - abs(sin(p1.y * 4.3 - sin(p1.z * 3.9 + p1.x * 3.5)));
                 let ridge_m = ((r1 * r1 - 0.35) * 6.5 + (r2 * r2 - 0.35) * 2.4) * meso_alt_w * geo.params1.y;
                 cam_rel = cam_rel + up_m * ridge_m;
+            }
+        }
+    }
+    // Phase 8 dynamic impact crater bowl + raised ejecta rim (strictly gated off when inactive / llo parity).
+    if (frame.crash_crater_center_cam.w > 0.5 && material.lighting_mode < 1.5) {
+        let cr_rad = frame.crash_crater_params.x;
+        if (cr_rad > 0.05) {
+            let world_c = cam_rel + frame.camera_pos_world_f32;
+            let up_c = safe_normalize3(world_c, vec3<f32>(0.0, 1.0, 0.0));
+            let d_c = cam_rel - frame.crash_crater_center_cam.xyz;
+            let d_t = d_c - up_c * dot(d_c, up_c);
+            let r_c = length(d_t);
+            let u_c = r_c / cr_rad;
+            if (u_c < 2.8) {
+                var bowl = 0.0;
+                if (u_c < 1.0) {
+                    bowl = -frame.crash_crater_params.y * pow(max(1.0 - u_c * u_c, 0.0), 1.55);
+                }
+                let rim_d = (u_c - 1.06) / 0.42;
+                let rim = frame.crash_crater_params.z * exp(-rim_d * rim_d);
+                cam_rel = cam_rel + up_c * (bowl + rim);
             }
         }
     }
@@ -3257,6 +3285,53 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             micro_cavity_ao = micro_cavity_ao * (1.0 - 0.18 * bowl * foot_s);
                         }
                     }
+                }
+            }
+            // Phase 8 dynamic impact crater bowl slope normal + overturned-regolith & asymmetric ray decal.
+            // Strictly inactive whenever crash_crater_center_cam.w == 0 (zero effect on intact flight / llo).
+            if (frame.crash_crater_center_cam.w > 0.5 && frame.crash_crater_params.x > 0.05) {
+                let cr_r = frame.crash_crater_params.x;
+                let cr_depth = frame.crash_crater_params.y;
+                let cr_rim = frame.crash_crater_params.z;
+                let cr_scorch = frame.crash_crater_params.w;
+                let d_cr = in.cam_rel - frame.crash_crater_center_cam.xyz;
+                let cr_t = d_cr - up_m * dot(d_cr, up_m);
+                let r_cr = length(cr_t);
+                let u_cr = r_cr / cr_r;
+                if (u_cr < 3.6) {
+                    let rad_dir = cr_t / max(r_cr, 1e-4);
+                    // Exact derivative dh/dr of crater bowl + raised ejecta rim for crisp sunlit wall shading.
+                    var dh_dr = 0.0;
+                    if (u_cr < 0.995 && u_cr > 0.01) {
+                        dh_dr += (cr_depth / cr_r) * 3.10 * u_cr * pow(max(1.0 - u_cr * u_cr, 1e-4), 0.55);
+                    }
+                    let rim_d = (u_cr - 1.06) / 0.42;
+                    dh_dr += -(2.0 * rim_d / (0.42 * cr_r)) * cr_rim * exp(-rim_d * rim_d);
+                    // Add rocky/hummocky rim micro-roughness so the crater rim looks geological, not smooth plastic.
+                    let az = atan2(dot(rad_dir, tang_n), dot(rad_dir, tang_e));
+                    let hummock = 0.5 + 0.5 * vnoise2(vec2<f32>(az * 4.5, u_cr * 3.2) + vec2<f32>(2.1, -1.7));
+                    let cr_n = safe_normalize3(lunar_n - rad_dir * (dh_dr * (0.85 + 0.35 * hummock)), lunar_n);
+                    let slope_w = 1.0 - smoothstep(2.1, 2.7, u_cr);
+                    lunar_n = safe_normalize3(mix(lunar_n, cr_n, slope_w), lunar_n);
+
+                    // Downrange oblique impact ray alignment (vel_dir_mci projected to tangent plane).
+                    let vdir_t = safe_normalize3(frame.crash_crater_dir.xyz - up_m * dot(frame.crash_crater_dir.xyz, up_m), tang_e);
+                    let downrange = clamp(dot(rad_dir, vdir_t), -1.0, 1.0);
+                    let asym = frame.crash_crater_dir.w;
+                    let dir_bias = 1.0 + asym * (0.65 * max(downrange, 0.0) - 0.32 * max(-downrange, 0.0));
+
+                    // Crisp dark charred central bowl + overturned dark fresh regolith ejecta rays.
+                    let bowl_mask = 1.0 - smoothstep(0.15, 1.02, u_cr);
+                    let rim_mask = smoothstep(0.75, 1.08, u_cr) * (1.0 - smoothstep(1.10, 1.75, u_cr));
+                    let ray_n1 = 0.5 + 0.5 * vnoise2(vec2<f32>(az * 9.0, u_cr * 0.65) + vec2<f32>(5.3, -3.1));
+                    let ray_n2 = 0.5 + 0.5 * vnoise2(vec2<f32>(az * 17.0, u_cr * 1.10) + vec2<f32>(-4.7, 8.2));
+                    let ray_streaks = pow(clamp(ray_n1 * 0.65 + ray_n2 * 0.35, 0.0, 1.0), 1.65);
+                    let ray_env = smoothstep(0.65, 1.12, u_cr) * (1.0 - smoothstep(1.35, 3.45 * dir_bias, u_cr));
+                    let ejecta_rays = ray_streaks * ray_env * dir_bias;
+
+                    let darken = (0.48 * bowl_mask + 0.24 * rim_mask * (0.6 + 0.4 * hummock) + 0.26 * ejecta_rays) * cr_scorch;
+                    albedo = albedo * clamp(1.0 - darken, 0.34, 1.0);
+                    micro_cavity_ao = micro_cavity_ao * clamp(1.0 - 0.34 * bowl_mask * cr_scorch, 0.52, 1.0);
                 }
             }
         }

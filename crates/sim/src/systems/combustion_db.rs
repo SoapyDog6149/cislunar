@@ -361,7 +361,25 @@ impl CombustionDatabase {
         let cf_vac = (cf_vac_base + eps_cf_adj).max(0.5);
         let p_amb_loss = (q.p_amb_bar.max(0.0) / pc.max(0.1)) * eps;
         let cf = (cf_vac - p_amb_loss).max(0.1);
-        let isp_s = (c_star_m_s * tbl.eta_c_star * cf / G0_M_S2).max(1.0);
+
+        // Phase 8: Off-design combustion efficiency η_c* roll-off when O/F or Pc wander far from
+        // nominal injector design point (zero penalty right at nominal anchor points).
+        let eta_c_star = if tbl.is_cold_gas {
+            tbl.eta_c_star
+        } else {
+            let of_dev = if tbl.is_monoprop {
+                0.0
+            } else {
+                ((of_clamped - tbl.nominal_of_ratio) / tbl.nominal_of_ratio.max(0.2)).abs()
+            };
+            // Mixing/atomization loss grows quadratically beyond ±8% O/F excursion.
+            let of_pen = ((of_dev - 0.08).max(0.0)).powi(2) * 0.28;
+            // Low-Pc injector ΔP / residence-time atomization roll-off below ~70% nominal Pc.
+            let pc_low = (0.70 - pc_ratio).max(0.0);
+            let pc_pen = pc_low * pc_low * 0.14;
+            (tbl.eta_c_star * (1.0 - of_pen - pc_pen)).clamp(0.76, tbl.eta_c_star)
+        };
+        let isp_s = (c_star_m_s * eta_c_star * cf / G0_M_S2).max(1.0);
 
         let exhaust = ExhaustSpecies {
             co2: interp_1d(&tbl.of_grid, &blk.co2_by_of, of_clamped).clamp(0.0, 1.0),
@@ -411,7 +429,7 @@ impl CombustionDatabase {
             m_mol_g_mol: m_mol,
             cf,
             isp_s,
-            eta_c_star: tbl.eta_c_star,
+            eta_c_star,
             exhaust,
             plume_rgb_tint,
             wall_heat_scale,

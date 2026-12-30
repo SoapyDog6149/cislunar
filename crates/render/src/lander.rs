@@ -416,6 +416,232 @@ impl LanderCpu {
         };
         (body_meshes, bell)
     }
+
+    /// Partition 100% of the craft's real `model.gltf` triangles (`M-1_A`, `M-1_B`, ...) into
+    /// structural debris fragments matching `crafts/<id>/craft.toml` `[[debris_groups]]`.
+    /// Vertices are converted to body-frame coordinates re-centered around each fragment's real
+    /// geometric centroid so every tumbling piece preserves PBR textures/decals and casts
+    /// grounded, attached shadows.
+    pub fn partition_debris_meshes(
+        &self,
+        groups: &[sim::craft::DebrisGroupDef],
+        body_origin_y_m: f64,
+    ) -> Vec<DebrisMeshGroup> {
+        let owned_fallback;
+        let active_groups = if groups.is_empty() {
+            owned_fallback = sim::crash::default_nova_c_debris_groups();
+            owned_fallback.as_slice()
+        } else {
+            groups
+        };
+        let n_groups = active_groups.len();
+        if n_groups == 0 {
+            return Vec::new();
+        }
+
+        let (body_meshes, bell_opt) = self.split_main_engine_bell();
+        let bell_group_idx = active_groups
+            .iter()
+            .position(|g| g.kind == "engine_bell" || g.id == "vr900_bell");
+
+        // Precompute model-space centers for nearest-group fallback.
+        let centers_model: Vec<[f32; 3]> = active_groups
+            .iter()
+            .map(|g| {
+                let m = sim::craft::body_to_model_point(g.center_body_m, body_origin_y_m);
+                [m[0] as f32, m[1] as f32, m[2] as f32]
+            })
+            .collect();
+
+        // Priority order for bounding-box checks so distinct exterior parts (RCS pods, HGA,
+        // solar arrays, legs) claim their geometry before larger core/bus boxes.
+        let mut prio_order: Vec<usize> = (0..n_groups).collect();
+        prio_order.sort_by_key(|&gi| match active_groups[gi].kind.as_str() {
+            "engine_bell" => 0u8,
+            "rcs_pod" => 1,
+            "hga_dish" => 2,
+            "solar_panel" => 3,
+            "leg" => 4,
+            "bus_panel" => 5,
+            "tank_shell" => 6,
+            _ => 7,
+        });
+
+        // Accumulate (material -> (verts, indices)) per group.
+        let mut per_group: Vec<std::collections::BTreeMap<String, (Vec<Vertex>, Vec<u32>)>> =
+            vec![std::collections::BTreeMap::new(); n_groups];
+
+        let push_tri = |map: &mut std::collections::BTreeMap<String, (Vec<Vertex>, Vec<u32>)>,
+                        mat: &str,
+                        v0: Vertex,
+                        v1: Vertex,
+                        v2: Vertex| {
+            let entry = map
+                .entry(mat.to_owned())
+                .or_insert_with(|| (Vec::new(), Vec::new()));
+            let base = entry.0.len() as u32;
+            entry.0.push(v0);
+            entry.0.push(v1);
+            entry.0.push(v2);
+            entry.1.extend_from_slice(&[base, base + 1, base + 2]);
+        };
+
+        // 1. Assign the exact split VR900 bell + throat collar mesh to the engine_bell group.
+        if let (Some(bi), Some(bell)) = (bell_group_idx, bell_opt.as_ref()) {
+            for tri in bell.indices.chunks_exact(3) {
+                let v0 = bell.vertices[tri[0] as usize];
+                let v1 = bell.vertices[tri[1] as usize];
+                let v2 = bell.vertices[tri[2] as usize];
+                push_tri(&mut per_group[bi], &bell.material, v0, v1, v2);
+            }
+        }
+
+        // 2. Partition all remaining real triangles of every body mesh across the debris groups.
+        for mesh in &body_meshes {
+            for tri in mesh.indices.chunks_exact(3) {
+                let v0 = mesh.vertices[tri[0] as usize];
+                let v1 = mesh.vertices[tri[1] as usize];
+                let v2 = mesh.vertices[tri[2] as usize];
+                let c = [
+                    (v0.position[0] + v1.position[0] + v2.position[0]) / 3.0,
+                    (v0.position[1] + v1.position[1] + v2.position[1]) / 3.0,
+                    (v0.position[2] + v1.position[2] + v2.position[2]) / 3.0,
+                ];
+                let mut chosen = None;
+                for &gi in &prio_order {
+                    if Some(gi) == bell_group_idx && bell_opt.is_some() {
+                        continue;
+                    }
+                    if let Some(b) = active_groups[gi].model_bounds {
+                        if c[0] >= b[0] as f32
+                            && c[0] <= b[3] as f32
+                            && c[1] >= b[1] as f32
+                            && c[1] <= b[4] as f32
+                            && c[2] >= b[2] as f32
+                            && c[2] <= b[5] as f32
+                        {
+                            chosen = Some(gi);
+                            break;
+                        }
+                    }
+                }
+                let gi = chosen.unwrap_or_else(|| {
+                    let mut best_i = 0usize;
+                    let mut best_d2 = f32::INFINITY;
+                    for (i, cm) in centers_model.iter().enumerate() {
+                        if Some(i) == bell_group_idx && bell_opt.is_some() {
+                            continue;
+                        }
+                        let dx = c[0] - cm[0];
+                        let dy = c[1] - cm[1];
+                        let dz = c[2] - cm[2];
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_i = i;
+                        }
+                    }
+                    best_i
+                });
+                push_tri(&mut per_group[gi], &mesh.material, v0, v1, v2);
+            }
+        }
+
+        // 3. Convert each group's triangles from model space to body space and re-center around
+        //    the fragment's true bounding-box midpoint so rotation & terrain grounding are exact.
+        let mut out = Vec::with_capacity(n_groups);
+        for (gi, map) in per_group.into_iter().enumerate() {
+            let grp = &active_groups[gi];
+            let mut bmin = [f64::INFINITY; 3];
+            let mut bmax = [f64::NEG_INFINITY; 3];
+            let mut total_tris = 0usize;
+            for (verts, idxs) in map.values() {
+                total_tris += idxs.len() / 3;
+                for v in verts {
+                    let pb = sim::craft::model_to_body_point(
+                        [v.position[0] as f64, v.position[1] as f64, v.position[2] as f64],
+                        body_origin_y_m,
+                    );
+                    for k in 0..3 {
+                        bmin[k] = bmin[k].min(pb[k]);
+                        bmax[k] = bmax[k].max(pb[k]);
+                    }
+                }
+            }
+            let (centroid_body_m, half_extents_m) = if total_tris > 0 && bmin[0].is_finite() {
+                let c = [
+                    0.5 * (bmin[0] + bmax[0]),
+                    0.5 * (bmin[1] + bmax[1]),
+                    0.5 * (bmin[2] + bmax[2]),
+                ];
+                let h = [
+                    (0.5 * (bmax[0] - bmin[0])).max(0.04),
+                    (0.5 * (bmax[1] - bmin[1])).max(0.04),
+                    (0.5 * (bmax[2] - bmin[2])).max(0.04),
+                ];
+                (c, h)
+            } else {
+                (grp.center_body_m, grp.half_extents_m)
+            };
+
+            let mut sub_meshes = Vec::with_capacity(map.len());
+            for (mat, (verts, idxs)) in map {
+                if idxs.is_empty() {
+                    continue;
+                }
+                let local_verts = verts
+                    .into_iter()
+                    .map(|v| {
+                        let pb = sim::craft::model_to_body_point(
+                            [v.position[0] as f64, v.position[1] as f64, v.position[2] as f64],
+                            body_origin_y_m,
+                        );
+                        let nb = sim::craft::model_to_body_dir([
+                            v.normal[0] as f64,
+                            v.normal[1] as f64,
+                            v.normal[2] as f64,
+                        ]);
+                        Vertex {
+                            position: [
+                                (pb[0] - centroid_body_m[0]) as f32,
+                                (pb[1] - centroid_body_m[1]) as f32,
+                                (pb[2] - centroid_body_m[2]) as f32,
+                            ],
+                            normal: [nb[0] as f32, nb[1] as f32, nb[2] as f32],
+                            uv: v.uv,
+                        }
+                    })
+                    .collect();
+                sub_meshes.push(CpuMesh {
+                    vertices: local_verts,
+                    indices: idxs,
+                    material: mat,
+                });
+            }
+
+            out.push(DebrisMeshGroup {
+                id: grp.id.clone(),
+                gltf_node: grp.gltf_node.clone(),
+                centroid_body_m,
+                half_extents_m,
+                triangle_count: total_tris,
+                sub_meshes,
+            });
+        }
+        out
+    }
+}
+
+/// Real `model.gltf` sub-mesh collection for one breakable structural debris fragment,
+/// stored in fragment-local centered body coordinates with original UVs and PBR materials.
+#[derive(Clone)]
+pub struct DebrisMeshGroup {
+    pub id: String,
+    pub gltf_node: String,
+    pub centroid_body_m: [f64; 3],
+    pub half_extents_m: [f64; 3],
+    pub triangle_count: usize,
+    pub sub_meshes: Vec<CpuMesh>,
 }
 
 #[cfg(test)]
@@ -570,5 +796,30 @@ mod tests {
             }
         }
         assert_eq!(annulus_tris, 128, "expected all 128 baseplate annulus tris intact, got {annulus_tris}");
+    }
+
+    #[test]
+    fn partition_debris_meshes_covers_real_model_triangles() {
+        let lander = load_lander(&asset_dir()).expect("lander assets present");
+        let reg = sim::craft::CraftRegistry::discover_default().expect("discover crafts");
+        let im3 = reg.get("nova_c_im3").expect("nova_c_im3");
+        assert_eq!(im3.manifest.debris_groups.len(), 20);
+
+        let (body, bell) = lander.split_main_engine_bell();
+        let intact_tris: usize = body.iter().map(|m| m.indices.len() / 3).sum::<usize>()
+            + bell.as_ref().map_or(0, |b| b.indices.len() / 3);
+
+        let groups = lander.partition_debris_meshes(
+            &im3.manifest.debris_groups,
+            im3.manifest.body_origin_y_m,
+        );
+        assert_eq!(groups.len(), 20);
+        let part_tris: usize = groups.iter().map(|g| g.triangle_count).sum();
+        assert_eq!(part_tris, intact_tris, "100% of model.gltf triangles must be partitioned into real debris");
+        for req_id in ["leg_0", "leg_3", "vr900_bell", "sp_top", "sp_stbd", "sp_port", "bus_decal_a", "tank_lox_shell"] {
+            let g = groups.iter().find(|x| x.id == req_id).unwrap_or_else(|| panic!("missing group {req_id}"));
+            assert!(g.triangle_count > 10, "group {req_id} has too few real triangles: {}", g.triangle_count);
+            assert!(!g.sub_meshes.is_empty());
+        }
     }
 }

@@ -4103,19 +4103,14 @@ fn draw_floating_windows(
                 kv_row(ui, "Status", "DISABLED", TEXT_DIM);
                 return;
             };
-            let cur_b = sys.flight_computer.backend;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                for (b, lbl) in [
-                    (sim::flight_computer::FlightComputerBackend::NativeAutopilot, "Native"),
-                    (sim::flight_computer::FlightComputerBackend::PosixFlightOs, "PosixOS"),
-                    (sim::flight_computer::FlightComputerBackend::VintageAsmVm, "AGC-VM"),
-                ] {
-                    if ztheme_btn(ui, lbl, cur_b == b, 74.0, 17.0, opacity).clicked() {
-                        sys.flight_computer.set_backend(b);
-                    }
-                }
-            });
+            let cur_b = sys.flight_computer.backend();
+            let badge = sys.flight_computer.architecture_badge();
+            let badge_col = match cur_b {
+                sim::flight_computer::FlightComputerBackend::NativeAutopilot => ACCENT_OK,
+                sim::flight_computer::FlightComputerBackend::YoctoLinux => ACCENT_ICE,
+                sim::flight_computer::FlightComputerBackend::VintageAsmVm => ACCENT_WARN,
+            };
+            kv_row(ui, "Arch (Locked)", &elide_text(badge, 24), badge_col);
             kv_row(ui, "Unit", &elide_text(&sys.flight_computer.name, 22), TEXT_HI);
             kv_row(ui, "Situation", &elide_text(&sys.flight_computer.current_situation, 20), ACCENT_ICE);
             let bus = &sys.flight_computer.bus;
@@ -4149,12 +4144,12 @@ fn draw_floating_windows(
                 }
             });
             ui.separator();
-            match sys.flight_computer.backend {
+            match cur_b {
                 sim::flight_computer::FlightComputerBackend::NativeAutopilot => {
                     kv_row(ui, "Mode", "Rust 6-DOF Guidance + RCAH", ACCENT_OK);
                     kv_row(ui, "Rules Loaded", &format!("{} situation predicates", sys.flight_computer.situations.len()), TEXT_MID);
                 }
-                sim::flight_computer::FlightComputerBackend::PosixFlightOs => {
+                sim::flight_computer::FlightComputerBackend::YoctoLinux => {
                     let os = &sys.flight_computer.posix_os;
                     kv_row(
                         ui,

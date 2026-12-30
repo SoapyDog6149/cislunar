@@ -1,9 +1,11 @@
-//! Craft-configurable `FlightComputer`, `VirtualBus`, and Situation state machine.
+//! Craft-configurable, strictly immutable `FlightComputer`, `VirtualBus`, and Situation state machine.
 //!
-//! Each craft supplies `crafts/<id>/flight_computer.toml` selecting its default backend:
-//! - `NativeAutopilot` (Rust guidance/RCAH stack, exact parity default for `nova_c_im3`)
-//! - `PosixFlightOs`   (deterministic mini-OS scheduler + `/dev/*` + optional IPC bridge)
-//! - `VintageAsmVm`    (AGC-inspired 16-bit register/word VM + DSKY + program alarms)
+//! Each craft supplies `crafts/<id>/flight_computer.toml` locking its single architecture at spawn
+//! (NEVER switchable in flight):
+//! - `NativeAutopilot` (`NATIVE-FCC`): Rust guidance/RCAH stack (exact parity default for `nova_c_im3`)
+//! - `YoctoLinux`      (`YOCTO-QEMU` / `YOCTO-COMPAT`): Real Yocto Linux ARM64 guest or host-loopback
+//!   `cislunar-fswd` daemon speaking `cislunar-vbus-proto` (CRC-32 framed) over non-blocking async IPC
+//! - `VintageAsmVm`    (`AGC-VM`): AGC-inspired 16-bit register/word VM + DSKY + program alarms
 
 pub mod bus;
 pub mod native;
@@ -11,7 +13,14 @@ pub mod posix_os;
 pub mod vintage_vm;
 
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
+use fc_yocto::protocol::{
+    VBusSensorFrame, PHASE_APPROACH, PHASE_CRASHED, PHASE_LANDED, PHASE_ORBIT, PHASE_PDI_BRAKING,
+    PHASE_TERMINAL, PHASE_TOUCHDOWN,
+};
+use fc_yocto::{YoctoBridgeSnapshot, YoctoQemuBridge, YoctoTransportMode};
 use serde::{Deserialize, Serialize};
 
 pub use bus::{VirtualBusConfig, VirtualBusState};
@@ -24,22 +33,25 @@ pub use vintage_vm::{assemble, VintageAsmVmState};
 pub enum FlightComputerBackend {
     #[default]
     NativeAutopilot,
-    PosixFlightOs,
+    #[serde(alias = "posix_flight_os")]
+    YoctoLinux,
     VintageAsmVm,
 }
 
 impl FlightComputerBackend {
-    pub const ALL: [FlightComputerBackend; 3] = [
-        FlightComputerBackend::NativeAutopilot,
-        FlightComputerBackend::PosixFlightOs,
-        FlightComputerBackend::VintageAsmVm,
-    ];
-
     pub const fn label(self) -> &'static str {
         match self {
-            FlightComputerBackend::NativeAutopilot => "Native Rust",
-            FlightComputerBackend::PosixFlightOs => "POSIX Flight OS",
-            FlightComputerBackend::VintageAsmVm => "Vintage AGC VM",
+            FlightComputerBackend::NativeAutopilot => "Native 6-DOF FCC",
+            FlightComputerBackend::YoctoLinux => "Yocto Linux (ARM64) + cislunar-fswd",
+            FlightComputerBackend::VintageAsmVm => "AGC-style VM",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            FlightComputerBackend::NativeAutopilot => "NATIVE-FCC",
+            FlightComputerBackend::YoctoLinux => "YOCTO-LINUX",
+            FlightComputerBackend::VintageAsmVm => "AGC-VM",
         }
     }
 }
@@ -67,6 +79,10 @@ pub struct FlightComputerFile {
     #[serde(default = "default_display_name")]
     pub name: String,
     #[serde(default)]
+    pub yocto_hostname: Option<String>,
+    #[serde(default)]
+    pub yocto_endpoint: Option<String>,
+    #[serde(default)]
     pub virtual_bus: VirtualBusConfig,
     #[serde(default)]
     pub situations: Vec<SituationRule>,
@@ -89,8 +105,11 @@ impl Default for FlightComputerFile {
             schema_version: 1,
             backend: FlightComputerBackend::NativeAutopilot,
             name: "Nova-C FCC".to_owned(),
+            yocto_hostname: None,
+            yocto_endpoint: None,
             virtual_bus: VirtualBusConfig::default(),
             situations: vec![
+                SituationRule { label: "VEHICLE DESTROYED".into(), match_phase: "crashed".into(), min_hat_m: None, max_hat_m: None, min_throttle: None, max_abs_vs_mps: None },
                 SituationRule { label: "SURFACE REST".into(), match_phase: "landed".into(), min_hat_m: None, max_hat_m: None, min_throttle: None, max_abs_vs_mps: None },
                 SituationRule { label: "TOUCHDOWN SETTLE".into(), match_phase: "touchdown".into(), min_hat_m: None, max_hat_m: None, min_throttle: None, max_abs_vs_mps: None },
                 SituationRule { label: "TERMINAL DESCENT".into(), match_phase: "terminal".into(), min_hat_m: None, max_hat_m: None, min_throttle: None, max_abs_vs_mps: None },
@@ -128,16 +147,66 @@ pub struct FlightTelemetryFrame {
     pub crashed: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+fn phase_tag_to_code(tag: &str, crashed: bool) -> u8 {
+    if crashed {
+        return PHASE_CRASHED;
+    }
+    match tag {
+        "crashed" => PHASE_CRASHED,
+        "landed" => PHASE_LANDED,
+        "touchdown" => PHASE_TOUCHDOWN,
+        "terminal" => PHASE_TERMINAL,
+        "approach" => PHASE_APPROACH,
+        "pdi_braking" => PHASE_PDI_BRAKING,
+        _ => PHASE_ORBIT,
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FlightComputerState {
     pub name: String,
-    pub backend: FlightComputerBackend,
+    /// Strictly immutable per craft (locked at construction from `flight_computer.toml`).
+    backend: FlightComputerBackend,
     pub bus: VirtualBusState,
     pub native: NativeAutopilotState,
     pub posix_os: PosixFlightOsState,
     pub vintage_vm: VintageAsmVmState,
     pub situations: Vec<SituationRule>,
     pub current_situation: String,
+    #[serde(default)]
+    pub yocto_hostname: String,
+    #[serde(default)]
+    pub yocto_endpoint: Option<String>,
+    #[serde(default)]
+    pub yocto_snapshot: YoctoBridgeSnapshot,
+    #[serde(default)]
+    yocto_sim_time_s: f64,
+    #[serde(default = "default_true")]
+    yocto_last_powered: bool,
+    #[serde(skip)]
+    yocto_bridge: Option<Arc<YoctoQemuBridge>>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl PartialEq for FlightComputerState {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.backend == other.backend
+            && self.bus == other.bus
+            && self.native == other.native
+            && self.posix_os == other.posix_os
+            && self.vintage_vm == other.vintage_vm
+            && self.situations == other.situations
+            && self.current_situation == other.current_situation
+            && self.yocto_hostname == other.yocto_hostname
+            && self.yocto_endpoint == other.yocto_endpoint
+            && self.yocto_snapshot == other.yocto_snapshot
+            && self.yocto_sim_time_s == other.yocto_sim_time_s
+            && self.yocto_last_powered == other.yocto_last_powered
+    }
 }
 
 impl Default for FlightComputerState {
@@ -172,32 +241,138 @@ impl FlightComputerState {
                 .last()
                 .map(|r| r.label.clone())
                 .unwrap_or_else(|| "ORBIT".to_owned()),
+            yocto_hostname: cfg
+                .yocto_hostname
+                .clone()
+                .unwrap_or_else(|| "cislunar-fcc".to_owned()),
+            yocto_endpoint: cfg.yocto_endpoint.clone(),
+            yocto_snapshot: YoctoBridgeSnapshot::default(),
+            yocto_sim_time_s: 0.0,
+            yocto_last_powered: true,
+            yocto_bridge: None,
         }
     }
 
-    pub fn set_backend(&mut self, backend: FlightComputerBackend) {
-        self.backend = backend;
-        self.posix_os.push_log(format!("fsw: switched active backend -> {}", backend.label()));
+    /// Read-only accessor for the craft's locked flight-computer backend (immutable in flight).
+    #[inline]
+    pub const fn backend(&self) -> FlightComputerBackend {
+        self.backend
+    }
+
+    /// Read-only architecture badge displayed in the locked Flight Computer UI.
+    pub fn architecture_badge(&self) -> &'static str {
+        match self.backend {
+            FlightComputerBackend::NativeAutopilot => "NATIVE-FCC",
+            FlightComputerBackend::YoctoLinux => self.yocto_snapshot.mode.badge(),
+            FlightComputerBackend::VintageAsmVm => "AGC-VM",
+        }
+    }
+
+    /// Compact read-only architecture badge.
+    pub fn short_architecture_badge(&self) -> &'static str {
+        match self.backend {
+            FlightComputerBackend::NativeAutopilot => "NATIVE-FCC",
+            FlightComputerBackend::YoctoLinux => self.yocto_snapshot.mode.short_badge(),
+            FlightComputerBackend::VintageAsmVm => "AGC-VM",
+        }
+    }
+
+    pub fn yocto_transport_mode(&self) -> Option<YoctoTransportMode> {
+        (self.backend == FlightComputerBackend::YoctoLinux).then_some(self.yocto_snapshot.mode)
+    }
+
+    pub fn yocto_console_lines(&self) -> &[String] {
+        &self.yocto_snapshot.console_lines
+    }
+
+    /// Lazily connect the non-blocking `YoctoQemuBridge` for `YoctoLinux` crafts.
+    pub fn ensure_yocto_bridge(&mut self) {
+        if self.backend != FlightComputerBackend::YoctoLinux || self.yocto_bridge.is_some() {
+            return;
+        }
+        if let Ok(bridge) =
+            YoctoQemuBridge::start(&self.yocto_hostname, self.yocto_endpoint.as_deref())
+        {
+            self.yocto_snapshot = bridge.snapshot();
+            self.yocto_bridge = Some(Arc::new(bridge));
+        }
+    }
+
+    /// Send an interactive serial console command (`ttyAMA0`) to a `YoctoLinux` flight computer.
+    pub fn send_yocto_console_command(&mut self, cmd: &str) {
+        if self.backend != FlightComputerBackend::YoctoLinux {
+            return;
+        }
+        self.ensure_yocto_bridge();
+        if let Some(ref bridge) = self.yocto_bridge {
+            bridge.send_console_command(cmd);
+            self.yocto_snapshot = bridge.snapshot();
+        }
+    }
+
+    /// Wait briefly for queued non-blocking Yocto frames to round-trip (used by tests & captures).
+    pub fn flush_yocto_bridge(&mut self, timeout: Duration) {
+        if let Some(ref bridge) = self.yocto_bridge {
+            bridge.flush_wait(timeout);
+            self.yocto_snapshot = bridge.snapshot();
+        }
     }
 
     pub fn step(&mut self, dt_s: f64, frame: &FlightTelemetryFrame) {
+        let seu_pending = self.bus.pending_seu_inject;
         let load_factor = if frame.throttle > 0.01 { 1.45 } else { 1.0 };
         self.bus.step(dt_s, frame.bus_voltage_v, frame.min_bus_v, load_factor);
-        self.native.step(&self.situations, frame);
-        self.posix_os.step(dt_s, frame, self.bus.brownout_fault);
-        let overload = self.bus.bandwidth_util_pct > 95.0 || self.bus.crc_errors > 0 && self.bus.pending_seu_inject;
-        self.vintage_vm.step(frame, overload);
 
-        self.current_situation = match self.backend {
-            FlightComputerBackend::NativeAutopilot => self.native.active_situation.clone(),
-            FlightComputerBackend::PosixFlightOs => {
+        match self.backend {
+            FlightComputerBackend::NativeAutopilot => {
+                self.native.step(&self.situations, frame);
+                self.current_situation = self.native.active_situation.clone();
+            }
+            FlightComputerBackend::YoctoLinux => {
+                self.posix_os.step(dt_s, frame, self.bus.brownout_fault);
+                self.ensure_yocto_bridge();
+                self.yocto_sim_time_s += dt_s.max(0.0);
+                let powered = !self.bus.brownout_fault;
+                if let Some(ref bridge) = self.yocto_bridge {
+                    if powered != self.yocto_last_powered {
+                        let bus_mv = (frame.bus_voltage_v.clamp(0.0, 65.0) * 1000.0) as u16;
+                        bridge.send_power_rail(powered, bus_mv);
+                        self.yocto_last_powered = powered;
+                    }
+                    let sf = VBusSensorFrame {
+                        sim_time_s: self.yocto_sim_time_s,
+                        phase_code: phase_tag_to_code(&frame.phase_tag, frame.crashed),
+                        crashed: frame.crashed,
+                        powered,
+                        hat_m: frame.hat_m,
+                        v_vert_mps: frame.v_vert_mps,
+                        v_horiz_mps: frame.v_horiz_mps,
+                        throttle_meas: frame.throttle,
+                        omega_body: frame.omega_body,
+                        bus_voltage_v: frame.bus_voltage_v,
+                        battery_soc: frame.battery_soc,
+                        pc_bar: frame.pc_bar,
+                        of_ratio: frame.of_ratio,
+                        rcs_mask: frame.rcs_mask,
+                    };
+                    let _ = bridge.try_send_sensor(sf, seu_pending);
+                    self.yocto_snapshot = bridge.snapshot();
+                }
                 if self.bus.brownout_fault {
-                    "RTOS BROWNOUT".to_owned()
+                    self.current_situation = "FCC POWER LOSS".to_owned();
+                } else if !self.yocto_snapshot.last_cmd.situation.is_empty() {
+                    self.current_situation = self.yocto_snapshot.last_cmd.situation.clone();
                 } else {
-                    self.native.active_situation.clone()
+                    self.native.step(&self.situations, frame);
+                    self.current_situation = self.native.active_situation.clone();
                 }
             }
-            FlightComputerBackend::VintageAsmVm => self.vintage_vm.active_situation.clone(),
-        };
+            FlightComputerBackend::VintageAsmVm => {
+                let overload =
+                    self.bus.bandwidth_util_pct > 95.0 || (self.bus.crc_errors > 0 && seu_pending);
+                self.vintage_vm.step(frame, overload);
+                self.current_situation = self.vintage_vm.active_situation.clone();
+            }
+        }
     }
 }

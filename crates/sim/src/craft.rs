@@ -122,6 +122,34 @@ pub struct CraftManifest {
     pub model_path: String,
     #[serde(default)]
     pub thumbnail_path: Option<String>,
+    /// Optional relative directory (e.g. `"../nova_c_im3"`) to inherit shared assets and
+    /// un-overridden TOML files from without duplicating `model.gltf` or `thumbnail.png`.
+    #[serde(default)]
+    pub inherits_dir: Option<String>,
+    /// Breakable real-mesh structural debris groups derived from `model.gltf`.
+    #[serde(default)]
+    pub debris_groups: Vec<DebrisGroupDef>,
+}
+
+/// Real `model.gltf` sub-mesh partition used when a craft breaks apart on impact.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DebrisGroupDef {
+    pub id: String,
+    pub label: String,
+    /// Kind tag: `"leg"`, `"solar_panel"`, `"tank_shell"`, `"mli_shred"`, `"bus_panel"`,
+    /// `"engine_bell"`, `"hga_dish"`, `"rcs_pod"`.
+    pub kind: String,
+    #[serde(default)]
+    pub gltf_node: String,
+    /// Initial fragment centroid in craft body frame (m).
+    pub center_body_m: [f64; 3],
+    /// Tight OBB half-extents (m) for inertia & terrain contact radius.
+    pub half_extents_m: [f64; 3],
+    pub mass_kg: f64,
+    /// Optional `[min_x, min_y, min_z, max_x, max_y, max_z]` model-space selector box
+    /// (in meters, glTF `+Y` up) used to assign real `model.gltf` triangles to this group.
+    #[serde(default)]
+    pub model_bounds: Option<[f64; 6]>,
 }
 
 fn default_realism_str() -> String {
@@ -795,22 +823,54 @@ fn read_toml<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, CraftLoadEr
 
 impl CraftPackage {
     pub fn load_from_dir(dir: &Path) -> Result<Self, CraftLoadError> {
-        let manifest: CraftManifest = read_toml(&dir.join("craft.toml"))?;
-        let hardpoints: HardpointsFile = read_toml(&dir.join("hardpoints.toml"))?;
-        let systems: SystemsFile = read_toml(&dir.join("systems.toml"))?;
-        let audio_path = dir.join("audio.toml");
+        let mut manifest: CraftManifest = read_toml(&dir.join("craft.toml"))?;
+        let base_dir: Option<PathBuf> = manifest
+            .inherits_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|rel| dir.join(rel));
+
+        if manifest.debris_groups.is_empty() {
+            if let Some(ref bdir) = base_dir {
+                let parent_craft = bdir.join("craft.toml");
+                if parent_craft.is_file() {
+                    if let Ok(pm) = read_toml::<CraftManifest>(&parent_craft) {
+                        manifest.debris_groups = pm.debris_groups;
+                    }
+                }
+            }
+        }
+
+        let resolve_file = |name: &str| -> PathBuf {
+            let local = dir.join(name);
+            if local.is_file() {
+                local
+            } else if let Some(ref bdir) = base_dir {
+                let inherited = bdir.join(name);
+                if inherited.is_file() {
+                    return inherited;
+                }
+                local
+            } else {
+                local
+            }
+        };
+
+        let hardpoints: HardpointsFile = read_toml(&resolve_file("hardpoints.toml"))?;
+        let systems: SystemsFile = read_toml(&resolve_file("systems.toml"))?;
+        let audio_path = resolve_file("audio.toml");
         let audio = if audio_path.is_file() {
             read_toml(&audio_path)?
         } else {
             AudioProfile::default()
         };
-        let fc_path = dir.join("flight_computer.toml");
+        let fc_path = resolve_file("flight_computer.toml");
         let flight_computer = if fc_path.is_file() {
             read_toml(&fc_path)?
         } else {
             crate::flight_computer::FlightComputerFile::default()
         };
-        let sensors_path = dir.join("sensors.toml");
+        let sensors_path = resolve_file("sensors.toml");
         let sensors_profile = if sensors_path.is_file() {
             read_toml(&sensors_path)?
         } else {
@@ -820,17 +880,38 @@ impl CraftPackage {
         let model_candidate = dir.join(&manifest.model_path);
         let model_abs = if model_candidate.is_file() {
             model_candidate
+        } else if let Some(ref bdir) = base_dir {
+            let b_cand = bdir.join(&manifest.model_path);
+            if b_cand.is_file() {
+                b_cand
+            } else {
+                PathBuf::from(&manifest.model_path)
+            }
         } else {
             PathBuf::from(&manifest.model_path)
         };
         let thumbnail_abs = manifest
             .thumbnail_path
             .as_deref()
-            .map(|p| dir.join(p))
-            .filter(|p| p.is_file())
+            .and_then(|p| {
+                let c = dir.join(p);
+                if c.is_file() {
+                    return Some(c);
+                }
+                base_dir
+                    .as_ref()
+                    .map(|b| b.join(p))
+                    .filter(|bp| bp.is_file())
+            })
             .or_else(|| {
                 let p = dir.join("thumbnail.png");
-                p.is_file().then_some(p)
+                if p.is_file() {
+                    return Some(p);
+                }
+                base_dir
+                    .as_ref()
+                    .map(|b| b.join("thumbnail.png"))
+                    .filter(|bp| bp.is_file())
             });
 
         let pkg = Self {

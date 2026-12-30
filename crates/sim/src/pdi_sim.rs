@@ -396,6 +396,7 @@ pub struct PdiDescentSim<P: TileHeightProvider> {
     base_footpad_z_m: [f64; 6],
     prev_omega_body: [f64; 3],
     pub crash_field: Option<crate::crash::CrashDebrisField>,
+    pub craft_debris_groups: Vec<crate::craft::DebrisGroupDef>,
     pub impact_limits: crate::crash::ImpactLimits,
     contact_lat_deg: f64,
     contact_lon_east_deg: f64,
@@ -552,6 +553,7 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             ],
             prev_omega_body: [0.0; 3],
             crash_field: None,
+            craft_debris_groups: Vec::new(),
             impact_limits: crate::crash::ImpactLimits::default(),
             contact_lat_deg: site_lat_deg,
             contact_lon_east_deg: site_lon_east_deg,
@@ -798,6 +800,7 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
         self.state.main_prop_kg = sys.mass_ledger.main_prop_total_kg();
         self.state.he_kg = sys.mass_ledger.he_and_rcs_total_kg();
         self.systems = Some(sys);
+        self.craft_debris_groups = pkg.manifest.debris_groups.clone();
         self.last_systems_step_ms = 0.0;
         self.last_parasitic_force_body_n = [0.0; 3];
         self.last_parasitic_torque_body_nm = [0.0; 3];
@@ -2048,7 +2051,7 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                         self.state.attitude.y,
                         self.state.attitude.z,
                     ];
-                    let field = crate::crash::CrashDebrisField::spawn_from_impact(
+                    let field = crate::crash::CrashDebrisField::spawn_from_impact_with_groups(
                         anchor_mci,
                         [v.x, v.y, v.z],
                         q_b2m,
@@ -2059,6 +2062,7 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                         energy_kj,
                         deflagration_yield,
                         breached_tanks,
+                        &self.craft_debris_groups,
                     );
                     let frag_n = field.summary.fragment_count;
                     self.crash_field = Some(field);

@@ -1,0 +1,45 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          cislunar-fswd
+# Required-Start:    $local_fs $network
+# Required-Stop:     $local_fs
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Cislunar Flight Software Daemon (cislunar-vbus-proto)
+### END INIT INFO
+
+DAEMON=/usr/bin/cislunar-fswd
+PIDFILE=/var/run/cislunar-fswd.pid
+VPORT=/dev/virtio-ports/vport0p1
+
+# Populate /dev/cislunar virtual device placeholders for guest introspection
+mkdir -p /dev/cislunar
+for dev in imu0 lidar0 radar0 st0 tvc0 rcs0 eps0 plumbing0 comms0; do
+    [ -e "/dev/cislunar/$dev" ] || touch "/dev/cislunar/$dev"
+done
+
+case "$1" in
+  start)
+    echo "Starting cislunar-fswd..."
+    if [ -c "$VPORT" ]; then
+        start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON" -- --device "$VPORT" --live-qemu --hostname cislunar-fcc
+    else
+        start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON" -- --listen 0.0.0.0:9200 --live-qemu --hostname cislunar-fcc
+    fi
+    ;;
+  stop)
+    echo "Stopping cislunar-fswd..."
+    start-stop-daemon -K -p "$PIDFILE"
+    rm -f "$PIDFILE"
+    ;;
+  restart)
+    $0 stop
+    sleep 1
+    $0 start
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|restart}"
+    exit 1
+    ;;
+esac
+exit 0

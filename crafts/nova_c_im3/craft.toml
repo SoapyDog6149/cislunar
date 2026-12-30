@@ -22,3 +22,204 @@ hull_z_max_m = 2.05
 default_realism = "Realistic"
 model_path = "../../assets/lander/model.gltf"
 thumbnail_path = "thumbnail.png"
+
+# Real model.gltf structural breakup groups (100% of M-1_A / M-1_B triangles partitioned, zero box placeholders)
+[[debris_groups]]
+id = "leg_0"
+label = "Landing Leg 0 (+X Footpad & Struts)"
+kind = "leg"
+gltf_node = "M-1_A_M-1_A_0:leg0"
+center_body_m = [1.45, 0.03, -1.35]
+half_extents_m = [0.58, 0.24, 0.72]
+mass_kg = 14.5
+model_bounds = [0.42, -0.05, -0.68, 2.30, 1.55, 0.62]
+
+[[debris_groups]]
+id = "leg_1"
+label = "Landing Leg 1 (+X/+Y Footpad & Struts)"
+kind = "leg"
+gltf_node = "M-1_A_M-1_A_0:leg1"
+center_body_m = [0.74, 1.28, -1.35]
+half_extents_m = [0.45, 0.52, 0.72]
+mass_kg = 14.5
+model_bounds = [0.00, -0.05, -2.25, 1.75, 1.55, -0.45]
+
+[[debris_groups]]
+id = "leg_2"
+label = "Landing Leg 2 (-X/+Y Footpad & Struts)"
+kind = "leg"
+gltf_node = "M-1_A_M-1_A_0:leg2"
+center_body_m = [-0.74, 1.28, -1.35]
+half_extents_m = [0.45, 0.52, 0.72]
+mass_kg = 14.5
+model_bounds = [-1.75, -0.05, -2.25, 0.00, 1.55, -0.45]
+
+[[debris_groups]]
+id = "leg_3"
+label = "Landing Leg 3 (-X Footpad & Struts)"
+kind = "leg"
+gltf_node = "M-1_A_M-1_A_0:leg3"
+center_body_m = [-1.45, 0.03, -1.35]
+half_extents_m = [0.58, 0.24, 0.72]
+mass_kg = 14.5
+model_bounds = [-2.30, -0.05, -0.68, -0.42, 1.55, 0.62]
+
+[[debris_groups]]
+id = "leg_4"
+label = "Landing Leg 4 (-X/-Y Footpad & Struts)"
+kind = "leg"
+gltf_node = "M-1_A_M-1_A_0:leg4"
+center_body_m = [-0.74, -1.24, -1.35]
+half_extents_m = [0.45, 0.52, 0.72]
+mass_kg = 14.5
+model_bounds = [-1.75, -0.05, 0.45, 0.00, 1.55, 2.25]
+
+[[debris_groups]]
+id = "leg_5"
+label = "Landing Leg 5 (+X/-Y Footpad & Struts)"
+kind = "leg"
+gltf_node = "M-1_A_M-1_A_0:leg5"
+center_body_m = [0.74, -1.24, -1.35]
+half_extents_m = [0.45, 0.52, 0.72]
+mass_kg = 14.5
+model_bounds = [0.00, -0.05, 0.45, 1.75, 1.55, 2.25]
+
+[[debris_groups]]
+id = "vr900_bell"
+label = "VR900 Engine Bell & Throat Collar"
+kind = "engine_bell"
+gltf_node = "M-1_A_M-1_A_0:c463"
+center_body_m = [0.00, 0.03, -1.44]
+half_extents_m = [0.26, 0.26, 0.45]
+mass_kg = 42.0
+model_bounds = [-0.28, 0.18, -0.32, 0.28, 1.10, 0.26]
+
+[[debris_groups]]
+id = "sp_top"
+label = "Top Hexagonal Solar Array"
+kind = "solar_panel"
+gltf_node = "M-1_B_M-1_B_0:sp_top"
+center_body_m = [0.00, 0.03, 1.98]
+half_extents_m = [0.76, 0.68, 0.14]
+mass_kg = 16.0
+model_bounds = [-1.10, 3.86, -1.10, 1.10, 4.40, 1.10]
+
+[[debris_groups]]
+id = "sp_stbd"
+label = "Starboard Vertical Solar Panel"
+kind = "solar_panel"
+gltf_node = "M-1_B_M-1_B_0:sp_stbd"
+center_body_m = [0.68, -0.25, 0.52]
+half_extents_m = [0.22, 0.42, 0.85]
+mass_kg = 9.5
+model_bounds = [0.46, 1.55, -0.25, 1.05, 3.86, 0.92]
+
+[[debris_groups]]
+id = "sp_port"
+label = "Port Vertical Solar Panel"
+kind = "solar_panel"
+gltf_node = "M-1_B_M-1_B_0:sp_port"
+center_body_m = [-0.68, -0.25, 0.52]
+half_extents_m = [0.22, 0.42, 0.85]
+mass_kg = 9.5
+model_bounds = [-1.05, 1.55, -0.25, -0.46, 3.86, 0.92]
+
+[[debris_groups]]
+id = "hga_dish"
+label = "X-Band HGA Parabolic Dish"
+kind = "hga_dish"
+gltf_node = "M-1_A_M-1_A_0:hga"
+center_body_m = [0.18, -0.82, 1.18]
+half_extents_m = [0.30, 0.24, 0.30]
+mass_kg = 7.2
+model_bounds = [-0.30, 2.55, 0.58, 0.72, 3.92, 1.25]
+
+[[debris_groups]]
+id = "rcs_pod_0"
+label = "RCS Quad Pod 0 (Stbd-Dorsal)"
+kind = "rcs_pod"
+gltf_node = "M-1_A_M-1_A_0:c364"
+center_body_m = [1.12, 0.42, 1.67]
+half_extents_m = [0.22, 0.22, 0.20]
+mass_kg = 3.6
+model_bounds = [0.78, 3.35, -0.95, 1.45, 4.10, -0.02]
+
+[[debris_groups]]
+id = "rcs_pod_1"
+label = "RCS Quad Pod 1 (Stbd-Ventral)"
+kind = "rcs_pod"
+gltf_node = "M-1_A_M-1_A_0:c365"
+center_body_m = [1.11, -0.38, 1.67]
+half_extents_m = [0.22, 0.22, 0.20]
+mass_kg = 3.6
+model_bounds = [0.78, 3.35, -0.02, 1.45, 4.10, 0.95]
+
+[[debris_groups]]
+id = "rcs_pod_2"
+label = "RCS Quad Pod 2 (Port-Dorsal)"
+kind = "rcs_pod"
+gltf_node = "M-1_A_M-1_A_0:c396"
+center_body_m = [-1.11, 0.44, 1.67]
+half_extents_m = [0.22, 0.22, 0.20]
+mass_kg = 3.6
+model_bounds = [-1.45, 3.35, -0.95, -0.78, 4.10, -0.02]
+
+[[debris_groups]]
+id = "rcs_pod_3"
+label = "RCS Quad Pod 3 (Port-Ventral)"
+kind = "rcs_pod"
+gltf_node = "M-1_A_M-1_A_0:c395"
+center_body_m = [-1.12, -0.35, 1.67]
+half_extents_m = [0.22, 0.22, 0.20]
+mass_kg = 3.6
+model_bounds = [-1.45, 3.35, -0.02, -0.78, 4.10, 0.95]
+
+[[debris_groups]]
+id = "bus_decal_a"
+label = "Upper Bus Panel (IM / NASA Decals)"
+kind = "bus_panel"
+gltf_node = "M-1_A_M-1_A_0:bus_upper_a"
+center_body_m = [0.00, 0.45, 1.05]
+half_extents_m = [0.58, 0.34, 0.62]
+mass_kg = 72.0
+model_bounds = [-0.78, 2.55, -0.95, 0.78, 3.86, 0.00]
+
+[[debris_groups]]
+id = "bus_decal_b"
+label = "Upper Bus Panel (Columbia / Aft)"
+kind = "bus_panel"
+gltf_node = "M-1_A_M-1_A_0:bus_upper_b"
+center_body_m = [0.00, -0.35, 1.05]
+half_extents_m = [0.58, 0.34, 0.62]
+mass_kg = 72.0
+model_bounds = [-0.78, 2.55, 0.00, 0.78, 3.86, 0.95]
+
+[[debris_groups]]
+id = "tank_lox_shell"
+label = "Lower Hex Core & Kapton MLI (Stbd)"
+kind = "tank_shell"
+gltf_node = "M-1_A_M-1_A_0:core_stbd"
+center_body_m = [0.32, 0.03, -0.15]
+half_extents_m = [0.38, 0.48, 0.56]
+mass_kg = 54.0
+model_bounds = [0.00, 0.85, -0.95, 0.88, 2.55, 0.00]
+
+[[debris_groups]]
+id = "tank_lch4_shell"
+label = "Lower Hex Core & Kapton MLI (Port)"
+kind = "tank_shell"
+gltf_node = "M-1_A_M-1_A_0:core_port"
+center_body_m = [-0.32, 0.03, -0.15]
+half_extents_m = [0.38, 0.48, 0.56]
+mass_kg = 54.0
+model_bounds = [-0.88, 0.85, -0.95, 0.00, 2.55, 0.00]
+
+[[debris_groups]]
+id = "mli_gold_a"
+label = "Gold Kapton MLI Shroud & Bulkhead"
+kind = "mli_shred"
+gltf_node = "M-1_B_M-1_B_0:mli_lower"
+center_body_m = [0.00, -0.38, -0.25]
+half_extents_m = [0.56, 0.34, 0.52]
+mass_kg = 32.0
+model_bounds = [-0.88, 0.85, 0.00, 0.88, 2.55, 0.95]

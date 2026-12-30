@@ -1,11 +1,13 @@
 //! Lunar crash physics, per-part structural impact damage, catastrophic breakup into
-//! ballistic rigid-body debris fragments, vacuum ejecta / deflagration cues, and strict
-//! heightfield non-penetration (`h >= h_terrain(lat, lon)` for every fragment).
+//! real `model.gltf`-derived ballistic rigid-body debris fragments, crater-scaling
+//! terrain bowl + raised rim state, vacuum ejecta / deflagration cues, and strict
+//! heightfield non-penetration (`h >= h_terrain(lat, lon) + dh_crater` for every fragment).
 
 use serde::{Deserialize, Serialize};
 
 use crate::constants::{MOON_MU_M3_S2, MOON_RADIUS_M};
 use crate::contact::BoulderCollider;
+use crate::craft::DebrisGroupDef;
 use crate::terrain_eval::{TerrainEval, TileHeightProvider};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -91,8 +93,9 @@ pub fn classify_impact(
     }
 
     if vn > limits.nominal_vn_mps || vt > 5.0 || (hull_contact && vn > 1.8) {
-        let severity = ((vn - limits.nominal_vn_mps) / (limits.hard_vn_mps - limits.nominal_vn_mps).max(1.0))
-            .clamp(0.1, 1.0);
+        let severity = ((vn - limits.nominal_vn_mps)
+            / (limits.hard_vn_mps - limits.nominal_vn_mps).max(1.0))
+        .clamp(0.1, 1.0);
         let n_collapse = ((severity * 4.0).ceil() as usize).clamp(1, 6);
         let mut collapsed = [false; 6];
         for i in 0..n_collapse {
@@ -128,15 +131,136 @@ pub enum DebrisPartKind {
     RcsPod,
 }
 
+impl DebrisPartKind {
+    pub fn from_tag(tag: &str) -> Self {
+        match tag {
+            "leg" | "landing_leg" => Self::LandingLeg,
+            "solar_panel" => Self::SolarPanel,
+            "tank_shell" | "tank_half" => Self::TankHalf,
+            "mli_shred" | "mli_panel" => Self::MliPanel,
+            "engine_bell" => Self::EngineBell,
+            "hga_dish" | "antenna" => Self::Antenna,
+            "rcs_pod" => Self::RcsPod,
+            _ => Self::BusChunk,
+        }
+    }
+}
+
+/// Persistent dynamic impact crater bowl + raised ejecta rim + velocity-aligned ray decal.
+/// Uses the exact same analytical radial profile as `shader.wgsl` so settled debris rests
+/// directly inside the visual crater bowl / rim with zero floating or terrain clipping.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ImpactCraterState {
+    pub active: bool,
+    pub center_mci: [f64; 3],
+    pub up_mci: [f64; 3],
+    /// Unit horizontal downrange velocity vector in MCI (for asymmetric oblique ejecta rays).
+    pub vel_dir_mci: [f64; 3],
+    /// Crater bowl radius (m) from gravity-regime scaling `D ~ k * (E_k / (rho_reg * g))^0.25`.
+    pub radius_m: f64,
+    /// Bowl depth at `r = 0` (m, positive downward).
+    pub depth_m: f64,
+    /// Raised ejecta rim peak at `r ≈ radius_m` (m, positive upward).
+    pub rim_height_m: f64,
+    /// Darkened overturned-regolith / soot ray strength [0, 1].
+    pub scorch_strength: f64,
+    /// Oblique impact asymmetry [0, 1] (`0` = vertical, `1` = shallow grazing).
+    pub asymmetry: f64,
+}
+
+impl ImpactCraterState {
+    /// Compute crater parameters from impact kinetic energy and velocity geometry.
+    pub fn from_impact(
+        center_mci: [f64; 3],
+        up_mci: [f64; 3],
+        vel_dir_mci: [f64; 3],
+        energy_kj: f64,
+        vn_mps: f64,
+        vt_mps: f64,
+        deflagration_yield: f64,
+    ) -> Self {
+        let e_j = (energy_kj.max(1.0)) * 1000.0;
+        const RHO_REGOLITH: f64 = 1500.0;
+        const G_MOON: f64 = 1.622;
+        // Gravity-regime lunar impact scaling law: D ~ k * (E / (rho * g))^0.25
+        let diameter_m = (1.42 * (e_j / (RHO_REGOLITH * G_MOON)).powf(0.25)).clamp(3.6, 15.0);
+        let radius_m = 0.5 * diameter_m;
+        let depth_m = (radius_m * 0.21).clamp(0.32, 1.45);
+        let rim_height_m = (depth_m * 0.34).clamp(0.11, 0.48);
+        let asymmetry = (vt_mps.abs() / (vn_mps.abs() + vt_mps.abs()).max(1.0)).clamp(0.0, 0.92);
+        let scorch_strength = (0.52 + 0.38 * deflagration_yield + 0.10 * (energy_kj / 1200.0).min(1.0))
+            .clamp(0.40, 1.0);
+        Self {
+            active: true,
+            center_mci,
+            up_mci,
+            vel_dir_mci,
+            radius_m,
+            depth_m,
+            rim_height_m,
+            scorch_strength,
+            asymmetry,
+        }
+    }
+
+    /// Exact radial height displacement `dh(r)` (m, negative inside bowl, positive on raised rim).
+    /// Must stay matched to `eval_crash_crater_dh` in `crates/render/src/shader.wgsl`.
+    #[inline]
+    pub fn height_offset_at_radius(&self, r_m: f64) -> f64 {
+        if !self.active || self.radius_m <= 1e-3 {
+            return 0.0;
+        }
+        let u = r_m / self.radius_m;
+        if u >= 2.8 {
+            return 0.0;
+        }
+        let bowl = if u < 1.0 {
+            -self.depth_m * (1.0 - u * u).powf(1.55)
+        } else {
+            0.0
+        };
+        let rim_d = (u - 1.06) / 0.42;
+        let rim = self.rim_height_m * (-rim_d * rim_d).exp();
+        bowl + rim
+    }
+
+    /// Analytical crater height offset at an arbitrary MCI point `pos_mci`.
+    pub fn height_offset_m(&self, pos_mci: [f64; 3]) -> f64 {
+        if !self.active || self.radius_m <= 1e-3 {
+            return 0.0;
+        }
+        let dx = [
+            pos_mci[0] - self.center_mci[0],
+            pos_mci[1] - self.center_mci[1],
+            pos_mci[2] - self.center_mci[2],
+        ];
+        let dn = dot3(dx, self.up_mci);
+        let t = [
+            dx[0] - self.up_mci[0] * dn,
+            dx[1] - self.up_mci[1] * dn,
+            dx[2] - self.up_mci[2] * dn,
+        ];
+        self.height_offset_at_radius(norm3(t))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DebrisFragment {
     pub id: String,
     pub kind: DebrisPartKind,
+    /// Real `model.gltf` sub-mesh partition ID (matches `crafts/<id>/craft.toml` `[[debris_groups]]`).
+    #[serde(default)]
+    pub mesh_group_id: String,
+    /// Source glTF node reference from `craft.toml`.
+    #[serde(default)]
+    pub gltf_node: String,
     pub pos_mci: [f64; 3],
     pub vel_mci: [f64; 3],
     pub quat: [f64; 4],
     pub omega_body: [f64; 3],
     pub half_extents_m: [f64; 3],
+    #[serde(default)]
+    pub inertia_body_kg_m2: [f64; 3],
     pub radius_m: f64,
     pub mass_kg: f64,
     pub settled: bool,
@@ -167,6 +291,8 @@ pub struct CrashSummary {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CrashDebrisField {
     pub summary: CrashSummary,
+    #[serde(default)]
+    pub crater: ImpactCraterState,
     pub fragments: Vec<DebrisFragment>,
     pub dust_puffs: Vec<DebrisDustPuff>,
     pub elapsed_s: f64,
@@ -202,9 +328,62 @@ fn quat_rot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// Exact projected half-height of an oriented bounding box along unit `up_world`
+/// so settled debris pieces rest directly on the lunar regolith / crater floor (attached shadows).
+fn obb_support_height(quat: [f64; 4], half: [f64; 3], up_world: [f64; 3]) -> f64 {
+    let ex = quat_rot(quat, [1.0, 0.0, 0.0]);
+    let ey = quat_rot(quat, [0.0, 1.0, 0.0]);
+    let ez = quat_rot(quat, [0.0, 0.0, 1.0]);
+    (dot3(ex, up_world).abs() * half[0]
+        + dot3(ey, up_world).abs() * half[1]
+        + dot3(ez, up_world).abs() * half[2])
+    .max(0.035)
+}
+
 fn lcg(seed: &mut u64) -> f64 {
-    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    *seed = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
     ((*seed >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+/// Fallback 20 structural part descriptors matching `crafts/nova_c_im3/craft.toml`
+/// when `spawn_from_impact` is invoked directly without a `CraftPackage`.
+pub fn default_nova_c_debris_groups() -> Vec<DebrisGroupDef> {
+    let raw: &[(&str, &str, &str, [f64; 3], [f64; 3], f64)] = &[
+        ("leg_0", "leg", "M-1_A_M-1_A_0:leg0", [1.45, 0.03, -1.35], [0.58, 0.24, 0.72], 14.5),
+        ("leg_1", "leg", "M-1_A_M-1_A_0:leg1", [0.74, 1.28, -1.35], [0.45, 0.52, 0.72], 14.5),
+        ("leg_2", "leg", "M-1_A_M-1_A_0:leg2", [-0.74, 1.28, -1.35], [0.45, 0.52, 0.72], 14.5),
+        ("leg_3", "leg", "M-1_A_M-1_A_0:leg3", [-1.45, 0.03, -1.35], [0.58, 0.24, 0.72], 14.5),
+        ("leg_4", "leg", "M-1_A_M-1_A_0:leg4", [-0.74, -1.24, -1.35], [0.45, 0.52, 0.72], 14.5),
+        ("leg_5", "leg", "M-1_A_M-1_A_0:leg5", [0.74, -1.24, -1.35], [0.45, 0.52, 0.72], 14.5),
+        ("vr900_bell", "engine_bell", "M-1_A_M-1_A_0:c463", [0.00, 0.03, -1.44], [0.26, 0.26, 0.45], 42.0),
+        ("sp_top", "solar_panel", "M-1_B_M-1_B_0:sp_top", [0.00, 0.03, 1.98], [0.76, 0.68, 0.14], 16.0),
+        ("sp_stbd", "solar_panel", "M-1_B_M-1_B_0:sp_stbd", [0.68, -0.25, 0.52], [0.22, 0.42, 0.85], 9.5),
+        ("sp_port", "solar_panel", "M-1_B_M-1_B_0:sp_port", [-0.68, -0.25, 0.52], [0.22, 0.42, 0.85], 9.5),
+        ("hga_dish", "hga_dish", "M-1_A_M-1_A_0:hga", [0.18, -0.82, 1.18], [0.30, 0.24, 0.30], 7.2),
+        ("rcs_pod_0", "rcs_pod", "M-1_A_M-1_A_0:c364", [1.12, 0.42, 1.67], [0.22, 0.22, 0.20], 3.6),
+        ("rcs_pod_1", "rcs_pod", "M-1_A_M-1_A_0:c365", [1.11, -0.38, 1.67], [0.22, 0.22, 0.20], 3.6),
+        ("rcs_pod_2", "rcs_pod", "M-1_A_M-1_A_0:c396", [-1.11, 0.44, 1.67], [0.22, 0.22, 0.20], 3.6),
+        ("rcs_pod_3", "rcs_pod", "M-1_A_M-1_A_0:c395", [-1.12, -0.35, 1.67], [0.22, 0.22, 0.20], 3.6),
+        ("bus_decal_a", "bus_panel", "M-1_A_M-1_A_0:bus_upper_a", [0.00, 0.45, 1.05], [0.58, 0.34, 0.62], 72.0),
+        ("bus_decal_b", "bus_panel", "M-1_A_M-1_A_0:bus_upper_b", [0.00, -0.35, 1.05], [0.58, 0.34, 0.62], 72.0),
+        ("tank_lox_shell", "tank_shell", "M-1_A_M-1_A_0:core_stbd", [0.32, 0.03, -0.15], [0.38, 0.48, 0.56], 54.0),
+        ("tank_lch4_shell", "tank_shell", "M-1_A_M-1_A_0:core_port", [-0.32, 0.03, -0.15], [0.38, 0.48, 0.56], 54.0),
+        ("mli_gold_a", "mli_shred", "M-1_B_M-1_B_0:mli_lower", [0.00, -0.38, -0.25], [0.56, 0.34, 0.52], 32.0),
+    ];
+    raw.iter()
+        .map(|(id, kind, node, c, h, m)| DebrisGroupDef {
+            id: (*id).to_owned(),
+            label: (*id).to_owned(),
+            kind: (*kind).to_owned(),
+            gltf_node: (*node).to_owned(),
+            center_body_m: *c,
+            half_extents_m: *h,
+            mass_kg: *m,
+            model_bounds: None,
+        })
+        .collect()
 }
 
 impl CrashDebrisField {
@@ -221,19 +400,59 @@ impl CrashDebrisField {
         deflagration_yield: f64,
         breached_tanks: Vec<String>,
     ) -> Self {
+        let defaults = default_nova_c_debris_groups();
+        Self::spawn_from_impact_with_groups(
+            impact_pos_mci,
+            vel_mci,
+            quat_b2m,
+            ground_h_m,
+            vn_mps,
+            vt_mps,
+            peak_g,
+            energy_kj,
+            deflagration_yield,
+            breached_tanks,
+            &defaults,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_from_impact_with_groups(
+        impact_pos_mci: [f64; 3],
+        vel_mci: [f64; 3],
+        quat_b2m: [f64; 4],
+        ground_h_m: f64,
+        vn_mps: f64,
+        vt_mps: f64,
+        peak_g: f64,
+        energy_kj: f64,
+        deflagration_yield: f64,
+        breached_tanks: Vec<String>,
+        groups: &[DebrisGroupDef],
+    ) -> Self {
         let r0 = norm3(impact_pos_mci).max(1.0);
         let up = [
             impact_pos_mci[0] / r0,
             impact_pos_mci[1] / r0,
             impact_pos_mci[2] / r0,
         ];
-        let hint = if up[1].abs() > 0.9 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
+        let hint = if up[1].abs() > 0.9 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
         let east_raw = cross3(hint, up);
         let en = norm3(east_raw).max(1e-9);
         let east = [east_raw[0] / en, east_raw[1] / en, east_raw[2] / en];
         let north = cross3(up, east);
 
-        let anchor_r = MOON_RADIUS_M + ground_h_m + 0.45;
+        let ground_anchor_r = MOON_RADIUS_M + ground_h_m;
+        let crater_center = [
+            up[0] * ground_anchor_r,
+            up[1] * ground_anchor_r,
+            up[2] * ground_anchor_r,
+        ];
+        let anchor_r = ground_anchor_r + 0.35;
         let anchor = [up[0] * anchor_r, up[1] * anchor_r, up[2] * anchor_r];
 
         let vt_vec = {
@@ -244,70 +463,102 @@ impl CrashDebrisField {
                 vel_mci[2] - up[2] * vn_c,
             ]
         };
+        let vt_mag = norm3(vt_vec);
+        let vel_dir_mci = if vt_mag > 0.2 {
+            [vt_vec[0] / vt_mag, vt_vec[1] / vt_mag, vt_vec[2] / vt_mag]
+        } else {
+            east
+        };
 
-        // 20 physical fragments derived from Nova-C structural parts.
-        let parts: &[(&str, DebrisPartKind, [f64; 3], [f64; 3], f64, f64)] = &[
-            ("leg_0", DebrisPartKind::LandingLeg, [1.5, 0.0, -1.0], [0.10, 0.10, 0.65], 0.24, 14.0),
-            ("leg_1", DebrisPartKind::LandingLeg, [0.8, 1.3, -1.0], [0.10, 0.10, 0.65], 0.24, 14.0),
-            ("leg_2", DebrisPartKind::LandingLeg, [-0.8, 1.3, -1.0], [0.10, 0.10, 0.65], 0.24, 14.0),
-            ("leg_3", DebrisPartKind::LandingLeg, [-1.5, 0.0, -1.0], [0.10, 0.10, 0.65], 0.24, 14.0),
-            ("leg_4", DebrisPartKind::LandingLeg, [-0.8, -1.3, -1.0], [0.10, 0.10, 0.65], 0.24, 14.0),
-            ("leg_5", DebrisPartKind::LandingLeg, [0.8, -1.3, -1.0], [0.10, 0.10, 0.65], 0.24, 14.0),
-            ("sp_top", DebrisPartKind::SolarPanel, [0.0, 0.1, 1.8], [0.62, 0.48, 0.04], 0.16, 14.0),
-            ("sp_stbd", DebrisPartKind::SolarPanel, [0.7, -0.35, 0.4], [0.05, 0.34, 0.72], 0.14, 7.5),
-            ("sp_port", DebrisPartKind::SolarPanel, [-0.7, -0.35, 0.4], [0.05, 0.34, 0.72], 0.14, 7.5),
-            ("tank_lox_a", DebrisPartKind::TankHalf, [0.25, 0.0, 0.2], [0.38, 0.38, 0.30], 0.34, 24.0),
-            ("tank_lox_b", DebrisPartKind::TankHalf, [-0.25, 0.0, 0.2], [0.38, 0.38, 0.30], 0.34, 24.0),
-            ("tank_lch4_a", DebrisPartKind::TankHalf, [0.0, 0.28, 1.0], [0.35, 0.35, 0.28], 0.30, 18.0),
-            ("tank_lch4_b", DebrisPartKind::TankHalf, [0.0, -0.28, 1.0], [0.35, 0.35, 0.28], 0.30, 18.0),
-            ("vr900_bell", DebrisPartKind::EngineBell, [0.0, 0.0, -0.8], [0.22, 0.22, 0.35], 0.26, 42.0),
-            ("bus_core", DebrisPartKind::BusChunk, [0.0, 0.0, 0.6], [0.52, 0.46, 0.42], 0.42, 160.0),
-            ("hga_dish", DebrisPartKind::Antenna, [0.35, -0.80, 1.2], [0.20, 0.20, 0.12], 0.16, 6.5),
-            ("mli_a", DebrisPartKind::MliPanel, [0.55, 0.55, 0.6], [0.42, 0.04, 0.48], 0.10, 3.2),
-            ("mli_b", DebrisPartKind::MliPanel, [-0.55, 0.55, 0.6], [0.42, 0.04, 0.48], 0.10, 3.2),
-            ("rcs_pod_0", DebrisPartKind::RcsPod, [1.1, 0.4, 1.5], [0.12, 0.12, 0.12], 0.14, 3.2),
-            ("rcs_pod_2", DebrisPartKind::RcsPod, [-1.1, 0.4, 1.5], [0.12, 0.12, 0.12], 0.14, 3.2),
-        ];
+        let crater = ImpactCraterState::from_impact(
+            crater_center,
+            up,
+            vel_dir_mci,
+            energy_kj,
+            vn_mps,
+            vt_mps,
+            deflagration_yield,
+        );
+
+        let owned_fallback;
+        let active_groups = if groups.is_empty() {
+            owned_fallback = default_nova_c_debris_groups();
+            owned_fallback.as_slice()
+        } else {
+            groups
+        };
 
         let mut seed = 0xDEAD_BEEF_9001_u64;
-        let eject_scale = (4.5 + 0.22 * vn_mps.hypot(vt_mps) + 7.5 * deflagration_yield).clamp(4.0, 26.0);
-        let mut fragments = Vec::with_capacity(parts.len());
+        let eject_scale =
+            (3.6 + 0.19 * vn_mps.hypot(vt_mps) + 5.2 * deflagration_yield).clamp(3.2, 20.0);
+        let mut fragments = Vec::with_capacity(active_groups.len());
 
-        for (idx, (id, kind, local_off, half, rad, mass)) in parts.iter().enumerate() {
-            let off_mci = quat_rot(quat_b2m, *local_off);
-            let pr = MOON_RADIUS_M + ground_h_m + (*rad + 0.35 + (idx % 3) as f64 * 0.18);
+        for (idx, grp) in active_groups.iter().enumerate() {
+            let half = grp.half_extents_m;
+            let rad = (half[0] * half[0] + half[1] * half[1] + half[2] * half[2])
+                .sqrt()
+                .clamp(0.10, 0.85);
+            let mass = grp.mass_kg.max(1.0);
+            // Rigid cuboid principal inertia tensor I = m/3 * (b^2 + c^2)
+            let inertia = [
+                (mass / 3.0) * (half[1] * half[1] + half[2] * half[2]),
+                (mass / 3.0) * (half[0] * half[0] + half[2] * half[2]),
+                (mass / 3.0) * (half[0] * half[0] + half[1] * half[1]),
+            ];
+
+            let off_mci = quat_rot(quat_b2m, grp.center_body_m);
+            let sup_h = obb_support_height(quat_b2m, half, up);
             let raw_p = [
-                anchor[0] + off_mci[0] * 0.65,
-                anchor[1] + off_mci[1] * 0.65,
-                anchor[2] + off_mci[2] * 0.65,
+                anchor[0] + off_mci[0] * 0.72,
+                anchor[1] + off_mci[1] * 0.72,
+                anchor[2] + off_mci[2] * 0.72,
             ];
             let pn = norm3(raw_p).max(1.0);
+            let crater_dz = crater.height_offset_m(raw_p);
+            let pr = MOON_RADIUS_M + ground_h_m + crater_dz + sup_h + 0.18 + (idx % 3) as f64 * 0.14;
             let pos = [raw_p[0] / pn * pr, raw_p[1] / pn * pr, raw_p[2] / pn * pr];
 
-            let ang = (idx as f64 / parts.len() as f64) * std::f64::consts::TAU + (lcg(&mut seed) - 0.5) * 0.35;
-            let spd_lat = eject_scale * (0.45 + 0.65 * lcg(&mut seed));
-            let spd_up = (2.2 + eject_scale * (0.22 + 0.32 * lcg(&mut seed))).min(12.5);
-            let vt_keep = 0.28 + 0.22 * lcg(&mut seed);
+            // Heavier structural cores travel shorter distances and often settle inside or near the crater rim;
+            // lighter panels/legs scatter outward along the downrange trajectory.
+            let mass_factor = (22.0 / (mass + 12.0)).sqrt().clamp(0.42, 1.25);
+            let ang = (idx as f64 / active_groups.len().max(1) as f64) * std::f64::consts::TAU
+                + (lcg(&mut seed) - 0.5) * 0.35;
+            let spd_lat = eject_scale * mass_factor * (0.38 + 0.58 * lcg(&mut seed));
+            let spd_up = (1.6 + eject_scale * mass_factor * (0.18 + 0.26 * lcg(&mut seed))).min(10.5);
+            let vt_keep = (0.20 + 0.20 * lcg(&mut seed)) * mass_factor.min(1.0);
             let vel = [
-                vt_vec[0] * vt_keep + east[0] * ang.cos() * spd_lat + north[0] * ang.sin() * spd_lat + up[0] * spd_up,
-                vt_vec[1] * vt_keep + east[1] * ang.cos() * spd_lat + north[1] * ang.sin() * spd_lat + up[1] * spd_up,
-                vt_vec[2] * vt_keep + east[2] * ang.cos() * spd_lat + north[2] * ang.sin() * spd_lat + up[2] * spd_up,
+                vt_vec[0] * vt_keep
+                    + east[0] * ang.cos() * spd_lat
+                    + north[0] * ang.sin() * spd_lat
+                    + up[0] * spd_up,
+                vt_vec[1] * vt_keep
+                    + east[1] * ang.cos() * spd_lat
+                    + north[1] * ang.sin() * spd_lat
+                    + up[1] * spd_up,
+                vt_vec[2] * vt_keep
+                    + east[2] * ang.cos() * spd_lat
+                    + north[2] * ang.sin() * spd_lat
+                    + up[2] * spd_up,
             ];
+            let spin_scale = (4.8 * mass_factor).clamp(1.6, 6.5);
             let omega = [
-                (lcg(&mut seed) - 0.5) * 7.0,
-                (lcg(&mut seed) - 0.5) * 7.0,
-                (lcg(&mut seed) - 0.5) * 7.0,
+                (lcg(&mut seed) - 0.5) * spin_scale,
+                (lcg(&mut seed) - 0.5) * spin_scale,
+                (lcg(&mut seed) - 0.5) * spin_scale,
             ];
             fragments.push(DebrisFragment {
-                id: (*id).to_owned(),
-                kind: *kind,
+                id: grp.id.clone(),
+                kind: DebrisPartKind::from_tag(&grp.kind),
+                mesh_group_id: grp.id.clone(),
+                gltf_node: grp.gltf_node.clone(),
                 pos_mci: pos,
                 vel_mci: vel,
                 quat: quat_b2m,
                 omega_body: omega,
-                half_extents_m: *half,
-                radius_m: *rad,
-                mass_kg: *mass,
+                half_extents_m: half,
+                inertia_body_kg_m2: inertia,
+                radius_m: rad,
+                mass_kg: mass,
                 settled: false,
                 bounce_count: 0,
             });
@@ -321,17 +572,18 @@ impl CrashDebrisField {
             deflagration_yield,
             breached_tanks,
             fragment_count: fragments.len(),
-            impact_pos_mci: anchor,
+            impact_pos_mci: crater_center,
             impact_up_mci: up,
         };
         let dust_puffs = vec![DebrisDustPuff {
-            pos_mci: anchor,
+            pos_mci: crater_center,
             age_s: 0.0,
-            max_age_s: 2.8,
-            scale_m: (3.2 + 2.5 * deflagration_yield) as f32,
+            max_age_s: 2.2,
+            scale_m: (2.2 + 1.6 * deflagration_yield) as f32,
         }];
         Self {
             summary,
+            crater,
             fragments,
             dust_puffs,
             elapsed_s: 0.0,
@@ -339,7 +591,7 @@ impl CrashDebrisField {
         }
     }
 
-    /// Integrate ballistic debris fragments over `dt_s` with strict `h >= h_terrain` clamping.
+    /// Integrate ballistic debris fragments over `dt_s` with strict `h >= h_terrain + dh_crater` clamping.
     pub fn step<H: TileHeightProvider>(
         &mut self,
         dt_s: f64,
@@ -393,14 +645,22 @@ impl CrashDebrisField {
                     frag.quat[2] + dq[2] * h,
                     frag.quat[3] + dq[3] * h,
                 ];
-                let ql = (qn[0] * qn[0] + qn[1] * qn[1] + qn[2] * qn[2] + qn[3] * qn[3]).sqrt().max(1e-12);
+                let ql = (qn[0] * qn[0] + qn[1] * qn[1] + qn[2] * qn[2] + qn[3] * qn[3])
+                    .sqrt()
+                    .max(1e-12);
                 frag.quat = [qn[0] / ql, qn[1] / ql, qn[2] / ql, qn[3] / ql];
 
-                // Strict terrain heightfield non-penetration (ZERO abyss bounce/tunneling)
+                // Strict terrain + dynamic crater bowl/rim non-penetration using tight OBB support height.
                 let rn = norm3(frag.pos_mci).max(1.0);
-                let rh = [frag.pos_mci[0] / rn, frag.pos_mci[1] / rn, frag.pos_mci[2] / rn];
+                let rh = [
+                    frag.pos_mci[0] / rn,
+                    frag.pos_mci[1] / rn,
+                    frag.pos_mci[2] / rn,
+                ];
                 let ground_h = terrain.eval_height_only_m(rh).0 as f64;
-                let min_r = MOON_RADIUS_M + ground_h + frag.radius_m * 0.65;
+                let crater_dz = self.crater.height_offset_m(frag.pos_mci);
+                let support_h = obb_support_height(frag.quat, frag.half_extents_m, rh);
+                let min_r = MOON_RADIUS_M + ground_h + crater_dz + support_h * 0.80;
                 if rn <= min_r {
                     frag.pos_mci = [rh[0] * min_r, rh[1] * min_r, rh[2] * min_r];
                     let vn = dot3(frag.vel_mci, rh);
@@ -410,23 +670,23 @@ impl CrashDebrisField {
                             frag.vel_mci[1] - rh[1] * vn,
                             frag.vel_mci[2] - rh[2] * vn,
                         ];
-                        // Low regolith restitution (0.16) + strong Coulomb sliding friction (0.65).
-                        let vn_new = if vn.abs() > 0.35 { -vn * 0.16 } else { 0.0 };
-                        let fric = (1.0 - 0.65 * h * 18.0).clamp(0.15, 0.72);
+                        // Low regolith restitution (0.14) + strong Coulomb sliding friction (0.72).
+                        let vn_new = if vn.abs() > 0.35 { -vn * 0.14 } else { 0.0 };
+                        let fric = (1.0 - 0.72 * h * 18.0).clamp(0.12, 0.70);
                         frag.vel_mci = [
                             rh[0] * vn_new + vt[0] * fric,
                             rh[1] * vn_new + vt[1] * fric,
                             rh[2] * vn_new + vt[2] * fric,
                         ];
                         for wk in &mut frag.omega_body {
-                            *wk *= 0.45;
+                            *wk *= 0.42;
                         }
                         if vn.abs() > 1.2 && self.dust_puffs.len() < 32 {
                             self.dust_puffs.push(DebrisDustPuff {
                                 pos_mci: frag.pos_mci,
                                 age_s: 0.0,
-                                max_age_s: 1.4,
-                                scale_m: (0.45 + (vn.abs() * 0.08)).min(1.6) as f32,
+                                max_age_s: 1.2,
+                                scale_m: (0.35 + (vn.abs() * 0.06)).min(1.2) as f32,
                             });
                         }
                         frag.bounce_count = frag.bounce_count.saturating_add(1);
@@ -448,13 +708,21 @@ impl CrashDebrisField {
         self.all_settled = !any_moving;
     }
 
-    pub fn is_fragment_above_terrain<H: TileHeightProvider>(&self, frag: &DebrisFragment, terrain: &TerrainEval<H>) -> bool {
+    pub fn is_fragment_above_terrain<H: TileHeightProvider>(
+        &self,
+        frag: &DebrisFragment,
+        terrain: &TerrainEval<H>,
+    ) -> bool {
         let rn = norm3(frag.pos_mci);
         if !rn.is_finite() {
             return false;
         }
-        let rh = [frag.pos_mci[0] / rn.max(1.0), frag.pos_mci[1] / rn.max(1.0), frag.pos_mci[2] / rn.max(1.0)];
-        let gh = terrain.eval_height_only_m(rh).0 as f64;
+        let rh = [
+            frag.pos_mci[0] / rn.max(1.0),
+            frag.pos_mci[1] / rn.max(1.0),
+            frag.pos_mci[2] / rn.max(1.0),
+        ];
+        let gh = terrain.eval_height_only_m(rh).0 as f64 + self.crater.height_offset_m(frag.pos_mci);
         rn + 1e-3 >= MOON_RADIUS_M + gh
     }
 }

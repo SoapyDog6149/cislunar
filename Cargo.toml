@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/fc-yocto",
     "crates/sim",
     "crates/render",
     "crates/ui",
@@ -15,5 +16,6 @@ publish = false
 # Phase 3: wgpu (DX12 on Windows, Vulkan elsewhere) lives in crates/render.
 # egui/eframe cockpit is still Phase 4.
 [workspace.dependencies]
+fc-yocto = { path = "crates/fc-yocto" }
 sim = { path = "crates/sim" }
 render = { path = "crates/render" }

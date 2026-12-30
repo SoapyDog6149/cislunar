@@ -1,0 +1,16 @@
+[package]
+name = "fc-yocto"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[[bin]]
+name = "cislunar-fswd"
+path = "src/bin/cislunar-fswd.rs"
+
+[[bin]]
+name = "fswctl"
+path = "src/bin/fswctl.rs"

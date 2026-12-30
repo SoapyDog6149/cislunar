@@ -57,7 +57,22 @@ pub struct BeaconVisual {
     pub power_level: f32,
 }
 
-/// Per-frame physical state driving lunar PSI dust, far-field vacuum plume, RCS jets, PRV vents, and beacons.
+/// GPU-instanced ballistic vacuum impact ejecta curtain (1,500–4,000 grains/clods),
+/// sub-150 ms kinetic flash, and brief translucent methalox vapor flash (zero Earth fireball).
+#[derive(Clone, Debug)]
+pub struct CrashEjectaVisual {
+    pub anchor_cam: Vec3,
+    pub up_world: Vec3,
+    pub vel_dir_world: Vec3,
+    pub elapsed_s: f32,
+    pub energy_kj: f32,
+    pub deflagration_yield: f32,
+    pub crater_radius_m: f32,
+    pub asymmetry: f32,
+    pub particle_budget: u32,
+}
+
+/// Per-frame physical state driving lunar PSI dust, far-field vacuum plume, RCS jets, PRV vents, beacons, and crash ejecta.
 #[derive(Clone, Debug)]
 pub struct PriDustState {
     pub hat_m: f32,
@@ -91,6 +106,8 @@ pub struct PriDustState {
     pub prv_vents: Vec<PrvVentVisual>,
     /// Exterior status beacons dimmed by EPS bus power (0..=2).
     pub beacons: Vec<BeaconVisual>,
+    /// Optional ballistic vacuum crash ejecta curtain + sub-150 ms kinetic/vapor flash.
+    pub crash_ejecta: Option<CrashEjectaVisual>,
 }
 
 impl PriDustState {
@@ -531,7 +548,181 @@ pub fn build_pri_instances(state: &PriDustState) -> Vec<PriInstance> {
         });
     }
 
+    // -------------------------------------------------------------------------
+    // 8. Phase 8: Vacuum crash kinetic flash (< 160 ms), brief translucent methalox
+    //    vapor/frost flash (no Earth fireball), and 1,500–4,000 ballistic ejecta
+    //    grains + angular rocky clods along an authentic 35–45° inverted cone.
+    // -------------------------------------------------------------------------
+    if let Some(ref ce) = state.crash_ejecta {
+        let el = ce.elapsed_s.max(0.0);
+        let up = ce.up_world.normalize_or(Vec3::Y);
+        let fwd_raw = ce.vel_dir_world - up * ce.vel_dir_world.dot(up);
+        let fwd = fwd_raw.normalize_or(if up.y.abs() > 0.9 { Vec3::X } else { Vec3::Y });
+        let right = up.cross(fwd).normalize_or(Vec3::Z);
+        let sun_up = sun.dot(up).max(0.0);
+        let lit_base = (0.16 + 0.84 * sun_up).clamp(0.16, 1.0);
+        let e_scale = (ce.energy_kj / 800.0).clamp(0.35, 2.2);
+        let r_crater = ce.crater_radius_m.clamp(1.6, 8.0);
+
+        // 8a. Sub-150 ms crisp white-yellow kinetic flash (completely gone by 0.16 s).
+        if el < 0.16 {
+            let f = (1.0 - el / 0.16).powf(1.35);
+            let rad = (0.45 + el * 8.5) * e_scale.sqrt().clamp(0.7, 1.4);
+            out.push(PriInstance {
+                pos_radius: [
+                    ce.anchor_cam.x + up.x * 0.32,
+                    ce.anchor_cam.y + up.y * 0.32,
+                    ce.anchor_cam.z + up.z * 0.32,
+                    rad,
+                ],
+                dir_aspect: [up.x, up.y, up.z, 1.0],
+                params: [(0.92 * f).clamp(0.0, 0.92), 1.0, 8.0, 0.0],
+            });
+        }
+
+        // 8b. Brief translucent vacuum methalox vapor flash ONLY when oxidizer + fuel breached.
+        //     Thin translucent amber core fades rapidly into dispersing frost/vapor crystals by ~1.2 s.
+        if ce.deflagration_yield > 0.01 && el < 1.25 {
+            if el < 0.52 {
+                let f = ((1.0 - el / 0.52).powf(1.45) * ce.deflagration_yield).clamp(0.0, 1.0);
+                let rad = 0.65 + el * 5.2;
+                out.push(PriInstance {
+                    pos_radius: [
+                        ce.anchor_cam.x + up.x * (0.35 + el * 1.4),
+                        ce.anchor_cam.y + up.y * (0.35 + el * 1.4),
+                        ce.anchor_cam.z + up.z * (0.35 + el * 1.4),
+                        rad,
+                    ],
+                    dir_aspect: [up.x, up.y, up.z, 1.0],
+                    params: [(0.42 * f).clamp(0.0, 0.42), 1.0, 8.0, 0.55],
+                });
+            }
+            // Rapidly expanding vacuum frost/vapor crystal plumes (kind = 5.0 backlit cryo vapor).
+            let vf = (1.0 - el / 1.25).clamp(0.0, 1.0) * ce.deflagration_yield;
+            if vf > 0.02 {
+                for vi in 0..14usize {
+                    let ang = (vi as f32 / 14.0) * std::f32::consts::TAU + 0.21;
+                    let horiz = fwd * ang.cos() + right * ang.sin();
+                    let elev = 0.35 + 0.35 * ((vi * 17 % 7) as f32 / 6.0);
+                    let dir = (horiz + up * elev).normalize();
+                    let dist = 0.6 + el * (5.5 + (vi % 4) as f32 * 1.4);
+                    let pos = ce.anchor_cam + dir * dist;
+                    out.push(PriInstance {
+                        pos_radius: [pos.x, pos.y, pos.z, 0.28 + el * 0.65],
+                        dir_aspect: [dir.x, dir.y, dir.z, 1.65],
+                        params: [(0.24 * vf).clamp(0.0, 0.26), lit_base, 5.0, (el / 1.25).clamp(0.0, 1.0)],
+                    });
+                }
+            }
+        }
+
+        // 8c. 1,500–4,000 ballistic regolith grains + angular rocky clods launched along an
+        //     authentic 35–45° inverted conical ejecta curtain under lunar gravity (1.622 m/s²).
+        if el < 14.0 {
+            let budget = ce.particle_budget.clamp(1500, 4000) as usize;
+            let g_moon = 1.622_f32;
+            out.reserve(budget + 180);
+
+            for pi in 0..budget {
+                let h1 = hash_u32_f32(pi as u32 ^ 0x9E37_79B9);
+                let h2 = hash_u32_f32((pi as u32).wrapping_mul(2654435761) ^ 0x517C_C1B7);
+                let h3 = hash_u32_f32((pi as u32).wrapping_mul(2246822519) ^ 0x243F_6A88);
+                let h4 = hash_u32_f32((pi as u32).wrapping_mul(3266489917) ^ 0xB7E1_5162);
+
+                // Azimuth biased downrange along impact velocity vector for oblique impacts.
+                let mut ang = h1 * std::f32::consts::TAU;
+                if ce.asymmetry > 0.05 {
+                    ang -= ce.asymmetry * 0.42 * ang.sin();
+                }
+                let horiz = fwd * ang.cos() + right * ang.sin();
+
+                // Authentic 35–45° inverted conical curtain (plus ~12% steep inner clods).
+                let is_clod = h4 > 0.84;
+                let elev_deg = if is_clod {
+                    30.0 + h2 * 24.0
+                } else {
+                    35.0 + h2 * 10.5
+                };
+                let elev = elev_deg.to_radians();
+                let r0 = r_crater * (0.22 + 0.78 * h3.sqrt());
+                let downrange_boost = 1.0 + ce.asymmetry * 0.45 * horiz.dot(fwd).max(0.0);
+                let v0 = (2.1 + 11.2 * h3.powf(1.35)) * e_scale.powf(0.32) * downrange_boost;
+                let vz0 = v0 * elev.sin();
+                let vh0 = v0 * elev.cos();
+
+                let t_flight = (2.0 * vz0) / g_moon;
+                let post_settle = el - t_flight;
+                if post_settle > 0.45 {
+                    continue;
+                }
+
+                let t_eff = el.min(t_flight);
+                let r_horiz = r0 + vh0 * t_eff;
+                let z_rel = (vz0 * t_eff - 0.5 * g_moon * t_eff * t_eff).max(0.03);
+                let pos = ce.anchor_cam + horiz * r_horiz + up * z_rel;
+
+                let vz = vz0 - g_moon * t_eff;
+                let v_vec = (horiz * vh0 + up * vz).normalize_or(up);
+                let settle_fade = if post_settle > 0.0 {
+                    (1.0 - post_settle / 0.45).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let age_fade = (1.0 - el / 14.0).clamp(0.0, 1.0);
+                let sun_side = (0.38 + 0.62 * (0.5 + 0.5 * horiz.dot(sun))).clamp(0.22, 1.0);
+                let lit = (lit_base * sun_side).clamp(0.10, 1.0);
+
+                let (radius, aspect, opacity, clod_flag) = if is_clod {
+                    // Angular rocky lunar regolith clods
+                    (0.045 + 0.095 * h4, 1.25 + 0.55 * h2, 0.78 * settle_fade * age_fade, 1.0)
+                } else {
+                    // Fine ballistic regolith curtain grains
+                    (0.022 + 0.055 * (1.0 - h3), 2.0 + 1.8 * h2, 0.52 * settle_fade * age_fade, 0.0)
+                };
+
+                if opacity > 0.01 {
+                    out.push(PriInstance {
+                        pos_radius: [pos.x, pos.y, pos.z, radius],
+                        dir_aspect: [v_vec.x, v_vec.y, v_vec.z, aspect],
+                        params: [opacity, lit, 7.0, clod_flag],
+                    });
+                }
+            }
+
+            // 8d. Fast ground-hugging horizontal fine-dust sheet that clears cleanly within ~2.2 s.
+            if el < 2.2 {
+                let sf = (1.0 - el / 2.2).powf(1.25);
+                for si in 0..160usize {
+                    let h1 = hash_u32_f32(si as u32 ^ 0xA5A5_1234);
+                    let h2 = hash_u32_f32((si as u32).wrapping_mul(1103515245) ^ 0x7F4A_7C15);
+                    let ang = h1 * std::f32::consts::TAU;
+                    let horiz = fwd * ang.cos() + right * ang.sin();
+                    let speed = (6.5 + 11.0 * h2) * e_scale.powf(0.25);
+                    let r_d = r_crater * 0.55 + speed * el;
+                    let z_d = 0.06 + 0.28 * (1.0 - sf) * h2;
+                    let pos = ce.anchor_cam + horiz * r_d + up * z_d;
+                    let sun_side = (0.35 + 0.65 * (0.5 + 0.5 * horiz.dot(sun))).clamp(0.20, 1.0);
+                    out.push(PriInstance {
+                        pos_radius: [pos.x, pos.y, pos.z, 0.16 + 0.36 * el],
+                        dir_aspect: [horiz.x, horiz.y, horiz.z, 2.4 + 1.2 * h2],
+                        params: [(0.24 * sf).clamp(0.0, 0.26), lit_base * sun_side, 0.0, (el / 2.2).clamp(0.0, 1.0)],
+                    });
+                }
+            }
+        }
+    }
+
     out
+}
+
+#[inline]
+fn hash_u32_f32(mut x: u32) -> f32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^= x >> 16;
+    (x >> 8) as f32 * (1.0 / 16_777_216.0)
 }
 
 /// One-shot PRI dust pass (kept for legacy callers).
@@ -839,7 +1030,15 @@ fn vs_pri(in: VsIn) -> VsOut {
     }
 
     var world_p: vec3<f32>;
-    if (kind > 5.5) {
+    if (kind > 7.5) {
+        // Sub-150 ms kinetic flash / brief translucent vacuum vapor core billboard.
+        let up_b = normalize(cross(to_cam, side));
+        world_p = center + side * (in.corner.x * radius) + up_b * (in.corner.y * radius);
+    } else if (kind > 6.5) {
+        // Ballistic lunar regolith ejecta grain or angular rocky clod aligned with velocity.
+        let w_scale = select(0.45, 0.85, radial_t > 0.5);
+        world_p = center + dir * (in.corner.x * radius * aspect) + side * (in.corner.y * radius * w_scale);
+    } else if (kind > 5.5) {
         // True camera-facing circular billboard for exterior status beacon.
         let up_b = normalize(cross(to_cam, side));
         world_p = center + side * (in.corner.x * radius) + up_b * (in.corner.y * radius);
@@ -868,7 +1067,18 @@ fn vs_pri(in: VsIn) -> VsOut {
     let is_hdr = u.params.x < 0.0;
     let exp_abs = abs(u.params.x);
     var col: vec3<f32>;
-    if (kind > 5.5) {
+    if (kind > 7.5) {
+        // Crisp sub-150 ms white-yellow kinetic flash (rt=0) or thin translucent amber vapor flash (rt=0.55).
+        let flash_tint = mix(vec3<f32>(1.00, 0.96, 0.84), vec3<f32>(0.98, 0.64, 0.26), radial_t);
+        let gain = select(1.45, 0.62, radial_t > 0.25);
+        let raw = flash_tint * gain * exp_abs;
+        col = select(tonemap_filmic_pri(raw), raw, is_hdr);
+    } else if (kind > 6.5) {
+        // Sunlit ballistic lunar regolith grains & angular basalt/anorthosite clods (zero self-lit glow).
+        let clod_alb = mix(vec3<f32>(0.135, 0.131, 0.126), vec3<f32>(0.095, 0.092, 0.088), radial_t);
+        let raw = clod_alb * (u.params.y * 0.5 + 2.75 * in.params.y) * exp_abs;
+        col = select(tonemap_filmic_pri(raw), raw, is_hdr);
+    } else if (kind > 5.5) {
         // Exterior navigation/status beacon: crisp green-cyan at nominal bus, warm amber on brownout.
         let beacon_tint = mix(vec3<f32>(1.00, 0.62, 0.20), vec3<f32>(0.36, 0.95, 0.62), radial_t);
         let raw = beacon_tint * (0.35 + 1.35 * radial_t) * exp_abs * 0.55;
@@ -916,6 +1126,38 @@ fn fs_pri(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
     let kind = in.kind_rt.x;
+
+    // Sub-150 ms kinetic flash / brief translucent vapor flash (kind = 8): tight Gaussian core, zero lingering blob.
+    if (kind > 7.5) {
+        let sharpness = select(5.8, 3.2, in.kind_rt.y > 0.25);
+        let glow = exp(-r2 * sharpness) * (1.0 - r2);
+        let a = clamp(in.color_alpha.a * glow, 0.0, 0.90);
+        if (a < 0.002) {
+            discard;
+        }
+        return vec4<f32>(in.color_alpha.rgb * a, 0.0);
+    }
+
+    // Ballistic regolith curtain grains & angular rocky clods (kind = 7): sharp matte premultiplied alpha.
+    if (kind > 6.5) {
+        let is_clod = in.kind_rt.y > 0.5;
+        var shape: f32;
+        if (is_clod) {
+            // Faceted rocky clod silhouette
+            let ang = atan2(in.uv.y, in.uv.x);
+            let facet = 0.82 + 0.16 * cos(ang * 3.0 + 0.7) + 0.09 * sin(ang * 5.0);
+            shape = smoothstep(facet, facet * 0.58, sqrt(r2));
+        } else {
+            let along = (1.0 - in.uv.x * in.uv.x);
+            let across = exp(-in.uv.y * in.uv.y * 5.5);
+            shape = along * across * (1.0 - r2);
+        }
+        let a = clamp(in.color_alpha.a * shape, 0.0, 0.88);
+        if (a < 0.004) {
+            discard;
+        }
+        return vec4<f32>(in.color_alpha.rgb * a, a);
+    }
 
     // Exterior status beacon (kind = 6): compact glowing dot dimmed by EPS bus power.
     if (kind > 5.5) {
@@ -1009,6 +1251,7 @@ mod tests {
             rcs_jets: Vec::new(),
             prv_vents: Vec::new(),
             beacons: Vec::new(),
+            crash_ejecta: None,
         }
     }
 

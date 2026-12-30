@@ -351,9 +351,18 @@ impl CommsState {
 
         if !powered {
             self.link_state = LinkState::NoPower;
-            self.snr_db = -30.0;
+            self.snr_db = -40.0;
             self.downlink_kbps = 0.0;
             self.signal_bars = 0;
+            self.dsn.active_station_id = "OFF".to_owned();
+            self.dsn.active_station_name = "Transponder Unpowered".to_owned();
+            self.dsn.active_complex = "NONE".to_owned();
+            self.dsn.any_station_visible = false;
+            self.dsn.snr_db = -40.0;
+            self.dsn.link_margin_db = -40.0;
+            self.dsn.uplink_kbps = 0.0;
+            self.dsn.downlink_kbps = 0.0;
+            self.dsn.rtt_s = self.rtt_s;
             ssr.drain(dt_s, 0.0);
             return;
         }
@@ -362,6 +371,32 @@ impl CommsState {
             self.snr_db = -40.0;
             self.downlink_kbps = 0.0;
             self.signal_bars = 0;
+            let upcoming = if (jd_utc - self.last_handover_jd_utc).abs() > (1800.0 / 86_400.0)
+                || self.dsn.upcoming_handovers.is_empty()
+            {
+                self.last_handover_jd_utc = jd_utc;
+                crate::systems::dsn::predict_handovers(jd_utc, pos_mci, self.band, 4)
+            } else {
+                self.dsn.upcoming_handovers.clone()
+            };
+            self.dsn = crate::systems::dsn::DsnLinkSnapshot {
+                active_station_id: "OCC".to_owned(),
+                active_station_name: "Lunar Occultation".to_owned(),
+                active_complex: "NONE".to_owned(),
+                dish_diameter_m: 0.0,
+                band: self.band,
+                elevation_deg: -90.0,
+                slant_range_m: self.earth_range_m,
+                fspl_db: self.fspl_db,
+                atm_loss_db: 0.0,
+                snr_db: -40.0,
+                link_margin_db: -40.0,
+                uplink_kbps: 0.0,
+                downlink_kbps: 0.0,
+                rtt_s: self.rtt_s,
+                any_station_visible: false,
+                upcoming_handovers: upcoming,
+            };
             ssr.drain(dt_s, 0.0);
             return;
         }
@@ -370,6 +405,8 @@ impl CommsState {
             self.snr_db = 0.0;
             self.downlink_kbps = 0.0;
             self.signal_bars = 1;
+            self.dsn.uplink_kbps = 0.0;
+            self.dsn.downlink_kbps = 0.0;
             ssr.drain(dt_s, 0.0);
             return;
         }

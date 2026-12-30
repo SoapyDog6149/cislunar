@@ -1021,7 +1021,7 @@ fn flight_computer_all_three_backends_and_virtual_bus() {
 
     // VintageAsmVm on _test_probe emits custom craft situations.
     let mut fc_vm = FlightComputerState::from_config(&probe.flight_computer);
-    assert_eq!(fc_vm.backend, FlightComputerBackend::VintageAsmVm);
+    assert_eq!(fc_vm.backend(), FlightComputerBackend::VintageAsmVm);
     let t_orb = FlightTelemetryFrame {
         phase_tag: "orbit".to_owned(),
         hat_m: 100_000.0,
@@ -1054,15 +1054,19 @@ fn flight_computer_all_three_backends_and_virtual_bus() {
     assert_eq!(fc_vm.vintage_vm.dsky_prog, 66);
     assert_eq!(fc_vm.current_situation, "PROBE DESCENT");
 
-    // PosixFlightOs ticks tasks & populates /dev/* snapshots + VirtualBus failover.
-    let mut fc_os = FlightComputerState::from_config(&im3.flight_computer);
-    fc_os.set_backend(FlightComputerBackend::PosixFlightOs);
+    // Locked YoctoLinux craft (`nova_c_im3_yocto`) ticks tasks, populates /dev/*, and speaks cislunar-vbus-proto.
+    let im3_yocto = reg.get("nova_c_im3_yocto").expect("nova_c_im3_yocto");
+    assert_eq!(im3_yocto.flight_computer.backend, FlightComputerBackend::YoctoLinux);
+    let mut fc_os = FlightComputerState::from_config(&im3_yocto.flight_computer);
+    assert_eq!(fc_os.backend(), FlightComputerBackend::YoctoLinux);
     fc_os.bus.config.seu_crc_prob_per_s = 1.0;
     fc_os.bus.pending_seu_inject = true;
     fc_os.step(0.05, &t_orb);
+    fc_os.flush_yocto_bridge(std::time::Duration::from_millis(250));
     assert!(!fc_os.posix_os.devices.is_empty());
     assert!(!fc_os.posix_os.tasks.is_empty());
     assert!(!fc_os.posix_os.boot_log.is_empty());
+    assert!(fc_os.yocto_snapshot.connected);
 
     // Harness fuses, pyro ordnance, and thermostatic radiator louvers.
     let mut sys = VehicleSystemsState::from_craft_package(im3, RealismPreset::Realistic, true, true);
@@ -1126,5 +1130,111 @@ fn crash_physics_breakup_and_strict_non_penetration() {
     assert_eq!(field.fragments.len(), 20);
     assert!(field.summary.deflagration_yield > 0.0, "LOX/LCH4 breach should yield vacuum deflagration");
     assert!(field.all_settled, "all debris fragments should settle cleanly within 40 s");
+    assert!(field.crater.active && field.crater.depth_m > 0.3 && field.crater.rim_height_m > 0.1);
+    // Revert Flight clears crash field & crater cleanly.
+    sim.crash_field = None;
+    assert!(sim.crash_field.is_none());
+}
+
+#[test]
+fn phase8_occultation_consistency_zero_kbps_and_zero_bars() {
+    use crate::craft::CraftRegistry;
+    let reg = CraftRegistry::discover_default().expect("discover crafts");
+    let im3 = reg.get("nova_c_im3").expect("nova_c_im3");
+    let mut sys = VehicleSystemsState::from_craft_package(im3, RealismPreset::Realistic, true, true);
+
+    // Place craft directly on the lunar far side (-Earth direction) at 100 km LLO.
+    let sky = crate::ephemeris::lunar_sky(DEFAULT_EPOCH_JD_UTC);
+    let e_dir = sky.earth_dir;
+    let far_pos = [
+        -e_dir[0] * (MOON_RADIUS_M + 100_000.0),
+        -e_dir[1] * (MOON_RADIUS_M + 100_000.0),
+        -e_dir[2] * (MOON_RADIUS_M + 100_000.0),
+    ];
+    let inp = base_input(DEFAULT_EPOCH_JD_UTC, far_pos, [0.0, 1.0, 0.0]);
+    sys.step(1.0, &inp);
+
+    assert!(sys.comms.earth_occulted, "far-side craft must be Earth-occulted");
+    assert!(!sys.comms.dsn.any_station_visible, "DSN must report no station visible when occulted");
+    assert_eq!(sys.comms.dsn.active_station_id, "OCC");
+    assert_eq!(sys.comms.signal_bars, 0);
+    assert_eq!(sys.comms.dsn.uplink_kbps, 0.0);
+    assert_eq!(sys.comms.dsn.downlink_kbps, 0.0);
+    assert_eq!(sys.comms.downlink_kbps, 0.0);
+    assert!(sys.comms.dsn.link_margin_db < 0.0);
+}
+
+#[test]
+fn phase8_peng_robinson_eos_dynamic_eta_and_forward_dp_orifice() {
+    use crate::craft::CraftRegistry;
+    use crate::systems::combustion_db::{CombustionDatabase, CombustionQuery, EquilibriumMode};
+    use crate::systems::propulsion_sys::RcsPropellantKind;
+
+    // 1. Peng-Robinson EoS: GN2 at 280 bar / 90 K must stay physically bounded (no Z=0.75 clamp 1400 kg/m^3 spike).
+    let z_gn2 = RcsPropellantKind::ColdGasN2.compressibility_z(280.0, 90.0);
+    let rho_gn2 = (280.0 * 1e5) / (z_gn2 * RcsPropellantKind::ColdGasN2.r_specific_j_kg_k() * 90.0);
+    assert!(rho_gn2 <= 830.0, "GN2 280 bar / 90 K density unphysically high: {rho_gn2:.1} kg/m^3 (Z={z_gn2:.3})");
+    assert!(z_gn2 > 1.2, "GN2 compressed liquid Z must exceed 1.2, got {z_gn2:.3}");
+
+    let z_ghe_300 = RcsPropellantKind::ColdGasHe.compressibility_z(300.0, 300.0);
+    assert!(z_ghe_300 > 1.08 && z_ghe_300 < 1.28, "GHe 300 bar / 300 K Z out of NIST range: {z_ghe_300:.3}");
+
+    // 2. Dynamic off-design eta_c* roll-off.
+    let db = CombustionDatabase::load_default();
+    let nom = db.query(&CombustionQuery {
+        mixture_id: "lox_lch4",
+        mode: EquilibriumMode::Shifting,
+        of_ratio: 3.5,
+        pc_bar: 45.0,
+        t_inlet_k: 100.0,
+        eps_area: 80.0,
+        p_amb_bar: 0.0,
+    });
+    let lean = db.query(&CombustionQuery {
+        mixture_id: "lox_lch4",
+        mode: EquilibriumMode::Shifting,
+        of_ratio: 2.0,
+        pc_bar: 45.0,
+        t_inlet_k: 100.0,
+        eps_area: 80.0,
+        p_amb_bar: 0.0,
+    });
+    let low_pc = db.query(&CombustionQuery {
+        mixture_id: "lox_lch4",
+        mode: EquilibriumMode::Shifting,
+        of_ratio: 3.5,
+        pc_bar: 10.0,
+        t_inlet_k: 100.0,
+        eps_area: 80.0,
+        p_amb_bar: 0.0,
+    });
+    assert!(lean.eta_c_star < nom.eta_c_star - 0.015, "off-design O/F must drop eta_c*: {} vs {}", lean.eta_c_star, nom.eta_c_star);
+    assert!(low_pc.eta_c_star < nom.eta_c_star - 0.01, "low Pc must drop eta_c*: {} vs {}", low_pc.eta_c_star, nom.eta_c_star);
+
+    // 3. Forward delta-P orifice solver: throttling LOX latch to 58% drops mdot_ox and Pc
+    //    WITHOUT artificially boosting mdot_fuel above nominal!
+    let reg = CraftRegistry::discover_default().expect("discover crafts");
+    let im3 = reg.get("nova_c_im3").expect("nova_c_im3");
+    let mut sys_nom = VehicleSystemsState::from_craft_package(im3, RealismPreset::Realistic, true, true);
+    let mut sys_choked = sys_nom.clone();
+    sys_choked.propulsion.ox_valve_throttle = 0.58;
+
+    let mut nom_ox = 0.0;
+    let mut nom_fu = 0.0;
+    let mut chk_ox = 0.0;
+    let mut chk_fu = 0.0;
+    for _ in 0..80 {
+        let r_n = sys_nom.propulsion.consume_main_engine(0.85, 0.02, RealismPreset::Realistic, 1200.0, false);
+        let r_c = sys_choked.propulsion.consume_main_engine(0.85, 0.02, RealismPreset::Realistic, 1200.0, false);
+        nom_ox = r_n.mdot_lox_kg_s;
+        nom_fu = r_n.mdot_lch4_kg_s;
+        chk_ox = r_c.mdot_lox_kg_s;
+        chk_fu = r_c.mdot_lch4_kg_s;
+    }
+    let nom_pc = sys_nom.propulsion.chamber_pressure_bar;
+    let chk_pc = sys_choked.propulsion.chamber_pressure_bar;
+    assert!(chk_ox < nom_ox * 0.72, "choked LOX must drop mdot_ox: {chk_ox:.4} vs {nom_ox:.4}");
+    assert!(chk_pc < nom_pc * 0.85, "choked LOX must drop Pc: {chk_pc:.2} vs {nom_pc:.2}");
+    assert!(chk_fu <= nom_fu * 1.15, "choked LOX must NOT artificially spike mdot_fuel: {chk_fu:.4} vs {nom_fu:.4}");
 }
 

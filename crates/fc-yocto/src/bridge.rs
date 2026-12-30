@@ -1,0 +1,589 @@
+//! Non-blocking async host bridge (`YoctoQemuBridge`) connecting Cislunar's 200 Hz simulation
+//! loop to either a live QEMU Yocto ARM64 kernel (`YOCTO-QEMU (LIVE KERNEL)`) or the compiled
+//! `cislunar-fswd` daemon over local TCP loopback (`YOCTO-COMPAT (HOST LOOPBACK)`).
+//!
+//! All socket I/O runs on a dedicated background thread with bounded channels so guest OS
+//! jitter or stalls NEVER block the physics step or render thread.
+
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::fswd::FswDaemon;
+use crate::protocol::{
+    decode_frame, encode_frame, inject_bitflip, read_frame, write_frame, MsgKind, VBusActuatorCmd,
+    VBusFrame, VBusPowerRail, VBusSensorFrame,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum YoctoTransportMode {
+    QemuLiveKernel,
+    HostLoopback,
+}
+
+impl YoctoTransportMode {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::QemuLiveKernel => "YOCTO-QEMU (LIVE KERNEL)",
+            Self::HostLoopback => "YOCTO-COMPAT (HOST LOOPBACK)",
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::QemuLiveKernel => "YOCTO-QEMU",
+            Self::HostLoopback => "YOCTO-COMPAT",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct YoctoBridgeSnapshot {
+    pub mode: YoctoTransportMode,
+    pub connected: bool,
+    pub endpoint: String,
+    pub last_cmd: VBusActuatorCmd,
+    pub frames_tx: u64,
+    pub frames_rx: u64,
+    pub crc_errors: u64,
+    pub tx_overruns: u64,
+    pub watchdog_stalls: u64,
+    pub rtt_us: u32,
+    pub console_lines: Vec<String>,
+}
+
+impl Default for YoctoBridgeSnapshot {
+    fn default() -> Self {
+        Self {
+            mode: YoctoTransportMode::HostLoopback,
+            connected: false,
+            endpoint: String::new(),
+            last_cmd: VBusActuatorCmd {
+                watchdog_ok: true,
+                situation: "ORBITAL COAST".to_owned(),
+                ..Default::default()
+            },
+            frames_tx: 0,
+            frames_rx: 0,
+            crc_errors: 0,
+            tx_overruns: 0,
+            watchdog_stalls: 0,
+            rtt_us: 0,
+            console_lines: Vec::new(),
+        }
+    }
+}
+
+enum BridgeRequest {
+    Sensor {
+        frame: VBusSensorFrame,
+        inject_seu: bool,
+    },
+    PowerRail {
+        powered: bool,
+        bus_mv: u16,
+    },
+    ConsoleCmd(String),
+    Shutdown,
+}
+
+struct SharedState {
+    snap: YoctoBridgeSnapshot,
+    console_ring: VecDeque<String>,
+    pending_frames: u32,
+}
+
+impl SharedState {
+    fn push_console(&mut self, line: String) {
+        if self.console_ring.len() >= 48 {
+            self.console_ring.pop_front();
+        }
+        self.console_ring.push_back(line);
+        self.snap.console_lines = self.console_ring.iter().cloned().collect();
+    }
+}
+
+/// Non-blocking IPC bridge to a Yocto Linux `cislunar-fswd` guest.
+pub struct YoctoQemuBridge {
+    mode: YoctoTransportMode,
+    tx: SyncSender<BridgeRequest>,
+    shared: Arc<Mutex<SharedState>>,
+    shutdown: Arc<AtomicBool>,
+    io_thread: Option<JoinHandle<()>>,
+    loopback_thread: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for YoctoQemuBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("YoctoQemuBridge")
+            .field("mode", &self.mode)
+            .finish()
+    }
+}
+
+impl YoctoQemuBridge {
+    /// Start the bridge. If `explicit_addr` or `CISLUNAR_YOCTO_ADDR` points to a reachable
+    /// QEMU `virtio-serial` / TCP chardev endpoint, attaches in [`YoctoTransportMode::QemuLiveKernel`].
+    /// Otherwise starts an authentic local TCP loopback running the exact same [`FswDaemon`]
+    /// over `cislunar-vbus-proto` and badges itself [`YoctoTransportMode::HostLoopback`].
+    pub fn start(hostname: &str, explicit_addr: Option<&str>) -> std::io::Result<Self> {
+        let env_addr = std::env::var("CISLUNAR_YOCTO_ADDR").ok();
+        let target_addr = explicit_addr
+            .map(str::to_owned)
+            .or(env_addr)
+            .filter(|s| !s.trim().is_empty());
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut loopback_thread = None;
+        let (mode, endpoint, stream) = if let Some(addr) = target_addr {
+            match TcpStream::connect_timeout(
+                &addr.parse().map_err(|e| {
+                    std::io::Error::new(ErrorKind::InvalidInput, format!("bad yocto addr {addr}: {e}"))
+                })?,
+                Duration::from_millis(250),
+            ) {
+                Ok(s) => (YoctoTransportMode::QemuLiveKernel, addr, s),
+                Err(_) => {
+                    let (ep, s, handle) = spawn_loopback_daemon(hostname, Arc::clone(&shutdown))?;
+                    loopback_thread = Some(handle);
+                    (YoctoTransportMode::HostLoopback, ep, s)
+                }
+            }
+        } else {
+            let (ep, s, handle) = spawn_loopback_daemon(hostname, Arc::clone(&shutdown))?;
+            loopback_thread = Some(handle);
+            (YoctoTransportMode::HostLoopback, ep, s)
+        };
+
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(40)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(40)));
+
+        let mut init_ring = VecDeque::with_capacity(48);
+        init_ring.push_back(format!(
+            "[ttyAMA0] {} connected -> {}",
+            mode.badge(),
+            endpoint
+        ));
+        if mode == YoctoTransportMode::HostLoopback {
+            init_ring.push_back(
+                "[ttyAMA0] qemu-system-aarch64 not attached; running cislunar-fswd over local vbus TCP".to_owned(),
+            );
+        }
+        let init_lines: Vec<String> = init_ring.iter().cloned().collect();
+        let shared = Arc::new(Mutex::new(SharedState {
+            snap: YoctoBridgeSnapshot {
+                mode,
+                connected: true,
+                endpoint: endpoint.clone(),
+                console_lines: init_lines,
+                ..Default::default()
+            },
+            console_ring: init_ring,
+            pending_frames: 0,
+        }));
+
+        // Bounded queue prevents unbounded backlog if guest stalls.
+        let (tx, rx) = mpsc::sync_channel::<BridgeRequest>(16);
+        let shared_bg = Arc::clone(&shared);
+        let shutdown_bg = Arc::clone(&shutdown);
+
+        let io_thread = thread::Builder::new()
+            .name("cislunar-yocto-vbus".to_owned())
+            .spawn(move || {
+                run_bridge_io(stream, rx, shared_bg, shutdown_bg);
+            })?;
+
+        // Kick an initial `dmesg` so the console immediately shows authentic daemon boot output.
+        let _ = tx.try_send(BridgeRequest::ConsoleCmd("dmesg".to_owned()));
+
+        Ok(Self {
+            mode,
+            tx,
+            shared,
+            shutdown,
+            io_thread: Some(io_thread),
+            loopback_thread,
+        })
+    }
+
+    pub fn mode(&self) -> YoctoTransportMode {
+        self.mode
+    }
+
+    /// Non-blocking enqueue of a sensor frame onto the virtual bus.
+    /// Returns `false` if the bounded ring is saturated (overrun counted, never blocks).
+    pub fn try_send_sensor(&self, frame: VBusSensorFrame, inject_seu: bool) -> bool {
+        match self.tx.try_send(BridgeRequest::Sensor { frame, inject_seu }) {
+            Ok(()) => {
+                if let Ok(mut g) = self.shared.try_lock() {
+                    g.pending_frames = g.pending_frames.saturating_add(1);
+                }
+                true
+            }
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                if let Ok(mut g) = self.shared.try_lock() {
+                    g.snap.tx_overruns = g.snap.tx_overruns.saturating_add(1);
+                }
+                false
+            }
+        }
+    }
+
+    /// Non-blocking EPS power-rail change notification (triggers guest halt / cold reboot).
+    pub fn send_power_rail(&self, powered: bool, bus_mv: u16) {
+        let _ = self.tx.try_send(BridgeRequest::PowerRail { powered, bus_mv });
+    }
+
+    /// Non-blocking serial console command (`ps`, `uptime`, `dmesg`, `ls /dev/cislunar`, `fswctl status`, `reboot`, ...).
+    pub fn send_console_command(&self, cmd: &str) {
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.shared.lock() {
+            g.push_console(format!("root@cislunar-fcc:~# {trimmed}"));
+            g.pending_frames = g.pending_frames.saturating_add(1);
+        }
+        let _ = self.tx.try_send(BridgeRequest::ConsoleCmd(trimmed.to_owned()));
+    }
+
+    /// Read latest non-blocking snapshot for 200 Hz simulation / UI rendering.
+    pub fn snapshot(&self) -> YoctoBridgeSnapshot {
+        match self.shared.lock() {
+            Ok(g) => g.snap.clone(),
+            Err(p) => p.into_inner().snap.clone(),
+        }
+    }
+
+    /// Test/capture helper: wait briefly until queued frames have been acknowledged by the daemon.
+    pub fn flush_wait(&self, timeout: Duration) {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if let Ok(g) = self.shared.lock() {
+                if g.pending_frames == 0 {
+                    return;
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+impl Drop for YoctoQemuBridge {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        let _ = self.tx.try_send(BridgeRequest::Shutdown);
+        if let Some(h) = self.io_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.loopback_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn spawn_loopback_daemon(
+    hostname: &str,
+    shutdown: Arc<AtomicBool>,
+) -> std::io::Result<(String, TcpStream, JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let local_addr = listener.local_addr()?;
+    let host_name = hostname.to_owned();
+
+    let handle = thread::Builder::new()
+        .name("cislunar-fswd-loopback".to_owned())
+        .spawn(move || {
+            let _ = listener.set_nonblocking(false);
+            if let Ok((mut srv_stream, _)) = listener.accept() {
+                let _ = srv_stream.set_nodelay(true);
+                let _ = srv_stream.set_read_timeout(Some(Duration::from_millis(50)));
+                serve_daemon_stream(&mut srv_stream, &host_name, false, &shutdown);
+            }
+        })?;
+
+    let client = TcpStream::connect(local_addr)?;
+    Ok((local_addr.to_string(), client, handle))
+}
+
+/// Core framing server loop shared by both host-loopback and the standalone `cislunar-fswd` binary.
+pub fn serve_daemon_stream<S: Read + Write>(
+    stream: &mut S,
+    hostname: &str,
+    is_live_qemu: bool,
+    shutdown: &AtomicBool,
+) {
+    let mut daemon = FswDaemon::new(hostname, is_live_qemu);
+    let mut rx_buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 1024];
+
+    while !shutdown.load(Ordering::Relaxed) {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                rx_buf.extend_from_slice(&tmp[..n]);
+                process_rx_buffer(&mut rx_buf, stream, &mut daemon);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn process_rx_buffer<W: Write>(rx_buf: &mut Vec<u8>, stream: &mut W, daemon: &mut FswDaemon) {
+    loop {
+        if rx_buf.len() < 24 {
+            return;
+        }
+        // Resync on magic header if corrupted bytes preceded a valid frame.
+        if &rx_buf[0..4] != b"CSLV" {
+            if let Some(pos) = rx_buf.windows(4).position(|w| w == b"CSLV") {
+                rx_buf.drain(..pos);
+            } else {
+                rx_buf.clear();
+                return;
+            }
+            if rx_buf.len() < 24 {
+                return;
+            }
+        }
+
+        match decode_frame(rx_buf) {
+            Ok((frame, consumed)) => {
+                rx_buf.drain(..consumed);
+                handle_daemon_frame(frame, stream, daemon);
+            }
+            Err(crate::protocol::FrameError::Truncated { .. }) => return,
+            Err(crate::protocol::FrameError::CrcMismatch { .. }) => {
+                // Consume the corrupt frame length if payload_len is sane, and log CRC error.
+                let plen = u16::from_le_bytes([rx_buf[18], rx_buf[19]]) as usize;
+                let total = (20 + plen + 4).min(rx_buf.len());
+                rx_buf.drain(..total);
+                daemon.on_crc_error();
+                let resp = VBusFrame {
+                    kind: MsgKind::SeuFaultEvent,
+                    seq: daemon.crc_errors as u32,
+                    timestamp_ms: (daemon.uptime_s * 1000.0) as u64,
+                    payload: format!("CRC-32 mismatch #{}; packet rejected", daemon.crc_errors)
+                        .into_bytes(),
+                };
+                let _ = write_frame(stream, &resp);
+            }
+            Err(_) => {
+                rx_buf.drain(..1);
+            }
+        }
+    }
+}
+
+fn handle_daemon_frame<W: Write>(frame: VBusFrame, stream: &mut W, daemon: &mut FswDaemon) {
+    match frame.kind {
+        MsgKind::SensorFrame => {
+            if let Ok(sensor) = VBusSensorFrame::from_bytes(&frame.payload) {
+                let cmd = daemon.step_sensor(frame.seq, &sensor);
+                let out = VBusFrame {
+                    kind: MsgKind::ActuatorCmd,
+                    seq: frame.seq,
+                    timestamp_ms: frame.timestamp_ms,
+                    payload: cmd.to_bytes(),
+                };
+                let _ = write_frame(stream, &out);
+            }
+        }
+        MsgKind::PowerRailEvent => {
+            if let Ok(pr) = VBusPowerRail::from_bytes(&frame.payload) {
+                if let Some(msg) = daemon.on_power_rail(pr.powered, pr.bus_mv) {
+                    let out = VBusFrame {
+                        kind: MsgKind::ConsoleOutput,
+                        seq: frame.seq,
+                        timestamp_ms: frame.timestamp_ms,
+                        payload: msg.into_bytes(),
+                    };
+                    let _ = write_frame(stream, &out);
+                }
+                let ack = VBusFrame {
+                    kind: MsgKind::ActuatorCmd,
+                    seq: frame.seq,
+                    timestamp_ms: frame.timestamp_ms,
+                    payload: daemon.last_cmd.to_bytes(),
+                };
+                let _ = write_frame(stream, &ack);
+            }
+        }
+        MsgKind::ConsoleInput => {
+            let cmd = String::from_utf8_lossy(&frame.payload);
+            let lines = daemon.exec_console_command(&cmd);
+            let joined = lines.join("\n");
+            let out = VBusFrame {
+                kind: MsgKind::ConsoleOutput,
+                seq: frame.seq,
+                timestamp_ms: frame.timestamp_ms,
+                payload: joined.into_bytes(),
+            };
+            let _ = write_frame(stream, &out);
+        }
+        MsgKind::Heartbeat => {
+            let out = VBusFrame {
+                kind: MsgKind::Heartbeat,
+                seq: frame.seq,
+                timestamp_ms: frame.timestamp_ms,
+                payload: b"OK".to_vec(),
+            };
+            let _ = write_frame(stream, &out);
+        }
+        _ => {}
+    }
+}
+
+fn run_bridge_io(
+    mut stream: TcpStream,
+    rx: mpsc::Receiver<BridgeRequest>,
+    shared: Arc<Mutex<SharedState>>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut seq: u32 = 0;
+    while !shutdown.load(Ordering::Relaxed) {
+        let req = match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(r) => r,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+
+        match req {
+            BridgeRequest::Shutdown => break,
+            BridgeRequest::Sensor { frame, inject_seu } => {
+                seq = seq.wrapping_add(1);
+                let t0 = Instant::now();
+                let vframe = VBusFrame {
+                    kind: MsgKind::SensorFrame,
+                    seq,
+                    timestamp_ms: (frame.sim_time_s * 1000.0).max(0.0) as u64,
+                    payload: frame.to_bytes(),
+                };
+                let mut wire = match encode_frame(&vframe) {
+                    Ok(w) => w,
+                    Err(_) => continue,
+                };
+                if inject_seu {
+                    inject_bitflip(&mut wire, 24, 3);
+                }
+                let write_ok = stream.write_all(&wire).and_then(|_| stream.flush()).is_ok();
+                if !write_ok {
+                    if let Ok(mut g) = shared.lock() {
+                        g.snap.connected = false;
+                        g.snap.watchdog_stalls = g.snap.watchdog_stalls.saturating_add(1);
+                        g.snap.last_cmd.watchdog_ok = false;
+                        g.pending_frames = g.pending_frames.saturating_sub(1);
+                    }
+                    continue;
+                }
+                if let Ok(mut g) = shared.lock() {
+                    g.snap.frames_tx = g.snap.frames_tx.saturating_add(1);
+                }
+                match read_frame(&mut stream) {
+                    Ok(resp) => {
+                        let rtt_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                        if let Ok(mut g) = shared.lock() {
+                            g.snap.rtt_us = rtt_us;
+                            g.pending_frames = g.pending_frames.saturating_sub(1);
+                            match resp.kind {
+                                MsgKind::ActuatorCmd => {
+                                    if let Ok(cmd) = VBusActuatorCmd::from_bytes(&resp.payload) {
+                                        g.snap.frames_rx = g.snap.frames_rx.saturating_add(1);
+                                        g.snap.last_cmd = cmd;
+                                    }
+                                }
+                                MsgKind::SeuFaultEvent => {
+                                    g.snap.crc_errors = g.snap.crc_errors.saturating_add(1);
+                                    let note = String::from_utf8_lossy(&resp.payload).into_owned();
+                                    g.push_console(format!("[vbus] {note}"));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        if let Ok(mut g) = shared.lock() {
+                            g.snap.watchdog_stalls = g.snap.watchdog_stalls.saturating_add(1);
+                            g.snap.last_cmd.watchdog_ok = false;
+                            g.pending_frames = g.pending_frames.saturating_sub(1);
+                        }
+                    }
+                }
+            }
+            BridgeRequest::PowerRail { powered, bus_mv } => {
+                seq = seq.wrapping_add(1);
+                let vframe = VBusFrame {
+                    kind: MsgKind::PowerRailEvent,
+                    seq,
+                    timestamp_ms: 0,
+                    payload: VBusPowerRail { powered, bus_mv }.to_bytes(),
+                };
+                if write_frame(&mut stream, &vframe).is_ok() {
+                    // Daemon emits optional ConsoleOutput + ActuatorCmd ack.
+                    for _ in 0..2 {
+                        match read_frame(&mut stream) {
+                            Ok(resp) if resp.kind == MsgKind::ConsoleOutput => {
+                                let text = String::from_utf8_lossy(&resp.payload);
+                                if let Ok(mut g) = shared.lock() {
+                                    for line in text.lines() {
+                                        g.push_console(line.to_owned());
+                                    }
+                                }
+                            }
+                            Ok(resp) if resp.kind == MsgKind::ActuatorCmd => {
+                                if let Ok(cmd) = VBusActuatorCmd::from_bytes(&resp.payload) {
+                                    if let Ok(mut g) = shared.lock() {
+                                        g.snap.last_cmd = cmd;
+                                    }
+                                }
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+            BridgeRequest::ConsoleCmd(cmd) => {
+                seq = seq.wrapping_add(1);
+                let vframe = VBusFrame {
+                    kind: MsgKind::ConsoleInput,
+                    seq,
+                    timestamp_ms: 0,
+                    payload: cmd.into_bytes(),
+                };
+                if write_frame(&mut stream, &vframe).is_ok() {
+                    if let Ok(resp) = read_frame(&mut stream) {
+                        if resp.kind == MsgKind::ConsoleOutput {
+                            let text = String::from_utf8_lossy(&resp.payload);
+                            if let Ok(mut g) = shared.lock() {
+                                for line in text.lines() {
+                                    g.push_console(line.to_owned());
+                                }
+                                g.pending_frames = g.pending_frames.saturating_sub(1);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if let Ok(mut g) = shared.lock() {
+                    g.pending_frames = g.pending_frames.saturating_sub(1);
+                }
+            }
+        }
+    }
+}

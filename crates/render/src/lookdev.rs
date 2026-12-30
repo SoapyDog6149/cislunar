@@ -54,6 +54,10 @@ struct FrameUniforms {
     tor_residency_hi: [[u32; 4]; 9],
     /// Velocity-led toroidal cache focus point (xyz = world pos, w = 1.0 when active; else camera).
     tor_focus_world_f32: [f32; 4],
+    /// Phase 8 dynamic impact crater (all zero when intact / llo parity).
+    crash_crater_center_cam: [f32; 4],
+    crash_crater_params: [f32; 4],
+    crash_crater_dir: [f32; 4],
 }
 
 #[repr(C)]
@@ -1839,6 +1843,9 @@ pub struct LookdevSession {
     gimbal_collar_gpu_mesh: Option<GpuMesh>,
     tvc_struts_gpu_mesh: Option<GpuMesh>,
     cached_lander_split: Option<(Vec<crate::mesh::CpuMesh>, Option<crate::mesh::CpuMesh>)>,
+    cached_debris_meshes: Option<Vec<crate::lander::DebrisMeshGroup>>,
+    craft_debris_groups: Vec<sim::craft::DebrisGroupDef>,
+    craft_body_origin_y_m: f64,
     glow_gpu_mesh: Option<GpuMesh>,
     plume_gpu_mesh: Option<GpuMesh>,
     glow_mat_ubuf: wgpu::Buffer,
@@ -2960,6 +2967,9 @@ impl LookdevSession {
             gimbal_collar_gpu_mesh: None,
             tvc_struts_gpu_mesh: None,
             cached_lander_split: None,
+            cached_debris_meshes: None,
+            craft_debris_groups: Vec::new(),
+            craft_body_origin_y_m: 2.08,
             glow_gpu_mesh: None,
             plume_gpu_mesh: None,
             glow_mat_ubuf,
@@ -2977,10 +2987,13 @@ impl LookdevSession {
         })
     }
 
-    /// Override RCS jet & PRV vent emitters directly from a validated `CraftPackage`.
+    /// Override RCS jet, PRV vent emitters, and real-mesh debris groups from a validated `CraftPackage`.
     pub fn set_craft_hardpoint_mounts(&mut self, pkg: &sim::craft::CraftPackage) {
         self.craft_rcs_mounts = plume::rcs_mounts_from_craft(pkg);
         self.craft_prv_vents = plume::vent_mounts_from_craft(pkg);
+        self.craft_debris_groups = pkg.manifest.debris_groups.clone();
+        self.craft_body_origin_y_m = pkg.manifest.body_origin_y_m;
+        self.cached_debris_meshes = None;
     }
 
     /// Set optional post-crash debris & vacuum deflagration render state (`None` for normal flight).
@@ -3735,6 +3748,9 @@ impl LookdevSession {
         tor_residency: [[0xFFFF_FFFF; 4]; 9],
         tor_residency_hi: [[0xFFFF_FFFF; 4]; 9],
         tor_focus_world_f32: [0.0; 4],
+        crash_crater_center_cam: [0.0; 4],
+        crash_crater_params: [0.0; 4],
+        crash_crater_dir: [0.0; 4],
     };
 
 
@@ -5520,165 +5536,123 @@ impl LookdevSession {
             }
 
             if let Some(ref crash_st) = self.crash_render {
-                // Draw ballistic rigid-body debris fragments with strict non-penetration positions.
-                let unit_box = |id: &str, half: [f64; 3], pos_mci: [f64; 3], quat: [f64; 4]| -> (Vec<Vertex>, Vec<u32>) {
-                    let _ = id;
-                    let (hx, hy, hz) = (half[0] as f32, half[1] as f32, half[2] as f32);
-                    let corners = [
-                        [-hx, -hy, -hz], [ hx, -hy, -hz], [ hx,  hy, -hz], [-hx,  hy, -hz],
-                        [-hx, -hy,  hz], [ hx, -hy,  hz], [ hx,  hy,  hz], [-hx,  hy,  hz],
+                // Phase 8: Dynamic impact crater bowl + raised rim + velocity-aligned ray decal
+                // (strictly gated off when crash_render is None / llo parity).
+                let cr = &crash_st.field.crater;
+                if cr.active && cr.radius_m > 0.05 {
+                    uniforms.crash_crater_center_cam = [
+                        (cr.center_mci[0] - eye_out.x) as f32,
+                        (cr.center_mci[1] - eye_out.y) as f32,
+                        (cr.center_mci[2] - eye_out.z) as f32,
+                        1.0,
                     ];
-                    let faces: [([usize; 4], [f32; 3]); 6] = [
-                        ([0, 3, 2, 1], [0.0, 0.0, -1.0]),
-                        ([4, 5, 6, 7], [0.0, 0.0,  1.0]),
-                        ([0, 1, 5, 4], [0.0, -1.0, 0.0]),
-                        ([2, 3, 7, 6], [0.0,  1.0, 0.0]),
-                        ([0, 4, 7, 3], [-1.0, 0.0, 0.0]),
-                        ([1, 2, 6, 5], [ 1.0, 0.0, 0.0]),
+                    uniforms.crash_crater_params = [
+                        cr.radius_m as f32,
+                        cr.depth_m as f32,
+                        cr.rim_height_m as f32,
+                        cr.scorch_strength as f32,
                     ];
-                    let qrot = |v: [f32; 3]| -> [f32; 3] {
-                        let [qw, qx, qy, qz] = [quat[0] as f32, quat[1] as f32, quat[2] as f32, quat[3] as f32];
-                        let tx = 2.0 * (qy * v[2] - qz * v[1]);
-                        let ty = 2.0 * (qz * v[0] - qx * v[2]);
-                        let tz = 2.0 * (qx * v[1] - qy * v[0]);
-                        [
-                            v[0] + qw * tx + (qy * tz - qz * ty),
-                            v[1] + qw * ty + (qz * tx - qx * tz),
-                            v[2] + qw * tz + (qx * ty - qy * tx),
-                        ]
+                    uniforms.crash_crater_dir = [
+                        cr.vel_dir_mci[0] as f32,
+                        cr.vel_dir_mci[1] as f32,
+                        cr.vel_dir_mci[2] as f32,
+                        cr.asymmetry as f32,
+                    ];
+                }
+
+                // Partition real model.gltf triangles once into structural debris groups preserving
+                // exact PBR textures, Kapton foil, solar arrays, and decals (ZERO primitive cubes).
+                if self.cached_debris_meshes.is_none() {
+                    self.cached_debris_meshes = Some(lander.partition_debris_meshes(
+                        &self.craft_debris_groups,
+                        self.craft_body_origin_y_m,
+                    ));
+                }
+                let debris_groups = self.cached_debris_meshes.as_ref().unwrap();
+
+                let qrot = |quat: [f64; 4], v: [f32; 3]| -> [f32; 3] {
+                    let [qw, qx, qy, qz] = [
+                        quat[0] as f32,
+                        quat[1] as f32,
+                        quat[2] as f32,
+                        quat[3] as f32,
+                    ];
+                    let tx = 2.0 * (qy * v[2] - qz * v[1]);
+                    let ty = 2.0 * (qz * v[0] - qx * v[2]);
+                    let tz = 2.0 * (qx * v[1] - qy * v[0]);
+                    [
+                        v[0] + qw * tx + (qy * tz - qz * ty),
+                        v[1] + qw * ty + (qz * tx - qx * tz),
+                        v[2] + qw * tz + (qx * ty - qy * tx),
+                    ]
+                };
+
+                // Batch transformed debris triangles by real material (`M-1_A`, `M-1_B`, ...).
+                let mut by_mat: std::collections::BTreeMap<String, (Vec<Vertex>, Vec<u32>)> =
+                    std::collections::BTreeMap::new();
+                let anchor_mci = crash_st.field.summary.impact_pos_mci;
+                let mut max_scatter_m = 28.0_f32;
+                for (fi, frag) in crash_st.field.fragments.iter().enumerate() {
+                    let dx_a = (frag.pos_mci[0] - anchor_mci[0]) as f32;
+                    let dy_a = (frag.pos_mci[1] - anchor_mci[1]) as f32;
+                    let dz_a = (frag.pos_mci[2] - anchor_mci[2]) as f32;
+                    max_scatter_m = max_scatter_m.max((dx_a * dx_a + dy_a * dy_a + dz_a * dz_a).sqrt() + 6.0);
+
+                    let grp = debris_groups
+                        .iter()
+                        .find(|g| g.id == frag.mesh_group_id || g.id == frag.id)
+                        .or_else(|| debris_groups.get(fi % debris_groups.len().max(1)));
+                    let Some(grp) = grp else {
+                        continue;
                     };
-                    let mut verts = Vec::with_capacity(24);
-                    let mut idxs = Vec::with_capacity(36);
-                    for (fi, (fc, fnrm)) in faces.iter().enumerate() {
-                        let base = (fi * 4) as u32;
-                        let wn = qrot(*fnrm);
-                        for &ci in fc {
-                            let wp = qrot(corners[ci]);
-                            verts.push(Vertex {
-                                position: [
-                                    (pos_mci[0] - eye_out.x) as f32 + wp[0],
-                                    (pos_mci[1] - eye_out.y) as f32 + wp[1],
-                                    (pos_mci[2] - eye_out.z) as f32 + wp[2],
-                                ],
+                    let cx = (frag.pos_mci[0] - eye_out.x) as f32;
+                    let cy = (frag.pos_mci[1] - eye_out.y) as f32;
+                    let cz = (frag.pos_mci[2] - eye_out.z) as f32;
+                    for sm in &grp.sub_meshes {
+                        let entry = by_mat
+                            .entry(sm.material.clone())
+                            .or_insert_with(|| (Vec::new(), Vec::new()));
+                        let base = entry.0.len() as u32;
+                        entry.0.reserve(sm.vertices.len());
+                        for v in &sm.vertices {
+                            let wp = qrot(frag.quat, v.position);
+                            let wn = qrot(frag.quat, v.normal);
+                            entry.0.push(Vertex {
+                                position: [cx + wp[0], cy + wp[1], cz + wp[2]],
                                 normal: wn,
-                                uv: [0.35, 0.35],
+                                uv: v.uv,
                             });
                         }
-                        idxs.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+                        entry.1.extend(sm.indices.iter().map(|&ix| ix + base));
                     }
-                    (verts, idxs)
-                };
-                let mut dv = Vec::new();
-                let mut di = Vec::new();
-                for frag in &crash_st.field.fragments {
-                    let base = dv.len() as u32;
-                    let (fv, fi) = unit_box(&frag.id, frag.half_extents_m, frag.pos_mci, frag.quat);
-                    dv.extend(fv);
-                    di.extend(fi.into_iter().map(|ix| ix + base));
                 }
-                if !di.is_empty() {
+
+                for (mat_name, (dv, di)) in by_mat {
+                    if di.is_empty() {
+                        continue;
+                    }
                     let mesh = GpuMesh::upload(device, &dv, &di);
                     let bg = material_bgs
-                        .get("M-1_A")
+                        .get(&mat_name)
+                        .or_else(|| material_bgs.get("M-1_A"))
                         .or_else(|| material_bgs.get("fallback"))
                         .expect("fallback")
                         .clone();
-                    draws.push(DrawItem { mesh, bind_group: bg, role: DrawRole::Other });
-                }
-                // Brief vacuum kinetic flash / LOX-LCH4 deflagration shell + ballistic regolith ejecta curtain.
-                let el = crash_st.field.elapsed_s as f32;
-                let anchor = crash_st.field.summary.impact_pos_mci;
-                let up_a = crash_st.field.summary.impact_up_mci;
-                let deflag = crash_st.field.summary.deflagration_yield as f32;
-                let mut draw_shell = |center: [f64; 3], rad: f32, r: f32, g: f32, b: f32, a: f32| {
-                    if a <= 0.01 || rad <= 0.05 { return; }
-                    let mut sv = Vec::new();
-                    let mut si = Vec::new();
-                    let (stacks, slices) = (10u32, 20u32);
-                    let cc = [
-                        (center[0] - eye_out.x) as f32,
-                        (center[1] - eye_out.y) as f32,
-                        (center[2] - eye_out.z) as f32,
-                    ];
-                    let fwd = Vec3::from_array(cc).normalize_or(Vec3::NEG_Z);
-                    let hint = if fwd.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
-                    let right = hint.cross(fwd).normalize_or(Vec3::X);
-                    let up_s = fwd.cross(right).normalize_or(Vec3::Y);
-                    for st in 0..=stacks {
-                        let phi = (st as f32 / stacks as f32) * std::f32::consts::PI;
-                        for sl in 0..=slices {
-                            let th = (sl as f32 / slices as f32) * std::f32::consts::TAU;
-                            let n_dir = Vec3::new(phi.sin() * th.cos(), phi.cos(), phi.sin() * th.sin());
-                            let u = 0.5 + 0.5 * n_dir.dot(right);
-                            let v = 0.5 + 0.5 * n_dir.dot(up_s);
-                            sv.push(Vertex {
-                                position: [
-                                    cc[0] + n_dir.x * rad,
-                                    cc[1] + n_dir.y * rad,
-                                    cc[2] + n_dir.z * rad,
-                                ],
-                                normal: [1.0, 0.0, 0.0],
-                                uv: [u, v],
-                            });
-                        }
-                    }
-                    let stride = slices + 1;
-                    for st in 0..stacks {
-                        for sl in 0..slices {
-                            let i0 = st * stride + sl;
-                            let i1 = i0 + 1;
-                            let i2 = i0 + stride;
-                            let i3 = i2 + 1;
-                            si.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
-                        }
-                    }
-                    let mut m_u = MaterialUniforms::plume();
-                    m_u.lighting_mode = 4.0;
-                    m_u.plume_origin_cam = cc;
-                    m_u.plume_axis_cam = [r, g, b];
-                    m_u.plume_length_m = rad.max(0.2);
-                    m_u.plume_exit_radius_m = rad.max(0.2);
-                    m_u.plume_throttle = a.clamp(0.0, 1.0);
-                    m_u.plume_tan_theta = (a * 1.4).clamp(0.0, 1.0);
-                    let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("crash_shell_mat"),
-                        contents: bytemuck::bytes_of(&m_u),
-                        usage: wgpu::BufferUsages::UNIFORM,
+                    draws.push(DrawItem {
+                        mesh,
+                        bind_group: bg,
+                        role: DrawRole::Other,
                     });
-                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("crash_shell_bg"),
-                        layout: &self.tex_bgl,
-                        entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.plume_albedo_view) },
-                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                            wgpu::BindGroupEntry { binding: 2, resource: ubuf.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.detail_neutral) },
-                            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.metallic_zero) },
-                            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.roughness_half) },
-                            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.normal_flat) },
-                        ],
-                    });
-                    let mesh = GpuMesh::upload(device, &sv, &si);
-                    draws.push(DrawItem { mesh, bind_group: bg, role: DrawRole::Plume });
-                };
-                if el < 0.18 {
-                    let f = 1.0 - el / 0.18;
-                    draw_shell(anchor, 0.9 + el * 14.0, 1.0, 0.92, 0.72, f * 0.95);
-                } else if deflag > 0.01 && el < 0.65 {
-                    let f = (1.0 - (el - 0.18) / 0.47).max(0.0) * deflag;
-                    draw_shell(anchor, 1.4 + (el - 0.18) * 11.5, 1.0, 0.52, 0.16, f * 0.85);
                 }
-                // Ballistic regolith ejecta / bounce puffs (short vacuum arcs)
-                for puff in crash_st.field.dust_puffs.iter().take(6) {
-                    let fade = (1.0 - puff.age_s / puff.max_age_s).clamp(0.0, 1.0);
-                    let lift = (puff.age_s * 1.8).min(3.5) as f64;
-                    let c = [
-                        puff.pos_mci[0] + up_a[0] * lift,
-                        puff.pos_mci[1] + up_a[1] * lift,
-                        puff.pos_mci[2] + up_a[2] * lift,
-                    ];
-                    draw_shell(c, puff.scale_m * (0.55 + puff.age_s * 0.85), 0.72, 0.68, 0.62, fade * 0.28);
-                }
+
+                // Anchor shadow cascade 0 directly on the impact crater & debris scatter field so
+                // every fragment casts attached, sun-accurate shadows (zero detached silhouettes).
+                let anchor_cam = Vec3::new(
+                    (anchor_mci[0] - eye_out.x) as f32,
+                    (anchor_mci[1] - eye_out.y) as f32,
+                    (anchor_mci[2] - eye_out.z) as f32,
+                );
+                shadow_volume = Some((anchor_cam, max_scatter_m.clamp(28.0, 68.0)));
                 timings.lander_ms = 0.0;
             } else {
             if self.cached_lander_split.is_none() {
@@ -6324,13 +6298,69 @@ impl LookdevSession {
             None
         };
 
-        // Phase 4A/5: Vacuum lunar PSI dust + far-field plume + RCS gas jets + PRV boiloff wisps + EPS beacon
-        // (strictly gated off in llo/Orbital/EarthLimb so parity renders remain bit-identical).
+        // Phase 4A/5/8: Vacuum lunar PSI dust + far-field plume + RCS gas jets + PRV boiloff wisps
+        // + ballistic crash ejecta curtain (strictly gated off in llo/Orbital/EarthLimb).
         let pri_dust_draw = if is_llo_parity
-            || self.crash_render.is_some()
             || matches!(req.view, LookdevView::Orbital | LookdevView::EarthLimb)
         {
             None
+        } else if let Some(ref crash_st) = self.crash_render {
+            let f = &crash_st.field;
+            let anchor_cam = Vec3::new(
+                (f.summary.impact_pos_mci[0] - eye_out.x) as f32,
+                (f.summary.impact_pos_mci[1] - eye_out.y) as f32,
+                (f.summary.impact_pos_mci[2] - eye_out.z) as f32,
+            );
+            let up_v = Vec3::new(
+                f.summary.impact_up_mci[0] as f32,
+                f.summary.impact_up_mci[1] as f32,
+                f.summary.impact_up_mci[2] as f32,
+            )
+            .normalize_or(Vec3::Y);
+            let vel_dir = Vec3::new(
+                f.crater.vel_dir_mci[0] as f32,
+                f.crater.vel_dir_mci[1] as f32,
+                f.crater.vel_dir_mci[2] as f32,
+            )
+            .normalize_or(Vec3::X);
+            let particle_budget = match settings.tier {
+                crate::QualityTier::Low => 1500,
+                crate::QualityTier::Medium => 2400,
+                crate::QualityTier::High => 3400,
+                crate::QualityTier::Ultra => 4000,
+            };
+            let state = crate::pri_dust::PriDustState {
+                hat_m: 1000.0,
+                throttle: 0.0,
+                thrust_n: 0.0,
+                nozzle_origin_cam: anchor_cam,
+                thrust_dir_world: -up_v,
+                hit_point_cam: anchor_cam,
+                hit_normal: up_v,
+                sun_dir,
+                exposure: -1.0_f32,
+                ambient,
+                time_since_cutoff_s: 10.0,
+                pad_contact_load_n: 0.0,
+                sim_time_s: f.elapsed_s as f32,
+                lander_origin_cam: anchor_cam,
+                lander_up: up_v,
+                rcs_jets: Vec::new(),
+                prv_vents: Vec::new(),
+                beacons: Vec::new(),
+                crash_ejecta: Some(crate::pri_dust::CrashEjectaVisual {
+                    anchor_cam,
+                    up_world: up_v,
+                    vel_dir_world: vel_dir,
+                    elapsed_s: f.elapsed_s as f32,
+                    energy_kj: f.summary.impact_energy_kj as f32,
+                    deflagration_yield: f.summary.deflagration_yield as f32,
+                    crater_radius_m: f.crater.radius_m as f32,
+                    asymmetry: f.crater.asymmetry as f32,
+                    particle_budget,
+                }),
+            };
+            self.pri_dust_renderer.prepare_frame(device, queue, view_proj, &state)
         } else if let Some(ref sp) = req.live_sim_pose {
             let need_prv = sp.prv_vent_intensity > 0.01 && self.runtime_settings.fx_psi_dust;
             let need_beacon = sp.beacon_enabled && sp.bus_power_level > 0.02;
@@ -6465,6 +6495,7 @@ impl LookdevSession {
                     rcs_jets,
                     prv_vents,
                     beacons,
+                    crash_ejecta: None,
                 };
                 uniforms.pri_glow_params[0] = state.ground_glow_intensity();
                 uniforms.pri_glow_params[1] = state.scour_pressure();
@@ -6508,6 +6539,7 @@ impl LookdevSession {
                 rcs_jets: Vec::new(),
                 prv_vents: Vec::new(),
                 beacons: Vec::new(),
+                crash_ejecta: None,
             };
             uniforms.pri_glow_params[0] = state.ground_glow_intensity();
             uniforms.pri_glow_params[1] = state.scour_pressure();
@@ -6680,17 +6712,18 @@ impl LookdevSession {
         // Local NAC (+ lander on pad) cast shadows. Do not feed the coarse globe
         // into the ortho map — that stamped a dark rectangle on the site.
         // NAC + lander on pad (manual depth compare). No coarse globe into the SM.
-        let lander_casts = matches!(
-            req.view,
-            LookdevView::LanderPad
-                | LookdevView::LanderPadCrosslit
-                | LookdevView::BoulderField
-                | LookdevView::DescentVfx
-                | LookdevView::DescentPri10m
-                | LookdevView::DescentPri2m
-                | LookdevView::DescentPriCutoff
-                | LookdevView::FootpadCloseup
-        );
+        let lander_casts = self.crash_render.is_some()
+            || matches!(
+                req.view,
+                LookdevView::LanderPad
+                    | LookdevView::LanderPadCrosslit
+                    | LookdevView::BoulderField
+                    | LookdevView::DescentVfx
+                    | LookdevView::DescentPri10m
+                    | LookdevView::DescentPri2m
+                    | LookdevView::DescentPriCutoff
+                    | LookdevView::FootpadCloseup
+            );
         if use_2cascade_csm {
             spass.set_viewport(0.0, 0.0, shadow_res as f32, shadow_res as f32, 0.0, 1.0);
         }

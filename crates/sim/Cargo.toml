@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+fc-yocto = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 
