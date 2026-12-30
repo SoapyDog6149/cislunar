@@ -625,8 +625,10 @@ fn main() {
             yocto_sys.flight_computer.yocto_snapshot.frames_rx,
             yocto_sys.flight_computer.yocto_console_lines().len()
         );
-        flight.craft_package = pkg_yocto.clone();
-        flight.sim.replace_vehicle_systems(yocto_sys);
+        flight.craft_package = Some(pkg_yocto.clone());
+        if let Some(sys) = flight.sim.vehicle_systems_mut() {
+            *sys = yocto_sys;
+        }
         let eye_front34 = east_site * 0.62 - north_site * 0.68 + up_site * 0.39;
         set_camera_from_mci(&mut flight, pos_500, eye_front34, up_site, 9.5);
         flight.render_current_frame_now();
@@ -645,8 +647,10 @@ fn main() {
             },
         );
         // Restore nova_c_im3
-        flight.craft_package = pkg_im3.clone();
-        flight.sim.replace_vehicle_systems(VehicleSystemsState::from_craft_package(&pkg_im3, RealismPreset::Realistic, true, true));
+        flight.craft_package = Some(pkg_im3.clone());
+        if let Some(sys) = flight.sim.vehicle_systems_mut() {
+            *sys = VehicleSystemsState::from_craft_package(&pkg_im3, RealismPreset::Realistic, true, true);
+        }
     }
 
     // ── Shot 4: Map View (M) far-side lunar occultation with consistent 0 bars / 0.0 kbps / OCCULTED ──
