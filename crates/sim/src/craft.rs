@@ -325,6 +325,27 @@ fn default_flow_resist() -> f64 {
     0.05
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IgniterType {
+    #[default]
+    Spark,
+    TeaTeb,
+    Hypergolic,
+    SingleShot,
+}
+
+impl IgniterType {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Spark => "Spark Torch",
+            Self::TeaTeb => "TEA-TEB",
+            Self::Hypergolic => "Hypergolic",
+            Self::SingleShot => "Single-Shot",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EngineDef {
     pub id: String,
@@ -335,6 +356,7 @@ pub struct EngineDef {
     pub throttle_min: f64,
     pub throttle_max: f64,
     pub nominal_of_ratio: f64,
+    #[serde(alias = "max_igniters")]
     pub igniters_initial: u32,
     pub pivot_body_m: [f64; 3],
     pub exit_body_m: [f64; 3],
@@ -348,7 +370,25 @@ pub struct EngineDef {
     pub nominal_pc_bar: f64,
     #[serde(default = "default_lstar_tau")]
     pub chamber_l_star_tau_s: f64,
+    #[serde(default)]
+    pub igniter_type: IgniterType,
+    #[serde(default = "default_ignition_delay_s")]
+    pub ignition_delay_s: f64,
+    #[serde(default = "default_min_ullage_settled")]
+    pub min_ullage_settled: f64,
+    #[serde(default = "default_chilldown_req_k")]
+    pub chilldown_req_k: f64,
+    #[serde(default = "default_hard_start_risk")]
+    pub hard_start_risk: f64,
+    #[serde(default = "default_restart_cooldown_s")]
+    pub restart_cooldown_s: f64,
 }
+
+fn default_ignition_delay_s() -> f64 { 0.12 }
+fn default_min_ullage_settled() -> f64 { 0.55 }
+fn default_chilldown_req_k() -> f64 { 145.0 }
+fn default_hard_start_risk() -> f64 { 0.15 }
+fn default_restart_cooldown_s() -> f64 { 1.2 }
 
 fn default_mixture_id() -> String {
     "lox_lch4".to_owned()
@@ -865,11 +905,30 @@ impl CraftPackage {
             AudioProfile::default()
         };
         let fc_path = resolve_file("flight_computer.toml");
-        let flight_computer = if fc_path.is_file() {
+        let mut flight_computer: crate::flight_computer::FlightComputerFile = if fc_path.is_file() {
             read_toml(&fc_path)?
         } else {
             crate::flight_computer::FlightComputerFile::default()
         };
+        // Phase 9: Load craft-owned FSW source/bytecode from crafts/<craft_id>/fsw/<fsw_entry_file>.
+        if let Some(ref entry) = flight_computer.fsw_entry_file.clone() {
+            let local_fsw = dir.join("fsw").join(entry);
+            let fsw_path = if local_fsw.is_file() {
+                Some(local_fsw)
+            } else {
+                base_dir
+                    .as_ref()
+                    .map(|b| b.join("fsw").join(entry))
+                    .filter(|p| p.is_file())
+            };
+            if let Some(p) = fsw_path {
+                if let Ok(text) = std::fs::read_to_string(&p) {
+                    if entry.ends_with(".asm") {
+                        flight_computer.vm_program_asm = Some(text);
+                    }
+                }
+            }
+        }
         let sensors_path = resolve_file("sensors.toml");
         let sensors_profile = if sensors_path.is_file() {
             read_toml(&sensors_path)?

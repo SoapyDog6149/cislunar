@@ -1238,3 +1238,84 @@ fn phase8_peng_robinson_eos_dynamic_eta_and_forward_dp_orifice() {
     assert!(chk_fu <= nom_fu * 1.15, "choked LOX must NOT artificially spike mdot_fuel: {chk_fu:.4} vs {nom_fu:.4}");
 }
 
+
+#[test]
+fn phase9_ignition_ullage_warm_feedline_and_igniter_exhaustion() {
+    use crate::systems::{IgnitionFailureCause, IgnitionState};
+
+    // 1. Warm feedline blocks ignition until chilled
+    let mut cfg = VehicleSystemsConfig::default();
+    cfg.preset = RealismPreset::Realistic;
+    cfg.start_settled = true;
+    cfg.start_chilled = false;
+    let mut sys = VehicleSystemsState::new(cfg);
+    let ign_before = sys.propulsion.igniters_remaining;
+    let b_warm = sys.propulsion.consume_main_engine(1.0, 0.05, RealismPreset::Realistic, 300.0, false);
+    assert_eq!(b_warm.actual_throttle, 0.0, "warm feedline must block ignition");
+    assert_eq!(sys.propulsion.ignition_state, IgnitionState::Chilldown);
+    assert_eq!(sys.propulsion.ignition_failure_cause, IgnitionFailureCause::WarmFeedline);
+    assert_eq!(sys.propulsion.igniters_remaining, ign_before, "chilldown hold must not burn igniter before IgniterFire");
+
+    // 2. Unsettled ullage triggers sputter / delay / failed light & decrements igniters_remaining
+    sys.propulsion.feedline_temp_k = 110.0; // chilled
+    sys.propulsion.ullage_settled = 0.15;   // severely unsettled vapor
+    sys.propulsion.ignition_state = IgnitionState::Off;
+    let b_unsettled = sys.propulsion.consume_main_engine(1.0, 0.05, RealismPreset::Realistic, 300.0, false);
+    assert!(b_unsettled.flameout || b_unsettled.cavitation, "unsettled start must fail or cavitate");
+    assert_eq!(sys.propulsion.igniters_remaining, ign_before - 1, "failed unsettled attempt must consume 1 igniter");
+    assert_eq!(sys.propulsion.ignition_failure_cause, IgnitionFailureCause::UllageVapor);
+
+    // 3. Exhausted igniters (0 remaining) blocks start with NO IGNITERS
+    sys.propulsion.igniters_remaining = 0;
+    sys.propulsion.ullage_settled = 1.0;
+    sys.propulsion.ignition_state = IgnitionState::Off;
+    let b_zero = sys.propulsion.consume_main_engine(1.0, 0.05, RealismPreset::Realistic, 300.0, false);
+    assert_eq!(b_zero.actual_throttle, 0.0);
+    assert!(b_zero.flameout);
+    assert_eq!(sys.propulsion.ignition_failure_cause, IgnitionFailureCause::NoIgniters);
+    assert_eq!(sys.propulsion.last_burn_reason, "NO IGNITERS");
+}
+
+#[test]
+fn phase9_per_craft_fsw_and_custom_vm_config_end_to_end() {
+    use crate::craft::CraftPackage;
+    use crate::flight_computer::{FlightComputerBackend, FlightComputerFile, FlightComputerState};
+    use std::path::Path;
+    use std::time::Duration;
+
+    // 1. Custom VM config flows end-to-end into YOCTO-COMPAT serial console commands
+    let mut fc_file = FlightComputerFile::default();
+    fc_file.backend = FlightComputerBackend::YoctoLinux;
+    fc_file.vm.hostname = "luna-custom-fcc".to_owned();
+    fc_file.vm.root_user = "sysadm".to_owned();
+    fc_file.vm.app_user = "gncop".to_owned();
+    fc_file.vm.default_login_user = "gncop".to_owned();
+    fc_file.vm.dev_dir = "/dev/luna_bus".to_owned();
+    fc_file.vm.fsw_cfg_dir = "/etc/luna_fsw".to_owned();
+    fc_file.vm.ram_mib = 512;
+    fc_file.vm.boot_stages_s = [0.0; 4];
+
+    let mut fc = FlightComputerState::from_config(&fc_file);
+    fc.ensure_yocto_bridge();
+    fc.send_yocto_console_command("whoami");
+    fc.send_yocto_console_command("hostname");
+    fc.send_yocto_console_command("ls /dev/luna_bus");
+    fc.send_yocto_console_command("free -m");
+    fc.flush_yocto_bridge(Duration::from_millis(800));
+
+    let joined = fc.yocto_console_lines().join("\n");
+    assert!(joined.contains("gncop"), "whoami must return app_user gncop; got:\n{joined}");
+    assert!(joined.contains("luna-custom-fcc"), "hostname must return custom hostname; got:\n{joined}");
+    assert!(joined.contains("imu0"), "ls /dev/luna_bus must list devices; got:\n{joined}");
+    assert!(joined.contains("512"), "free -m must show custom 512 MiB RAM; got:\n{joined}");
+
+    // 2. _test_probe loads its bytecode directly from crafts/_test_probe/fsw/probe_gnc.asm
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let probe_dir = manifest_dir.join("../../crafts/_test_probe");
+    let pkg = CraftPackage::load_from_dir(&probe_dir).expect("load _test_probe");
+    assert_eq!(pkg.flight_computer.fsw_entry_file.as_deref(), Some("probe_gnc.asm"));
+    assert!(
+        pkg.flight_computer.vm_program_asm.as_deref().is_some_and(|s| s.contains("probe_gnc.asm")),
+        "_test_probe must load its assembly directly from crafts/_test_probe/fsw/probe_gnc.asm"
+    );
+}

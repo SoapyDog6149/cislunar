@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fswd::FswDaemon;
+use crate::fswd::{FswDaemon, YoctoVmConfig};
 use crate::protocol::{
     decode_frame, encode_frame, inject_bitflip, read_frame, write_frame, MsgKind, VBusActuatorCmd,
     VBusFrame, VBusPowerRail, VBusSensorFrame,
@@ -57,6 +57,18 @@ pub struct YoctoBridgeSnapshot {
     pub watchdog_stalls: u64,
     pub rtt_us: u32,
     pub console_lines: Vec<String>,
+    #[serde(default)]
+    pub vm_cfg: YoctoVmConfig,
+    #[serde(default)]
+    pub boot_complete: bool,
+    #[serde(default)]
+    pub boot_stage: String,
+    #[serde(default)]
+    pub cpu_heat_w: f64,
+    #[serde(default)]
+    pub ram_used_mib: u32,
+    #[serde(default)]
+    pub watchdog_bites: u32,
 }
 
 impl Default for YoctoBridgeSnapshot {
@@ -77,6 +89,12 @@ impl Default for YoctoBridgeSnapshot {
             watchdog_stalls: 0,
             rtt_us: 0,
             console_lines: Vec::new(),
+            vm_cfg: YoctoVmConfig::default(),
+            boot_complete: true,
+            boot_stage: "READY".to_owned(),
+            cpu_heat_w: 8.5,
+            ram_used_mib: 52,
+            watchdog_bites: 0,
         }
     }
 }
@@ -134,6 +152,12 @@ impl YoctoQemuBridge {
     /// Otherwise starts an authentic local TCP loopback running the exact same [`FswDaemon`]
     /// over `cislunar-vbus-proto` and badges itself [`YoctoTransportMode::HostLoopback`].
     pub fn start(hostname: &str, explicit_addr: Option<&str>) -> std::io::Result<Self> {
+        let mut cfg = YoctoVmConfig::default();
+        cfg.hostname = hostname.to_owned();
+        Self::start_with_config(cfg, explicit_addr)
+    }
+
+    pub fn start_with_config(vm_cfg: YoctoVmConfig, explicit_addr: Option<&str>) -> std::io::Result<Self> {
         let env_addr = std::env::var("CISLUNAR_YOCTO_ADDR").ok();
         let target_addr = explicit_addr
             .map(str::to_owned)
@@ -151,13 +175,13 @@ impl YoctoQemuBridge {
             ) {
                 Ok(s) => (YoctoTransportMode::QemuLiveKernel, addr, s),
                 Err(_) => {
-                    let (ep, s, handle) = spawn_loopback_daemon(hostname, Arc::clone(&shutdown))?;
+                    let (ep, s, handle) = spawn_loopback_daemon_cfg(vm_cfg.clone(), Arc::clone(&shutdown))?;
                     loopback_thread = Some(handle);
                     (YoctoTransportMode::HostLoopback, ep, s)
                 }
             }
         } else {
-            let (ep, s, handle) = spawn_loopback_daemon(hostname, Arc::clone(&shutdown))?;
+            let (ep, s, handle) = spawn_loopback_daemon_cfg(vm_cfg.clone(), Arc::clone(&shutdown))?;
             loopback_thread = Some(handle);
             (YoctoTransportMode::HostLoopback, ep, s)
         };
@@ -168,14 +192,18 @@ impl YoctoQemuBridge {
 
         let mut init_ring = VecDeque::with_capacity(48);
         init_ring.push_back(format!(
-            "[ttyAMA0] {} connected -> {}",
+            "[{}] {} connected -> {} ({}@{})",
+            vm_cfg.serial_tty,
             mode.badge(),
-            endpoint
+            endpoint,
+            vm_cfg.active_user(),
+            vm_cfg.hostname
         ));
         if mode == YoctoTransportMode::HostLoopback {
-            init_ring.push_back(
-                "[ttyAMA0] qemu-system-aarch64 not attached; running cislunar-fswd over local vbus TCP".to_owned(),
-            );
+            init_ring.push_back(format!(
+                "[{}] qemu-system-{} not attached; running cislunar-fswd over local vbus TCP ({} MiB RAM, {})",
+                vm_cfg.serial_tty, vm_cfg.arch, vm_cfg.ram_mib, vm_cfg.init_system
+            ));
         }
         let init_lines: Vec<String> = init_ring.iter().cloned().collect();
         let shared = Arc::new(Mutex::new(SharedState {
@@ -184,6 +212,10 @@ impl YoctoQemuBridge {
                 connected: true,
                 endpoint: endpoint.clone(),
                 console_lines: init_lines,
+                boot_complete: vm_cfg.total_boot_s() <= 1e-6,
+                boot_stage: if vm_cfg.total_boot_s() <= 1e-6 { "READY".to_owned() } else { "BOOTLOADER".to_owned() },
+                ram_used_mib: (vm_cfg.ram_mib / 5).max(24),
+                vm_cfg: vm_cfg.clone(),
                 ..Default::default()
             },
             console_ring: init_ring,
@@ -290,13 +322,12 @@ impl Drop for YoctoQemuBridge {
     }
 }
 
-fn spawn_loopback_daemon(
-    hostname: &str,
+fn spawn_loopback_daemon_cfg(
+    vm_cfg: YoctoVmConfig,
     shutdown: Arc<AtomicBool>,
 ) -> std::io::Result<(String, TcpStream, JoinHandle<()>)> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let local_addr = listener.local_addr()?;
-    let host_name = hostname.to_owned();
 
     let handle = thread::Builder::new()
         .name("cislunar-fswd-loopback".to_owned())
@@ -305,7 +336,7 @@ fn spawn_loopback_daemon(
             if let Ok((mut srv_stream, _)) = listener.accept() {
                 let _ = srv_stream.set_nodelay(true);
                 let _ = srv_stream.set_read_timeout(Some(Duration::from_millis(50)));
-                serve_daemon_stream(&mut srv_stream, &host_name, false, &shutdown);
+                serve_daemon_stream_cfg(&mut srv_stream, vm_cfg, false, &shutdown);
             }
         })?;
 
@@ -320,7 +351,18 @@ pub fn serve_daemon_stream<S: Read + Write>(
     is_live_qemu: bool,
     shutdown: &AtomicBool,
 ) {
-    let mut daemon = FswDaemon::new(hostname, is_live_qemu);
+    let mut cfg = YoctoVmConfig::default();
+    cfg.hostname = hostname.to_owned();
+    serve_daemon_stream_cfg(stream, cfg, is_live_qemu, shutdown);
+}
+
+pub fn serve_daemon_stream_cfg<S: Read + Write>(
+    stream: &mut S,
+    vm_cfg: YoctoVmConfig,
+    is_live_qemu: bool,
+    shutdown: &AtomicBool,
+) {
+    let mut daemon = FswDaemon::with_vm_config(vm_cfg, is_live_qemu);
     let mut rx_buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 1024];
 

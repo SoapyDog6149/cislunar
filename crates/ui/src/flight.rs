@@ -22,62 +22,6 @@ use sim::terrain_eval::TerrainEval;
 
 use crate::contracts::{LoaderHandle, LoaderProgress, LoaderStage, QualityTier, ScenarioManifest};
 
-/// Interactive camera presets (Preset 1 = cdf3ae4 ~75° cross-light hero default).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CameraPreset {
-    /// Default: cdf3ae4 ~75° cross-light hero framing.
-    CrossLightHero,
-    /// Trailing downrange chase camera.
-    ChaseDownrange,
-    /// Tight close-up on the gimbaled engine bell, TVC actuators & vacuum plume.
-    EngineBellTvc,
-    /// Low grazing footpad & lunar PSI dust sheet view.
-    FootpadPsi,
-    /// Overhead nadir view looking down at lander & scour ring.
-    OverheadNadir,
-}
-
-impl CameraPreset {
-    pub const ALL: [CameraPreset; 5] = [
-        CameraPreset::CrossLightHero,
-        CameraPreset::ChaseDownrange,
-        CameraPreset::EngineBellTvc,
-        CameraPreset::FootpadPsi,
-        CameraPreset::OverheadNadir,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            CameraPreset::CrossLightHero => "1: Cross-Light (75°)",
-            CameraPreset::ChaseDownrange => "2: Chase",
-            CameraPreset::EngineBellTvc => "3: Bell / TVC",
-            CameraPreset::FootpadPsi => "4: Footpad / PSI",
-            CameraPreset::OverheadNadir => "5: Overhead",
-        }
-    }
-
-    fn defaults(self, hat_m: f64) -> (f64, f64, f64, f64) {
-        match self {
-            CameraPreset::CrossLightHero => {
-                let dist = if hat_m > 3_500.0 {
-                    34.0
-                } else if hat_m > 400.0 {
-                    26.0
-                } else if hat_m > 25.0 {
-                    19.0
-                } else {
-                    13.5
-                };
-                (-48.0, 22.0, dist, 1.5)
-            }
-            CameraPreset::ChaseDownrange => (-90.0, 26.0, if hat_m > 400.0 { 32.0 } else { 18.0 }, 1.8),
-            CameraPreset::EngineBellTvc => (-35.0, 4.0, 4.2, 0.45),
-            CameraPreset::FootpadPsi => (-55.0, 12.0, 9.5, 0.6),
-            CameraPreset::OverheadNadir => (-45.0, 78.0, if hat_m > 100.0 { 36.0 } else { 20.0 }, 0.0),
-        }
-    }
-}
-
 /// Build an ENU camera orientation quaternion from `(yaw_deg, pitch_deg)` where:
 /// - local `+X` = camera right,
 /// - local `+Y` = camera up,
@@ -98,15 +42,44 @@ fn enu_camera_quat(yaw_deg: f64, pitch_deg: f64) -> glam::DQuat {
     glam::DQuat::from_mat3(&glam::DMat3::from_cols(right, cam_up, off)).normalize()
 }
 
-/// Interactive KSP-style free-sphere camera (continuous unclamped quaternion orbit around CG,
-/// MMB pan pivot with double-MMB reset, log-scaled zoom).
+/// Default free-orbit framing parameters for a given altitude (no camera presets).
+fn default_free_orbit_params(hat_m: f64) -> (f64, f64, f64) {
+    let dist = if hat_m > 3_500.0 {
+        32.0
+    } else if hat_m > 400.0 {
+        24.0
+    } else if hat_m > 25.0 {
+        18.0
+    } else {
+        13.5
+    };
+    (-52.0, 22.0, dist)
+}
+
+/// Compute exact live dynamic spacecraft center of mass (`r_com`) in world MCI coordinates
+/// from vehicle position, body basis `(E, N, U)`, and live `mass_ledger.cg_body_m`.
+#[inline]
+pub fn compute_live_com_mci(
+    craft_pos_mci: [f64; 3],
+    basis: ([f64; 3], [f64; 3], [f64; 3]),
+    cg_body_m: [f64; 3],
+) -> [f64; 3] {
+    let (e, n, u) = basis;
+    [
+        craft_pos_mci[0] + e[0] * cg_body_m[0] + n[0] * cg_body_m[1] + u[0] * cg_body_m[2],
+        craft_pos_mci[1] + e[1] * cg_body_m[0] + n[1] * cg_body_m[1] + u[1] * cg_body_m[2],
+        craft_pos_mci[2] + e[2] * cg_body_m[0] + n[2] * cg_body_m[1] + u[2] * cg_body_m[2],
+    ]
+}
+
+/// Single KSP-style free-orbit camera (continuous unclamped quaternion orbit strictly around live
+/// dynamic spacecraft CG `r_com`, MMB pan pivot with double-MMB reset, log-scaled zoom).
 #[derive(Debug, Clone)]
 pub struct FlightCamera {
-    pub preset: CameraPreset,
     pub user_override: bool,
     /// Continuous unclamped camera orientation in local ENU frame (+X right, +Y up, +Z eye offset).
     pub orient: glam::DQuat,
-    /// Diagnostic yaw/pitch mirrors kept in sync for presets & tests.
+    /// Diagnostic yaw/pitch mirrors kept in sync for telemetry & tests.
     pub yaw_deg: f64,
     pub pitch_deg: f64,
     pub distance_m: f64,
@@ -119,9 +92,8 @@ pub struct FlightCamera {
 
 impl Default for FlightCamera {
     fn default() -> Self {
-        let (yaw, pitch, dist, _) = CameraPreset::ChaseDownrange.defaults(15_000.0);
+        let (yaw, pitch, dist) = default_free_orbit_params(15_000.0);
         Self {
-            preset: CameraPreset::ChaseDownrange,
             user_override: false,
             orient: enu_camera_quat(yaw, pitch),
             yaw_deg: yaw,
@@ -137,10 +109,10 @@ impl Default for FlightCamera {
 }
 
 impl FlightCamera {
-    pub fn set_preset(&mut self, preset: CameraPreset, hat_m: f64) {
-        self.preset = preset;
+    /// Reset free-orbit camera to default angle/distance centered on live `r_com`.
+    pub fn reset(&mut self, hat_m: f64) {
         self.user_override = false;
-        let (yaw, pitch, dist, _) = preset.defaults(hat_m);
+        let (yaw, pitch, dist) = default_free_orbit_params(hat_m);
         self.yaw_deg = yaw;
         self.pitch_deg = pitch;
         self.orient = enu_camera_quat(yaw, pitch);
@@ -148,25 +120,12 @@ impl FlightCamera {
         self.pan_enu = [0.0; 3];
     }
 
-    pub fn cycle_preset(&mut self, hat_m: f64) {
-        let idx = CameraPreset::ALL
-            .iter()
-            .position(|&p| p == self.preset)
-            .unwrap_or(0);
-        let next = CameraPreset::ALL[(idx + 1) % CameraPreset::ALL.len()];
-        self.set_preset(next, hat_m);
-    }
-
-    pub fn reset(&mut self, hat_m: f64) {
-        self.set_preset(self.preset, hat_m);
-    }
-
-    /// Reset pan pivot back to craft CG (double-MMB) while keeping orbit angle & zoom.
+    /// Reset pan pivot straight back to live dynamic craft CG `r_com` (double-MMB) while keeping orbit angle & zoom.
     pub fn reset_pivot(&mut self) {
         self.pan_enu = [0.0; 3];
     }
 
-    /// Continuous unclamped free-sphere orbit around craft CG (RMB drag).
+    /// Continuous unclamped free-sphere orbit around live dynamic craft CG (RMB drag).
     /// Zero pitch/horizon/floor clamps: can point straight up under the engine bell or straight down from zenith.
     pub fn orbit(&mut self, dx_px: f32, dy_px: f32) {
         self.user_override = true;
@@ -174,7 +133,6 @@ impl FlightCamera {
         let y_sign = if self.invert_y { -1.0 } else { 1.0 };
         let d_yaw = -(dx_px as f64) * 0.0061 * sens;
         let d_pitch = (dy_px as f64) * 0.0052 * sens * y_sign;
-        // Incremental rotation around camera's own up & right axes avoids pole gimbal lock.
         let cam_right = self.orient * DVec3::X;
         let cam_up = self.orient * DVec3::Y;
         let q_yaw = glam::DQuat::from_axis_angle(cam_up, d_yaw);
@@ -210,21 +168,22 @@ impl FlightCamera {
         (self.orient * DVec3::Z).normalize()
     }
 
+    /// Build camera pose orbiting strictly around `live_com_mci` (exact world-space dynamic CoM `r_com`).
     pub fn build_pose(
         &mut self,
         telem: &PdiTelemetry,
-        lander_origin_mci: [f64; 3],
+        live_com_mci: [f64; 3],
         jd_utc: f64,
     ) -> LookdevCameraPose {
-        let (def_yaw, def_pitch, def_dist, tgt_u) = self.preset.defaults(telem.hat_m);
+        let (def_yaw, def_pitch, def_dist) = default_free_orbit_params(telem.hat_m);
         if !self.user_override {
             self.yaw_deg = def_yaw;
             self.pitch_deg = def_pitch;
             self.orient = enu_camera_quat(def_yaw, def_pitch);
             self.distance_m = def_dist;
         }
-        let lo = DVec3::from_array(lander_origin_mci);
-        let up = lo.normalize();
+        let com = DVec3::from_array(live_com_mci);
+        let up = com.normalize();
         let east_raw = DVec3::new(-up.z, 0.0, up.x);
         let east = if east_raw.length_squared() > 1e-10 {
             east_raw.normalize()
@@ -238,12 +197,10 @@ impl FlightCamera {
         let off_dir = (east * off_enu.x + north * off_enu.y + up * off_enu.z).normalize();
         let cam_up_mci = (east * cam_up_enu.x + north * cam_up_enu.y + up * cam_up_enu.z).normalize();
 
-        // Orbit around craft CG (~2.08 m above footpad origin) when user orbits freely, or preset target height.
-        let base_u = if self.user_override { 2.08 } else { tgt_u };
-        let target = lo + east * self.pan_enu[0] + north * self.pan_enu[1] + up * (base_u + self.pan_enu[2]);
+        // Orbit strictly around exact live dynamic r_com (+ optional MMB pan offset).
+        let target = com + east * self.pan_enu[0] + north * self.pan_enu[1] + up * self.pan_enu[2];
         let eye = target + off_dir * self.distance_m;
 
-        // True inertial/Moon-fixed ephemeris Sun direction from live sim UTC epoch.
         let sky = sim::ephemeris::lunar_sky(jd_utc);
         let sun_dir = glam::Vec3::new(
             sky.sun_dir[0] as f32,
@@ -264,11 +221,7 @@ impl FlightCamera {
             target,
             up: Some(cam_up_mci),
             z_near,
-            fovy_deg: if self.preset == CameraPreset::EngineBellTvc {
-                (self.fovy_deg * 0.78).clamp(24.0, 60.0)
-            } else {
-                self.fovy_deg.clamp(30.0, 75.0)
-            },
+            fovy_deg: self.fovy_deg.clamp(30.0, 75.0),
             sun_dir: Some(sun_dir),
             ambient: Some(0.0083),
             exposure: Some(render::vfx::unified_surface_exposure(local_elev.max(0.08))),
@@ -1002,7 +955,16 @@ impl LiveFlightSession {
                 })
                 .unwrap_or(field.summary.impact_pos_mci)
         } else {
-            live_pose.lander_origin_mci
+            let cg_body = self
+                .sim
+                .vehicle_systems()
+                .map(|s| s.mass_ledger.cg_body_m)
+                .unwrap_or([0.0; 3]);
+            compute_live_com_mci(
+                telem.pos_mci,
+                (live_pose.body_east_mci, live_pose.body_north_mci, live_pose.body_up_mci),
+                cg_body,
+            )
         };
         let mut cam = self.camera.build_pose(&telem, cam_anchor_mci, live_jd_utc);
         if self.sim.phase == sim::pdi_sim::PdiPhase::Crashed {
@@ -1390,7 +1352,13 @@ impl RealScenarioLoader {
                     false,
                     &sess,
                 );
-                let init_cam = camera.build_pose(&init_telem, init_pose.lander_origin_mci, sim.current_jd_utc());
+                let init_cg = sim.vehicle_systems().map(|s| s.mass_ledger.cg_body_m).unwrap_or([0.0; 3]);
+        let init_com = compute_live_com_mci(
+            init_telem.pos_mci,
+            (init_pose.body_east_mci, init_pose.body_north_mci, init_pose.body_up_mci),
+            init_cg,
+        );
+        let init_cam = camera.build_pose(&init_telem, init_com, sim.current_jd_utc());
                 let (init_vp, init_eye) = render::compute_camera_view_proj(init_cam, width, height);
                 let init_basis = (
                     init_pose.body_east_mci,
@@ -1544,7 +1512,7 @@ mod tests {
     #[test]
     fn default_camera_is_cross_light_and_yields_on_user_input() {
         let mut cam = FlightCamera::default();
-        assert_eq!(cam.preset, CameraPreset::ChaseDownrange);
+        assert!(!cam.user_override);
         assert!(!cam.user_override);
 
         cam.orbit(20.0, -10.0);
@@ -1560,9 +1528,9 @@ mod tests {
         cam.zoom(120.0);
         assert!(cam.distance_m < 20.0);
 
-        cam.set_preset(CameraPreset::EngineBellTvc, 10.0);
+        cam.reset(10.0);
         assert!(!cam.user_override);
-        assert_eq!(cam.preset, CameraPreset::EngineBellTvc);
+        assert!(!cam.user_override);
     }
 
     #[test]
@@ -1618,5 +1586,45 @@ mod tests {
         assert!(ctrl.manual_override, "interactive spawn must start with autopilot OFF");
         assert!(ctrl.rcah_enabled, "RCAH attitude hold should be armed on manual spawn");
         assert_eq!(ctrl.manual_throttle, 0.0, "interactive spawn must start with 0% throttle");
+    }
+
+    #[test]
+    fn phase9_camera_tracks_live_shifted_r_com_and_no_presets() {
+        let mut cam = FlightCamera::default();
+        cam.user_override = true;
+        let telem = PdiTelemetry {
+            t_s: 10.0,
+            phase: sim::pdi_sim::PdiPhase::PdiBraking,
+            alt_agl_m: 1200.0,
+            hat_m: 1200.0,
+            v_vert_mps: -25.0,
+            v_horiz_mps: 180.0,
+            range_to_site_m: 9000.0,
+            tilt_deg: 72.0,
+            throttle: 0.9,
+            main_prop_kg: 450.0,
+            pos_mci: [1_738_600.0, 0.0, 0.0],
+            vel_mci: [0.0, 180.0, 0.0],
+            quat_body_to_mci: [0.70710678, 0.0, 0.70710678, 0.0],
+            rcs_firing: 0,
+            max_leg_load_n: 0.0,
+            footpad_contacts: 0,
+        };
+        let basis = pose_basis_from_quat(telem.quat_body_to_mci);
+        let com_wet = compute_live_com_mci(telem.pos_mci, basis, [0.0, 0.0, 0.12]);
+        let com_dry = compute_live_com_mci(telem.pos_mci, basis, [0.0, 0.0, -0.32]);
+        let pose_wet = cam.build_pose(&telem, com_wet, sim::ephemeris::DEFAULT_EPOCH_JD_UTC);
+        let pose_dry = cam.build_pose(&telem, com_dry, sim::ephemeris::DEFAULT_EPOCH_JD_UTC);
+        assert!((pose_wet.target - DVec3::from_array(com_wet)).length() < 1e-3);
+        assert!((pose_dry.target - DVec3::from_array(com_dry)).length() < 1e-3);
+        assert!((pose_wet.target - pose_dry.target).length() > 0.40, "target must track shifted r_com as tanks drain");
+
+        // Pan away and double-MMB reset_pivot snaps straight back to live r_com
+        cam.pan(40.0, -25.0);
+        let pose_panned = cam.build_pose(&telem, com_dry, sim::ephemeris::DEFAULT_EPOCH_JD_UTC);
+        assert!((pose_panned.target - DVec3::from_array(com_dry)).length() > 0.05);
+        cam.reset_pivot();
+        let pose_snapped = cam.build_pose(&telem, com_dry, sim::ephemeris::DEFAULT_EPOCH_JD_UTC);
+        assert!((pose_snapped.target - DVec3::from_array(com_dry)).length() < 1e-6);
     }
 }

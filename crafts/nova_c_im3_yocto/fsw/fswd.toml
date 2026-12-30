@@ -1,0 +1,5 @@
+# Craft-owned cislunar-fswd daemon parameters
+[daemon]
+loop_hz = 200
+watchdog_timeout_s = 2.5
+telemetry_ring_entries = 4096

@@ -591,12 +591,13 @@ impl CrashDebrisField {
         }
     }
 
-    /// Integrate ballistic debris fragments over `dt_s` with strict `h >= h_terrain + dh_crater` clamping.
+    /// Integrate ballistic debris fragments over `dt_s` with fragment-fragment, fragment-boulder,
+    /// and strict terrain + dynamic crater bowl/rim non-penetration (`clearance >= 0.0 m`).
     pub fn step<H: TileHeightProvider>(
         &mut self,
         dt_s: f64,
         terrain: &TerrainEval<H>,
-        _boulders: &[BoulderCollider],
+        boulders: &[BoulderCollider],
     ) {
         if dt_s <= 0.0 {
             return;
@@ -611,27 +612,58 @@ impl CrashDebrisField {
             return;
         }
 
-        let mut any_moving = false;
+        // Precompute local ENU basis at impact site for boulder world-space centers.
+        let up_site = self.summary.impact_up_mci;
+        let elen = (up_site[2] * up_site[2] + up_site[0] * up_site[0]).sqrt();
+        let east_site = if elen > 1e-6 {
+            [-up_site[2] / elen, 0.0, up_site[0] / elen]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let north_site = [
+            up_site[1] * east_site[2] - up_site[2] * east_site[1],
+            up_site[2] * east_site[0] - up_site[0] * east_site[2],
+            up_site[0] * east_site[1] - up_site[1] * east_site[0],
+        ];
+        let boulder_spheres: Vec<([f64; 3], f64)> = boulders
+            .iter()
+            .map(|b| {
+                let (c_enu, r_b) = b.crown_sphere();
+                let r_m = MOON_RADIUS_M + c_enu[2];
+                let c_mci = [
+                    up_site[0] * r_m + east_site[0] * c_enu[0] + north_site[0] * c_enu[1],
+                    up_site[1] * r_m + east_site[1] * c_enu[0] + north_site[1] * c_enu[1],
+                    up_site[2] * r_m + east_site[2] * c_enu[0] + north_site[2] * c_enu[1],
+                ];
+                (c_mci, r_b.max(0.12))
+            })
+            .collect();
+
         let max_sub = 0.02;
         let n_sub = (dt_s / max_sub).ceil().clamp(1.0, 20.0) as usize;
         let h = dt_s / n_sub as f64;
+        let n_frags = self.fragments.len();
 
-        for frag in &mut self.fragments {
-            if frag.settled {
-                continue;
-            }
-            for _ in 0..n_sub {
+        let quat_inv_rot = |q: [f64; 4], v: [f64; 3]| -> [f64; 3] {
+            let qi = [q[0], -q[1], -q[2], -q[3]];
+            quat_rot(qi, v)
+        };
+
+        for _ in 0..n_sub {
+            // 1. Free ballistic + spin integration for active fragments.
+            for frag in &mut self.fragments {
+                if frag.settled {
+                    continue;
+                }
                 let r = norm3(frag.pos_mci).max(1.0);
                 let g_mag = MOON_MU_M3_S2 / (r * r);
                 let r_hat = [frag.pos_mci[0] / r, frag.pos_mci[1] / r, frag.pos_mci[2] / r];
 
-                // Semi-implicit Euler ballistic gravity
                 for k in 0..3 {
                     frag.vel_mci[k] -= r_hat[k] * g_mag * h;
                     frag.pos_mci[k] += frag.vel_mci[k] * h;
                 }
 
-                // Integrate spin quaternion
                 let w = frag.omega_body;
                 let dq = [
                     0.5 * (-frag.quat[1] * w[0] - frag.quat[2] * w[1] - frag.quat[3] * w[2]),
@@ -649,8 +681,193 @@ impl CrashDebrisField {
                     .sqrt()
                     .max(1e-12);
                 frag.quat = [qn[0] / ql, qn[1] / ql, qn[2] / ql, qn[3] / ql];
+            }
 
-                // Strict terrain + dynamic crater bowl/rim non-penetration using tight OBB support height.
+            // 2. Broad-phase pruned fragment <-> fragment rigid-body collision impulses + spin exchange.
+            for i in 0..n_frags {
+                for j in (i + 1)..n_frags {
+                    if self.fragments[i].settled && self.fragments[j].settled {
+                        continue;
+                    }
+                    let pi = self.fragments[i].pos_mci;
+                    let pj = self.fragments[j].pos_mci;
+                    let dx = [pj[0] - pi[0], pj[1] - pi[1], pj[2] - pi[2]];
+                    let dist2 = dot3(dx, dx);
+                    let ri = (self.fragments[i].radius_m * 0.85).max(0.10);
+                    let rj = (self.fragments[j].radius_m * 0.85).max(0.10);
+                    let r_sum = ri + rj;
+                    if dist2 >= r_sum * r_sum {
+                        continue;
+                    }
+                    let dist = dist2.sqrt();
+                    let n = if dist > 1e-6 {
+                        [dx[0] / dist, dx[1] / dist, dx[2] / dist]
+                    } else {
+                        [1.0, 0.0, 0.0]
+                    };
+                    let pen = r_sum - dist;
+                    let inv_mi = 1.0 / self.fragments[i].mass_kg.max(0.5);
+                    let inv_mj = 1.0 / self.fragments[j].mass_kg.max(0.5);
+                    let inv_m_sum = inv_mi + inv_mj;
+
+                    // Positional Baumgarte separation (with 2 mm slop)
+                    let corr = ((pen - 0.002).max(0.0) * 0.80) / inv_m_sum;
+                    for k in 0..3 {
+                        self.fragments[i].pos_mci[k] -= n[k] * corr * inv_mi;
+                        self.fragments[j].pos_mci[k] += n[k] * corr * inv_mj;
+                    }
+
+                    // Contact lever arms in world frame
+                    let arm_i = [n[0] * ri, n[1] * ri, n[2] * ri];
+                    let arm_j = [-n[0] * rj, -n[1] * rj, -n[2] * rj];
+                    let wi_mci = quat_rot(self.fragments[i].quat, self.fragments[i].omega_body);
+                    let wj_mci = quat_rot(self.fragments[j].quat, self.fragments[j].omega_body);
+                    let cross3 = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+                        [
+                            a[1] * b[2] - a[2] * b[1],
+                            a[2] * b[0] - a[0] * b[2],
+                            a[0] * b[1] - a[1] * b[0],
+                        ]
+                    };
+                    let wi_x_ri = cross3(wi_mci, arm_i);
+                    let wj_x_rj = cross3(wj_mci, arm_j);
+                    let v_rel = [
+                        (self.fragments[j].vel_mci[0] + wj_x_rj[0])
+                            - (self.fragments[i].vel_mci[0] + wi_x_ri[0]),
+                        (self.fragments[j].vel_mci[1] + wj_x_rj[1])
+                            - (self.fragments[i].vel_mci[1] + wi_x_ri[1]),
+                        (self.fragments[j].vel_mci[2] + wj_x_rj[2])
+                            - (self.fragments[i].vel_mci[2] + wi_x_ri[2]),
+                    ];
+                    let vn = dot3(v_rel, n);
+                    if vn >= 0.0 {
+                        continue;
+                    }
+
+                    // Wake struck resting fragment if impulse is significant
+                    if vn < -0.15 {
+                        self.fragments[i].settled = false;
+                        self.fragments[j].settled = false;
+                    }
+
+                    // Normal plastic impulse (e = 0.22)
+                    let e = 0.22;
+                    let jn = -(1.0 + e) * vn / inv_m_sum;
+                    let imp_n = [n[0] * jn, n[1] * jn, n[2] * jn];
+
+                    // Tangential Coulomb friction impulse (mu = 0.55) -> drives real spin exchange!
+                    let vt = [
+                        v_rel[0] - n[0] * vn,
+                        v_rel[1] - n[1] * vn,
+                        v_rel[2] - n[2] * vn,
+                    ];
+                    let vt_mag = norm3(vt);
+                    let imp_t = if vt_mag > 1e-6 {
+                        let t_dir = [vt[0] / vt_mag, vt[1] / vt_mag, vt[2] / vt_mag];
+                        let jt = (-vt_mag / inv_m_sum).clamp(-0.55 * jn, 0.55 * jn);
+                        [t_dir[0] * jt, t_dir[1] * jt, t_dir[2] * jt]
+                    } else {
+                        [0.0; 3]
+                    };
+                    let imp = [
+                        imp_n[0] + imp_t[0],
+                        imp_n[1] + imp_t[1],
+                        imp_n[2] + imp_t[2],
+                    ];
+
+                    for k in 0..3 {
+                        self.fragments[i].vel_mci[k] -= imp[k] * inv_mi;
+                        self.fragments[j].vel_mci[k] += imp[k] * inv_mj;
+                    }
+
+                    // Angular spin impulse: d_omega_body = I^-1 * R^T * (r x J)
+                    let tau_i_mci = cross3(arm_i, [-imp[0], -imp[1], -imp[2]]);
+                    let tau_j_mci = cross3(arm_j, imp);
+                    let tau_i_b = quat_inv_rot(self.fragments[i].quat, tau_i_mci);
+                    let tau_j_b = quat_inv_rot(self.fragments[j].quat, tau_j_mci);
+                    for k in 0..3 {
+                        let ii = self.fragments[i].inertia_body_kg_m2[k].max(0.05);
+                        let ij = self.fragments[j].inertia_body_kg_m2[k].max(0.05);
+                        self.fragments[i].omega_body[k] =
+                            (self.fragments[i].omega_body[k] + tau_i_b[k] / ii).clamp(-25.0, 25.0);
+                        self.fragments[j].omega_body[k] =
+                            (self.fragments[j].omega_body[k] + tau_j_b[k] / ij).clamp(-25.0, 25.0);
+                    }
+                    self.fragments[i].bounce_count = self.fragments[i].bounce_count.saturating_add(1);
+                    self.fragments[j].bounce_count = self.fragments[j].bounce_count.saturating_add(1);
+                }
+            }
+
+            // 3. Fragment <-> boulder collisions (against rocks::collider_rocks_in_bubble).
+            if !boulder_spheres.is_empty() {
+                for frag in &mut self.fragments {
+                    if frag.settled {
+                        continue;
+                    }
+                    let rf = (frag.radius_m * 0.85).max(0.10);
+                    for &(bc, br) in &boulder_spheres {
+                        let dx = [
+                            frag.pos_mci[0] - bc[0],
+                            frag.pos_mci[1] - bc[1],
+                            frag.pos_mci[2] - bc[2],
+                        ];
+                        let dist2 = dot3(dx, dx);
+                        let r_sum = rf + br;
+                        if dist2 >= r_sum * r_sum {
+                            continue;
+                        }
+                        let dist = dist2.sqrt();
+                        let n = if dist > 1e-6 {
+                            [dx[0] / dist, dx[1] / dist, dx[2] / dist]
+                        } else {
+                            self.summary.impact_up_mci
+                        };
+                        let pen = r_sum - dist;
+                        for k in 0..3 {
+                            frag.pos_mci[k] += n[k] * pen;
+                        }
+                        let vn = dot3(frag.vel_mci, n);
+                        if vn < 0.0 {
+                            let vt = [
+                                frag.vel_mci[0] - n[0] * vn,
+                                frag.vel_mci[1] - n[1] * vn,
+                                frag.vel_mci[2] - n[2] * vn,
+                            ];
+                            let e = 0.24;
+                            let vn_new = if vn.abs() > 0.35 { -vn * e } else { 0.0 };
+                            let fric = 0.55;
+                            frag.vel_mci = [
+                                n[0] * vn_new + vt[0] * fric,
+                                n[1] * vn_new + vt[1] * fric,
+                                n[2] * vn_new + vt[2] * fric,
+                            ];
+                            // Impart realistic tumble spin from rock grazing
+                            let cross_vt = [
+                                n[1] * vt[2] - n[2] * vt[1],
+                                n[2] * vt[0] - n[0] * vt[2],
+                                n[0] * vt[1] - n[1] * vt[0],
+                            ];
+                            let spin_b = quat_inv_rot(frag.quat, cross_vt);
+                            for k in 0..3 {
+                                frag.omega_body[k] = (frag.omega_body[k] * 0.65 + spin_b[k] * 0.8)
+                                    .clamp(-25.0, 25.0);
+                            }
+                            frag.bounce_count = frag.bounce_count.saturating_add(1);
+                        }
+                        if norm3(frag.vel_mci) < 0.10 && norm3(frag.omega_body) < 0.15 {
+                            frag.vel_mci = [0.0; 3];
+                            frag.omega_body = [0.0; 3];
+                            frag.settled = true;
+                        }
+                    }
+                }
+            }
+
+            // 4. Strict terrain + dynamic crater bowl/rim non-penetration (clearance >= 0.0 m).
+            for frag in &mut self.fragments {
+                if frag.settled {
+                    continue;
+                }
                 let rn = norm3(frag.pos_mci).max(1.0);
                 let rh = [
                     frag.pos_mci[0] / rn,
@@ -660,7 +877,7 @@ impl CrashDebrisField {
                 let ground_h = terrain.eval_height_only_m(rh).0 as f64;
                 let crater_dz = self.crater.height_offset_m(frag.pos_mci);
                 let support_h = obb_support_height(frag.quat, frag.half_extents_m, rh);
-                let min_r = MOON_RADIUS_M + ground_h + crater_dz + support_h * 0.80;
+                let min_r = MOON_RADIUS_M + ground_h + crater_dz + support_h;
                 if rn <= min_r {
                     frag.pos_mci = [rh[0] * min_r, rh[1] * min_r, rh[2] * min_r];
                     let vn = dot3(frag.vel_mci, rh);
@@ -691,21 +908,26 @@ impl CrashDebrisField {
                         }
                         frag.bounce_count = frag.bounce_count.saturating_add(1);
                     }
+                    // Continuous regolith sliding & rolling drag while in ground contact (even at vn == 0).
+                    let roll_damp = (-4.5 * h).exp();
+                    for wk in &mut frag.omega_body {
+                        *wk *= roll_damp;
+                    }
+                    let slide_damp = (-3.2 * h).exp();
+                    for vk in &mut frag.vel_mci {
+                        *vk *= slide_damp;
+                    }
                     let spd = norm3(frag.vel_mci);
                     let omg = norm3(frag.omega_body);
-                    if spd < 0.08 && omg < 0.12 {
+                    if spd < 0.10 && omg < 0.15 {
                         frag.vel_mci = [0.0; 3];
                         frag.omega_body = [0.0; 3];
                         frag.settled = true;
-                        break;
                     }
                 }
             }
-            if !frag.settled {
-                any_moving = true;
-            }
         }
-        self.all_settled = !any_moving;
+        self.all_settled = self.fragments.iter().all(|f| f.settled);
     }
 
     pub fn is_fragment_above_terrain<H: TileHeightProvider>(

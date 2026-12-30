@@ -18,7 +18,7 @@ use egui::{
 use glam::{DVec3, Vec3};
 
 use crate::contracts::{QualityTier, ScenarioManifest, VehicleManifest};
-use crate::flight::{CameraPreset, LiveFlightSession, RcahHoldMode, VelRefFrame};
+use crate::flight::{LiveFlightSession, RcahHoldMode, VelRefFrame};
 use crate::live_settings::LiveSimSettings;
 
 /// Action returned from the live in-game HUD back to the top-level app shell.
@@ -663,24 +663,7 @@ pub fn show(
                     hud.map_view.orbit(0.0, orb_step, live_settings.mouse_sensitivity, live_settings.invert_y);
                 }
             } else {
-                if i.key_pressed(egui::Key::V) {
-                    flight.camera.cycle_preset(hat_m);
-                }
-                if i.key_pressed(egui::Key::Num1) {
-                    flight.camera.set_preset(CameraPreset::CrossLightHero, hat_m);
-                }
-                if i.key_pressed(egui::Key::Num2) {
-                    flight.camera.set_preset(CameraPreset::ChaseDownrange, hat_m);
-                }
-                if i.key_pressed(egui::Key::Num3) {
-                    flight.camera.set_preset(CameraPreset::EngineBellTvc, hat_m);
-                }
-                if i.key_pressed(egui::Key::Num4) {
-                    flight.camera.set_preset(CameraPreset::FootpadPsi, hat_m);
-                }
-                if i.key_pressed(egui::Key::Num5) {
-                    flight.camera.set_preset(CameraPreset::OverheadNadir, hat_m);
-                }
+                // Phase 9: Camera presets (1-5/V) removed; single free-orbit CG camera active.
                 if i.key_pressed(egui::Key::Backtick) {
                     flight.camera.reset(hat_m);
                 }
@@ -3170,13 +3153,7 @@ fn draw_floating_windows(
                 format!("{:.0}x / {:.0}x", flight.active_warp, flight.max_warp_for_state())
             };
             kv_row(ui, "Warp / Max", &warp_str, if flight.is_physics_warp() { ACCENT_WARN } else { TEXT_HI });
-            ui.separator();
-            ui.label(egui::RichText::new("CAMERA PRESETS (1-5)").font(FontId::monospace(8.5)).color(TEXT_DIM));
-            for (i, &preset) in CameraPreset::ALL.iter().enumerate() {
-                if ui.selectable_label(flight.camera.preset == preset, format!("{} {}", i + 1, preset.label())).clicked() {
-                    flight.camera.set_preset(preset, telem.hat_m);
-                }
-            }
+
             ui.separator();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -3354,7 +3331,7 @@ fn draw_floating_windows(
             kv_row(
                 ui,
                 "Feedline / Eng",
-                &format!("{:.0}K · {}", sys.propulsion.feedline_temp_k, sys.propulsion.last_burn_reason),
+                &format!("{:.0}K · {} ({})", sys.propulsion.feedline_temp_k, sys.propulsion.ignition_state.label(), if sys.propulsion.ignition_failure_cause != sim::systems::IgnitionFailureCause::None { sys.propulsion.ignition_failure_cause.label() } else { sys.propulsion.last_burn_reason.as_str() }),
                 if sys.propulsion.is_chilled() { ACCENT_OK } else { ACCENT_WARN },
             );
             kv_row(
@@ -4224,9 +4201,9 @@ fn draw_floating_windows(
                     );
                     ui.horizontal(|ui| {
                         let lbl = if hud.yocto_console_open {
-                            "▾ Serial Console (ttyAMA0)"
+                            &format!("▾ Serial Console ({} · {}@{})", sys.flight_computer.vm_cfg.serial_tty, sys.flight_computer.vm_cfg.active_user(), sys.flight_computer.vm_cfg.hostname)
                         } else {
-                            "▸ Serial Console (ttyAMA0)"
+                            &format!("▸ Serial Console ({} · {}@{})", sys.flight_computer.vm_cfg.serial_tty, sys.flight_computer.vm_cfg.active_user(), sys.flight_computer.vm_cfg.hostname)
                         };
                         if ztheme_btn(ui, lbl, hud.yocto_console_open, 288.0, 17.0, opacity).clicked() {
                             hud.yocto_console_open = !hud.yocto_console_open;
@@ -4262,7 +4239,8 @@ fn draw_floating_windows(
                                         let lines = sys.flight_computer.yocto_console_lines();
                                         let start = lines.len().saturating_sub(18);
                                         for line in &lines[start..] {
-                                            let col = if line.starts_with("root@") {
+                                            let prompt_prefix = format!("{}@{}", sys.flight_computer.vm_cfg.active_user(), sys.flight_computer.vm_cfg.hostname);
+                                            let col = if line.starts_with(&prompt_prefix) || line.starts_with("root@") {
                                                 ACCENT_ICE
                                             } else if line.contains("CRC-32") || line.contains("drop") {
                                                 ACCENT_WARN

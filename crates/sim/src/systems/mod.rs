@@ -43,6 +43,7 @@ pub use health::{
 };
 pub use plumbing::{PlumbingFlowInput, PlumbingFlowOutput, PlumbingGraph, PlumbingSegmentState};
 pub use propulsion_sys::{
+    IgnitionFailureCause, IgnitionState,
     CryoSpecies, CryoTank, GenericTank, MainBurnResult, PressurizationSystem,
     PropellantSloshState, PropulsionSystem, RcsPropellantKind, Valve, ValveState,
 };
@@ -848,7 +849,16 @@ impl VehicleSystemsState {
             of_ratio: self.propulsion.live_of_ratio,
             crashed: false,
         };
+        // Couple AvionicsBay thermal node temperature into FlightComputer CPU die & inject CPU heat.
+        let av_temp_k = self.thermal.temp_k(ThermalNodeId::AvionicsBay);
+        self.flight_computer.cpu_temp_k = av_temp_k + self.flight_computer.cpu_heat_w * 0.85;
         self.flight_computer.step(dt_s, &fc_frame);
+        if self.flight_computer.cpu_heat_w > 0.0 && dt_s > 0.0 {
+            if let Some(node) = self.thermal.nodes.iter_mut().find(|n| n.id == ThermalNodeId::AvionicsBay) {
+                let c_j_k = node.heat_cap_j_k.max(500.0);
+                node.temp_k = (node.temp_k + (self.flight_computer.cpu_heat_w * dt_s) / c_j_k).clamp(50.0, 500.0);
+            }
+        }
 
         VehicleSystemsStepOutput {
             parasitic_force_body_n: [
@@ -974,6 +984,47 @@ impl VehicleSystemsState {
             self.resolve_anomaly("ULLAGE_CAVIT");
         }
         self.prev_ullage_warn = self.propulsion.cavitation_warning;
+
+        // Phase 9: Crisp AnomalyEvent entries for ignition/ullage/chilldown/igniter faults.
+        match self.propulsion.ignition_failure_cause {
+            IgnitionFailureCause::NoIgniters => self.log_anomaly(
+                AnomalySeverity::Warning,
+                AnomalyCategory::Propulsion,
+                "NO_IGNITERS",
+                "Main engine igniter budget exhausted (0 remaining)",
+            ),
+            IgnitionFailureCause::UllageVapor => self.log_anomaly(
+                AnomalySeverity::Caution,
+                AnomalyCategory::Propulsion,
+                "ULLAGE_VAPOR",
+                format!("Unsettled propellant ullage ({:.0}%) — sputter/flameout risk", self.propulsion.ullage_settled * 100.0),
+            ),
+            IgnitionFailureCause::WarmFeedline => self.log_anomaly(
+                AnomalySeverity::Caution,
+                AnomalyCategory::Propulsion,
+                "WARM_FEEDLINE",
+                format!("Warm feedline ({:.1} K > {:.0} K) — chilldown required", self.propulsion.feedline_temp_k, self.propulsion.chilldown_req_k),
+            ),
+            IgnitionFailureCause::HeLow => self.log_anomaly(
+                AnomalySeverity::Warning,
+                AnomalyCategory::Propulsion,
+                "HE_LOW",
+                "Helium pressurization below minimum engine feed threshold",
+            ),
+            IgnitionFailureCause::HardStart => self.log_anomaly(
+                AnomalySeverity::Warning,
+                AnomalyCategory::Propulsion,
+                "HARD_START",
+                format!("Engine hard-start overpressure event (#{} )", self.propulsion.hard_start_events),
+            ),
+            _ => {
+                self.resolve_anomaly("ULLAGE_VAPOR");
+                self.resolve_anomaly("WARM_FEEDLINE");
+                self.resolve_anomaly("HE_LOW");
+            }
+        }
+
+
     }
 
     // --------------------------------------------------------- interactive commands

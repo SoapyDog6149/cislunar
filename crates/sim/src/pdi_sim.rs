@@ -920,7 +920,24 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
         let (r1, v1) = propagate_kepler(r0, v0, dt_s, MOON_MU_M3_S2);
         self.state.position_mci = Position(Vec3::new(r1[0], r1[1], r1[2]));
         self.state.velocity_mci = Velocity(Vec3::new(v1[0], v1[1], v1[2]));
-        self.state.omega_body = AngularRate(Vec3::ZERO);
+        // Phase 9: Persistent torque-free rigid-body rotation during high on-rails warp (5x..1000x).
+        // Conserves angular momentum L = I*omega and rotational kinetic energy across arbitrary warp.
+        let inertia_diag = self
+            .systems
+            .as_ref()
+            .map(|sys| sys.mass_ledger.inertia_diag)
+            .unwrap_or_else(|| {
+                let mp = crate::dynamics::mass_properties(self.state.main_prop_kg, self.state.he_kg);
+                [mp.inertia.ixx, mp.inertia.iyy, mp.inertia.izz]
+            });
+        let (q1, w1) = crate::dynamics::propagate_torque_free_rotation(
+            self.state.attitude,
+            self.state.omega_body.0,
+            inertia_diag,
+            dt_s,
+        );
+        self.state.attitude = q1;
+        self.state.omega_body = AngularRate(w1);
         self.state.t_s += dt_s;
         self.last_rcs_mask = 0;
         self.last_gimbal_rad = (0.0, 0.0);
@@ -959,7 +976,7 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
                     pos_mci: r1,
                     sun_dir_mci,
                     quat_body_to_mci: [q.w, q.x, q.y, q.z],
-                    omega_body: [0.0; 3],
+                    omega_body: [w1.x, w1.y, w1.z],
                     alt_agl_m: hat_m,
                     axial_accel_m_s2: 0.0,
                     main_throttle: 0.0,

@@ -238,15 +238,80 @@ fn ray_sphere_hit(o: [f64; 3], d: [f64; 3], center: [f64; 3], r: f64) -> Option<
     }
 }
 
-/// Raycast in body frame against `hardpoints.toml` component bounding boxes / spheres.
-/// Prefers closer exterior components (small pods/sensors/antennas prioritized over broad hull faces),
-/// falling back to internal tanks/avionics when clicking through the bus or when `allow_internal_priority` is true.
+/// Compute closest solid opaque craft hull intersection distance `t_solid` along a body-frame ray.
+/// Includes the solid structural bus core spanned by MLI/tank enclosures plus all opaque exterior panels
+/// so components hidden behind the hull (e.g. engine bell viewed from +Z zenith) are strictly occluded.
+pub fn solid_hull_ray_hit(ray_o_body: [f64; 3], ray_d_body: [f64; 3], hp: &HardpointsFile) -> Option<f64> {
+    let mut t_solid: Option<f64> = None;
+
+    // 1. Derive tight solid bus core AABB from MLI faces / internal tank bay enclosure.
+    let mut min_b = [f64::INFINITY; 3];
+    let mut max_b = [f64::NEG_INFINITY; 3];
+    let mut has_bus = false;
+    for comp in &hp.components {
+        if matches!(
+            comp.category,
+            ComponentCategory::MliFace | ComponentCategory::Tank | ComponentCategory::Avionics
+        ) {
+            let h = comp
+                .box_half_extents_m
+                .unwrap_or([comp.pick_radius_m; 3]);
+            for k in 0..3 {
+                min_b[k] = min_b[k].min(comp.pos_body_m[k] - h[k]);
+                max_b[k] = max_b[k].max(comp.pos_body_m[k] + h[k]);
+            }
+            has_bus = true;
+        }
+    }
+    if has_bus {
+        let center = [
+            0.5 * (min_b[0] + max_b[0]),
+            0.5 * (min_b[1] + max_b[1]),
+            0.5 * (min_b[2] + max_b[2]),
+        ];
+        // Slight inset (2 cm) so flush-mounted exterior components remain selectable from outside
+        let half = [
+            (0.5 * (max_b[0] - min_b[0]) - 0.02).max(0.15),
+            (0.5 * (max_b[1] - min_b[1]) - 0.02).max(0.15),
+            (0.5 * (max_b[2] - min_b[2]) - 0.02).max(0.15),
+        ];
+        if let Some(t) = ray_aabb_hit(ray_o_body, ray_d_body, center, half) {
+            t_solid = Some(t);
+        }
+    }
+
+    // 2. Also intersect all opaque exterior hull/panel/radiator/engine solid boxes.
+    for comp in &hp.components {
+        if comp.internal {
+            continue;
+        }
+        let hit_t = if let Some(h) = comp.box_half_extents_m {
+            ray_aabb_hit(ray_o_body, ray_d_body, comp.pos_body_m, h)
+        } else {
+            ray_sphere_hit(ray_o_body, ray_d_body, comp.pos_body_m, comp.pick_radius_m.max(0.06))
+        };
+        if let Some(t) = hit_t {
+            if t_solid.is_none_or(|cur| t < cur) {
+                t_solid = Some(t);
+            }
+        }
+    }
+    t_solid
+}
+
+/// Depth-occluded / line-of-sight 3D component picking in spacecraft body frame.
+/// Rejects any component whose nearest visible surface lies behind `t_solid + 0.02 m` (2 cm epsilon)
+/// so hidden underside/far-side components (e.g. `vr900_engine` from +Z zenith) can NEVER be picked
+/// through the solid hull.
 pub fn pick_hardpoint(
     ray_o_body: [f64; 3],
     ray_d_body: [f64; 3],
     hp: &HardpointsFile,
     allow_internal_priority: bool,
 ) -> Option<String> {
+    let t_solid = solid_hull_ray_hit(ray_o_body, ray_d_body, hp).unwrap_or(f64::INFINITY);
+    let occl_eps = 0.02_f64; // 2 cm line-of-sight epsilon
+
     let mut best_ext_detail: Option<(f64, &str)> = None;
     let mut best_ext_face: Option<(f64, &str)> = None;
     let mut best_internal: Option<(f64, &str)> = None;
@@ -271,11 +336,21 @@ pub fn pick_hardpoint(
         let Some(t) = hit_t else {
             continue;
         };
+
         if comp.internal {
-            if best_internal.is_none_or(|(bt, _)| t < bt) {
+            // Internal components are only pickable in F8 X-ray gizmo mode (allow_internal_priority).
+            if allow_internal_priority && best_internal.is_none_or(|(bt, _)| t < bt) {
                 best_internal = Some((t, comp.id.as_str()));
             }
-        } else if matches!(
+            continue;
+        }
+
+        // Strict line-of-sight occlusion: reject any exterior component behind the opaque craft surface.
+        if t > t_solid + occl_eps {
+            continue;
+        }
+
+        if matches!(
             comp.category,
             ComponentCategory::MliFace | ComponentCategory::Radiator
         ) {
@@ -287,18 +362,23 @@ pub fn pick_hardpoint(
         }
     }
 
-    if let Some((_, id)) = best_ext_detail {
-        return Some(id.to_owned());
-    }
     if allow_internal_priority {
         if let Some((_, id)) = best_internal {
             return Some(id.to_owned());
         }
     }
-    if let Some((_, id)) = best_ext_face {
-        return Some(id.to_owned());
+    match (best_ext_detail, best_ext_face) {
+        (Some((td, id_d)), Some((tf, id_f))) => {
+            if td <= tf + 0.06 {
+                Some(id_d.to_owned())
+            } else {
+                Some(id_f.to_owned())
+            }
+        }
+        (Some((_, id)), None) => Some(id.to_owned()),
+        (None, Some((_, id))) => Some(id.to_owned()),
+        (None, None) => None,
     }
-    best_internal.map(|(_, id)| id.to_owned())
 }
 
 /// Convenience helper: raycast from a screen pixel against the active flight's `CraftPackage`.
@@ -2313,5 +2393,44 @@ fn draw_category_telemetry(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod phase9_occlusion_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn phase9_occluded_picking_blocks_engine_from_zenith_and_picks_from_nadir() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let im3_dir = manifest_dir.join("../../crafts/nova_c_im3");
+        let pkg = CraftPackage::load_from_dir(&im3_dir).expect("load nova_c_im3");
+
+        // 1. Ray from +Z zenith aiming straight through the solid bus toward vr900_engine [0, 0.031, -1.435]
+        let pick_zenith = pick_hardpoint([0.0, 0.031, 6.0], [0.0, 0.0, -1.0], &pkg.hardpoints, false);
+        assert_ne!(
+            pick_zenith.as_deref(),
+            Some("vr900_engine"),
+            "engine bell must NEVER be picked through the solid hull from +Z zenith (got {pick_zenith:?})"
+        );
+
+        // 2. Synthetic bus-only check: aiming from +Z through solid opaque hull toward vr900_engine with no top panel returns None
+        let mut bus_only = pkg.hardpoints.clone();
+        bus_only.components.retain(|c| c.id != "sp_top" && c.id != "hga_dish" && !matches!(c.category, ComponentCategory::MliFace));
+        // Add an internal tank that defines the opaque bus core blocking +Z -> -Z
+        let pick_blocked = pick_hardpoint([0.0, 0.031, 6.0], [0.0, 0.0, -1.0], &bus_only, false);
+        assert_eq!(
+            pick_blocked, None,
+            "ray from +Z aiming through opaque bus core toward vr900_engine must return None"
+        );
+
+        // 3. Ray from -Z nadir aiming straight up at vr900_engine picks it cleanly
+        let pick_nadir = pick_hardpoint([0.0, 0.031, -6.0], [0.0, 0.0, 1.0], &pkg.hardpoints, false);
+        assert_eq!(
+            pick_nadir.as_deref(),
+            Some("vr900_engine"),
+            "ray from -Z nadir must pick vr900_engine cleanly"
+        );
     }
 }

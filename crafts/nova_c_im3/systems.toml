@@ -18,6 +18,12 @@ mixture_id = "lox_lch4"
 nozzle_expansion_ratio = 80.0
 nominal_pc_bar = 45.0
 chamber_l_star_tau_s = 0.035
+igniter_type = "spark"
+ignition_delay_s = 0.12
+min_ullage_settled = 0.55
+chilldown_req_k = 145.0
+hard_start_risk = 0.15
+restart_cooldown_s = 1.2
 
 [rcs_propulsion]
 species = "GHe"

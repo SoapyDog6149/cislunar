@@ -20,7 +20,7 @@ use fc_yocto::protocol::{
     VBusSensorFrame, PHASE_APPROACH, PHASE_CRASHED, PHASE_LANDED, PHASE_ORBIT, PHASE_PDI_BRAKING,
     PHASE_TERMINAL, PHASE_TOUCHDOWN,
 };
-use fc_yocto::{YoctoBridgeSnapshot, YoctoQemuBridge, YoctoTransportMode};
+use fc_yocto::{YoctoBridgeSnapshot, YoctoQemuBridge, YoctoTransportMode, YoctoVmConfig};
 use serde::{Deserialize, Serialize};
 
 pub use bus::{VirtualBusConfig, VirtualBusState};
@@ -90,6 +90,12 @@ pub struct FlightComputerFile {
     pub vm_labels: Option<[String; 5]>,
     #[serde(default)]
     pub vm_program_asm: Option<String>,
+    /// Optional craft-owned FSW source/bytecode filename under `crafts/<id>/fsw/`.
+    #[serde(default)]
+    pub fsw_entry_file: Option<String>,
+    /// Full craft-configurable VM / Linux guest identity, paths, and hardware profile.
+    #[serde(default)]
+    pub vm: YoctoVmConfig,
 }
 
 fn default_schema_v1() -> u32 {
@@ -119,6 +125,8 @@ impl Default for FlightComputerFile {
             ],
             vm_labels: None,
             vm_program_asm: None,
+            fsw_entry_file: None,
+            vm: YoctoVmConfig::default(),
         }
     }
 }
@@ -176,6 +184,26 @@ pub struct FlightComputerState {
     #[serde(default)]
     pub yocto_hostname: String,
     #[serde(default)]
+    pub vm_cfg: YoctoVmConfig,
+    #[serde(default)]
+    pub fsw_entry_file: Option<String>,
+    #[serde(default)]
+    pub cpu_heat_w: f64,
+    #[serde(default)]
+    pub cpu_temp_k: f64,
+    #[serde(default)]
+    pub thermal_throttled: bool,
+    #[serde(default)]
+    pub boot_elapsed_s: f64,
+    #[serde(default = "default_true")]
+    pub boot_complete: bool,
+    #[serde(default)]
+    pub boot_stage: String,
+    #[serde(default)]
+    pub watchdog_bites: u32,
+    #[serde(default)]
+    pub adc_jitter_lsb: f32,
+    #[serde(default)]
     pub yocto_endpoint: Option<String>,
     #[serde(default)]
     pub yocto_snapshot: YoctoBridgeSnapshot,
@@ -202,6 +230,7 @@ impl PartialEq for FlightComputerState {
             && self.situations == other.situations
             && self.current_situation == other.current_situation
             && self.yocto_hostname == other.yocto_hostname
+            && self.vm_cfg == other.vm_cfg
             && self.yocto_endpoint == other.yocto_endpoint
             && self.yocto_snapshot == other.yocto_snapshot
             && self.yocto_sim_time_s == other.yocto_sim_time_s
@@ -244,7 +273,29 @@ impl FlightComputerState {
             yocto_hostname: cfg
                 .yocto_hostname
                 .clone()
-                .unwrap_or_else(|| "cislunar-fcc".to_owned()),
+                .unwrap_or_else(|| cfg.vm.hostname.clone()),
+            vm_cfg: {
+                let mut v = cfg.vm.clone();
+                if let Some(ref h) = cfg.yocto_hostname {
+                    if !h.trim().is_empty() && v.hostname == "cislunar-fcc" {
+                        v.hostname = h.clone();
+                    }
+                }
+                v
+            },
+            fsw_entry_file: cfg.fsw_entry_file.clone(),
+            cpu_heat_w: 8.5,
+            cpu_temp_k: 298.0,
+            thermal_throttled: false,
+            boot_elapsed_s: 0.0,
+            boot_complete: cfg.vm.total_boot_s() <= 1e-6,
+            boot_stage: if cfg.vm.total_boot_s() <= 1e-6 {
+                "READY".to_owned()
+            } else {
+                "BOOTLOADER".to_owned()
+            },
+            watchdog_bites: 0,
+            adc_jitter_lsb: 0.5,
             yocto_endpoint: cfg.yocto_endpoint.clone(),
             yocto_snapshot: YoctoBridgeSnapshot::default(),
             yocto_sim_time_s: 0.0,
@@ -291,7 +342,7 @@ impl FlightComputerState {
             return;
         }
         if let Ok(bridge) =
-            YoctoQemuBridge::start(&self.yocto_hostname, self.yocto_endpoint.as_deref())
+            YoctoQemuBridge::start_with_config(self.vm_cfg.clone(), self.yocto_endpoint.as_deref())
         {
             self.yocto_snapshot = bridge.snapshot();
             self.yocto_bridge = Some(Arc::new(bridge));
@@ -322,6 +373,18 @@ impl FlightComputerState {
         let seu_pending = self.bus.pending_seu_inject;
         let load_factor = if frame.throttle > 0.01 { 1.45 } else { 1.0 };
         self.bus.step(dt_s, frame.bus_voltage_v, frame.min_bus_v, load_factor);
+        self.thermal_throttled = self.cpu_temp_k > 358.0;
+        self.adc_jitter_lsb = if self.bus.brownout_fault { 8.0 } else { 0.5 + 0.15 * load_factor as f32 };
+        if !self.boot_complete && self.backend != FlightComputerBackend::YoctoLinux {
+            self.boot_elapsed_s += dt_s.max(0.0);
+            if self.boot_elapsed_s >= self.vm_cfg.total_boot_s() {
+                self.boot_complete = true;
+                self.boot_stage = "READY".to_owned();
+            }
+        }
+        if self.backend != FlightComputerBackend::YoctoLinux {
+            self.cpu_heat_w = if self.bus.brownout_fault { 0.0 } else { 6.0 + 4.5 * load_factor };
+        }
 
         match self.backend {
             FlightComputerBackend::NativeAutopilot => {
@@ -357,6 +420,10 @@ impl FlightComputerState {
                     };
                     let _ = bridge.try_send_sensor(sf, seu_pending);
                     self.yocto_snapshot = bridge.snapshot();
+                    self.cpu_heat_w = self.yocto_snapshot.cpu_heat_w;
+                    self.boot_complete = self.yocto_snapshot.boot_complete;
+                    self.boot_stage = self.yocto_snapshot.boot_stage.clone();
+                    self.watchdog_bites = self.yocto_snapshot.watchdog_bites;
                 }
                 if self.bus.brownout_fault {
                     self.current_situation = "FCC POWER LOSS".to_owned();

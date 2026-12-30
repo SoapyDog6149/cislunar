@@ -888,6 +888,81 @@ impl RcsPropellantKind {
     }
 }
 
+
+/// Explicit multi-stage engine ignition state machine (Phase 9).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IgnitionState {
+    #[default]
+    Off,
+    Purge,
+    Chilldown,
+    IgniterFire,
+    IgnitionDelay,
+    LStarRamp,
+    Running,
+    ShutdownPurge,
+    Cooldown,
+}
+
+impl IgnitionState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Purge => "PURGE",
+            Self::Chilldown => "CHILLDOWN",
+            Self::IgniterFire => "IGNITER_FIRE",
+            Self::IgnitionDelay => "IGNITION_DELAY",
+            Self::LStarRamp => "L_STAR_RAMP",
+            Self::Running => "RUNNING",
+            Self::ShutdownPurge => "SHUTDOWN_PURGE",
+            Self::Cooldown => "COOLDOWN",
+        }
+    }
+}
+
+/// Primary failure cause recorded on the latest ignition attempt or burn interruption.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IgnitionFailureCause {
+    #[default]
+    None,
+    UllageVapor,
+    WarmFeedline,
+    NoIgniters,
+    HeLow,
+    ThermalLockout,
+    BusBlackout,
+    HardStart,
+}
+
+impl IgnitionFailureCause {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::UllageVapor => "ULLAGE VAPOR",
+            Self::WarmFeedline => "WARM FEEDLINE",
+            Self::NoIgniters => "NO IGNITERS",
+            Self::HeLow => "HE LOW",
+            Self::ThermalLockout => "THERMAL LOCK",
+            Self::BusBlackout => "BUS BLACKOUT",
+            Self::HardStart => "HARD START",
+        }
+    }
+}
+
+fn splitmix64_unit(mut x: u64) -> f64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    (x >> 11) as f64 / ((1_u64 << 53) as f64)
+}
+
+fn default_ign_delay_s() -> f64 { 0.12 }
+fn default_min_ullage() -> f64 { 0.55 }
+fn default_chill_req_k() -> f64 { 145.0 }
+fn default_hard_start() -> f64 { 0.15 }
+fn default_restart_cd() -> f64 { 1.2 }
+
 /// Complete propulsion, cryogenic conditioning, ullage, chilldown, CEA combustion, and RCS manifold state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PropulsionSystem {
@@ -977,6 +1052,32 @@ pub struct PropulsionSystem {
     pub ox_rich_warning: bool,
     #[serde(default)]
     pub fuel_rich_soot_warning: bool,
+    #[serde(default)]
+    pub igniter_type: crate::craft::IgniterType,
+    #[serde(default)]
+    pub ignition_state: IgnitionState,
+    #[serde(default)]
+    pub ignition_stage_t_s: f64,
+    #[serde(default = "default_ign_delay_s")]
+    pub ignition_delay_s: f64,
+    #[serde(default = "default_min_ullage")]
+    pub min_ullage_settled: f64,
+    #[serde(default = "default_chill_req_k")]
+    pub chilldown_req_k: f64,
+    #[serde(default = "default_hard_start")]
+    pub hard_start_risk: f64,
+    #[serde(default = "default_restart_cd")]
+    pub restart_cooldown_s: f64,
+    #[serde(default)]
+    pub ignition_attempts: u64,
+    #[serde(default)]
+    pub ignition_failure_cause: IgnitionFailureCause,
+    #[serde(default)]
+    pub hard_start_events: u32,
+    #[serde(default)]
+    pub ignition_sputter_timer_s: f64,
+    #[serde(default)]
+    pub effective_ignition_delay_s: f64,
 }
 
 fn default_rcs_temp_k() -> f64 { 280.0 }
@@ -1101,6 +1202,19 @@ impl PropulsionSystem {
             fuel_valve_throttle: 1.0,
             ox_rich_warning: false,
             fuel_rich_soot_warning: false,
+            igniter_type: crate::craft::IgniterType::Spark,
+            ignition_state: IgnitionState::Off,
+            ignition_stage_t_s: 0.0,
+            ignition_delay_s: 0.12,
+            min_ullage_settled: 0.55,
+            chilldown_req_k: 145.0,
+            hard_start_risk: 0.15,
+            restart_cooldown_s: 1.2,
+            ignition_attempts: 0,
+            ignition_failure_cause: IgnitionFailureCause::None,
+            hard_start_events: 0,
+            ignition_sputter_timer_s: 0.0,
+            effective_ignition_delay_s: 0.12,
         };
         p.recompute_rcs_thermo();
         p
@@ -1115,6 +1229,13 @@ impl PropulsionSystem {
         let mut p = Self::from_spec(&spec, start_chilled, start_settled);
         let s = &pkg.systems;
         p.throttle_min = s.engine.throttle_min.clamp(0.05, 1.0);
+        p.igniter_type = s.engine.igniter_type;
+        p.ignition_delay_s = s.engine.ignition_delay_s.clamp(0.05, 0.50);
+        p.min_ullage_settled = s.engine.min_ullage_settled.clamp(0.0, 0.98);
+        p.chilldown_req_k = s.engine.chilldown_req_k.clamp(95.0, 320.0);
+        p.feedline_chilled_threshold_k = p.chilldown_req_k;
+        p.hard_start_risk = s.engine.hard_start_risk.clamp(0.0, 1.0);
+        p.restart_cooldown_s = s.engine.restart_cooldown_s.clamp(0.0, 30.0);
         if let Some(ox) = s.tanks.iter().find(|t| t.role == "main_ox") {
             p.lox.id = ox.id.clone();
             p.lox.prv_crack_bar = ox.prv_crack_bar;
@@ -1411,20 +1532,56 @@ impl PropulsionSystem {
         };
         let cmd = cmd_throttle.clamp(0.0, 1.0);
         if cmd <= 0.005 || dt_s <= 0.0 {
+            let was_running = matches!(
+                self.ignition_state,
+                IgnitionState::Running | IgnitionState::LStarRamp
+            );
             self.engine_was_lit = false;
             self.last_main_mdot_kg_s = 0.0;
             self.cavitation_warning = false;
             self.ox_rich_warning = false;
             self.fuel_rich_soot_warning = false;
             self.thrust_derate_factor = 1.0;
-            if dt_s > 0.0 && self.chamber_pressure_bar > 0.0 {
-                self.chamber_pressure_bar *= (-dt_s / self.chamber_l_star_tau_s.max(0.01)).exp();
-                if self.chamber_pressure_bar < 0.05 {
-                    self.chamber_pressure_bar = 0.0;
+            if dt_s > 0.0 {
+                if was_running {
+                    self.ignition_state = IgnitionState::ShutdownPurge;
+                    self.ignition_stage_t_s = 0.0;
+                }
+                match self.ignition_state {
+                    IgnitionState::ShutdownPurge => {
+                        self.ignition_stage_t_s += dt_s;
+                        if self.ignition_stage_t_s >= 0.15 {
+                            self.ignition_state = IgnitionState::Cooldown;
+                            self.ignition_stage_t_s = 0.0;
+                        }
+                    }
+                    IgnitionState::Cooldown => {
+                        self.ignition_stage_t_s += dt_s;
+                        if self.ignition_stage_t_s >= self.restart_cooldown_s {
+                            self.ignition_state = IgnitionState::Off;
+                            self.ignition_stage_t_s = 0.0;
+                        }
+                    }
+                    IgnitionState::Purge
+                    | IgnitionState::Chilldown
+                    | IgnitionState::IgniterFire
+                    | IgnitionState::IgnitionDelay => {
+                        self.ignition_state = IgnitionState::Off;
+                        self.ignition_stage_t_s = 0.0;
+                    }
+                    _ => {}
+                }
+                if self.chamber_pressure_bar > 0.0 {
+                    self.chamber_pressure_bar *= (-dt_s / self.chamber_l_star_tau_s.max(0.01)).exp();
+                    if self.chamber_pressure_bar < 0.05 {
+                        self.chamber_pressure_bar = 0.0;
+                    }
                 }
             }
             self.last_burn_reason = if self.thermal_lockout {
                 "THERMAL LOCK".to_owned()
+            } else if self.ignition_state == IgnitionState::Cooldown {
+                "COOLDOWN".to_owned()
             } else {
                 "READY".to_owned()
             };
@@ -1511,22 +1668,212 @@ impl PropulsionSystem {
             return res;
         }
 
-        // Igniter budget on rising edge
-        if !self.engine_was_lit {
-            if matches!(preset, RealismPreset::Realistic) {
-                if self.igniters_remaining == 0 {
-                    res.flameout = true;
-                    self.last_burn_reason = "NO IGNITERS".to_owned();
-                    return res;
-                }
-                self.igniters_remaining -= 1;
+        // Phase 9: Explicit multi-stage ignition sequence, finite igniters & ullage/chilldown failures.
+        // Simplified & Standard preserve instant-start parity; Realistic runs the full state machine.
+        let mut ramp_scale = 1.0_f64;
+        if !matches!(preset, RealismPreset::Realistic) {
+            if !self.engine_was_lit {
+                res.ignition_event = true;
+                self.engine_was_lit = true;
+                self.ignition_state = IgnitionState::Running;
+                self.ignition_failure_cause = IgnitionFailureCause::None;
             }
-            res.ignition_event = true;
-            self.engine_was_lit = true;
+        } else {
+            let mut rem_dt = dt_s;
+            let mut loop_guard = 0;
+            while rem_dt > 1e-9 && loop_guard < 8 {
+                loop_guard += 1;
+                match self.ignition_state {
+                    IgnitionState::ShutdownPurge => {
+                        let need = (0.15 - self.ignition_stage_t_s).max(0.0);
+                        if rem_dt < need {
+                            self.ignition_stage_t_s += rem_dt;
+                            res.thrust_scale = 0.0;
+                            self.last_burn_reason = "SHUTDOWN_PURGE".to_owned();
+                            return res;
+                        }
+                        rem_dt -= need;
+                        self.ignition_state = IgnitionState::Cooldown;
+                        self.ignition_stage_t_s = 0.0;
+                    }
+                    IgnitionState::Cooldown => {
+                        let need = (self.restart_cooldown_s - self.ignition_stage_t_s).max(0.0);
+                        if rem_dt < need {
+                            self.ignition_stage_t_s += rem_dt;
+                            res.thrust_scale = 0.0;
+                            self.last_burn_reason = "COOLDOWN".to_owned();
+                            return res;
+                        }
+                        rem_dt -= need;
+                        self.ignition_state = IgnitionState::Off;
+                        self.ignition_stage_t_s = 0.0;
+                    }
+                    IgnitionState::Off => {
+                        self.ignition_state = IgnitionState::Purge;
+                        self.ignition_stage_t_s = 0.0;
+                        self.ignition_failure_cause = IgnitionFailureCause::None;
+                    }
+                    IgnitionState::Purge => {
+                        let purge_dur = 0.03;
+                        let need = (purge_dur - self.ignition_stage_t_s).max(0.0);
+                        if rem_dt < need {
+                            self.ignition_stage_t_s += rem_dt;
+                            res.thrust_scale = 0.0;
+                            if self.ullage_settled < self.min_ullage_settled {
+                                res.cavitation = true;
+                                self.cavitation_warning = true;
+                                self.ignition_failure_cause = IgnitionFailureCause::UllageVapor;
+                            } else if self.feedline_temp_k > self.chilldown_req_k {
+                                self.ignition_failure_cause = IgnitionFailureCause::WarmFeedline;
+                            }
+                            self.last_burn_reason = "PURGE".to_owned();
+                            return res;
+                        }
+                        rem_dt -= need;
+                        if self.feedline_temp_k > self.chilldown_req_k {
+                            self.ignition_state = IgnitionState::Chilldown;
+                            self.ignition_stage_t_s = 0.0;
+                            self.ignition_failure_cause = IgnitionFailureCause::WarmFeedline;
+                        } else {
+                            self.ignition_state = IgnitionState::IgniterFire;
+                            self.ignition_stage_t_s = 0.0;
+                        }
+                    }
+                    IgnitionState::Chilldown => {
+                        if self.feedline_temp_k > self.chilldown_req_k {
+                            self.ignition_stage_t_s += rem_dt;
+                            self.ignition_failure_cause = IgnitionFailureCause::WarmFeedline;
+                            self.last_burn_reason = "WARM FEEDLINE".to_owned();
+                            res.thrust_scale = 0.0;
+                            if self.ullage_settled < self.min_ullage_settled {
+                                res.cavitation = true;
+                                self.cavitation_warning = true;
+                            }
+                            return res;
+                        }
+                        self.ignition_state = IgnitionState::IgniterFire;
+                        self.ignition_stage_t_s = 0.0;
+                    }
+                    IgnitionState::IgniterFire => {
+                        let unlimited = self.igniter_type == crate::craft::IgniterType::Hypergolic
+                            && self.igniters_max == 0;
+                        if !unlimited {
+                            if self.igniters_remaining == 0 {
+                                res.flameout = true;
+                                res.thrust_scale = 0.0;
+                                self.ignition_failure_cause = IgnitionFailureCause::NoIgniters;
+                                self.last_burn_reason = "NO IGNITERS".to_owned();
+                                self.ignition_state = IgnitionState::Off;
+                                return res;
+                            }
+                            self.igniters_remaining -= 1;
+                        }
+                        self.ignition_attempts = self.ignition_attempts.saturating_add(1);
+
+                        // Check minimum helium feed pressure
+                        let p_min_chk = (self.lox.pressure_bar.min(self.lch4.pressure_bar)
+                            - self.main_feed_drop_bar)
+                            .max(0.0);
+                        if p_min_chk < self.pressurization.min_feed_bar * 0.55 {
+                            res.flameout = true;
+                            res.thrust_scale = 0.0;
+                            self.ignition_failure_cause = IgnitionFailureCause::HeLow;
+                            self.last_burn_reason = "HE LOW".to_owned();
+                            self.ignition_state = IgnitionState::Cooldown;
+                            self.ignition_stage_t_s = 0.0;
+                            return res;
+                        }
+
+                        // Evaluate ullage vapor / failed-start / sputter / hard-start risks
+                        let mut extra_delay = 0.0_f64;
+                        if self.ullage_settled < self.min_ullage_settled {
+                            let sev = ((self.min_ullage_settled - self.ullage_settled)
+                                / self.min_ullage_settled.max(0.1))
+                            .clamp(0.0, 1.0);
+                            let u = splitmix64_unit(
+                                self.ignition_attempts
+                                    .wrapping_mul(0x517C_C1B7_2722_0A95)
+                                    ^ self.ullage_settled.to_bits(),
+                            );
+                            res.cavitation = true;
+                            self.cavitation_warning = true;
+                            self.ignition_failure_cause = IgnitionFailureCause::UllageVapor;
+                            // Severe unsettled vapor bubble -> failed ignition (consumes igniter + small prop puff)
+                            if self.ullage_settled < 0.20 || u < 0.45 * sev {
+                                self.lox.liquid_kg = (self.lox.liquid_kg - 0.12).max(0.0);
+                                self.lch4.liquid_kg = (self.lch4.liquid_kg - 0.035).max(0.0);
+                                res.flameout = true;
+                                res.thrust_scale = 0.0;
+                                self.last_burn_reason = "ULLAGE VAPOR".to_owned();
+                                self.ignition_state = IgnitionState::Cooldown;
+                                self.ignition_stage_t_s = 0.0;
+                                return res;
+                            }
+                            extra_delay += 0.12 * sev;
+                            self.ignition_sputter_timer_s = (1.0 + 1.6 * sev).max(self.ignition_sputter_timer_s);
+                            if u > (1.0 - self.hard_start_risk * sev) {
+                                self.hard_start_events = self.hard_start_events.saturating_add(1);
+                                self.ignition_failure_cause = IgnitionFailureCause::HardStart;
+                                self.chamber_pressure_bar = (self.nominal_pc_bar * 1.42).max(self.chamber_pressure_bar);
+                            }
+                        }
+                        self.effective_ignition_delay_s =
+                            (self.ignition_delay_s + extra_delay).clamp(0.05, 0.35);
+                        self.ignition_state = IgnitionState::IgnitionDelay;
+                        self.ignition_stage_t_s = 0.0;
+                    }
+                    IgnitionState::IgnitionDelay => {
+                        let need = (self.effective_ignition_delay_s - self.ignition_stage_t_s).max(0.0);
+                        if rem_dt < need {
+                            self.ignition_stage_t_s += rem_dt;
+                            res.thrust_scale = 0.0;
+                            if self.ullage_settled < self.min_ullage_settled {
+                                res.cavitation = true;
+                                self.cavitation_warning = true;
+                            }
+                            self.last_burn_reason = if self.ignition_failure_cause == IgnitionFailureCause::UllageVapor {
+                                "ULLAGE VAPOR".to_owned()
+                            } else {
+                                "IGNITION_DELAY".to_owned()
+                            };
+                            return res;
+                        }
+                        rem_dt -= need;
+                        self.ignition_state = IgnitionState::LStarRamp;
+                        self.ignition_stage_t_s = 0.0;
+                        res.ignition_event = true;
+                        self.engine_was_lit = true;
+                    }
+                    IgnitionState::LStarRamp => {
+                        let ramp_dur = (3.0 * self.chamber_l_star_tau_s).clamp(0.05, 0.35);
+                        self.ignition_stage_t_s += rem_dt;
+                        if self.ignition_stage_t_s < ramp_dur {
+                            ramp_scale = (0.18 + 0.82 * (self.ignition_stage_t_s / ramp_dur)).clamp(0.18, 1.0);
+                            break;
+                        } else {
+                            self.ignition_state = IgnitionState::Running;
+                            self.ignition_stage_t_s = 0.0;
+                            ramp_scale = 1.0;
+                            break;
+                        }
+                    }
+                    IgnitionState::Running => {
+                        self.engine_was_lit = true;
+                        if self.ignition_sputter_timer_s > 0.0 {
+                            self.ignition_sputter_timer_s = (self.ignition_sputter_timer_s - rem_dt).max(0.0);
+                            let osc = 0.68 + 0.24 * (self.ignition_sputter_timer_s * 34.0).sin();
+                            ramp_scale = osc.clamp(0.42, 0.94);
+                            res.cavitation = true;
+                            self.cavitation_warning = true;
+                        }
+                        break;
+                    }
+                }
+            }
         }
 
         // Derates: ullage settling, feedline chilldown, tank pressure
-        let mut derate = 1.0_f64;
+        let mut derate = ramp_scale;
         let mut reason = "NOMINAL";
         if matches!(preset, RealismPreset::Realistic) {
             if self.ullage_settled < 0.35 {

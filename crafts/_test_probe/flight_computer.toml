@@ -1,6 +1,7 @@
 schema_version = 1
 backend = "vintage_asm_vm"
 name = "Probe AGC-Style VM"
+fsw_entry_file = "probe_gnc.asm"
 vm_labels = ["PROBE ORBIT", "PROBE BRAKE", "PROBE ALERT", "PROBE DESCENT", "PROBE SURFACE"]
 
 [virtual_bus]

@@ -129,3 +129,5 @@ mod tests {
         assert!(elapsed_ms < 25.0, "non-blocking bridge stalled: {elapsed_ms:.2} ms");
     }
 }
+
+pub use fswd::YoctoVmConfig;

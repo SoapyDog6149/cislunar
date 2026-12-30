@@ -1,0 +1,5 @@
+# Craft-owned Native FCC guidance & RCAH parameters for nova_c_im3
+[rcah]
+rate_kp = 2.4
+deadband_rad_s = 0.008
+max_gimbal_rad = 0.1396

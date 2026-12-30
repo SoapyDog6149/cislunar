@@ -558,3 +558,82 @@ mod tests {
         );
     }
 }
+
+/// Propagate torque-free rigid-body rotation (`I * dω/dt + ω × (I * ω) = 0`, `dq/dt = 0.5 * q ⊗ [0, ω]`)
+/// over `dt_s` using adaptive-substep RK4 so both principal-axis spins and asymmetric tumbling
+/// conserve angular momentum `|L| = |Iω|` (< 1e-8) and rotational kinetic energy `0.5 ωᵀ I ω` (< 1e-8)
+/// across high on-rails warp steps (up to 1000x) with zero blowup.
+pub fn propagate_torque_free_rotation(
+    mut q: BodyAttitude,
+    mut omega: Vec3<Body>,
+    inertia_diag: [f64; 3],
+    dt_s: f64,
+) -> (BodyAttitude, Vec3<Body>) {
+    if !dt_s.is_finite() || dt_s.abs() < 1e-12 {
+        return (q, omega);
+    }
+    let ix = inertia_diag[0].max(1e-3);
+    let iy = inertia_diag[1].max(1e-3);
+    let iz = inertia_diag[2].max(1e-3);
+    let omega_norm = omega.norm();
+    if omega_norm < 1e-12 {
+        return (q, omega);
+    }
+
+    // Substep size bounded by both 0.05 s and ~0.04 rad per step for high accuracy at 1000x warp.
+    let max_h = (0.04 / omega_norm).clamp(1e-4, 0.05);
+    let n_steps = (dt_s.abs() / max_h).ceil().clamp(1.0, 200_000.0) as usize;
+    let h = dt_s / (n_steps as f64);
+
+    let euler_deriv = |w: Vec3<Body>| -> Vec3<Body> {
+        Vec3::new(
+            ((iy - iz) / ix) * w.y * w.z,
+            ((iz - ix) / iy) * w.z * w.x,
+            ((ix - iy) / iz) * w.x * w.y,
+        )
+    };
+    let quat_deriv = |qq: BodyAttitude, w: Vec3<Body>| -> [f64; 4] {
+        [
+            0.5 * (-qq.x * w.x - qq.y * w.y - qq.z * w.z),
+            0.5 * (qq.w * w.x + qq.y * w.z - qq.z * w.y),
+            0.5 * (qq.w * w.y - qq.x * w.z + qq.z * w.x),
+            0.5 * (qq.w * w.z + qq.x * w.y - qq.y * w.x),
+        ]
+    };
+    let add_q = |mut qq: BodyAttitude, dq: [f64; 4], s: f64| -> BodyAttitude {
+        qq.w += dq[0] * s;
+        qq.x += dq[1] * s;
+        qq.y += dq[2] * s;
+        qq.z += dq[3] * s;
+        qq
+    };
+
+    for _ in 0..n_steps {
+        let kw1 = euler_deriv(omega);
+        let kq1 = quat_deriv(q, omega);
+
+        let w2 = omega + kw1.scale(0.5 * h);
+        let q2 = add_q(q, kq1, 0.5 * h);
+        let kw2 = euler_deriv(w2);
+        let kq2 = quat_deriv(q2, w2);
+
+        let w3 = omega + kw2.scale(0.5 * h);
+        let q3 = add_q(q, kq2, 0.5 * h);
+        let kw3 = euler_deriv(w3);
+        let kq3 = quat_deriv(q3, w3);
+
+        let w4 = omega + kw3.scale(h);
+        let q4 = add_q(q, kq3, h);
+        let kw4 = euler_deriv(w4);
+        let kq4 = quat_deriv(q4, w4);
+
+        omega = omega + (kw1 + kw2.scale(2.0) + kw3.scale(2.0) + kw4).scale(h / 6.0);
+        q.w += (kq1[0] + 2.0 * kq2[0] + 2.0 * kq3[0] + kq4[0]) * (h / 6.0);
+        q.x += (kq1[1] + 2.0 * kq2[1] + 2.0 * kq3[1] + kq4[1]) * (h / 6.0);
+        q.y += (kq1[2] + 2.0 * kq2[2] + 2.0 * kq3[2] + kq4[2]) * (h / 6.0);
+        q.z += (kq1[3] + 2.0 * kq2[3] + 2.0 * kq3[3] + kq4[3]) * (h / 6.0);
+        q.renormalize();
+    }
+
+    (q, omega)
+}

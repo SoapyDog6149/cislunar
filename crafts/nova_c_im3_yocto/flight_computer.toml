@@ -1,7 +1,33 @@
 schema_version = 1
 backend = "yocto_linux"
 name = "Yocto Linux ARM64 FCC (cislunar-fswd)"
-yocto_hostname = "cislunar-fcc"
+yocto_hostname = "im3-fcc"
+fsw_entry_file = "fswd.toml"
+
+[vm]
+hostname = "im3-fcc"
+root_user = "root"
+app_user = "fsw"
+default_login_user = "fsw"
+shell_prompt = "{user}@{host}:~$ "
+auto_login = true
+allow_sudo = true
+rootfs_path = "yocto/build/cislunar-fsw-image-qemuarm64.ext4"
+kernel_path = "yocto/build/Image-qemuarm64.bin"
+dev_dir = "/dev/im3_bus"
+fsw_bin_dir = "/opt/im3/bin"
+fsw_cfg_dir = "/etc/im3_fsw"
+log_dir = "/var/log/im3_fsw"
+ssr_mount = "/mnt/ssr0"
+init_system = "systemd"
+arch = "aarch64"
+ram_mib = 512
+vcpus = 2
+serial_tty = "ttyAMA0"
+kernel_cmdline = "console=ttyAMA0,115200 root=/dev/vda rw quiet"
+boot_stages_s = [0.15, 0.35, 0.25, 0.20]
+watchdog_timeout_s = 2.5
+cpu_clock_mhz = 1400
 
 [virtual_bus]
 packet_rate_hz = 200.0

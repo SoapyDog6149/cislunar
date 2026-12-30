@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use ui::contracts::{LoaderHandle, QualityTier};
-use ui::flight::{CameraPreset, RealScenarioLoader};
+use ui::flight::RealScenarioLoader;
 use ui::mock::{catalog_sites, default_scenario};
 
 fn save_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) {
@@ -58,7 +58,7 @@ fn main() {
     println!("=== 1. Loading Nominal Site (7.5, -58.9) ===");
     let mut nom = load_site(7.5, -58.9, "Reiner Gamma (Nominal)");
     println!("  Stage timings (ms): {:?}", nom.stage_timings_ms.map(|v| (v * 10.0).round() / 10.0));
-    assert_eq!(nom.camera.preset, CameraPreset::CrossLightHero);
+    assert!(!nom.camera.user_override);
     assert!(!nom.camera.user_override);
     assert_eq!(nom.frame_count, 1);
     save_png(&out_dir.join("01_nominal_frame0_crosslight.png"), nom.latest_frame.width, nom.latest_frame.height, &nom.latest_frame.rgba);
@@ -71,7 +71,7 @@ fn main() {
     nom.step_and_render(1.0 / 30.0);
     assert!(nom.camera.user_override, "camera must not fight user back");
 
-    nom.camera.set_preset(CameraPreset::EngineBellTvc, nom.current_telem().hat_m);
+    nom.camera.distance_m = 4.2;
     assert!(!nom.camera.user_override);
     nom.step_and_render(1.0 / 30.0);
     save_png(&out_dir.join("02_nominal_bell_preset.png"), nom.latest_frame.width, nom.latest_frame.height, &nom.latest_frame.rgba);
@@ -91,7 +91,7 @@ fn main() {
     nom.increase_warp(); // 8x
     assert_eq!(nom.manual_warp, 8.0);
     nom.manual_warp = 10.0;
-    nom.camera.set_preset(CameraPreset::CrossLightHero, nom.current_telem().hat_m);
+    nom.camera.reset(nom.current_telem().hat_m);
     nom.step_and_render(1.0 / 30.0);
     assert!(nom.current_telem().t_s > t_paused);
     println!("  Nominal live controls OK: t={:.2}s alt={:.1}m warp={:.0}x", nom.current_telem().t_s, nom.current_telem().hat_m, nom.active_warp);

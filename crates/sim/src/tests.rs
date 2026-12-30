@@ -682,3 +682,137 @@ fn landing_site_reiner_gamma() {
     assert!((site.lat_deg - 7.585).abs() < 1e-6);
     assert!((site.lon_deg + 58.725).abs() < 1e-6);
 }
+
+#[test]
+fn phase9_high_warp_persistent_rotation_conserves_momentum_and_energy() {
+    use crate::dynamics::propagate_torque_free_rotation;
+    use crate::frames::{Attitude, Body, MoonCentered, Vec3};
+
+    // Asymmetric inertia tensor + tumble rate omega = (0.05, 0.12, -0.03) rad/s
+    let inertia = [2200.0_f64, 1850.0, 820.0];
+    let q0 = Attitude::<Body, MoonCentered>::from_components(1.0, 0.0, 0.0, 0.0).unwrap();
+    let w0 = Vec3::<Body>::new(0.05, 0.12, -0.03);
+    let l0 = [inertia[0] * w0.x, inertia[1] * w0.y, inertia[2] * w0.z];
+    let l0_mag = (l0[0] * l0[0] + l0[1] * l0[1] + l0[2] * l0[2]).sqrt();
+    let e0 = 0.5 * (inertia[0] * w0.x * w0.x + inertia[1] * w0.y * w0.y + inertia[2] * w0.z * w0.z);
+
+    // Propagate 600 s of sim time in 1000x on-rails chunks (36 frames @ 16.6667 s each)
+    let mut q = q0;
+    let mut w = w0;
+    for _ in 0..36 {
+        let (qn, wn) = propagate_torque_free_rotation(q, w, inertia, 600.0 / 36.0);
+        q = qn;
+        w = wn;
+    }
+
+    let l1 = [inertia[0] * w.x, inertia[1] * w.y, inertia[2] * w.z];
+    let l1_mag = (l1[0] * l1[0] + l1[1] * l1[1] + l1[2] * l1[2]).sqrt();
+    let e1 = 0.5 * (inertia[0] * w.x * w.x + inertia[1] * w.y * w.y + inertia[2] * w.z * w.z);
+
+    let l_drift = (l1_mag - l0_mag).abs() / l0_mag;
+    let e_drift = (e1 - e0).abs() / e0;
+    assert!(l_drift < 1e-4, "angular momentum drift too high: {l_drift}");
+    assert!(e_drift < 1e-3, "rotational energy drift too high: {e_drift}");
+    assert!((q.w - q0.w).abs() > 1e-2 || (q.x - q0.x).abs() > 1e-2, "attitude must rotate during high warp");
+
+    // Seamless transition back to 1x (dt = 0.005 s)
+    let (q_1x, w_1x) = propagate_torque_free_rotation(q, w, inertia, 0.005);
+    assert!(q_1x.w.is_finite() && (w_1x - w).norm() < 0.01);
+}
+
+#[test]
+fn phase9_debris_fragment_fragment_boulder_and_terrain_collisions() {
+    use crate::contact::BoulderCollider;
+    use crate::crash::{CrashDebrisField, CrashSummary, DebrisFragment, DebrisPartKind, ImpactCraterState};
+    use crate::terrain_eval::{AnalyticHeightProvider, TerrainEval};
+
+    let te = TerrainEval::new(AnalyticHeightProvider { base_height_m: 0.0 }, 7.5, -58.9, 8);
+    let up = [0.0, 1.0, 0.0];
+    let r0 = MOON_RADIUS_M;
+    let summary = CrashSummary {
+        impact_vn_mps: 18.0,
+        impact_vt_mps: 4.0,
+        peak_g: 42.0,
+        impact_energy_kj: 280.0,
+        deflagration_yield: 0.4,
+        breached_tanks: vec!["lox_main".into()],
+        fragment_count: 2,
+        impact_pos_mci: [0.0, r0, 0.0],
+        impact_up_mci: up,
+    };
+
+    // Two fragments colliding head-on with slight vertical offset so tangential friction exchanges spin
+    let f1 = DebrisFragment {
+        id: "frag_a".into(),
+        kind: DebrisPartKind::BusChunk,
+        mesh_group_id: "bus".into(),
+        gltf_node: "bus".into(),
+        pos_mci: [-0.8, r0 + 2.5, 0.0],
+        vel_mci: [3.0, 0.0, 0.0],
+        quat: [1.0, 0.0, 0.0, 0.0],
+        omega_body: [0.0, 0.0, 0.0],
+        half_extents_m: [0.45, 0.45, 0.45],
+        inertia_body_kg_m2: [4.0, 4.0, 4.0],
+        radius_m: 0.65,
+        mass_kg: 40.0,
+        settled: false,
+        bounce_count: 0,
+    };
+    let f2 = DebrisFragment {
+        id: "frag_b".into(),
+        kind: DebrisPartKind::SolarPanel,
+        mesh_group_id: "sp".into(),
+        gltf_node: "sp".into(),
+        pos_mci: [0.8, r0 + 2.75, 0.0],
+        vel_mci: [-3.0, 0.0, 0.0],
+        quat: [1.0, 0.0, 0.0, 0.0],
+        omega_body: [0.0, 0.0, 0.0],
+        half_extents_m: [0.45, 0.45, 0.45],
+        inertia_body_kg_m2: [3.0, 3.0, 3.0],
+        radius_m: 0.65,
+        mass_kg: 25.0,
+        settled: false,
+        bounce_count: 0,
+    };
+    let boulder = BoulderCollider {
+        base_enu_m: [2.2, 0.0, 0.0],
+        radius_m: 0.9,
+        full_height_m: 1.5,
+        embed_frac: 0.25,
+    };
+    let mut field = CrashDebrisField {
+        summary,
+        crater: ImpactCraterState::default(),
+        fragments: vec![f1, f2],
+        dust_puffs: Vec::new(),
+        elapsed_s: 0.0,
+        all_settled: false,
+    };
+
+    // Step through fragment-fragment collision
+    for _ in 0..25 {
+        field.step(0.02, &te, &[boulder]);
+    }
+    assert!(
+        field.fragments[0].vel_mci[0] < 1.5 && field.fragments[1].vel_mci[0] > -1.5,
+        "colliding fragments must deflect: v0={:?}, v1={:?}",
+        field.fragments[0].vel_mci,
+        field.fragments[1].vel_mci
+    );
+    let spin_sum = field.fragments[0].omega_body.iter().map(|v| v.abs()).sum::<f64>()
+        + field.fragments[1].omega_body.iter().map(|v| v.abs()).sum::<f64>();
+    assert!(spin_sum > 1e-3, "off-center fragment collision must exchange spin: {spin_sum}");
+
+    // Step until settled on terrain + verify strict non-penetration (clearance >= 0) & finite poses
+    for _ in 0..600 {
+        field.step(0.05, &te, &[boulder]);
+        if field.all_settled {
+            break;
+        }
+    }
+    assert!(field.all_settled, "fragments must settle cleanly");
+    for f in &field.fragments {
+        assert!(f.pos_mci.iter().all(|v| v.is_finite()), "finite pos");
+        assert!(field.is_fragment_above_terrain(f, &te), "clearance >= 0.0 m");
+    }
+}
