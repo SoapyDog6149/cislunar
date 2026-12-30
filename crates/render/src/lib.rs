@@ -23,6 +23,7 @@ mod descent_path;
 mod telem_overlay;
 mod mesh;
 mod moon_globe;
+pub mod nac_patch;
 pub mod pak;
 pub mod terrain_parity;
 mod plume;

@@ -37,12 +37,20 @@ pub struct LiveSimSettings {
     pub audio_music: f32,
     pub audio_sfx: f32,
     pub audio_muted: bool,
+    #[serde(default)]
+    pub audio_voice_muted: bool,
+    #[serde(default = "default_true")]
+    pub nac_patches_enabled: bool,
     pub realism_preset: sim::systems::RealismPreset,
     #[serde(default = "default_selected_craft_id")]
     pub selected_craft_id: String,
     #[serde(default)]
     pub show_hardpoint_gizmos: bool,
     pub windows: BTreeMap<String, FloatingWindowState>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_selected_craft_id() -> String {
@@ -73,6 +81,8 @@ impl Default for LiveSimSettings {
             audio_music: 0.70,
             audio_sfx: 0.85,
             audio_muted: false,
+            audio_voice_muted: false,
+            nac_patches_enabled: true,
             realism_preset: sim::systems::RealismPreset::Realistic,
             selected_craft_id: default_selected_craft_id(),
             show_hardpoint_gizmos: false,

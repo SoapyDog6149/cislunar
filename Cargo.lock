@@ -241,10 +241,13 @@ name = "assets-tooling"
 version = "0.1.0"
 dependencies = [
  "gltf",
+ "image",
+ "render",
  "serde",
  "serde_json",
  "sim",
  "toml",
+ "zstd",
 ]
 
 [[package]]
@@ -2966,6 +2969,7 @@ dependencies = [
  "image",
  "memmap2",
  "pollster",
+ "serde",
  "serde_json",
  "sha2",
  "sim",

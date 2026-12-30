@@ -14,6 +14,7 @@ pub mod mock;
 pub mod screens;
 pub mod sensor_feed;
 pub mod theme;
+pub mod voice_loop;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -68,6 +69,7 @@ pub struct CislunarUiApp {
     pub hud_state: screens::hud::HudState,
     pub live_settings: live_settings::LiveSimSettings,
     pub audio_engine: AudioEngine,
+    pub voice_loop: voice_loop::VoiceLoopController,
     pub borderless_fullscreen: bool,
     boot_finish_dwell_s: f32,
     demo_tour_active: bool,
@@ -109,6 +111,8 @@ impl CislunarUiApp {
         settings_state.sync_from_live(&live_settings);
         let borderless_fullscreen = live_settings.borderless_fullscreen;
         let audio_engine = AudioEngine::try_init(&PathBuf::from("assets"));
+        let mut voice_loop = voice_loop::VoiceLoopController::new(&PathBuf::from("assets"), 48_000.0);
+        voice_loop.muted = live_settings.audio_voice_muted;
         // Phase 7: `show_hardpoint_gizmos` always defaults to `false` on fresh launch (toggle via `F8`).
         let hud_state = screens::hud::HudState::default();
 
@@ -130,6 +134,7 @@ impl CislunarUiApp {
             hud_state,
             live_settings,
             audio_engine,
+            voice_loop,
             borderless_fullscreen,
             boot_finish_dwell_s: 0.0_f32,
             demo_tour_active: false,
@@ -649,6 +654,36 @@ impl eframe::App for CislunarUiApp {
         } else {
             FlightAudioTelemetry::default()
         };
+        self.audio_engine.set_voice_muted(self.live_settings.audio_voice_muted);
+        self.voice_loop.muted = self.live_settings.audio_voice_muted;
+        if self.state == AppState::InGame {
+            if let Some(ref fl) = self.live_flight {
+                let t = fl.current_telem();
+                if let Some(vs) = fl.sim.vehicle_systems() {
+                    let caution_active = vs.propulsion.cavitation_warning || matches!(t.phase, sim::pdi_sim::PdiPhase::Crashed);
+                    let caution_label = if vs.propulsion.cavitation_warning {
+                        "propellant ullage cavitation".to_owned()
+                    } else if matches!(t.phase, sim::pdi_sim::PdiPhase::Crashed) {
+                        "impact anomaly".to_owned()
+                    } else {
+                        String::new()
+                    };
+                    let snap = voice_loop::VoiceFlightSnapshot {
+                        sim_time_s: t.t_s,
+                        hat_m: t.hat_m,
+                        throttle: fl.effective_throttle(),
+                        phase: t.phase,
+                        master_caution_active: caution_active,
+                        master_caution_label: caution_label,
+                        paused: fl.paused,
+                    };
+                    let voice_pcm = self.voice_loop.step(&snap, &vs.comms);
+                    if !voice_pcm.is_empty() {
+                        self.audio_engine.push_voice_pcm(&voice_pcm);
+                    }
+                }
+            }
+        }
         self.audio_engine.update(audio_mixer, audio_telem);
     }
 }

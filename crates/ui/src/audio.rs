@@ -17,6 +17,7 @@
 //!      sub-bass chamber rumble, filtered combustion roar, ignition/shutdown purge transients,
 //!      faint throttle-scaled turbopump whine (680–1850 Hz), and subtle metallic resonance.
 
+use std::collections::VecDeque;
 use std::f32::consts::TAU;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -96,6 +97,7 @@ struct SharedAudioAtomics {
     music_bits: AtomicU32,
     sfx_bits: AtomicU32,
     muted: AtomicBool,
+    voice_muted: AtomicBool,
     throttle_bits: AtomicU32,
     rcs_mask: AtomicU32,
     music_target_gain_bits: AtomicU32,
@@ -111,6 +113,7 @@ impl SharedAudioAtomics {
             music_bits: AtomicU32::new(0.70_f32.to_bits()),
             sfx_bits: AtomicU32::new(0.85_f32.to_bits()),
             muted: AtomicBool::new(false),
+            voice_muted: AtomicBool::new(false),
             throttle_bits: AtomicU32::new(0.0_f32.to_bits()),
             rcs_mask: AtomicU32::new(0),
             music_target_gain_bits: AtomicU32::new(0.35_f32.to_bits()),
@@ -343,6 +346,9 @@ pub struct SpacecraftAudioDsp {
     roar_lp: f32,
     roar_hp: f32,
     roar_prev_in: f32,
+
+    // Earth-Moon radio voice-loop PCM queue
+    voice_pcm: VecDeque<f32>,
 }
 
 impl SpacecraftAudioDsp {
@@ -376,7 +382,16 @@ impl SpacecraftAudioDsp {
             roar_lp: 0.0,
             roar_hp: 0.0,
             roar_prev_in: 0.0,
+            voice_pcm: VecDeque::new(),
         }
+    }
+
+    pub fn push_voice_pcm(&mut self, samples: &[f32]) {
+        // Cap buffer at ~10 seconds at 48 kHz to stay bounded
+        while self.voice_pcm.len() + samples.len() > 480_000 {
+            self.voice_pcm.pop_front();
+        }
+        self.voice_pcm.extend(samples.iter().copied());
     }
 
     fn push_tracks(&mut self, mut tracks: Vec<DecodedMusicTrack>) {
@@ -563,8 +578,9 @@ impl SpacecraftAudioDsp {
             self.smooth_throttle *= (-dt * 12.0).exp();
         }
 
-        let out_l = ((mus_l + sfx_l) * mixer.master).tanh();
-        let out_r = ((mus_r + sfx_r) * mixer.master).tanh();
+        let voice_s = self.voice_pcm.pop_front().unwrap_or(0.0) * mixer.sfx;
+        let out_l = ((mus_l + sfx_l + voice_s) * mixer.master).tanh();
+        let out_r = ((mus_r + sfx_r + voice_s) * mixer.master).tanh();
         (out_l, out_r)
     }
 }
@@ -572,6 +588,7 @@ impl SpacecraftAudioDsp {
 /// Optional, strictly fail-safe audio engine owned by `CislunarUiApp`.
 pub struct AudioEngine {
     shared: Arc<SharedAudioAtomics>,
+    pending_voice: Arc<Mutex<VecDeque<f32>>>,
     _stream: Option<cpal::Stream>,
     _loader_thread: Option<JoinHandle<()>>,
     pub backend_active: bool,
@@ -584,6 +601,7 @@ impl AudioEngine {
     /// Never panics, hangs, or blocks frame rendering.
     pub fn try_init(assets_root: &Path) -> Self {
         let shared = Arc::new(SharedAudioAtomics::new());
+        let pending_voice: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::new()));
         let music_dir = assets_root.join("audio").join("music");
         let track_paths = discover_orbital_music_tracks(&music_dir);
         let discovered_tracks = track_paths.len();
@@ -594,6 +612,7 @@ impl AudioEngine {
         {
             return Self {
                 shared,
+                pending_voice,
                 _stream: None,
                 _loader_thread: None,
                 backend_active: false,
@@ -619,6 +638,7 @@ impl AudioEngine {
             Ok(Err(msg)) => {
                 return Self {
                     shared,
+                    pending_voice,
                     _stream: None,
                     _loader_thread: None,
                     backend_active: false,
@@ -629,6 +649,7 @@ impl AudioEngine {
             Err(_) => {
                 return Self {
                     shared,
+                    pending_voice,
                     _stream: None,
                     _loader_thread: None,
                     backend_active: false,
@@ -663,6 +684,7 @@ impl AudioEngine {
 
         let shared_cb = Arc::clone(&shared);
         let pending_cb = Arc::clone(&pending_tracks);
+        let pending_voice_cb = Arc::clone(&pending_voice);
         let mut dsp = SpacecraftAudioDsp::new(sample_rate as f32);
 
         let stream_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -675,6 +697,17 @@ impl AudioEngine {
                             if !q.is_empty() {
                                 let drained: Vec<DecodedMusicTrack> = q.drain(..).collect();
                                 dsp.push_tracks(drained);
+                            }
+                        }
+                        if let Ok(mut vq) = pending_voice_cb.try_lock() {
+                            if !vq.is_empty() {
+                                let vmuted = shared_cb.voice_muted.load(Ordering::Relaxed);
+                                if vmuted {
+                                    vq.clear();
+                                } else {
+                                    let drained: Vec<f32> = vq.drain(..).collect();
+                                    dsp.push_voice_pcm(&drained);
+                                }
                             }
                         }
                         let mixer = AudioMixerConfig {
@@ -721,6 +754,7 @@ impl AudioEngine {
         match stream_res {
             Ok(Ok(stream)) => Self {
                 shared,
+                pending_voice,
                 _stream: Some(stream),
                 _loader_thread: loader_thread,
                 backend_active: true,
@@ -731,6 +765,7 @@ impl AudioEngine {
                 shared.shutdown.store(true, Ordering::Relaxed);
                 Self {
                     shared,
+                    pending_voice,
                     _stream: None,
                     _loader_thread: None,
                     backend_active: false,
@@ -742,6 +777,7 @@ impl AudioEngine {
                 shared.shutdown.store(true, Ordering::Relaxed);
                 Self {
                     shared,
+                    pending_voice,
                     _stream: None,
                     _loader_thread: None,
                     backend_active: false,
@@ -756,12 +792,30 @@ impl AudioEngine {
     pub fn headless_noop() -> Self {
         Self {
             shared: Arc::new(SharedAudioAtomics::new()),
+            pending_voice: Arc::new(Mutex::new(VecDeque::new())),
             _stream: None,
             _loader_thread: None,
             backend_active: false,
             backend_status: "Headless silent mode".to_owned(),
             discovered_tracks: 0,
         }
+    }
+
+    /// Enqueue synthesized Earth-Moon radio voice-loop PCM samples (non-blocking fail-safe).
+    pub fn push_voice_pcm(&self, samples: &[f32]) {
+        if samples.is_empty() || self.shared.voice_muted.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut q) = self.pending_voice.try_lock() {
+            while q.len() + samples.len() > 480_000 {
+                q.pop_front();
+            }
+            q.extend(samples.iter().copied());
+        }
+    }
+
+    pub fn set_voice_muted(&self, muted: bool) {
+        self.shared.voice_muted.store(muted, Ordering::Relaxed);
     }
 
     /// Push persisted/live mixer settings & flight telemetry to the audio callback (lock-free).

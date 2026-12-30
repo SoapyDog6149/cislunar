@@ -1797,6 +1797,8 @@ pub struct LookdevSession {
     horizon_runner: crate::horizon_map::HorizonMapRunner,
     global_ldem: Option<std::sync::Arc<moon_globe::GlobalLdem>>,
     global_sldem: Option<std::sync::Arc<moon_globe::GlobalSldem>>,
+    /// Optional LRU-capped LROC NAC 0.5-2 m/px regional patch cache (bypassed in llo parity).
+    pub nac_patches: crate::nac_patch::NacPatchCache,
     offscreen: Option<OffscreenTargets>,
     color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
@@ -2802,23 +2804,19 @@ impl LookdevSession {
             cache: None,
         });
 
-        // Earth pass initialized once; per-frame updates only write its uniform buffer.
-        let earth_path = assets_root.join(
-            std::env::var("NOVA_EARTH_TEX").unwrap_or_else(|_| crate::earth::BMNG_REL.to_string()),
-        );
-        let cloud_path = assets_root.join(
-            std::env::var("NOVA_EARTH_CLOUDS").unwrap_or_else(|_| crate::earth::CLOUDS_REL.to_string()),
-        );
-        let earth_pass = if earth_path.is_file() && cloud_path.is_file() {
+        // Earth pass initialized once; supports drop-in assets/earth/ packs (<= 24 MiB VRAM)
+        // with automatic fallback to deterministic multi-pass synoptic weather baker.
+        let earth_pass = {
             let (dummy_sky, _) = crate::earth::lookdev_sky_from_env();
             let shell_steps = settings.earth_shell_steps;
             let eu = crate::earth::EarthUniforms::build(&dummy_sky, Mat4::IDENTITY, DVec3::Z * MOON_RADIUS_M, 1.0, shell_steps);
             match crate::earth::build_earth_pass_msaa_hdr(device, queue, assets_root, color_format, depth_format, &eu, sample_count, hdr_sample_count) {
                 Ok(p) => Some(p),
-                Err(e) => return Err(LookdevError::Image(e)),
+                Err(e) => {
+                    eprintln!("earth pass init warning (continuing without Earth): {e}");
+                    None
+                }
             }
-        } else {
-            None
         };
 
         // BSC5 starfield loaded & uploaded once (catalog kept for live UTC epoch star rotation).
@@ -2938,6 +2936,7 @@ impl LookdevSession {
             horizon_runner,
             global_ldem,
             global_sldem,
+            nac_patches: crate::nac_patch::NacPatchCache::new(assets_root, crate::nac_patch::DEFAULT_NAC_CACHE_BUDGET_BYTES),
             offscreen: None,
             color_format,
             depth_format,
