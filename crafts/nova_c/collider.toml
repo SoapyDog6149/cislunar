@@ -55,22 +55,23 @@ kind = "box"
 center_body_m = [0.0, 0.031, 2.06]
 half_extents_m = [0.84, 0.76, 0.10]
 
-# 4) VR900 engine bell cone frustum (rigged to live TVC pitch/yaw!)
+# 4) VR900 engine bell cone frustum (rigged to live TVC pitch/yaw; synced 1:1 with visual bell!)
+# model.toml axis_xz=[0, +0.031] -> body_xy=[0, -0.031]; throat_y=0.805 -> z=-1.275; exit_y=0.211 -> z=-1.869
 [[primitives]]
 part_id = "vr900_bell"
 category = "nozzle"
 rig_joint = "tvc"
-pivot_body_m = [0.0, 0.031, -1.025]
+pivot_body_m = [0.0, -0.031, -1.025]
 crush_threshold_mps = 0.9
 damage_threshold_mps = 1.6
 restitution = 0.05
 friction = 0.55
 [primitives.shape]
 kind = "cone_frustum"
-top_center_body_m = [0.0, 0.031, -1.14]
-bottom_center_body_m = [0.0, 0.031, -1.885]
-top_radius_m = 0.062
-bottom_radius_m = 0.210
+top_center_body_m = [0.0, -0.031, -1.275]
+bottom_center_body_m = [0.0, -0.031, -1.869]
+top_radius_m = 0.063
+bottom_radius_m = 0.208
 
 # 5) 6 hexagonal footpad discs (model Y = 0.0 -> body Z = -2.08 m, r_pad = 0.16 m)
 [[primitives]]

@@ -1321,57 +1321,102 @@ fn phase9_per_craft_fsw_and_custom_vm_config_end_to_end() {
 }
 
 #[test]
-fn nozzle_thermal_1d_conduction_propagation_and_post_meco_soakback() {
+fn nozzle_thermal_1d_transient_progression_and_cooldown() {
     use crate::systems::{NOZZLE_THERMAL_RINGS, NozzleThermalSpec, NozzleThermalState};
+    use super::thermal::{solve_supersonic_mach, visible_planck_rel};
 
-    let mut nz = NozzleThermalState::new(NozzleThermalSpec::vr900_default(), 220.0);
+    let spec = NozzleThermalSpec::vr900_default();
+    let mut nz = NozzleThermalState::new(spec.clone(), 220.0);
+    assert!((solve_supersonic_mach(1.0, 1.22) - 1.0).abs() < 1e-4);
+    assert!(solve_supersonic_mach(10.0, 1.22) > 3.2);
 
-    // T+2 s burn: throat/regen-edge heats up first, exit stays cool
-    for _ in 0..40 {
-        nz.step(0.05, 1.0, 45.0, 3.5);
-    }
-    let t2 = nz.temp_k;
-    let t2_max = nz.max_temp_k();
-    assert!(t2.iter().all(|v| v.is_finite()), "no NaN at T+2s");
-    assert!(t2_max > 550.0, "expected hot zone rising at T+2s, got {t2_max}");
+    // T+2 s ignition ramp
+    nz.step(2.0, 1.0, 45.0, 3.55);
+    let t2_peak = nz.max_temp_k();
+    assert!(t2_peak > 300.0 && t2_peak < 1500.0, "T+2s peak={t2_peak}");
+
+    // T+50 s vacuum static-fire convergence
+    nz.step(48.0, 1.0, 45.0, 3.55);
+    let t50_peak = nz.max_temp_k();
+    let t50_exit = nz.temp_k[NOZZLE_THERMAL_RINGS - 1];
+    let t50_s60 = nz.temp_k[14];
+    println!(
+        "T+50s: peak={t50_peak:.1}K s60={t50_s60:.1}K exit={t50_exit:.1}K rings={:?}",
+        nz.temp_k.map(|v| v.round() as i32)
+    );
     assert!(
-        nz.inner_temp_k[8] > nz.temp_k[8],
-        "inner liner must be hotter than exterior wall during burn"
+        t50_peak > 1450.0 && t50_peak < 2250.0,
+        "T+50s peak={t50_peak} K should be bright incandescent"
+    );
+    assert!(
+        t50_exit + 450.0 < t50_peak,
+        "T+50s steep post-throat drop required: peak={t50_peak} K vs exit={t50_exit} K"
+    );
+    let peak_vis = visible_planck_rel(t50_peak as f64, spec.emissivity(t50_peak as f64));
+    let s60_vis = visible_planck_rel(t50_s60 as f64, spec.emissivity(t50_s60 as f64));
+    let exit_vis = visible_planck_rel(t50_exit as f64, spec.emissivity(t50_exit as f64));
+    assert!(
+        s60_vis < 0.15 * peak_vis,
+        "T+50s s>=0.60 visible ratio = {:.4} must be < 0.15",
+        s60_vis / peak_vis.max(1e-12)
+    );
+    assert!(
+        exit_vis < 0.05 * peak_vis,
+        "T+50s exit visible ratio = {:.4} must be < 0.05",
+        exit_vis / peak_vis.max(1e-12)
     );
 
-    // T+30 s burn: heat propagates further down diverging bell
-    for _ in 0..560 {
-        nz.step(0.05, 1.0, 45.0, 3.5);
+    // T+180 s sustained lunar PDI burn
+    nz.step(130.0, 1.0, 45.0, 3.55);
+    let t180_peak = nz.max_temp_k();
+    let t180_exit = nz.temp_k[NOZZLE_THERMAL_RINGS - 1];
+    let t180_s60 = nz.temp_k[14];
+    println!(
+        "T+180s: peak={t180_peak:.1}K s60={t180_s60:.1}K exit={t180_exit:.1}K rings={:?}",
+        nz.temp_k.map(|v| v.round() as i32)
+    );
+    assert!(t180_peak >= t50_peak - 5.0 && t180_peak < 2350.0);
+    let peak_idx = nz
+        .temp_k
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i)
+        .unwrap();
+    assert!(
+        peak_idx <= 7,
+        "peak ring idx={peak_idx} must sit in upper ~30% of nozzle"
+    );
+    for i in peak_idx..(NOZZLE_THERMAL_RINGS - 1) {
+        assert!(
+            nz.temp_k[i] >= nz.temp_k[i + 1] - 1.0,
+            "non-monotonic post-throat drop at ring {i}: {} -> {}",
+            nz.temp_k[i],
+            nz.temp_k[i + 1]
+        );
     }
-    let t30 = nz.temp_k;
-    let t30_max = nz.max_temp_k();
-    assert!(t30.iter().all(|v| v.is_finite()), "no NaN at T+30s");
-    assert!(t30_max > t2_max + 400.0, "expected strong heating by T+30s: {t2_max} -> {t30_max}");
-    assert!(t30[16] > t2[16] + 250.0, "heat must propagate axially toward exit");
+    let peak180_vis = visible_planck_rel(t180_peak as f64, spec.emissivity(t180_peak as f64));
+    let s60_180_vis = visible_planck_rel(t180_s60 as f64, spec.emissivity(t180_s60 as f64));
+    assert!(
+        s60_180_vis < 0.15 * peak180_vis,
+        "T+180s s>=0.60 visible ratio = {:.4} must be < 0.15",
+        s60_180_vis / peak180_vis.max(1e-12)
+    );
+    assert!(t180_exit + 450.0 < t180_peak);
 
-    // T+180 s burn: near steady-state radiative equilibrium, exit visibly warm
-    for _ in 0..3000 {
-        nz.step(0.05, 1.0, 45.0, 3.5);
-    }
-    let t180 = nz.temp_k;
-    let t180_max = nz.max_temp_k();
-    assert!(t180.iter().all(|v| v.is_finite()), "no NaN at T+180s");
-    assert!(t180_max >= 1450.0 && t180_max <= 2200.0, "expected realistic blackbody peak at T+180s, got {t180_max}");
-    assert!(t180[NOZZLE_THERMAL_RINGS - 1] > 800.0, "exit plane should warm by T+180s, got {}", t180[NOZZLE_THERMAL_RINGS - 1]);
-    // Regen-cooled upper chamber/throat stays cooler than uncooled diverging peak
-    assert!(t180[2] < t180_max - 200.0, "regen zone should stay cooler than radiative peak");
-
-    // MECO + 20 s cooldown soakback: peak cools radiatively, inner/outer equalize, peak_temp_k persists
-    let peak_snapshot = nz.peak_temp_k;
-    for _ in 0..400 {
-        nz.step(0.05, 0.0, 1.0, 3.5);
-    }
-    let tmeco = nz.temp_k;
-    let tmeco_max = nz.max_temp_k();
-    assert!(tmeco.iter().all(|v| v.is_finite()), "no NaN at MECO+20s");
-    assert!(tmeco_max < t180_max - 250.0, "peak must cool radiatively post-MECO: {t180_max} -> {tmeco_max}");
-    assert!(tmeco_max > 750.0, "nozzle should still be glowing at MECO+20s, got {tmeco_max}");
-    for i in 0..NOZZLE_THERMAL_RINGS {
-        assert!(nz.peak_temp_k[i] >= peak_snapshot[i] - 1e-4, "peak_temp_k must persist");
-    }
+    // MECO + 20 s radiative cooldown: thin exit must cool faster than thick upper throat
+    nz.step(20.0, 0.0, 1.0, 3.55);
+    let meco_peak = nz.max_temp_k();
+    let meco_exit = nz.temp_k[NOZZLE_THERMAL_RINGS - 1];
+    println!(
+        "MECO+20s: peak={meco_peak:.1}K exit={meco_exit:.1}K rings={:?}",
+        nz.temp_k.map(|v| v.round() as i32)
+    );
+    assert!(meco_peak < t180_peak - 200.0, "MECO+20s peak={meco_peak}");
+    assert!(
+        meco_exit + 250.0 < meco_peak,
+        "MECO+20s thin exit ({meco_exit} K) must be much cooler than thick upper throat ({meco_peak} K)"
+    );
+    assert!(nz.temp_k.iter().all(|t| t.is_finite() && *t > 60.0));
+    assert!(nz.inner_temp_k.iter().all(|t| t.is_finite() && *t > 60.0));
 }

@@ -905,6 +905,56 @@ fn sample_shadow_lander(cam_rel: vec3<f32>, geom_n: vec3<f32>, ndotl: f32) -> f3
     return mix(1.0, raw, fade);
 }
 
+// Bilinear-interpolated 5x5 PCF shadow sampling for the curved VR900 engine bell:
+// eliminates C0 shadow-texel jagged diagonal staircases on the bell without affecting terrain/gold-foil passes.
+fn sample_shadow_lander_bell(cam_rel: vec3<f32>, geom_n: vec3<f32>, ndotl: f32) -> f32 {
+    if (frame.shadow_enabled < 0.5) {
+        return 1.0;
+    }
+    if (ndotl <= 0.0) {
+        return 0.0;
+    }
+    let pos_biased = cam_rel + geom_n * 0.022;
+    let light_clip = frame.light_view_proj * vec4<f32>(pos_biased, 1.0);
+    let ndc = light_clip.xyz / max(light_clip.w, 1e-6);
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    let nd = clamp(ndotl, 0.08, 1.0);
+    let tan_theta = sqrt(max(1.0 - nd * nd, 0.0)) / nd;
+    let bias = max(frame.shadow_bias, 0.0022) + 0.0016 * min(tan_theta, 4.0);
+    let recv = max(saturate(ndc.z) - bias, 0.0);
+    let dims_u = textureDimensions(shadow_map);
+    let tile_w = select(i32(dims_u.x), i32(dims_u.x / 2u), frame.csm_vfx_flags.x > 0.5);
+    let tile_h = i32(dims_u.y);
+    let fpx = vec2<f32>(uv.x * f32(tile_w) - 0.5, uv.y * f32(tile_h) - 0.5);
+    let ipx = vec2<i32>(i32(floor(fpx.x)), i32(floor(fpx.y)));
+    let frac = fract(fpx);
+    var sum = 0.0;
+    var wsum = 0.0;
+    for (var yi = -2; yi <= 2; yi++) {
+        for (var xi = -2; xi <= 2; xi++) {
+            let p00 = vec2<i32>(clamp(ipx.x + xi, 0, tile_w - 1), clamp(ipx.y + yi, 0, tile_h - 1));
+            let p10 = vec2<i32>(clamp(ipx.x + xi + 1, 0, tile_w - 1), clamp(ipx.y + yi, 0, tile_h - 1));
+            let p01 = vec2<i32>(clamp(ipx.x + xi, 0, tile_w - 1), clamp(ipx.y + yi + 1, 0, tile_h - 1));
+            let p11 = vec2<i32>(clamp(ipx.x + xi + 1, 0, tile_w - 1), clamp(ipx.y + yi + 1, 0, tile_h - 1));
+            let s00 = select(0.0, 1.0, textureLoad(shadow_map, p00, 0) >= recv);
+            let s10 = select(0.0, 1.0, textureLoad(shadow_map, p10, 0) >= recv);
+            let s01 = select(0.0, 1.0, textureLoad(shadow_map, p01, 0) >= recv);
+            let s11 = select(0.0, 1.0, textureLoad(shadow_map, p11, 0) >= recv);
+            let bilerp = mix(mix(s00, s10, frac.x), mix(s01, s11, frac.x), frac.y);
+            let w = exp(-0.35 * f32(xi * xi + yi * yi));
+            sum += bilerp * w;
+            wsum += w;
+        }
+    }
+    let raw = sum / max(wsum, 1e-5);
+    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    let fade = smoothstep(0.0, 0.12, edge);
+    return mix(1.0, raw, fade);
+}
+
 fn distribution_ggx(n: vec3<f32>, h: vec3<f32>, roughness: f32) -> f32 {
     let a = roughness * roughness;
     let a2 = a * a;
@@ -1508,34 +1558,24 @@ fn sample_nozzle_ring_24(which: u32, s_in: f32) -> f32 {
 
 // Physically based Planckian blackbody linear-sRGB chromaticity + Stefan-Boltzmann radiance.
 // ~750 K faint cherry -> 1000 K dull red -> 1250 K red-orange -> 1500 K orange -> 1800+ K amber-yellow -> 2200+ K yellow-white.
+// Physical visible-band RGB Planck blackbody radiance calibrated directly against sunlit lunar HDR
+// exposure (SUN_IRRADIANCE = 9.0): evaluates B(lambda, T) at sRGB primaries (650, 540, 460 nm)
+// so visible intensity drops exponentially with temperature (Wien's law), keeping lower-bell rings
+// (< 1050 K) dark plum-grey/metallic in lunar daylight while upper-throat rings (1650-1900 K) glow
+// bright orange-yellow-white.
 fn planck_blackbody_hdr(temp_k: f32, eps: f32) -> vec3<f32> {
-    if (temp_k < 660.0) {
+    if (temp_k < 650.0) {
         return vec3<f32>(0.0);
     }
-    let onset = smoothstep(660.0, 790.0, temp_k);
-    // Piece-wise Planck chromaticity LUT (linear sRGB, peak-normalized)
-    let c750  = vec3<f32>(1.00, 0.025, 0.001);
-    let c1000 = vec3<f32>(1.00, 0.095, 0.005);
-    let c1250 = vec3<f32>(1.00, 0.220, 0.022);
-    let c1500 = vec3<f32>(1.00, 0.390, 0.068);
-    let c1800 = vec3<f32>(1.00, 0.610, 0.175);
-    let c2200 = vec3<f32>(1.00, 0.840, 0.460);
-    var chroma = c750;
-    if (temp_k < 1000.0) {
-        chroma = mix(c750, c1000, (temp_k - 750.0) / 250.0);
-    } else if (temp_k < 1250.0) {
-        chroma = mix(c1000, c1250, (temp_k - 1000.0) / 250.0);
-    } else if (temp_k < 1500.0) {
-        chroma = mix(c1250, c1500, (temp_k - 1250.0) / 250.0);
-    } else if (temp_k < 1800.0) {
-        chroma = mix(c1500, c1800, (temp_k - 1500.0) / 300.0);
-    } else {
-        chroma = mix(c1800, c2200, clamp((temp_k - 1800.0) / 400.0, 0.0, 1.0));
-    }
-    // Stefan-Boltzmann T^4 weighting scaled for linear HDR + AgX filmic bloom
-    let tr = temp_k / 1450.0;
-    let sb = eps * (tr * tr) * (tr * tr);
-    return chroma * (sb * 1.15 * onset);
+    let t = clamp(temp_k, 650.0, 3200.0);
+    let c2_over_lam = vec3<f32>(22135.0, 26644.0, 31278.0);
+    let inv_t = 1.0 / t;
+    let inv_tref = 1.0 / 1780.0;
+    let rel_r = exp(clamp(c2_over_lam.x * (inv_tref - inv_t), -40.0, 8.0));
+    let rel_g = exp(clamp(c2_over_lam.y * (inv_tref - inv_t), -40.0, 8.0)) * 0.42;
+    let rel_b = exp(clamp(c2_over_lam.z * (inv_tref - inv_t), -40.0, 8.0)) * 0.12;
+    let onset = smoothstep(650.0, 780.0, t);
+    return vec3<f32>(rel_r, rel_g, rel_b) * (eps * 3.10 * onset);
 }
 
 // Persistent metallic temper / heat-tint oxidation from peak achieved wall temperature (K).
@@ -1705,7 +1745,12 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
     let ndotl = max(dot(n_mapped, l), 0.0);
     let ndotv = max(dot(n_mapped, v), 0.001);
     let eclipse_vis = lunar_eclipse_visibility(world_pbr, l);
-    let shadow = sample_shadow_lander(cam_rel, n, ndotl) * eclipse_vis;
+    let shadow_raw = select(
+        sample_shadow_lander(cam_rel, n, ndotl),
+        sample_shadow_lander_bell(cam_rel, n, ndotl),
+        is_engine_bell
+    );
+    let shadow = shadow_raw * eclipse_vis;
 
     // Calibrated spacecraft irradiance: crisp sunlit white panels (~210-240 sRGB, < 2% clip).
     let hdr_sun_scale = select(1.0, 1.32, geo.params0.x > 0.5);

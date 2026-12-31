@@ -691,12 +691,12 @@ impl NozzleThermalSpec {
             cp_slope_j_kgk2: 0.055,
             emissivity_base: 0.76,
             emissivity_slope: 0.00010,
-            regen_end_frac: 0.28,
-            regen_htc_w_m2k: 2400.0,
+            regen_end_frac: 0.10,
+            regen_htc_w_m2k: 1950.0,
             regen_coolant_k: 135.0,
-            throat_radius_m: 0.042,
+            throat_radius_m: 0.0233,
             exit_radius_m: 0.208,
-            bell_length_m: 0.86,
+            bell_length_m: 0.594,
             t_gas_k: 3280.0,
         }
     }
@@ -737,21 +737,28 @@ impl NozzleThermalSpec {
         (self.emissivity_base + self.emissivity_slope * (t_k - 300.0)).clamp(0.20, 0.95)
     }
 
-    /// Smooth parabolic bell radius profile r(s) for normalized axial coord s in [0, 1]
-    /// (s = 0: chamber/throat inlet, s = 0.14: throat minimum, s = 1.0: exit plane).
+    /// Rao-style parabolic diverging bell radius profile r(s) for s in [0, 1]
+    /// (s = 0.0: throat neck r_t with A/A*=1.0; s = 1.0: exit plane r_e).
     #[inline]
     pub fn radius_at(&self, s: f64) -> f64 {
         let rt = self.throat_radius_m;
         let re = self.exit_radius_m;
-        if s < 0.14 {
-            let u = (0.14 - s) / 0.14;
-            rt * (1.0 + 0.55 * u * u)
-        } else {
-            let u = ((s - 0.14) / 0.86).clamp(0.0, 1.0);
-            // Rao-style parabolic bell: rapid initial expansion, gentler near exit
-            let shape = 1.0 - (1.0 - u).powf(1.65);
-            rt + (re - rt) * shape
-        }
+        let u = s.clamp(0.0, 1.0);
+        // Parabolic Rao bell: rapid initial expansion past throat, gentler near exit
+        let shape = 1.0 - (1.0 - u).powf(1.55);
+        rt + (re - rt) * shape
+    }
+
+    /// Axial wall thickness profile (m): thicker structural throat/upper collar (~3.1 mm)
+    /// tapering smoothly to a thin radiatively cooled diverging skirt/exit (~0.85 mm).
+    #[inline]
+    pub fn local_thickness_m(&self, s: f64) -> f64 {
+        let u = s.clamp(0.0, 1.0);
+        let t_throat = (self.thickness_m * 1.90).clamp(0.0022, 0.0045);
+        let t_exit = (self.thickness_m * 0.52).clamp(0.0007, 0.0014);
+        let blend = (u / 0.45).clamp(0.0, 1.0);
+        let sm = blend * blend * (3.0 - 2.0 * blend);
+        t_throat + (t_exit - t_throat) * sm
     }
 }
 
@@ -778,6 +785,57 @@ impl Default for NozzleThermalState {
     fn default() -> Self {
         Self::new(NozzleThermalSpec::vr900_default(), 220.0)
     }
+}
+
+
+/// Exact supersonic branch (M >= 1) solver for the 1D isentropic area-Mach relation:
+/// `A/A* = (1/M) * [ (2/(gamma+1)) * (1 + ((gamma-1)/2)*M^2) ]^((gamma+1)/(2*(gamma-1)))`
+/// Zero heap allocations; 8-iteration damped Newton-Raphson converges to < 1e-9.
+#[inline]
+pub fn solve_supersonic_mach(area_ratio: f64, gamma: f64) -> f64 {
+    let ar = area_ratio.max(1.0);
+    if ar <= 1.00001 {
+        return 1.0;
+    }
+    let gp1 = gamma + 1.0;
+    let gm1 = (gamma - 1.0).max(1e-4);
+    let exp = gp1 / (2.0 * gm1);
+    let inv_gp1_2 = 2.0 / gp1;
+    // Analytic supersonic initial guess
+    let mut m = (1.0 + 1.65 * (ar - 1.0).powf(0.42)).max(1.02);
+    for _ in 0..8 {
+        let m2 = m * m;
+        let term = inv_gp1_2 * (1.0 + 0.5 * gm1 * m2);
+        let f_m = term.powf(exp) / m;
+        let err = f_m - ar;
+        if err.abs() < 1e-7 * ar {
+            break;
+        }
+        // d(A/A*)/dM = (A/A*) * (M^2 - 1) / (M * (1 + 0.5*(gamma-1)*M^2))
+        let df_dm = f_m * (m2 - 1.0) / (m * (1.0 + 0.5 * gm1 * m2)).max(1e-6);
+        let step = (err / df_dm.max(1e-6)).clamp(-0.8 * m, 0.8 * m);
+        m = (m - step).max(1.0001);
+    }
+    m
+}
+
+/// Adiabatic wall / turbulent recovery gas temperature along isentropic supersonic expansion:
+/// `T_aw(M) = T_c * (1 + r * ((gamma-1)/2) * M^2) / (1 + ((gamma-1)/2) * M^2)`
+#[inline]
+pub fn recovery_temp_k(t_c_k: f64, mach: f64, gamma: f64, recovery_factor: f64) -> f64 {
+    let gm1_2_m2 = 0.5 * (gamma - 1.0) * mach * mach;
+    t_c_k * (1.0 + recovery_factor * gm1_2_m2) / (1.0 + gm1_2_m2)
+}
+
+/// Visible-band (650 nm red-orange) relative Planck blackbody radiance for unit tests & diagnostics.
+#[inline]
+pub fn visible_planck_rel(temp_k: f64, eps: f64) -> f64 {
+    if temp_k < 500.0 {
+        return 0.0;
+    }
+    // c2 / 650 nm = 22,135 K; normalized to T_ref = 1750 K
+    let exponent = 22_135.0 * (1.0 / 1750.0 - 1.0 / temp_k);
+    (eps * exponent.exp()).max(0.0)
 }
 
 impl NozzleThermalState {
@@ -854,28 +912,32 @@ impl NozzleThermalState {
         let of_delta = (of_ratio - 3.55).abs();
         let of_factor = (1.0 - 0.045 * of_delta * of_delta).clamp(0.75, 1.05);
         let rt = self.spec.throat_radius_m;
-        let thick = self.spec.thickness_m;
 
-        // Precompute geometric ring areas and masses on the stack (0 heap allocs)
+        // Precompute geometric ring areas, local area ratios, isentropic Mach, and masses (0 allocs)
+        const GAMMA_EXHAUST: f64 = 1.22; // LOX/LCH4 vacuum exhaust ratio of specific heats
+        const RECOVERY_R: f64 = 0.89;    // Turbulent boundary-layer recovery factor Pr^(1/3)
+        const BARTZ_OMEGA: f64 = 0.68;   // Film-temperature property exponent (T_c / T_film)^omega
         let mut r_ring = [0.0_f64; NOZZLE_THERMAL_RINGS];
         let mut a_surf = [0.0_f64; NOZZLE_THERMAL_RINGS];
         let mut a_cross = [0.0_f64; NOZZLE_THERMAL_RINGS];
         let mut mass = [0.0_f64; NOZZLE_THERMAL_RINGS];
         let mut s_ring = [0.0_f64; NOZZLE_THERMAL_RINGS];
+        let mut area_ratio_ring = [1.0_f64; NOZZLE_THERMAL_RINGS];
+        let mut t_aw_ring = [0.0_f64; NOZZLE_THERMAL_RINGS];
+        let t_c_eff = self.spec.t_gas_k * of_factor;
         for i in 0..n {
             let s = (i as f64 + 0.5) / (n as f64);
             s_ring[i] = s;
             let r = self.spec.radius_at(s);
             r_ring[i] = r;
+            let ar = (r / rt).powi(2).max(1.0);
+            area_ratio_ring[i] = ar;
+            let mach = solve_supersonic_mach(ar, GAMMA_EXHAUST);
+            t_aw_ring[i] = recovery_temp_k(t_c_eff, mach, GAMMA_EXHAUST, RECOVERY_R);
             let circ = std::f64::consts::TAU * r;
+            let local_thick = self.spec.local_thickness_m(s);
             a_surf[i] = circ * dx;
-            a_cross[i] = circ * thick;
-            // Chamber/throat flange is slightly thicker (~2.2x) than the thin spun diverging bell
-            let local_thick = if s < self.spec.regen_end_frac {
-                thick * 2.2
-            } else {
-                thick * (1.0 + 0.35 * (1.0 - s))
-            };
+            a_cross[i] = circ * local_thick;
             mass[i] = (self.spec.density_kg_m3 * circ * local_thick * dx).max(1e-4);
         }
 
@@ -894,16 +956,16 @@ impl NozzleThermalState {
                 let s = s_ring[i];
                 let cp = self.spec.cp_j_kgk(t_i);
                 let eps = self.spec.emissivity(t_i);
-                let area_ratio = (r_ring[i] / rt).powi(2).max(1.0);
+                let area_ratio = area_ratio_ring[i];
 
-                // 1) Bartz-like convective gas heat flux q_gas (W/m^2)
+                // 1) Physical Bartz convective gas heat flux:
+                //    h_g(s) = h_g0 * (A*/A(s))^0.90 * (T_c / T_film)^omega
                 let (q_gas_w, h_gas_lin) = if firing {
-                    let t_aw = (self.spec.t_gas_k * of_factor
-                        * (1.0 - 0.36 * s.powf(0.85)))
-                        .clamp(1200.0, 3500.0);
-                    // Peak convective HTC near throat, decaying with (A*/A)^0.78 along diverging bell
-                    let h_base = 1150.0 * pc_ratio.powf(0.8) * thr.powf(0.82);
-                    let h_gas = h_base / area_ratio.powf(0.76);
+                    let t_aw = t_aw_ring[i];
+                    let t_film = (0.5 * (t_i + t_aw)).max(400.0);
+                    let sigma_film = (t_c_eff / t_film).clamp(0.5, 4.0).powf(BARTZ_OMEGA);
+                    let h_base = 1750.0 * pc_ratio.powf(0.8) * thr.powf(0.82);
+                    let h_gas = h_base * area_ratio.powf(-0.90) * sigma_film;
                     let q_flux = (h_gas * (t_aw - t_i)).max(0.0);
                     q_gas_last[i] = q_flux;
                     (q_flux * a_surf[i], h_gas * a_surf[i])
@@ -912,10 +974,9 @@ impl NozzleThermalState {
                     (0.0, 0.0)
                 };
 
-                // 2) Regenerative cooling on upstream chamber/throat zone (active during firing)
+                // 2) Regenerative cooling on upstream chamber/throat manifold (active during firing)
                 let (q_regen_w, h_regen_lin) =
                     if firing && self.spec.regen_end_frac > 0.0 && s < self.spec.regen_end_frac {
-                        // Smooth taper over the last 4% of the regen manifold
                         let edge = ((self.spec.regen_end_frac - s) / 0.04).clamp(0.0, 1.0);
                         let h_r = self.spec.regen_htc_w_m2k * thr.powf(0.75) * edge;
                         let q_r = h_r * (t_i - self.spec.regen_coolant_k).max(0.0) * a_surf[i];
@@ -942,8 +1003,8 @@ impl NozzleThermalState {
                     j_cond += g;
                 }
 
-                // 4) Radiative cooling to deep space (outer wall; inner cavity sees view factor ~0.22 near exit)
-                let inner_vf = if firing { 0.0 } else { 0.12 + 0.35 * s * s };
+                // 4) Radiative cooling to deep space (outer surface + inner cavity view factor near exit)
+                let inner_vf = if firing { 0.08 * s * s } else { 0.14 + 0.42 * s * s };
                 let rad_factor = eps * SIGMA_SB * a_surf[i] * (1.0 + inner_vf);
                 let q_rad_w = rad_factor * (t_i.powi(4) - T_SPACE_K.powi(4));
                 let j_rad = 4.0 * rad_factor * t_i.powi(3);
@@ -965,7 +1026,8 @@ impl NozzleThermalState {
             // dT = q_gas * thickness / k(T)
             let k_w = self.spec.k_w_mk(t_cur[i]);
             let dt_inner = if firing {
-                ((q_gas_last[i] * thick / k_w) * 1.45).clamp(0.0, 260.0) as f32
+                let lt = self.spec.local_thickness_m(s_ring[i]);
+                ((q_gas_last[i] * lt / k_w) * 1.15).clamp(0.0, 260.0) as f32
             } else {
                 // Post-MECO: inner liner equilibrates rapidly toward bulk wall temp
                 ((self.inner_temp_k[i] - tw).max(0.0) * (-dt_s / 1.5).exp() as f32).clamp(0.0, 120.0)

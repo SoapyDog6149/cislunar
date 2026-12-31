@@ -1041,11 +1041,15 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
         };
 
         let mut nz = NozzleThermalState::new(NozzleThermalSpec::vr900_default(), 220.0);
-        let stages: &[(&str, f64, f64, u32, u32)] = &[
-            ("T+2 s (ignition onset)", 2.0, 1.0, 0, 0),
-            ("T+30 s (axial propagation)", 28.0, 1.0, cell_w, 0),
-            ("T+180 s (radiative steady-state)", 150.0, 1.0, 0, cell_h),
-            ("MECO+20 s (soakback & cooldown)", 20.0, 0.0, cell_w, cell_h),
+        // Sample exact ring table at T+2 s, T+30 s, T+50 s, T+180 s, and MECO+20 s;
+        // render 2x2 lunar-daylight sheet at T+2 s | T+50 s | T+180 s | MECO+20 s
+        // PLUS side-by-side T+50 s dark-vacuum static-fire vs sunlit lunar daylight!
+        let stages: &[(&str, f64, f64, Option<(u32, u32)>)] = &[
+            ("T+2 s (ignition ramp)", 2.0, 1.0, Some((0, 0))),
+            ("T+30 s (mid-burn)", 28.0, 1.0, None),
+            ("T+50 s (static-fire)", 20.0, 1.0, Some((cell_w, 0))),
+            ("T+180 s (steady PDI)", 130.0, 1.0, Some((0, cell_h))),
+            ("MECO+20 s (cooldown)", 20.0, 0.0, Some((cell_w, cell_h))),
         ];
 
         // Slightly upward-angled tight crop showing BOTH outer wall (regen flange, spun grain, weld ribs)
@@ -1066,51 +1070,156 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
         session.nac_patches.set_enabled(false);
         session.set_rigging_pose(vec![], [0.0; 6]);
         let mut heat_meta = String::new();
-        for (lbl, dt_stage, thr, ox, oy) in stages {
+        let mut t50_snapshot: Option<([f32; 24], [f32; 24], [f32; 24], f32)> = None;
+        let sample_s: &[f64] = &[0.0, 0.15, 0.28, 0.40, 0.60, 0.80, 1.00];
+        let mut ring_table_md = String::from("stage,s,A_over_Astar,Mach,T_aw_K,T_out_K,T_in_K,hdr_R,hdr_G,hdr_B,srgb_R,srgb_G,srgb_B,lum\n");
+        let eval_blackbody_srgb = |temp_k: f64, eps: f64| -> (f64, f64, f64, u8, u8, u8, f64) {
+            if temp_k < 650.0 { return (0.0, 0.0, 0.0, 0, 0, 0, 0.0); }
+            let t = temp_k.clamp(650.0, 3200.0);
+            let inv_t = 1.0 / t;
+            let inv_tref = 1.0 / 1780.0;
+            let onset = ((t - 650.0) / 130.0).clamp(0.0, 1.0);
+            let onset = onset * onset * (3.0 - 2.0 * onset);
+            let sc = eps * 3.10 * onset;
+            let r = (22135.0 * (inv_tref - inv_t)).clamp(-40.0, 8.0).exp() * sc;
+            let g = (26644.0 * (inv_tref - inv_t)).clamp(-40.0, 8.0).exp() * 0.42 * sc;
+            let b = (31278.0 * (inv_tref - inv_t)).clamp(-40.0, 8.0).exp() * 0.12 * sc;
+            let tm = |v: f64| -> f64 {
+                let x = (v * 2.30).max(0.0);
+                let y = x / (1.0 + x);
+                if y <= 0.0031308 { 12.92 * y } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 }
+            };
+            let sr = tm(r); let sg = tm(g); let sb = tm(b);
+            let lum = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+            (r, g, b, (sr * 255.0).round() as u8, (sg * 255.0).round() as u8, (sb * 255.0).round() as u8, lum)
+        };
+        for (lbl, dt_stage, thr, cell_pos) in stages {
             let steps = (*dt_stage / 0.05).round() as usize;
             let pc = if *thr > 0.01 { 45.0 } else { 1.0 };
             for _ in 0..steps {
-                nz.step(0.05, *thr, pc, 3.5);
+                nz.step(0.05, *thr, pc, 3.55);
             }
             let tmax = nz.max_temp_k();
             let t_exit = nz.temp_k[23];
             let t_in_max = nz.inner_temp_k.iter().copied().fold(0.0_f32, f32::max);
             println!("VR900 thermal {lbl}: outer_max={tmax:.0}K inner_max={t_in_max:.0}K exit={t_exit:.0}K");
-            heat_meta.push_str(&format!("{lbl} | T_out_max={tmax:.0} K · T_in_max={t_in_max:.0} K · T_exit={t_exit:.0} K
-"));
-            session.set_nozzle_thermal(nz.temp_k, nz.inner_temp_k, nz.peak_temp_k);
-            let live = LiveSimLanderPose {
+            for &s_val in sample_s {
+                let idx = ((s_val * 23.0).round() as usize).min(23);
+                let r_loc = nz.spec.radius_at(s_val);
+                let ar = (r_loc / nz.spec.throat_radius_m).powi(2).max(1.0);
+                let mach = sim::systems::thermal::solve_supersonic_mach(ar, 1.22);
+                let t_aw = sim::systems::thermal::recovery_temp_k(nz.spec.t_gas_k, mach, 1.22, 0.89);
+                let t_out = nz.temp_k[idx] as f64;
+                let t_in = nz.inner_temp_k[idx] as f64;
+                let eps = nz.spec.emissivity(t_out);
+                let (hr, hg, hb, sr, sg, sb, lum) = eval_blackbody_srgb(t_out, eps);
+                ring_table_md.push_str(&format!(
+                    "{lbl},{s_val:.2},{ar:.2},{mach:.2},{t_aw:.1},{t_out:.1},{t_in:.1},{hr:.4},{hg:.4},{hb:.4},{sr},{sg},{sb},{lum:.3}\n"
+                ));
+            }
+            if lbl.starts_with("T+50 s") {
+                t50_snapshot = Some((nz.temp_k, nz.inner_temp_k, nz.peak_temp_k, nz.normalized_bell_heat()));
+            }
+            if let Some((ox, oy)) = *cell_pos {
+                heat_meta.push_str(&format!("{lbl} | T_out_max={tmax:.0} K · T_in_max={t_in_max:.0} K · T_exit={t_exit:.0} K\n"));
+                session.set_nozzle_thermal(nz.temp_k, nz.inner_temp_k, nz.peak_temp_k);
+                let live = LiveSimLanderPose {
+                    lander_origin_mci: craft.to_array(),
+                    body_east_mci: east.to_array(),
+                    body_north_mci: body_north_rh.to_array(),
+                    body_up_mci: up.to_array(),
+                    hat_m: 0.05,
+                    throttle: 0.0,
+                    scour_accum: 0.05,
+                    footpad_imprint: 0.05,
+                    ground_r_m: r_moon,
+                    time_since_cutoff_s: if *thr > 0.01 { 0.0 } else { 20.0 },
+                    pad_contact_load_n: 0.0,
+                    tvc_pitch_rad: 0.0,
+                    tvc_yaw_rad: 0.0,
+                    bell_heat: nz.normalized_bell_heat(),
+                    rcs_mask: 0,
+                    sim_time_s: 100.0,
+                    prv_vent_intensity: 0.0,
+                    bus_power_level: 1.0,
+                    beacon_enabled: false,
+                };
+                let cell = render_rgb(
+                    &mut session,
+                    &assets,
+                    cell_w,
+                    cell_h,
+                    pose,
+                    LookdevView::LanderPad,
+                    Some(live),
+                    None,
+                );
+                blit_h(&mut heat_sheet, &cell, ox, oy);
+            }
+        }
+        std::fs::write(out_dir.join("vr900_ring_table.csv"), &ring_table_md).ok();
+        if let Some((t50_out, t50_in, t50_pk, t50_bh)) = t50_snapshot {
+            session.set_nozzle_thermal(t50_out, t50_in, t50_pk);
+            let live_t50 = LiveSimLanderPose {
                 lander_origin_mci: craft.to_array(),
                 body_east_mci: east.to_array(),
                 body_north_mci: body_north_rh.to_array(),
                 body_up_mci: up.to_array(),
                 hat_m: 0.05,
-                throttle: 0.0, // keep exhaust plume transparent so the glowing inner bell liner is crystal clear
+                throttle: 0.0,
                 scour_accum: 0.05,
                 footpad_imprint: 0.05,
                 ground_r_m: r_moon,
-                time_since_cutoff_s: if *thr > 0.01 { 0.0 } else { 20.0 },
+                time_since_cutoff_s: 0.0,
                 pad_contact_load_n: 0.0,
                 tvc_pitch_rad: 0.0,
                 tvc_yaw_rad: 0.0,
-                bell_heat: nz.normalized_bell_heat(),
+                bell_heat: t50_bh,
                 rcs_mask: 0,
                 sim_time_s: 100.0,
                 prv_vent_intensity: 0.0,
                 bus_power_level: 1.0,
                 beacon_enabled: false,
             };
-            let cell = render_rgb(
+            let mut dark_pose = pose;
+            dark_pose.sun_dir = Some((-up * 0.85 - east * 0.52).normalize().as_vec3());
+            dark_pose.ambient = Some(0.004);
+            let half_w = w / 2;
+            let dark_half = render_rgb(
                 &mut session,
                 &assets,
-                cell_w,
-                cell_h,
-                pose,
+                half_w,
+                h,
+                dark_pose,
                 LookdevView::LanderPad,
-                Some(live),
+                Some(live_t50.clone()),
                 None,
             );
-            blit_h(&mut heat_sheet, &cell, *ox, *oy);
+            let sun_half = render_rgb(
+                &mut session,
+                &assets,
+                half_w,
+                h,
+                pose,
+                LookdevView::LanderPad,
+                Some(live_t50),
+                None,
+            );
+            let mut sf_cmp = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..half_w {
+                    let si = ((y * half_w + x) * 4) as usize;
+                    let di_l = ((y * w + x) * 4) as usize;
+                    let di_r = ((y * w + x + half_w) * 4) as usize;
+                    sf_cmp[di_l..di_l + 4].copy_from_slice(&dark_half[si..si + 4]);
+                    sf_cmp[di_r..di_r + 4].copy_from_slice(&sun_half[si..si + 4]);
+                }
+            }
+            image::RgbaImage::from_raw(w, h, sf_cmp)
+                .unwrap()
+                .save(out_dir.join("vr900_static_fire_comparison_1080p.png"))
+                .unwrap();
+            println!("wrote vr900_static_fire_comparison_1080p.png");
         }
         session.clear_nozzle_thermal();
         image::RgbaImage::from_raw(w, h, heat_sheet)
@@ -1193,10 +1302,15 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
 "); }
             let rot_tvc = |p: [f64; 3]| -> [f64; 3] {
                 if pr.rig_joint.as_deref() == Some("tvc") {
-                    let piv = pr.pivot_body_m.unwrap_or([0.0, 0.031, -1.025]);
-                    let r = [p[0] - piv[0], p[1] - piv[1], p[2] - piv[2]];
+                    let pm = sim::craft::body_to_model_point(p, body_origin_y);
+                    let piv_b = pr.pivot_body_m.unwrap_or([0.0, -0.031, -1.025]);
+                    let piv_m = sim::craft::body_to_model_point(piv_b, body_origin_y);
+                    let rx = pm[0] - piv_m[0];
+                    let ry = pm[1] - piv_m[1];
+                    let rz = pm[2] - piv_m[2];
                     let (sp, cp) = tvc_p.sin_cos();
-                    [piv[0] + r[0], piv[1] + cp * r[1] - sp * r[2], piv[2] + sp * r[1] + cp * r[2]]
+                    let m_rot = [piv_m[0] + rx, piv_m[1] + cp * ry - sp * rz, piv_m[2] + sp * ry + cp * rz];
+                    [m_rot[0], -m_rot[2], m_rot[1] - body_origin_y]
                 } else { p }
             };
             let mut lines: Vec<([f32; 2], [f32; 2])> = Vec::new();

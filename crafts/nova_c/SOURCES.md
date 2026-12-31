@@ -38,3 +38,14 @@ Last audited: 2026-12-31
 - **Explicit engineering assumptions (not published in public filings):**
   - Intuitive Machines has not publicly disclosed the exact internal cooling-channel cutoff station or exact alloy designation of the diverging nozzle extension.
   - Consistent with additive-manufactured pressure-fed methalox lander engines of this class (and NASA Morpheus HD5 heritage), `crafts/nova_c/systems.toml` models the VR900 with a **regeneratively cooled DMLS chamber & throat** (`regen_end_frac = 0.28`, LCH4 coolant channels in Inconel-718 / Ni-superalloy) transitioning at a circumferential weld flange to a **thin-wall radiatively cooled diverging nozzle extension** (`s = 0.28..1.00`, C-103 niobium / high-emissivity refractory alloy class, `~0.95 mm` wall thickness).
+
+### VR900 Exact Geometry, Collider Sync & Bartz Supersonic Thermal Model (Phase 13 Stage 3e)
+- **Measured original glTF VR900 envelope (`crafts/nova_c/model/model.gltf`):**
+  - Axis in model frame: `axis_xz = [0.0, +0.031] m` (`body_xy = [0.0, -0.031] m` since `model.z = -body.y`).
+  - Exit plane: `exit_y = 0.211 m` (`body.z = -1.869 m`), `r_exit = 0.208 m`.
+  - Diverging throat neck: `throat_y = 0.805 m` (`body.z = -1.275 m`), outer structural `r_throat = 0.063 m` (geometric outer-mesh ratio `(0.208/0.063)^2 = 10.90`; internal aerodynamic throat `r* = 0.0233 m` giving `A_e/A* = 79.7 ≈ 80.0` matching `systems.toml` `nozzle_expansion_ratio = 80.0`).
+  - Diverging bell length: `0.594 m` (restored from Stage 3d's elongated `0.760 m`); both `procedural_vr900_bell_mesh` and `collider.toml` `vr900_bell` cone frustum share these exact coordinates.
+- **Physical Bartz + Isentropic Mach 1D Nozzle Thermal Model (`crates/sim/src/systems/thermal.rs`):**
+  - Exact 8-iteration Newton-Raphson supersonic area-Mach solver (`gamma = 1.22` for LOX/LCH4 vacuum exhaust), turbulent recovery temperature `T_aw(M)` (`r = 0.89`), and Bartz convective scaling `h_g(s) ∝ (A*/A(s))^0.90 * (T_c / T_film)^0.68`.
+  - **Regen-cooling assumption (`regen_end_frac = 0.10`):** Chamber and upper converging/throat manifold above the recessed gimbal shroud are regeneratively cooled (`s < 0.10`); the visible upper diverging collar (`s = 0.10..0.35`) below the shroud is radiatively cooled, peaking bright orange-yellow-white while the lower `60–70%` (`s >= 0.55..1.00`) drops steeply into dark plum-grey/metallic under sunlit lunar exposure.
+  - **Wall thickness taper:** Structural throat/collar `~3.1 mm` tapering to thin radiative skirt/exit `~0.85 mm`, so post-MECO cooldown chills the thin exit much faster than the thicker upper throat.

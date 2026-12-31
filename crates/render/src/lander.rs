@@ -657,12 +657,14 @@ impl LanderCpu {
                 } else if rule.procedural_collar {
                     // Replace coarse blocky glTF bell with high-res smooth double-walled VR900 bell
                     // (inner liner + finite exit lip + clean circumferential/axial UVs).
+                    // Match exact original glTF VR900 bell envelope: exit_y=0.211 m, throat_y=0.805 m,
+                    // r_throat=0.063 m, r_exit=rule.exit_radius_m (0.208 m), length=0.594 m.
                     Some(crate::plume::procedural_vr900_bell_mesh(
                         rule.axis_xz,
-                        rule.exit_center_model[1],
-                        rule.pivot_model[1].min(0.955),
+                        0.211,
+                        rule.y_max_bell.min(0.805),
                         rule.exit_radius_m,
-                        0.058,
+                        0.063,
                         &bell_mat,
                     ))
                 } else {

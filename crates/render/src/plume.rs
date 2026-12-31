@@ -452,10 +452,10 @@ impl RcsPulseState {
 /// mount to the gimbaled bell mid-collar.
 pub fn tvc_actuator_struts_mesh(tvc: &TvcState) -> CpuMesh {
     let mounts: [([f32; 3], [f32; 3]); 2] = [
-        // Pitch actuator (+X side)
-        ([0.21, 0.90, -0.02472], [0.135, 0.56, -0.02472]),
-        // Yaw actuator (+Z side)
-        ([0.0, 0.90, 0.185], [0.0, 0.56, 0.110]),
+        // Pitch actuator (+X side, tucked cleanly inside recessed shroud collar)
+        ([0.195, 0.89, 0.031], [0.105, 0.70, 0.031]),
+        // Yaw actuator (+Z side, tucked cleanly inside recessed shroud collar)
+        ([0.0, 0.89, 0.225], [0.0, 0.70, 0.135]),
     ];
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
@@ -479,7 +479,7 @@ pub fn tvc_actuator_struts_mesh(tvc: &TvcState) -> CpuMesh {
                 vertices.push(Vertex {
                     position: pos.to_array(),
                     normal: n.to_array(),
-                    uv: [0.5, 0.5],
+                    uv: [0.02, 0.02],
                 });
             }
         }
@@ -510,19 +510,19 @@ pub fn gimbal_collar_mesh() -> CpuMesh {
     // -> deep internal shadow cavity -> sealed upper thermal baffle plate.
     let profile: &[(f32, f32, f32)] = &[
         // Outer flange seated cleanly inside the octagonal lower skirt opening
-        (0.920, 0.395, 0.15),
-        (0.850, 0.385, 0.00),
-        (0.795, 0.345, -0.45),
-        // Recessed circular gimbal heatshield lip (clears bell at ±5.5° TVC)
-        (0.775, 0.265, -0.92),
-        (0.772, 0.218, -0.98),
-        (0.785, 0.195, -0.55),
+        (0.925, 0.395, 0.15),
+        (0.865, 0.385, 0.00),
+        (0.818, 0.340, -0.45),
+        // Recessed circular gimbal heatshield lip (clears bell throat at ±5.5° TVC)
+        (0.798, 0.255, -0.92),
+        (0.795, 0.195, -0.98),
+        (0.808, 0.172, -0.55),
         // Inner vertical shroud bore rising into sealed dark cavity
-        (0.840, 0.185, 0.00),
-        (0.915, 0.175, 0.05),
-        // Sealed top thermal baffle closing the cavity behind the throat (blocks rear gold bracket)
-        (0.948, 0.130, -0.85),
-        (0.958, 0.042, -1.00),
+        (0.855, 0.165, 0.00),
+        (0.915, 0.155, 0.05),
+        // Sealed top thermal baffle closing the cavity behind the throat
+        (0.942, 0.110, -0.85),
+        (0.950, 0.035, -1.00),
     ];
     let mut vertices = Vec::with_capacity(profile.len() * (segs as usize + 1));
     let mut indices = Vec::with_capacity((profile.len() - 1) * segs as usize * 6);

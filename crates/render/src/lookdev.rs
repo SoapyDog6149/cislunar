@@ -5815,8 +5815,15 @@ impl LookdevSession {
             } else {
                 plume::TvcState::default()
             };
-            // Engine-bell glow (throttle + thermal-driven, anchored inside gimbaled bell) — skipped cleanly when cold.
-            if bell_glow_level > 0.004 {
+            // Legacy additive glow cone is superseded by the physical 24-ring Planckian blackbody
+            // double-walled procedural bell whenever `procedural_collar` is enabled on this craft.
+            let uses_24ring_bell = self
+                .craft_model_config
+                .engine_bell_split
+                .as_ref()
+                .map(|r| r.procedural_collar)
+                .unwrap_or(false);
+            if bell_glow_level > 0.004 && !uses_24ring_bell {
                 let cpu = plume::engine_glow_quads_gimbaled(&tvc_cur);
                 let verts: Vec<Vertex> = cpu
                     .vertices
