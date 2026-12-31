@@ -133,8 +133,11 @@ fn main() {
     );
     std::fs::create_dir_all(&out_dir).expect("mkdir out_dir");
     let assets = PathBuf::from("assets");
-    let w = 1920u32;
-    let h = 1080u32;
+    let (w, h) = args
+        .get(2)
+        .and_then(|s| s.split_once('x'))
+        .and_then(|(ws, hs)| Some((ws.parse::<u32>().ok()?, hs.parse::<u32>().ok()?)))
+        .unwrap_or((1920, 1080));
 
     let mut session = LookdevSession::new(
         &assets,
