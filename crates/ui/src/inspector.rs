@@ -7,6 +7,7 @@ use egui::{
 };
 use glam::{DVec3, Mat4, Vec3, Vec4};
 use sim::craft::{ComponentCategory, CraftPackage, HardpointComponent, HardpointsFile};
+use sim::systems::hardware::FAULT_JAMMED_GEAR;
 use sim::systems::{
     FaultCommand, PowerBranchId, ResourceId, SensorKind, SubsystemHealth, SubsystemId,
     ThermalNodeId,
@@ -1670,6 +1671,61 @@ pub fn draw_component_inspector(
     }
 }
 
+
+fn draw_live_rigging_rows(
+    ui: &mut Ui,
+    pkg: &CraftPackage,
+    flight: &LiveFlightSession,
+    filter: &[&str],
+) {
+    if pkg.rigging.joints.is_empty() {
+        return;
+    }
+    let Some(sys) = flight.sim.vehicle_systems() else {
+        return;
+    };
+    let hw = &sys.hardware;
+    let mut legs = [0.0_f32; 6];
+    for i in 0..6 {
+        legs[i] = (sys.health.crush_core.stroke_frac[i] as f32) * 0.35;
+    }
+    ui.add_space(2.0);
+    ui.label(egui::RichText::new("RIGGING").monospace().size(9.5).color(ACCENT_ICE));
+    let mut shown = 0usize;
+    for j in &pkg.rigging.joints {
+        let hay = format!("{} {}", j.id, j.label).to_lowercase();
+        if !filter.is_empty() && !filter.iter().any(|f| hay.contains(&f.to_lowercase())) {
+            continue;
+        }
+        let (val, backlash, jammed) = if let Some(ref aid) = j.actuator_id {
+            if let Some(idx) = hw.actuators.ids.iter().position(|id| id == aid) {
+                let deg = hw.actuators.pos_rad[idx].to_degrees();
+                let bl = hw.actuators.backlash_play_rad[idx].to_degrees().abs();
+                let jam = (hw.actuators.fault_flags[idx] & FAULT_JAMMED_GEAR) != 0;
+                (format!("{deg:+.2}°"), format!("{bl:.3}°"), jam)
+            } else {
+                (format!("{:.3}", j.home_value), "—".into(), false)
+            }
+        } else if let Some(li) = j.leg_index {
+            let stroke = legs.get(li).copied().unwrap_or(0.0);
+            (format!("{stroke:.4} m"), "—".into(), false)
+        } else {
+            continue;
+        };
+        let label = if j.label.is_empty() { j.id.as_str() } else { j.label.as_str() };
+        kv_row(
+            ui,
+            label,
+            &format!("{val} · bl {backlash} · {}", if jammed { "JAM" } else { "OK" }),
+            if jammed { ACCENT_ERR } else { TEXT_HI },
+        );
+        shown += 1;
+        if shown >= 6 {
+            break;
+        }
+    }
+}
+
 fn draw_category_telemetry(
     ui: &mut Ui,
     comp: &HardpointComponent,
@@ -2407,6 +2463,25 @@ fn draw_category_telemetry(
                 );
             }
         }
+        _ => {}
+    }
+
+    // Phase 13: live rigging.toml joint state for engine bell / HGA / solar / legs.
+    let filter: &[&str] = match comp.category {
+        ComponentCategory::MainEngine => &["tvc", "gimbal", "bell", "engine"],
+        ComponentCategory::Antenna => &["hga", "antenna", "sada", "gimbal"],
+        ComponentCategory::SolarPanel => &["sada", "solar", "array"],
+        ComponentCategory::LandingGear => &["leg", "strut", "crush", "gear"],
+        _ => &[],
+    };
+    if matches!(
+        comp.category,
+        ComponentCategory::MainEngine
+            | ComponentCategory::Antenna
+            | ComponentCategory::SolarPanel
+            | ComponentCategory::LandingGear
+    ) {
+        draw_live_rigging_rows(ui, pkg, flight, filter);
     }
 }
 

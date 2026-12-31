@@ -4809,7 +4809,7 @@ fn draw_pause_modal(
                 }
                 PauseSubView::Controls => {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("FLIGHT CONTROLS (KSP MAP)").font(FontId::monospace(13.0)).color(TEXT_HI));
+                        ui.label(egui::RichText::new("FLIGHT CONTROLS").font(FontId::monospace(13.0)).color(TEXT_HI));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ztheme_btn(ui, "< Back", false, 60.0, 20.0, 0.90).clicked() {
                                 hud.pause_subview = PauseSubView::Menu;
@@ -4823,7 +4823,6 @@ fn draw_pause_modal(
                     kv_row(ui, "RCS Translate", "H/N Fwd/Bk · I/K Dn/Up · J/L L/R", TEXT_HI);
                     kv_row(ui, "Map View", "M Map View · Tab Moon/Craft Focus", ACCENT_ICE);
                     kv_row(ui, "Free Camera", "RMB Orbit · MMB Pan · 2xMMB CG · Scroll", ACCENT_ICE);
-                    kv_row(ui, "Camera Presets", "V Cycle · 1-5 Presets · ` Reset · Arrows", TEXT_HI);
                     kv_row(ui, "Time Warp", ",/. Rails · Alt+,/. Phys(4x) · / 1x · Space/P", ACCENT_WARN);
                     kv_row(ui, "Debug / UI", "F6 Force · F7 Thermal · F8 Gizmos · F2 HUD · Esc", TEXT_MID);
                 }

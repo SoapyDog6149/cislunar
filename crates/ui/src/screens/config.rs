@@ -1613,18 +1613,29 @@ fn draw_vehicle_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState) {
                                 Pos2::new(text_right, card_rect.bottom() - 4.0_f32),
                             );
                             let tp = ui.painter_at(text_clip);
+                            let pkg_line = if entry.model_path.is_empty() {
+                                format!("FCC: {}", entry.flight_computer_label)
+                            } else {
+                                format!(
+                                    "{} · {}tex {}jnt {}hw",
+                                    entry.model_path.trim_end_matches('/'),
+                                    entry.texture_count,
+                                    entry.rigging_joint_count,
+                                    entry.hardware_node_count
+                                )
+                            };
                             tp.text(
                                 Pos2::new(card_rect.left() + 10.0_f32, card_rect.bottom() - 22.0_f32),
                                 Align2::LEFT_BOTTOM,
                                 format!("{} · ΔV {} m/s · {} RCS", entry.propulsion, format_thousands(dv), entry.rcs_count),
-                                FontId::monospace(9.0_f32),
+                                FontId::monospace(8.5_f32),
                                 TEXT_MUTED,
                             );
                             tp.text(
                                 Pos2::new(card_rect.left() + 10.0_f32, card_rect.bottom() - 9.0_f32),
                                 Align2::LEFT_BOTTOM,
-                                format!("FCC: {}", entry.flight_computer_label),
-                                FontId::monospace(8.5_f32),
+                                pkg_line,
+                                FontId::monospace(9.0_f32),
                                 Color32::from_rgb(138, 152, 168),
                             );
 
@@ -1803,6 +1814,19 @@ fn draw_customize_panel(ui: &mut Ui, rect: Rect, state: &mut MissionConfigState)
                             &format!("{} thrusters  ·  {}", entry.rcs_count, entry.power_comms_summary),
                         );
                         spec_row(ui, "DEFAULT REALISM", &entry.realism_default);
+                        if !entry.model_path.is_empty() {
+                            spec_row(ui, "MODEL PATH", &entry.model_path);
+                            spec_row(
+                                ui,
+                                "PACKAGE",
+                                &format!(
+                                    "{} tex · {} joints · {} hw nodes",
+                                    entry.texture_count,
+                                    entry.rigging_joint_count,
+                                    entry.hardware_node_count
+                                ),
+                            );
+                        }
                     });
             }
             CustomizeTab::MassPropellant => {

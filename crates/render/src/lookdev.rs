@@ -5313,7 +5313,11 @@ impl LookdevSession {
                 role: DrawRole::Underlay,
             };
             globe_draw.role = DrawRole::Underlay;
-            draws.push(globe_draw);
+            let skip_coarse_globe_under_collar =
+                align_collar && local_collar.is_some() && cam_alt_for_collar < 2_500.0;
+            if !skip_coarse_globe_under_collar {
+                draws.push(globe_draw);
+            }
             if let Some((collar, collar_pos64)) = local_collar {
                 let mut collar_draw = if align_collar {
                     let collar_key = active_collar_key;

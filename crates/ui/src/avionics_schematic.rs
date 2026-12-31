@@ -41,6 +41,7 @@ pub struct AvionicsSchematicState {
     pub pan: Vec2,
     pub selected: Option<SelectedHardwareNode>,
     pub fault_drawer_open: bool,
+    pub fdir_drawer_open: bool,
     pub inspector_pos: Option<Pos2>,
 }
 
@@ -51,6 +52,7 @@ impl Default for AvionicsSchematicState {
             pan: Vec2::ZERO,
             selected: None,
             fault_drawer_open: true,
+            fdir_drawer_open: true,
             inspector_pos: None,
         }
     }
@@ -634,7 +636,7 @@ pub fn draw_avionics_schematic_window(
                     });
 
                     // Interactive Schematic Canvas
-                    let canvas_h = 342.0_f32.min((screen.height() - 160.0).max(220.0));
+                    let canvas_h = 286.0_f32.min((screen.height() - 260.0).max(180.0));
                     let (canvas_rect, canvas_resp) = ui.allocate_exact_size(Vec2::new(win_w, canvas_h), Sense::click_and_drag());
                     if canvas_resp.dragged() {
                         state.pan += canvas_resp.drag_delta();
@@ -810,6 +812,9 @@ pub fn draw_avionics_schematic_window(
                         }
                     }
 
+                    // Phase 13: Solar / BMS / Radiation / Bus / FDIR compact strip
+                    draw_power_radiation_fdir_strip(ui, flight, state, &hw, opacity, win_w);
+
                     // Bottom legend strip
                     Frame::new().inner_margin(Margin::symmetric(6, 3)).show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -981,6 +986,11 @@ pub fn draw_hardware_pin_inspector(
                             row2(ui, ("I2C Stuck-SDA", PinFaultKind::I2cStuckSda), ("Bus-Off", PinFaultKind::BusOff));
                             row2(ui, ("Valve Sw Lie", PinFaultKind::ValveMicroswitchLie { forced_open: true }), ("Burst Disc Pop", PinFaultKind::BurstDiscPop));
                             row2(ui, ("LDO Therm Trip", PinFaultKind::LdoThermalTrip), ("Encoder Slip", PinFaultKind::EncoderSlip { slip_deg: 12.0 }));
+                            row2(ui, ("Fretting Pin", PinFaultKind::ConnectorFretting), ("SPI CS Conflict", PinFaultKind::SpiCsConflict));
+                            row2(ui, ("I2C Addr Collision", PinFaultKind::I2cAddrCollision), ("RTD Open Sense", PinFaultKind::RtdOpenSense));
+                            row2(ui, ("CJC Drift", PinFaultKind::CjcDrift { delta_k: 2.5 }), ("SEL Latch-Up", PinFaultKind::SelLatchUp));
+                            row2(ui, ("SET Glitch", PinFaultKind::SetGlitch { mv: 45.0 }), ("Check-Valve Chatter", PinFaultKind::CheckValveChatter));
+                            row2(ui, ("Trace-Heater Freeze", PinFaultKind::TraceHeaterTrip), ("TID +1 krad", PinFaultKind::TidDose { krad: 1.0 }));
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 if fault_btn(ui, "Pyro BW Open", true, bw, opacity).clicked() {
@@ -1004,5 +1014,248 @@ pub fn draw_hardware_pin_inspector(
     }
     if close_clicked {
         state.selected = None;
+    }
+}
+
+
+/// Compact Phase 13 solar IV / BMS / SEL / TID / bus / FDIR strip under the schematic canvas.
+fn draw_power_radiation_fdir_strip(
+    ui: &mut Ui,
+    flight: &mut LiveFlightSession,
+    state: &mut AvionicsSchematicState,
+    hw: &sim::systems::hardware::HardwareGraphState,
+    opacity: f32,
+    win_w: f32,
+) {
+    let mut pending: Option<PinFaultCommand> = None;
+    let mut fdir_toggle: Option<(usize, bool, bool)> = None; // (idx, set_enabled, set_inhibited)
+
+    Frame::new().inner_margin(Margin::symmetric(6, 4)).show(ui, |ui| {
+        ui.set_width(win_w - 2.0);
+        // --- Solar / BMS / Radiation row ---
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("SOLAR / BMS").monospace().size(11.5).color(ACCENT_ICE));
+            ui.add_space(8.0);
+            if hw.power.pv_ids.is_empty() {
+                ui.label(egui::RichText::new("no PV strings").monospace().size(11.0).color(TEXT_DIM));
+            } else {
+                for i in 0..hw.power.pv_ids.len().min(3) {
+                    let bypass = hw.power.pv_bypass_active_mask[i];
+                    let col = if bypass != 0 { ACCENT_WARN } else { ACCENT_OK };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}:{:.1}V/{:.2}A/{:.0}W{}",
+                            hw.power.pv_ids[i],
+                            hw.power.pv_v_mppt[i],
+                            hw.power.pv_i_mppt[i],
+                            hw.power.pv_power_w[i],
+                            if bypass != 0 { format!(" BYP:{bypass:02b}") } else { String::new() }
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(col),
+                    );
+                    ui.add_space(6.0);
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("BMS").monospace().size(11.5).color(ACCENT_ICE));
+            ui.add_space(8.0);
+            if hw.power.batt_ids.is_empty() {
+                ui.label(egui::RichText::new("no battery groups").monospace().size(11.0).color(TEXT_DIM));
+            } else {
+                for i in 0..hw.power.batt_ids.len().min(3) {
+                    let col = if hw.power.batt_isolated[i] || hw.power.batt_short_fault[i] {
+                        ACCENT_ERR
+                    } else if hw.power.batt_bleed_active[i] {
+                        ACCENT_WARN
+                    } else {
+                        ACCENT_OK
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}:{:.2}V {:.0}% {:.0}°C{}",
+                            hw.power.batt_ids[i],
+                            hw.power.batt_v_group[i],
+                            hw.power.batt_soc[i] * 100.0,
+                            hw.power.batt_ntc_temp_k[i] - 273.15,
+                            if hw.power.batt_bleed_active[i] { " BAL" } else { "" }
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(col),
+                    );
+                    ui.add_space(6.0);
+                }
+            }
+            ui.separator();
+            let sel_n = hw.power.sel_event_count;
+            let set_n = hw.power.set_event_count;
+            ui.label(
+                egui::RichText::new(format!(
+                    "TID {:.2} krad · SEL {sel_n} · SET {set_n}{}",
+                    hw.power.tid_krad,
+                    if hw.power.set_glitch_active { " GLITCH" } else { "" }
+                ))
+                .monospace()
+                .size(11.0)
+                .color(if sel_n > 0 || hw.power.set_glitch_active { ACCENT_WARN } else { TEXT_MID }),
+            );
+            ui.add_space(6.0);
+            if mini_btn(ui, "SEL Power-Cycle", false, 128.0, 18.0, opacity).clicked() {
+                // Clear SEL on first latched rail, else inject then clear via PowerCycle
+                if let Some(idx) = hw.power.rail_sel_latched.iter().position(|&x| x) {
+                    pending = Some(PinFaultCommand::by_index(
+                        HardwareTargetKind::PowerRail,
+                        idx,
+                        PinFaultKind::PowerCycle,
+                    ));
+                } else if !hw.power.rail_ids.is_empty() {
+                    pending = Some(PinFaultCommand::by_index(
+                        HardwareTargetKind::PowerRail,
+                        0,
+                        PinFaultKind::PowerCycle,
+                    ));
+                }
+            }
+        });
+
+        // --- Bus stats ---
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("BUSES").monospace().size(11.5).color(ACCENT_ICE));
+            ui.add_space(8.0);
+            for i in 0..hw.buses.ids.len().min(4) {
+                let (ptag, pcol) = bus_proto_tag(hw.buses.protocol[i]);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}[{ptag}] tx{} rx{} e{} {:.0}%",
+                        hw.buses.ids[i],
+                        hw.buses.frames_tx[i],
+                        hw.buses.frames_rx[i],
+                        hw.buses.error_frames[i],
+                        hw.buses.util_pct[i],
+                    ))
+                    .monospace()
+                    .size(8.8)
+                    .color(if hw.buses.error_frames[i] > 0 { ACCENT_WARN } else { pcol }),
+                );
+                ui.add_space(4.0);
+            }
+        });
+
+        // --- Global fault toggles ---
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.label(egui::RichText::new("FAULTS").monospace().size(11.5).color(ACCENT_WARN));
+            let mk = |kind: HardwareTargetKind, fault: PinFaultKind| PinFaultCommand {
+                target_kind: kind,
+                target_index: Some(0),
+                target_id: None,
+                fault,
+            };
+            let buttons: [(&str, PinFaultCommand); 9] = [
+                ("Fretting Pin", mk(HardwareTargetKind::Connector, PinFaultKind::ConnectorFretting)),
+                ("SPI CS Conflict", mk(HardwareTargetKind::Bus, PinFaultKind::SpiCsConflict)),
+                ("I2C Addr Collision", mk(HardwareTargetKind::Bus, PinFaultKind::I2cAddrCollision)),
+                ("RTD Open Sense", mk(HardwareTargetKind::Transducer, PinFaultKind::RtdOpenSense)),
+                ("CJC Drift", mk(HardwareTargetKind::Transducer, PinFaultKind::CjcDrift { delta_k: 2.5 })),
+                ("SEL Latch-Up", mk(HardwareTargetKind::PowerRail, PinFaultKind::SelLatchUp)),
+                ("SET Glitch", mk(HardwareTargetKind::PowerRail, PinFaultKind::SetGlitch { mv: 45.0 })),
+                ("Check-Valve Chatter", mk(HardwareTargetKind::CheckValve, PinFaultKind::CheckValveChatter)),
+                ("Trace-Heater Freeze", mk(HardwareTargetKind::Valve, PinFaultKind::TraceHeaterTrip)),
+            ];
+            for (label, cmd) in buttons {
+                if mini_btn(ui, label, false, (label.len() as f32) * 6.2 + 10.0, 15.0, opacity).clicked() {
+                    pending = Some(cmd);
+                }
+            }
+        });
+
+        // --- FDIR drawer ---
+        ui.horizontal(|ui| {
+            let toggle = if state.fdir_drawer_open { "v FDIR Rules / Event Log" } else { "> FDIR Rules / Event Log" };
+            if mini_btn(ui, toggle, state.fdir_drawer_open, 180.0, 16.0, opacity).clicked() {
+                state.fdir_drawer_open = !state.fdir_drawer_open;
+            }
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} rules · {} trips · queue {}",
+                    hw.fdir.ids.len(),
+                    hw.fdir.trip_count.iter().sum::<u32>(),
+                    hw.fdir.event_queue.len
+                ))
+                .monospace()
+                .size(11.0)
+                .color(TEXT_MID),
+            );
+        });
+        if state.fdir_drawer_open {
+            egui::ScrollArea::vertical()
+                .max_height(110.0)
+                .show(ui, |ui| {
+                    for i in 0..hw.fdir.ids.len() {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let en = hw.fdir.enabled[i];
+                            let inh = hw.fdir.inhibited[i];
+                            let armed = hw.fdir.armed[i];
+                            let active = hw.fdir.condition_active[i];
+                            let col = if active {
+                                ACCENT_ERR
+                            } else if inh {
+                                TEXT_DIM
+                            } else if armed && en {
+                                ACCENT_OK
+                            } else {
+                                ACCENT_WARN
+                            };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}  trips={}  {}",
+                                    hw.fdir.names[i],
+                                    hw.fdir.trip_count[i],
+                                    if active { "ACTIVE" } else if inh { "INHIB" } else if !en { "OFF" } else if armed { "ARMED" } else { "SAFE" }
+                                ))
+                                .monospace()
+                                .size(8.8)
+                                .color(col),
+                            );
+                            if mini_btn(ui, if en { "Dis" } else { "En" }, false, 28.0, 14.0, opacity).clicked() {
+                                fdir_toggle = Some((i, !en, inh));
+                            }
+                            if mini_btn(ui, if inh { "Allow" } else { "Inhib" }, false, 40.0, 14.0, opacity).clicked() {
+                                fdir_toggle = Some((i, en, !inh));
+                            }
+                        });
+                    }
+                    if hw.fdir.event_queue.len > 0 {
+                        ui.label(egui::RichText::new("Recent FDIR events:").monospace().size(8.8).color(TEXT_DIM));
+                        for e in hw.fdir.event_queue.entries.iter().take(hw.fdir.event_queue.len as usize) {
+                            let name = hw.fdir.names.get(e.rule_idx as usize).map(|s| s.as_str()).unwrap_or("?");
+                            ui.label(
+                                egui::RichText::new(format!("  #{name} -> {:?}", e.action))
+                                    .monospace()
+                                    .size(8.5)
+                                    .color(ACCENT_WARN),
+                            );
+                        }
+                    }
+                });
+        }
+    });
+
+    if let Some(cmd) = pending {
+        if let Some(sys) = flight.sim.vehicle_systems_mut() {
+            let _ = sys.inject_hardware_fault(&cmd);
+        }
+    }
+    if let Some((idx, en, inh)) = fdir_toggle {
+        if let Some(sys) = flight.sim.vehicle_systems_mut() {
+            if idx < sys.hardware.fdir.enabled.len() {
+                sys.hardware.fdir.enabled[idx] = en;
+                sys.hardware.fdir.inhibited[idx] = inh;
+            }
+        }
     }
 }

@@ -211,11 +211,13 @@ fn main() {
             (
                 "touchdown_10m",
                 LookdevCameraPose {
-                    eye: center + up * 10.0 - east * 18.0 - north * 8.0,
-                    target: center + east * 24.0 + up * 1.5,
+                    // Phase 13: pitch slightly toward the horizon so black starry sky frames
+                    // the lunar limb above the terrain (was aimed too low into the near field).
+                    eye: center + up * 10.0 - east * 16.0 - north * 6.0,
+                    target: center + east * 70.0 + up * 0.6,
                     up: Some(up),
                     z_near: 0.2,
-                    fovy_deg: 46.0,
+                    fovy_deg: 48.0,
                     sun_dir: Some(sun_east),
                     ambient: Some(0.0083),
                     exposure: Some(2.40),

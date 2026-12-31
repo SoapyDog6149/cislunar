@@ -276,6 +276,55 @@ pub struct VehicleCatalogEntry {
     pub flight_computer_label: String,
     /// Compact locked FCC badge for craft cards ("NATIVE-FCC", "YOCTO-LINUX", "AGC-VM").
     pub flight_computer_short: String,
+    /// Resolved crafts/<id>/model/ path shown in Mission Config.
+    pub model_path: String,
+    pub texture_count: usize,
+    pub rigging_joint_count: usize,
+    pub hardware_node_count: usize,
+}
+
+
+fn count_hardware_nodes(pkg: &sim::craft::CraftPackage) -> usize {
+    let hw = &pkg.hardware;
+    hw.buses.buses.len()
+        + hw.electronics.chargers.len()
+        + hw.electronics.pv_strings.len()
+        + hw.electronics.battery_groups.len()
+        + hw.electronics.regulators.len()
+        + hw.electronics.sspcs.len()
+        + hw.electronics.converters.len()
+        + hw.electronics.clocks.len()
+        + hw.electronics.supervisors.len()
+        + hw.actuators.actuators.len()
+        + hw.valves.valves.len()
+        + hw.rf_pyro.rf_amps.len()
+        + hw.transducers.transducers.len()
+        + hw.fdir.rules.len()
+}
+
+fn count_model_textures(pkg: &sim::craft::CraftPackage) -> usize {
+    let tex_dir = pkg.model_dir_abs.join("textures");
+    if tex_dir.is_dir() {
+        std::fs::read_dir(&tex_dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| {
+                        e.path()
+                            .extension()
+                            .and_then(|x| x.to_str())
+                            .is_some_and(|ext| {
+                                matches!(
+                                    ext.to_ascii_lowercase().as_str(),
+                                    "png" | "jpg" | "jpeg" | "ktx2" | "basis"
+                                )
+                            })
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    }
 }
 
 impl VehicleCatalogEntry {
@@ -370,6 +419,10 @@ impl VehicleCatalogEntry {
             rcs_species: pkg.systems.rcs_propulsion.species.clone(),
             flight_computer_label: pkg.flight_computer.backend.label().to_owned(),
             flight_computer_short: pkg.flight_computer.backend.short_label().to_owned(),
+            model_path: format!("crafts/{}/model/", m.id),
+            texture_count: count_model_textures(pkg),
+            rigging_joint_count: pkg.rigging.joints.len(),
+            hardware_node_count: count_hardware_nodes(pkg),
         }
     }
 
@@ -400,6 +453,10 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
             rcs_species: "GHe".to_owned(),
             flight_computer_label: "Native 6-DOF FCC".to_owned(),
             flight_computer_short: "NATIVE-FCC".to_owned(),
+        model_path: String::new(),
+        texture_count: 0,
+        rigging_joint_count: 0,
+        hardware_node_count: 0,
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -426,6 +483,10 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
             rcs_species: "MMH/NTO".to_owned(),
             flight_computer_label: "AGC-style VM".to_owned(),
             flight_computer_short: "AGC-VM".to_owned(),
+        model_path: String::new(),
+        texture_count: 0,
+        rigging_joint_count: 0,
+        hardware_node_count: 0,
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -452,6 +513,10 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
             rcs_species: "GOX/GH2".to_owned(),
             flight_computer_label: "Native 6-DOF FCC".to_owned(),
             flight_computer_short: "NATIVE-FCC".to_owned(),
+        model_path: String::new(),
+        texture_count: 0,
+        rigging_joint_count: 0,
+        hardware_node_count: 0,
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -478,6 +543,10 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
             rcs_species: "MMH/NTO".to_owned(),
             flight_computer_label: "Native 6-DOF FCC".to_owned(),
             flight_computer_short: "NATIVE-FCC".to_owned(),
+        model_path: String::new(),
+        texture_count: 0,
+        rigging_joint_count: 0,
+        hardware_node_count: 0,
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -504,6 +573,10 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
             rcs_species: "N2H4".to_owned(),
             flight_computer_label: "Native 6-DOF FCC".to_owned(),
             flight_computer_short: "NATIVE-FCC".to_owned(),
+        model_path: String::new(),
+        texture_count: 0,
+        rigging_joint_count: 0,
+        hardware_node_count: 0,
         },
         VehicleCatalogEntry {
             manifest: VehicleManifest {
@@ -530,6 +603,10 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
             rcs_species: "N2H4".to_owned(),
             flight_computer_label: "Native 6-DOF FCC".to_owned(),
             flight_computer_short: "NATIVE-FCC".to_owned(),
+        model_path: String::new(),
+        texture_count: 0,
+        rigging_joint_count: 0,
+        hardware_node_count: 0,
         },
     ]
 }

@@ -801,12 +801,17 @@ pub fn instances_from_world_rocks(
         let px_diam = (2.0 * r.radius_m / dist_cam) * focal_px;
         // Lower cull threshold + longer fade so lateral rocks do not stop abruptly a short
         // distance from the lander; fade still reaches zero before sub-pixel aliasing.
-        let min_px = if in_shadow_box { 1.1 } else { 1.3 };
+        let min_px = if in_shadow_box { 1.0 } else { 1.15 };
         if px_diam < min_px {
             continue;
         }
-        let subpx_fade = smoothstep_f32(min_px, 4.4, px_diam);
-        let eff_scale = r.scale_m * subpx_fade;
+        let subpx_fade = smoothstep_f32(min_px, 6.5, px_diam);
+        // Phase 13: soft radial taper near the scatter bubble edge so the far boulder field
+        // dissolves into terrain micro-relief instead of cutting off on a hard horizon line.
+        let edge_start = (ROCK_SCATTER_MAX_RADIUS_M * 0.62) as f32;
+        let edge_end = (ROCK_SCATTER_MAX_RADIUS_M * 0.98) as f32;
+        let edge_fade = 1.0 - smoothstep_f32(edge_start, edge_end, r.dist_site_m as f32);
+        let eff_scale = r.scale_m * subpx_fade * edge_fade;
         if eff_scale <= 0.005 {
             continue;
         }

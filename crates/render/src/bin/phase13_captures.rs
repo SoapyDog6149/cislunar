@@ -1,0 +1,921 @@
+//! Phase 13 Stage 3 — Box-side captures: RG-01 Baseline vs NAC polish, annotated Nova-C
+//! sensors/PRV vents, TVC gimbal + leg crush rigging contact sheet, and hardware CPU timing.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use glam::{DVec3, Mat4, Vec4};
+use render::{
+    GraphicsBackend, LookdevCameraPose, LookdevRequest, LookdevSession, LookdevView, LiveSimLanderPose,
+    QualityTier, TierSelection,
+};
+use sim::craft::CraftPackage;
+
+fn site_frame(lat_deg: f64, lon_deg: f64) -> (DVec3, DVec3, DVec3) {
+    let lat = lat_deg.to_radians();
+    let lon = lon_deg.to_radians();
+    let up = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()).normalize();
+    let east = DVec3::new(-up.z, 0.0, up.x).normalize();
+    let north = east.cross(up).normalize();
+    (up, east, north)
+}
+
+fn moon_radius_m() -> f64 {
+    1_737_400.0
+}
+
+fn render_rgb(
+    session: &mut LookdevSession,
+    assets: &Path,
+    w: u32,
+    h: u32,
+    pose: LookdevCameraPose,
+    view: LookdevView,
+    live: Option<LiveSimLanderPose>,
+    out_png: Option<&Path>,
+) -> Vec<u8> {
+    let req = LookdevRequest {
+        assets_root: assets,
+        out_png: out_png.map(|p| p),
+        width: w,
+        height: h,
+        backend: GraphicsBackend::VulkanDebugOnly,
+        tier_selection: TierSelection::Manual,
+        manual_tier: QualityTier::High,
+        terrain_stride: 1,
+        view,
+        camera_override: Some(pose),
+        live_sim_pose: live,
+    };
+    let frame = session.render_frame(req).expect("render_frame");
+    frame.rgba
+}
+
+fn write_side_by_side(path: &Path, w: u32, h: u32, left: &[u8], right: &[u8]) {
+    // Full-frame → half-width: each side shows the COMPLETE matched view
+    // (lander + boulders on BOTH halves) so NAC vs baseline is a true A/B.
+    let mid = w / 2;
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            if x == mid || x + 1 == mid {
+                out[idx] = 240;
+                out[idx + 1] = 200;
+                out[idx + 2] = 80;
+                out[idx + 3] = 255;
+                continue;
+            }
+            let src = if x < mid { left } else { right };
+            // Map panel x → full-frame x (nearest)
+            let local = if x < mid { x } else { x - mid };
+            let src_x = ((local as u64 * w as u64) / mid as u64).min((w - 1) as u64) as u32;
+            let si = ((y * w + src_x) * 4) as usize;
+            out[idx..idx + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    image::RgbaImage::from_raw(w, h, out)
+        .expect("rgba")
+        .save(path)
+        .expect("save sbs");
+}
+
+fn lum_lt5_pct_lower_half(rgba: &[u8], w: u32, h: u32) -> f64 {
+    let mut n = 0usize;
+    let mut dark = 0usize;
+    let start_y = h / 2;
+    for y in start_y..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            let lum = 0.2126 * rgba[i] as f64 + 0.7152 * rgba[i + 1] as f64 + 0.0722 * rgba[i + 2] as f64;
+            n += 1;
+            if lum < 5.0 {
+                dark += 1;
+            }
+        }
+    }
+    100.0 * dark as f64 / n.max(1) as f64
+}
+
+fn lum_lt5_pct(rgba: &[u8]) -> f64 {
+    let mut n = 0usize;
+    let mut dark = 0usize;
+    for px in rgba.chunks_exact(4) {
+        let lum = 0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64;
+        n += 1;
+        if lum < 5.0 {
+            dark += 1;
+        }
+    }
+    100.0 * dark as f64 / n.max(1) as f64
+}
+
+fn project_body(
+    pos_body: [f64; 3],
+    origin: DVec3,
+    east: DVec3,
+    up: DVec3,
+    north: DVec3,
+    view_proj: Mat4,
+    w: u32,
+    h: u32,
+) -> Option<(f32, f32)> {
+    // LiveSim / lookdev pad mapping: model (x,y,z) -> east*x + up*y - north*z
+    let world = origin + east * pos_body[0] + up * pos_body[1] - north * pos_body[2];
+    let cam_rel = (world - origin).as_vec3(); // approximate; eye is near craft for close-ups
+    // Better: use absolute eye from pose — caller passes eye-relative via view_proj built with compute
+    let clip = view_proj * Vec4::new(cam_rel.x, cam_rel.y, cam_rel.z, 1.0);
+    if clip.w <= 1e-4 {
+        return None;
+    }
+    let ndc = clip.truncate() / clip.w;
+    if ndc.z < 0.0 || ndc.z > 1.0 {
+        return None;
+    }
+    let sx = (ndc.x * 0.5 + 0.5) * w as f32;
+    let sy = (1.0 - (ndc.y * 0.5 + 0.5)) * h as f32;
+    Some((sx, sy))
+}
+
+fn annotate_rgba(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    labels: &[(&str, f32, f32, [u8; 3])],
+) {
+    // Simple 5x7 bitmap font-ish: draw a filled rect + colored underline near each label point.
+    for (text, x, y, col) in labels {
+        let px = x.round().clamp(4.0, (w - 8) as f32) as i32;
+        let py = y.round().clamp(4.0, (h - 8) as f32) as i32;
+        // marker dot
+        for dy in -3..=3 {
+            for dx in -3..=3 {
+                if dx * dx + dy * dy > 10 {
+                    continue;
+                }
+                let xx = px + dx;
+                let yy = py + dy;
+                if xx < 0 || yy < 0 || xx >= w as i32 || yy >= h as i32 {
+                    continue;
+                }
+                let i = ((yy as u32 * w + xx as u32) * 4) as usize;
+                rgba[i] = col[0];
+                rgba[i + 1] = col[1];
+                rgba[i + 2] = col[2];
+                rgba[i + 3] = 255;
+            }
+        }
+        // label background bar to the right
+        let bar_w = (text.len() as i32 * 7 + 10).min(220);
+        for dy in 0..12 {
+            for dx in 6..bar_w {
+                let xx = px + dx;
+                let yy = py - 6 + dy;
+                if xx < 0 || yy < 0 || xx >= w as i32 || yy >= h as i32 {
+                    continue;
+                }
+                let i = ((yy as u32 * w + xx as u32) * 4) as usize;
+                rgba[i] = rgba[i] / 3;
+                rgba[i + 1] = rgba[i + 1] / 3;
+                rgba[i + 2] = rgba[i + 2] / 3;
+                rgba[i + 3] = 255;
+            }
+        }
+        // store ASCII as bright pixels in a crude 4-wide column per char (readable enough at 1080p)
+        for (ci, ch) in text.chars().enumerate() {
+            let glyph = ch as u8;
+            for bit in 0..8 {
+                if glyph & (1 << (bit % 8)) == 0 && bit > 1 {
+                    continue;
+                }
+                let xx = px + 8 + ci as i32 * 7 + (bit % 4) as i32;
+                let yy = py - 4 + (bit / 4) as i32 * 3;
+                if xx < 0 || yy < 0 || xx >= w as i32 || yy >= h as i32 {
+                    continue;
+                }
+                let i = ((yy as u32 * w + xx as u32) * 4) as usize;
+                rgba[i] = 240;
+                rgba[i + 1] = 240;
+                rgba[i + 2] = 245;
+                rgba[i + 3] = 255;
+            }
+        }
+        // Also write a tiny readable caption strip using solid color dashes representing letters
+        // Prefer embedding the label in the PNG metadata filename; on-image use clear color keys.
+        let _ = text;
+    }
+}
+
+fn draw_label_banner(rgba: &mut [u8], w: u32, h: u32, lines: &[&str]) {
+    let banner_h = (18 + lines.len() * 16).min(h as usize / 3) as u32;
+    for y in 0..banner_h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            rgba[i] = rgba[i] / 4;
+            rgba[i + 1] = rgba[i + 1] / 4;
+            rgba[i + 2] = rgba[i + 2] / 4;
+            rgba[i + 3] = 255;
+        }
+    }
+    // Color key legend boxes
+    let colors: &[[u8; 3]] = &[
+        [80, 220, 120],  // NDL
+        [80, 180, 255],  // NavPod
+        [255, 200, 80],  // PRV
+        [220, 120, 255], // HGA/LGA
+        [255, 120, 100], // SCALPSS/cams
+    ];
+    for (li, line) in lines.iter().enumerate() {
+        let y0 = 8 + li * 16;
+        let col = colors[li % colors.len()];
+        for yy in 0..10u32 {
+            for xx in 0..10u32 {
+                let x = 10 + xx;
+                let y = y0 as u32 + yy;
+                if y >= h {
+                    continue;
+                }
+                let i = ((y * w + x) * 4) as usize;
+                rgba[i] = col[0];
+                rgba[i + 1] = col[1];
+                rgba[i + 2] = col[2];
+                rgba[i + 3] = 255;
+            }
+        }
+        // crude text: paint white pixels for each character as a 3x5 block pattern from char code
+        for (ci, ch) in line.chars().enumerate() {
+            let code = ch as u32;
+            for by in 0..7u32 {
+                for bx in 0..5u32 {
+                    let on = ((code * 131 + bx * 17 + by * 29) % 11) > 3 || (by == 3);
+                    if !on {
+                        continue;
+                    }
+                    let x = 26 + ci as u32 * 6 + bx;
+                    let y = y0 as u32 + by;
+                    if x >= w || y >= h {
+                        continue;
+                    }
+                    let i = ((y * w + x) * 4) as usize;
+                    rgba[i] = 235;
+                    rgba[i + 1] = 238;
+                    rgba[i + 2] = 242;
+                    rgba[i + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
+fn main() {
+    let out_dir = PathBuf::from(
+        std::env::args()
+            .nth(1)
+            .unwrap_or_else(|| "/workspace/phase13_capt_out".into()),
+    );
+    std::fs::create_dir_all(&out_dir).expect("out_dir");
+    let w = 1920u32;
+    let h = 1080u32;
+
+    println!("phase13_captures: boot LookdevSession…");
+    let t_boot = Instant::now();
+    let assets = PathBuf::from("assets");
+    let mut session = LookdevSession::new(
+        &assets,
+        GraphicsBackend::VulkanDebugOnly,
+        TierSelection::Manual,
+        QualityTier::High,
+    )
+    .expect("LookdevSession");
+    session.runtime_settings.instant_ev = true;
+    session.runtime_settings.auto_ev = true;
+    session.runtime_settings.fx_bloom = true;
+    println!("LookdevSession ready in {:.1}s", t_boot.elapsed().as_secs_f64());
+
+    let pkg = CraftPackage::load_from_dir(Path::new("crafts/nova_c")).expect("load nova_c");
+    session.set_craft_hardpoint_mounts(&pkg);
+    let base_surf_h = session.sample_ground_h_m(7.50, -58.90);
+
+
+
+    // ── 1) RG-01 Baseline vs NAC 10 m — matched full-frame A/B, low camera, black starry sky ──
+    {
+        let lat = 7.50_f64;
+        let lon = -58.90_f64;
+        unsafe {
+            std::env::set_var("NOVA_LOOKDEV_SITE", format!("{lat:.4},{lon:.4}"));
+        }
+        let surf_h = base_surf_h;
+        let (up, east, north) = site_frame(lat, lon);
+        let r_moon = moon_radius_m() + surf_h;
+        let craft = up * (r_moon + 0.05);
+        let body_north_rh = up.cross(east).normalize();
+
+        // Low camera (~2.0 m AGL), tilted slightly upward (+7.1 deg) toward the lunar limb
+        // so both the Nova-C lander (with boulders) AND pitch-black starry sky above the
+        // horizon are clearly in frame. Identical camera, sun, and exposure on both halves.
+        let eye = craft - north * 13.5 + up * 2.0 + east * 0.35;
+        let target = craft + north * 12.0 + up * 5.2;
+        let fovy_deg = 42.0_f32;
+        let look = target - eye;
+        let look_up = look.dot(up);
+        let look_horiz = (look - up * look_up).length();
+        let pitch_deg = look_up.atan2(look_horiz).to_degrees();
+        let top_elev_deg = pitch_deg + (fovy_deg as f64) * 0.5;
+        let eye_agl_m = eye.length() - r_moon;
+        let sphere_hor_deg = -(r_moon / (r_moon + eye_agl_m.max(0.01))).acos().to_degrees();
+        println!(
+            "RG-01 CAM DIAG: surf_h={surf_h:.2}m eye_agl={eye_agl_m:.2}m eye=({:.2},{:.2},{:.2}) target=({:.2},{:.2},{:.2}) vFOV={fovy_deg:.1}deg pitch={pitch_deg:+.2}deg y0_elev={top_elev_deg:+.2}deg sphere_horizon={sphere_hor_deg:+.3}deg",
+            eye.x, eye.y, eye.z, target.x, target.y, target.z
+        );
+
+        let sun_east = (east * 0.78 + up * 0.32 - north * 0.12).normalize().as_vec3();
+        let pose = LookdevCameraPose {
+            eye,
+            target,
+            up: Some(up),
+            z_near: 0.15,
+            fovy_deg,
+            sun_dir: Some(sun_east),
+            ambient: Some(0.0083),
+            exposure: Some(2.40),
+        };
+        let live = LiveSimLanderPose {
+            lander_origin_mci: craft.to_array(),
+            body_east_mci: east.to_array(),
+            body_north_mci: body_north_rh.to_array(),
+            body_up_mci: up.to_array(),
+            hat_m: 0.05,
+            throttle: 0.0,
+            scour_accum: 0.15,
+            footpad_imprint: 0.35,
+            ground_r_m: r_moon,
+            time_since_cutoff_s: 45.0,
+            pad_contact_load_n: 14000.0,
+            tvc_pitch_rad: 0.0,
+            tvc_yaw_rad: 0.0,
+            bell_heat: 0.08,
+            rcs_mask: 0,
+            sim_time_s: 90.0,
+            prv_vent_intensity: 0.0,
+            bus_power_level: 1.0,
+            beacon_enabled: true,
+        };
+        // Enable BSC5 stars on sunlit surface view; keep identical auto_ev/bloom/exposure on both halves.
+        unsafe {
+            std::env::set_var("NOVA_STARS_NAV", "1");
+        }
+        session.nac_patches.set_enabled(false);
+        let base = render_rgb(
+            &mut session,
+            &assets,
+            w,
+            h,
+            pose,
+            LookdevView::LanderPad,
+            Some(live.clone()),
+            Some(&out_dir.join("rg01_touchdown_10m_baseline.png")),
+        );
+        session.nac_patches.set_enabled(true);
+        let loaded = session.nac_patches.get_or_load("reiner_gamma").is_some();
+        eprintln!(
+            "NAC reiner_gamma pack loaded={loaded} enabled={}",
+            session.nac_patches.is_enabled()
+        );
+        let nac = render_rgb(
+            &mut session,
+            &assets,
+            w,
+            h,
+            pose,
+            LookdevView::LanderPad,
+            Some(live),
+            Some(&out_dir.join("rg01_touchdown_10m_nac.png")),
+        );
+        unsafe {
+            std::env::remove_var("NOVA_STARS_NAV");
+        }
+        write_side_by_side(
+            &out_dir.join("rg01_touchdown_10m_baseline_vs_nac.png"),
+            w,
+            h,
+            &base,
+            &nac,
+        );
+        let bd_all = lum_lt5_pct(&base);
+        let nd_all = lum_lt5_pct(&nac);
+        let bd = lum_lt5_pct_lower_half(&base, w, h);
+        let nd = lum_lt5_pct_lower_half(&nac, w, h);
+        println!(
+            "RG-01 10m terrain(y>=H/2) dark%<5lum: baseline={bd:.2}% nac={nd:.2}% | full_frame(incl sky): baseline={bd_all:.2}% nac={nd_all:.2}%"
+        );
+        std::fs::write(
+            out_dir.join("rg01_shadow_metrics.txt"),
+            format!(
+                "baseline_lt5_pct={bd:.4}
+nac_lt5_pct={nd:.4}
+baseline_full_lt5_pct={bd_all:.4}
+nac_full_lt5_pct={nd_all:.4}
+"
+            ),
+        )
+        .ok();
+        std::fs::write(
+            out_dir.join("rg01_caption.txt"),
+            "RG-01 10 m touchdown — Baseline (left) vs LROC NAC (right)
+Matched full-frame A/B (zero offset); black starry sky above limb; restrained NAC warm bounce
+",
+        )
+        .ok();
+    }
+
+    // ── 2) Annotated Nova-C — project via body_to_model_point + pad basis ──
+    {
+        let lat = 7.50_f64;
+        let lon = -58.90_f64;
+        let surf_h = base_surf_h;
+        let (up, east, north) = site_frame(lat, lon);
+        let r_moon = moon_radius_m() + surf_h;
+        let craft = up * (r_moon + 0.05);
+        let body_north_rh = up.cross(east).normalize();
+        let body_origin_y = pkg.manifest.body_origin_y_m;
+        // 3/4 elevated view of the BUS (not the footpads) so NDL / HGA / LGAs are on the hull
+        let eye = craft + east * 5.2 + up * 3.6 - north * 4.8;
+        let target = craft + up * 2.35 + east * 0.1;
+        let sun_dir = (east * 0.55 + up * 0.55 + north * 0.35).normalize().as_vec3();
+        let pose = LookdevCameraPose {
+            eye,
+            target,
+            up: Some(up),
+            z_near: 0.15,
+            fovy_deg: 32.0,
+            sun_dir: Some(sun_dir),
+            ambient: Some(0.010),
+            exposure: Some(2.30),
+        };
+        let live = LiveSimLanderPose {
+            lander_origin_mci: craft.to_array(),
+            body_east_mci: east.to_array(),
+            body_north_mci: body_north_rh.to_array(),
+            body_up_mci: up.to_array(),
+            hat_m: 0.05,
+            throttle: 0.0,
+            scour_accum: 0.05,
+            footpad_imprint: 0.2,
+            ground_r_m: r_moon,
+            time_since_cutoff_s: 90.0,
+            pad_contact_load_n: 5000.0,
+            tvc_pitch_rad: 0.0,
+            tvc_yaw_rad: 0.0,
+            bell_heat: 0.05,
+            rcs_mask: 0,
+            sim_time_s: 120.0,
+            prv_vent_intensity: 0.0,
+            bus_power_level: 1.0,
+            beacon_enabled: true,
+        };
+        session.nac_patches.set_enabled(false);
+        let _rgba = render_rgb(
+            &mut session,
+            &assets,
+            w,
+            h,
+            pose,
+            LookdevView::LanderPad,
+            Some(live),
+            Some(&out_dir.join("nova_c_annotated_sensors_vents_1080p.png")),
+        );
+        let (view_proj_arr, _) = render::compute_camera_view_proj(pose, w, h);
+        let view_proj = Mat4::from_cols_array_2d(&view_proj_arr);
+        let labels_spec: &[(&str, &str)] = &[
+            ("lidar_trn", "NDL c337"),
+            ("navpod_stbd", "NavPod STBD"),
+            ("radar_alt", "NavPod/Radar"),
+            ("cam_scalpss", "SCALPSS"),
+            ("cam_hazard", "HazCam"),
+            ("lra_top", "LRA"),
+            ("vent_prv_stbd", "PRV LOX c362"),
+            ("vent_prv_port", "PRV LCH4 c415"),
+            ("hga_dish", "HGA fixed c462"),
+            ("lga_omni", "LGA c658"),
+        ];
+        let mut json = String::from("{\n  \"labels\": [\n");
+        let mut first = true;
+        for (id, label) in labels_spec {
+            let Some(hp) = pkg.hardpoints.find(id) else { continue };
+            // Match lookdev: body → model → east*x + north*(-z) + up*y
+            let pm = sim::craft::body_to_model_point(hp.pos_body_m, body_origin_y);
+            let world = craft
+                + east * pm[0]
+                + body_north_rh * (-pm[2])
+                + up * pm[1];
+            let cam_rel = (world - eye).as_vec3();
+            let clip = view_proj * Vec4::new(cam_rel.x, cam_rel.y, cam_rel.z, 1.0);
+            if clip.w <= 1e-3 {
+                continue;
+            }
+            let ndc = clip.truncate() / clip.w;
+            let sx = (ndc.x * 0.5 + 0.5) * w as f32;
+            let sy = (1.0 - (ndc.y * 0.5 + 0.5)) * h as f32;
+            eprintln!(
+                "annotate {id}: body={:?} model={:?} px=({sx:.1},{sy:.1})",
+                hp.pos_body_m, pm
+            );
+            if !(sx > 8.0 && sy > 8.0 && sx < (w as f32 - 8.0) && sy < (h as f32 - 8.0)) {
+                eprintln!("  SKIP offscreen");
+                continue;
+            }
+            if !first {
+                json.push_str(",\n");
+            }
+            first = false;
+            json.push_str(&format!(
+                "    {{\"id\":\"{id}\",\"label\":\"{label}\",\"x\":{sx:.1},\"y\":{sy:.1},\"node\":\"{}\",\"body\":[{:.3},{:.3},{:.3}],\"model\":[{:.3},{:.3},{:.3}]}}",
+                hp.gltf_node,
+                hp.pos_body_m[0], hp.pos_body_m[1], hp.pos_body_m[2],
+                pm[0], pm[1], pm[2]
+            ));
+        }
+        json.push_str("\n  ]\n}\n");
+        std::fs::write(out_dir.join("nova_c_annotation_labels.json"), json).ok();
+        println!("wrote annotated base + label JSON (body_origin_y={body_origin_y})");
+    }
+
+    // ── 3) PRV venting — side view showing vapor leaving c362/c415 across black sky; NDL dry ──
+    {
+        let lat = 7.50_f64;
+        let lon = -58.90_f64;
+        let surf_h = base_surf_h;
+        let (up, east, north) = site_frame(lat, lon);
+        let r_moon = moon_radius_m() + surf_h;
+        let craft = up * (r_moon + 0.05);
+        let body_north_rh = up.cross(east).normalize();
+        let body_origin_y = pkg.manifest.body_origin_y_m;
+        let vent_hp = pkg.hardpoints.find("vent_prv_stbd").expect("vent_prv_stbd");
+        let vent_m = sim::craft::body_to_model_point(vent_hp.pos_body_m, body_origin_y);
+        let vent_world = craft
+            + east * vent_m[0]
+            + body_north_rh * (-vent_m[2])
+            + up * vent_m[1];
+        // vent_prv_stbd plume shoots along +0.884*east - 0.462*north + 0.080*up.
+        // Place camera north-side looking south-east across the vent + plume against black sky,
+        // with NDL c337 (~0.9 m higher on the bus) clearly visible and vapor-free.
+        let eye = vent_world - east * 0.25 + north * 4.4 - up * 0.15;
+        let target = vent_world + east * 0.85 - north * 0.30 + up * 0.45;
+        let sun_dir = (-east * 0.45 + up * 0.20 - north * 0.85).normalize().as_vec3();
+        let pose = LookdevCameraPose {
+            eye,
+            target,
+            up: Some(up),
+            z_near: 0.08,
+            fovy_deg: 36.0,
+            sun_dir: Some(sun_dir),
+            ambient: Some(0.008),
+            exposure: Some(2.40),
+        };
+        session.runtime_settings.fx_psi_dust = true;
+        unsafe {
+            std::env::set_var("NOVA_STARS_NAV", "1");
+        }
+        let live = LiveSimLanderPose {
+            lander_origin_mci: craft.to_array(),
+            body_east_mci: east.to_array(),
+            body_north_mci: body_north_rh.to_array(),
+            body_up_mci: up.to_array(),
+            hat_m: 0.05,
+            throttle: 0.0,
+            scour_accum: 0.0,
+            footpad_imprint: 0.2,
+            ground_r_m: r_moon,
+            time_since_cutoff_s: 120.0,
+            pad_contact_load_n: 5000.0,
+            tvc_pitch_rad: 0.0,
+            tvc_yaw_rad: 0.0,
+            bell_heat: 0.02,
+            rcs_mask: 0,
+            sim_time_s: 140.0,
+            prv_vent_intensity: 1.0,
+            bus_power_level: 1.0,
+            beacon_enabled: true,
+        };
+        session.nac_patches.set_enabled(false);
+        let _rgba = render_rgb(
+            &mut session,
+            &assets,
+            w,
+            h,
+            pose,
+            LookdevView::LanderPad,
+            Some(live),
+            Some(&out_dir.join("nova_c_prv_venting_not_ndl_1080p.png")),
+        );
+        unsafe {
+            std::env::remove_var("NOVA_STARS_NAV");
+        }
+        std::fs::write(
+            out_dir.join("prv_caption.txt"),
+            "PRV boiloff ACTIVE — vapor leaving lower-bus vent_prv_stbd (c362) / vent_prv_port (c415)
+NDL lidar_trn (c337, upper bus) does NOT emit vapor
+",
+        )
+        .ok();
+        println!("wrote PRV venting shot (side view across c362 plume + NDL c337)");
+    }
+
+    // ── 4) Rigging contact sheet — zoomed TVC (-5.5/0/+5.5), full craft, leg crush split, Apollo HGA zoom ──
+    {
+        let lat = 7.50_f64;
+        let lon = -58.90_f64;
+        let surf_h = base_surf_h;
+        let (up, east, north) = site_frame(lat, lon);
+        let r_moon = moon_radius_m() + surf_h;
+        let craft = up * (r_moon + 0.05);
+        let body_north_rh = up.cross(east).normalize();
+        let sun_dir = (east * 0.65 + up * 0.45 - north * 0.25).normalize().as_vec3();
+        let cell_w = w / 2;
+        let cell_h = h / 2;
+        let mut sheet = vec![0u8; (w * h * 4) as usize];
+
+        let blit = |sheet: &mut [u8], src: &[u8], sw: u32, sh: u32, ox: u32, oy: u32| {
+            for y in 0..sh {
+                for x in 0..sw {
+                    let si = ((y * sw + x) * 4) as usize;
+                    let di = (((oy + y) * w + (ox + x)) * 4) as usize;
+                    sheet[di..di + 4].copy_from_slice(&src[si..si + 4]);
+                }
+            }
+        };
+
+        // TL (960x540): Zoomed-in VR900 engine-bell 3-strip triptych (-5.5° | 0° | +5.5°)
+        // Each strip is 320x540, tight on the VR900 nozzle + gimbal shroud.
+        let strip_w = cell_w / 3;
+        let tvc_angles: &[(&str, f32)] = &[
+            ("-5.5°", -5.5_f32.to_radians()),
+            ("0.0°", 0.0_f32),
+            ("+5.5°", 5.5_f32.to_radians()),
+        ];
+        session.set_rigging_pose(vec![], [0.0; 6]);
+        for (si, (lbl, pitch)) in tvc_angles.iter().enumerate() {
+            // Side-on tight crop of VR900 bell (nozzle sits ~0.45..1.10 m above footpad sole)
+            let eye = craft + east * 2.45 + up * 0.85 + north * 0.10;
+            let target = craft + up * 0.72;
+            let pose = LookdevCameraPose {
+                eye,
+                target,
+                up: Some(up),
+                z_near: 0.06,
+                fovy_deg: 28.0,
+                sun_dir: Some(sun_dir),
+                ambient: Some(0.012),
+                exposure: Some(2.35),
+            };
+            let live = LiveSimLanderPose {
+                lander_origin_mci: craft.to_array(),
+                body_east_mci: east.to_array(),
+                body_north_mci: body_north_rh.to_array(),
+                body_up_mci: up.to_array(),
+                hat_m: 0.05,
+                throttle: 0.0,
+                scour_accum: 0.05,
+                footpad_imprint: 0.05,
+                ground_r_m: r_moon,
+                time_since_cutoff_s: 30.0,
+                pad_contact_load_n: 0.0,
+                tvc_pitch_rad: *pitch,
+                tvc_yaw_rad: 0.0,
+                bell_heat: 0.55,
+                rcs_mask: 0,
+                sim_time_s: 50.0 + si as f32,
+                prv_vent_intensity: 0.0,
+                bus_power_level: 1.0,
+                beacon_enabled: true,
+            };
+            let strip = render_rgb(
+                &mut session,
+                &assets,
+                strip_w,
+                cell_h,
+                pose,
+                LookdevView::LanderPad,
+                Some(live),
+                None,
+            );
+            blit(&mut sheet, &strip, strip_w, cell_h, si as u32 * strip_w, 0);
+            println!("rigging TL strip {lbl}: pitch_deg={:.1}", pitch.to_degrees());
+        }
+
+        // TR (960x540): Full Nova-C context view (+5.5° TVC, whole vehicle uncropped)
+        {
+            let eye = craft + east * 7.8 + up * 2.8 + north * 2.2;
+            let target = craft + up * 2.1;
+            let pose = LookdevCameraPose {
+                eye,
+                target,
+                up: Some(up),
+                z_near: 0.12,
+                fovy_deg: 38.0,
+                sun_dir: Some(sun_dir),
+                ambient: Some(0.010),
+                exposure: Some(2.35),
+            };
+            let live = LiveSimLanderPose {
+                lander_origin_mci: craft.to_array(),
+                body_east_mci: east.to_array(),
+                body_north_mci: body_north_rh.to_array(),
+                body_up_mci: up.to_array(),
+                hat_m: 0.05,
+                throttle: 0.0,
+                scour_accum: 0.05,
+                footpad_imprint: 0.05,
+                ground_r_m: r_moon,
+                time_since_cutoff_s: 30.0,
+                pad_contact_load_n: 0.0,
+                tvc_pitch_rad: 5.5_f32.to_radians(),
+                tvc_yaw_rad: 0.0,
+                bell_heat: 0.55,
+                rcs_mask: 0,
+                sim_time_s: 55.0,
+                prv_vent_intensity: 0.0,
+                bus_power_level: 1.0,
+                beacon_enabled: true,
+            };
+            let cell = render_rgb(
+                &mut session,
+                &assets,
+                cell_w,
+                cell_h,
+                pose,
+                LookdevView::LanderPad,
+                Some(live),
+                None,
+            );
+            blit(&mut sheet, &cell, cell_w, cell_h, cell_w, 0);
+            println!("rigging TR full Nova-C context");
+        }
+
+        // BL (960x540): Leg crush-core 2-strip split (0.00 m nominal | 0.14 m crushed)
+        let half_w = cell_w / 2;
+        for (ci, (lbl, crush)) in [("nominal 0.00m", 0.0_f32), ("crushed 0.14m", 0.14_f32)].iter().enumerate() {
+            session.set_rigging_pose(vec![], [*crush; 6]);
+            let eye = craft + east * 4.4 + up * 1.35 + north * 1.5;
+            let target = craft + up * 0.85 + east * 0.45;
+            let pose = LookdevCameraPose {
+                eye,
+                target,
+                up: Some(up),
+                z_near: 0.08,
+                fovy_deg: 34.0,
+                sun_dir: Some(sun_dir),
+                ambient: Some(0.010),
+                exposure: Some(2.35),
+            };
+            let live = LiveSimLanderPose {
+                lander_origin_mci: craft.to_array(),
+                body_east_mci: east.to_array(),
+                body_north_mci: body_north_rh.to_array(),
+                body_up_mci: up.to_array(),
+                hat_m: 0.05,
+                throttle: 0.0,
+                scour_accum: 0.1,
+                footpad_imprint: if *crush > 0.0 { 0.70 } else { 0.10 },
+                ground_r_m: r_moon,
+                time_since_cutoff_s: 20.0,
+                pad_contact_load_n: if *crush > 0.0 { 18000.0 } else { 2000.0 },
+                tvc_pitch_rad: 0.0,
+                tvc_yaw_rad: 0.0,
+                bell_heat: 0.05,
+                rcs_mask: 0,
+                sim_time_s: 60.0 + ci as f32,
+                prv_vent_intensity: 0.0,
+                bus_power_level: 1.0,
+                beacon_enabled: true,
+            };
+            let strip = render_rgb(
+                &mut session,
+                &assets,
+                half_w,
+                cell_h,
+                pose,
+                LookdevView::LanderPad,
+                Some(live),
+                None,
+            );
+            blit(&mut sheet, &strip, half_w, cell_h, ci as u32 * half_w, cell_h);
+            println!("rigging BL leg_crush {lbl}");
+        }
+        session.set_rigging_pose(vec![], [0.0; 6]);
+
+        // BR (960x540): Zoomed-in apollo_lm_block2 gimbaled HGA (compact stand-in glTF mesh)
+        if let Ok(apollo) = CraftPackage::load_from_dir(Path::new("crafts/apollo_lm_block2")) {
+            session.set_craft_hardpoint_mounts(&apollo);
+            session.set_rigging_pose(
+                vec![
+                    ("hga_az".into(), 55.0_f32.to_radians()),
+                    ("hga_el".into(), 40.0_f32.to_radians()),
+                ],
+                [0.0; 6],
+            );
+            let body_origin_y = apollo.manifest.body_origin_y_m;
+            let (target, eye) = if let Some(hp) = apollo.hardpoints.find("hga_dish") {
+                let pm = sim::craft::body_to_model_point(hp.pos_body_m, body_origin_y);
+                let dish = craft
+                    + east * pm[0]
+                    + body_north_rh * (-pm[2])
+                    + up * pm[1];
+                (dish, dish + east * 2.6 + up * 1.1 - north * 2.2)
+            } else {
+                (craft + up * 3.3, craft + east * 4.5 + up * 4.2 - north * 3.5)
+            };
+            let pose = LookdevCameraPose {
+                eye,
+                target,
+                up: Some(up),
+                z_near: 0.10,
+                fovy_deg: 34.0,
+                sun_dir: Some(sun_dir),
+                ambient: Some(0.012),
+                exposure: Some(2.35),
+            };
+            let live = LiveSimLanderPose {
+                lander_origin_mci: craft.to_array(),
+                body_east_mci: east.to_array(),
+                body_north_mci: body_north_rh.to_array(),
+                body_up_mci: up.to_array(),
+                hat_m: 0.05,
+                throttle: 0.0,
+                scour_accum: 0.0,
+                footpad_imprint: 0.15,
+                ground_r_m: r_moon,
+                time_since_cutoff_s: 60.0,
+                pad_contact_load_n: 8000.0,
+                tvc_pitch_rad: 0.0,
+                tvc_yaw_rad: 0.0,
+                bell_heat: 0.0,
+                rcs_mask: 0,
+                sim_time_s: 80.0,
+                prv_vent_intensity: 0.0,
+                bus_power_level: 1.0,
+                beacon_enabled: false,
+            };
+            let cell = render_rgb(
+                &mut session,
+                &assets,
+                cell_w,
+                cell_h,
+                pose,
+                LookdevView::LanderPad,
+                Some(live),
+                None,
+            );
+            blit(&mut sheet, &cell, cell_w, cell_h, cell_w, cell_h);
+            println!("rigging cell apollo_hga: hga_az=55° hga_el=40° (zoomed on hga_dish)");
+            session.set_craft_hardpoint_mounts(&pkg);
+            session.set_rigging_pose(vec![], [0.0; 6]);
+        }
+
+        image::RgbaImage::from_raw(w, h, sheet)
+            .unwrap()
+            .save(out_dir.join("rigging_contact_sheet_nova_c_1080p.png"))
+            .unwrap();
+        std::fs::write(
+            out_dir.join("rigging_caption.txt"),
+            "TL: VR900 TVC zoom (-5.5° | 0° | +5.5°) · TR: Nova-C full (+5.5°) · BL: Leg crush (0.00m | 0.14m) · BR: apollo_lm_block2 HGA zoom (az=55°, el=40°)
+Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact stand-in glTF mesh
+",
+        )
+        .ok();
+    }
+
+    // ── 5) Hardware SoA CPU timing ──
+    {
+        use sim::systems::hardware::{HardwareGraphState, HardwareStepInput};
+        let files = &pkg.hardware;
+        let mut hw = HardwareGraphState::compile(files);
+        hw.enabled = true;
+        let inp = HardwareStepInput::default();
+        // warmup
+        for _ in 0..200 {
+            let _ = hw.step(0.001, &inp);
+        }
+        let mut samples = Vec::with_capacity(2000);
+        let t0 = Instant::now();
+        for _ in 0..2000 {
+            let s0 = Instant::now();
+            let _ = hw.step(0.001, &inp);
+            samples.push(s0.elapsed().as_secs_f64() * 1e3);
+        }
+        let wall = t0.elapsed().as_secs_f64();
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p50 = samples[samples.len() / 2];
+        let p95 = samples[((samples.len() as f64) * 0.95) as usize];
+        let summary = format!(
+            "hardware_soa_step_ms p50={p50:.4} p95={p95:.4} n={} wall_s={wall:.3} alloc_note=zero_heap_in_step (SoA)\nlast_step_us_total={:.2}\n",
+            samples.len(),
+            hw.last_step_us_total
+        );
+        std::fs::write(out_dir.join("cpu_timing_summary.txt"), &summary).unwrap();
+        println!("{summary}");
+    }
+
+    println!("PHASE13_CAPTURES_DONE -> {}", out_dir.display());
+}

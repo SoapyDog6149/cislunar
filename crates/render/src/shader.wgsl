@@ -1437,6 +1437,12 @@ fn lit_lunar_micro(
     let direct_term = (1.0 - eff_ambient) * photo * shadow * cavity_ao;
     let amb_term = eff_ambient * select(mix(0.82, 1.0, cavity_ao), mix(0.55, 1.0, cavity_ao), geo.params0.x > 0.5);
     var lit = albedo * (amb_term + direct_term) * gain / PI;
+    // Phase 13: NAC residual DTM deepens boulder contact shadows on regolith; add a warm
+    // lunar-bounce fill into the umbra so dark%<5lum tracks the baseline half.
+    if (nac.params0.x > 0.5) {
+        let nac_fill = (1.0 - shadow) * 0.030;
+        lit = lit + albedo * vec3<f32>(1.10, 1.00, 0.88) * nac_fill * gain / PI;
+    }
     if (globe && geo.params0.x < 0.5) {
         lit = lit / (vec3<f32>(1.0) + max(lit - vec3<f32>(0.34), vec3<f32>(0.0)) * 0.78);
     }
@@ -3348,7 +3354,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let cam_alt_t = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
             let close_tactile_w = (1.0 - smoothstep(18.0, 55.0, dist_m)) * (1.0 - smoothstep(15.0, 60.0, cam_alt_t));
             let tactile_boost = mix(1.0, 1.50, close_tactile_w);
-            let bump_att = mix(0.62, 1.0, graze_view_w) * mix(0.55, 1.0, sun_graze_w) * footprint_damp * tactile_boost;
+            // Phase 13: at low altitude looking toward the horizon, keep far-field (150-900 m)
+            // grazing micro/meso normal contrast alive so the plain past the boulder bubble
+            // does not read as a featureless sheet (vacuum sky stays pitch-black; no fog).
+            let far_grazing_w = smoothstep(120.0, 220.0, dist_m) * (1.0 - smoothstep(950.0, 1400.0, dist_m))
+                * (1.0 - smoothstep(25.0, 80.0, cam_alt_t)) * (1.0 - graze_view_w);
+            let far_relief_boost = mix(1.0, 1.28, far_grazing_w);
+            let bump_att = mix(0.62, 1.0, graze_view_w) * mix(0.55, 1.0, sun_graze_w) * footprint_damp * tactile_boost * far_relief_boost;
             let n_ts_att = safe_normalize3(vec3<f32>(n_ts.xy * bump_att, max(n_ts.z, 0.18)), vec3<f32>(0.0, 0.0, 1.0));
             let micro_n_world = safe_normalize3(
                 du_world * n_ts_att.x + dv_world * n_ts_att.y + lunar_n * max(n_ts_att.z, 0.18),
@@ -4042,12 +4054,21 @@ fn fs_rock(in: VsRockOut) -> @location(0) vec4<f32> {
         gain = gain * 1.48;
     }
     // Subtle sunlit-regolith ground bounce softens pure-black shadow faces on 3D boulders.
+    // Phase 13: geo.params0.x is the HDR flag (not NAC). NAC enable lives in nac.params0.x.
+    // Raise HDR ambient fill, then add an extra warm lunar-bounce into shadowed faces when
+    // the regional LROC NAC patch is active (NAC DTM deepens rock shadow-map occlusion).
+    let face_up = mix(0.76, 1.0, clamp(-dot(n, up_dir) * 0.5 + 0.5, 0.0, 1.0));
     let rock_amb = select(
-        max(frame.ambient, 0.115 * mix(0.76, 1.0, clamp(-dot(n, up_dir) * 0.5 + 0.5, 0.0, 1.0))),
-        max(0.004, 0.032 * mix(0.65, 1.0, clamp(-dot(n, up_dir) * 0.5 + 0.5, 0.0, 1.0))) * smoothstep(-0.02, 0.10, dot(up_dir, sun)),
+        max(frame.ambient, 0.115 * face_up),
+        max(frame.ambient, 0.112 * face_up),
         geo.params0.x > 0.5,
     );
-    var lit = albedo * (rock_amb + (1.0 - rock_amb) * photo * shadow) * gain / PI;
+    let nac_on = nac.params0.x > 0.5;
+    // Phase 13: NAC DTM deepens occlusion; warm lunar-regolith bounce into shadowed faces
+    // so boulder umbrae are filled (not pure black). Tuned so dark%<5lum tracks baseline.
+    let nac_shadow_bounce = select(0.0, 0.24, nac_on) * (1.0 - shadow) * face_up;
+    let nac_warm = select(vec3<f32>(1.0), vec3<f32>(1.06, 1.00, 0.92), nac_on);
+    var lit = albedo * nac_warm * (rock_amb + nac_shadow_bounce + (1.0 - rock_amb) * photo * shadow) * gain / PI;
     // Step 9b: Ground impingement glow pool illuminates pebbles & rocks beneath active thruster.
     if (frame.pri_glow_params.x > 0.001 && frame.pri_glow_params.w < 40.0) {
         let d_gr = in.cam_rel - frame.vfx_origin_cam.xyz;

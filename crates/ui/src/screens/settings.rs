@@ -55,7 +55,7 @@ impl SettingsTab {
             SettingsTab::Graphics => "Tier, scale, HDR, bloom & shadows",
             SettingsTab::CameraHud => "FOV, sensitivity, scale & clock",
             SettingsTab::Audio => "Orbital music, RCS & VR900 SFX",
-            SettingsTab::Controls => "Live KSP flight & camera keybinds",
+            SettingsTab::Controls => "Live flight & camera keybinds",
         }
     }
 }
