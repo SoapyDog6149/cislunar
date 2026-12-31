@@ -239,6 +239,14 @@ pub struct EngineBellSplitRule {
     pub procedural_collar: bool,
     #[serde(default)]
     pub procedural_tvc_struts: bool,
+    /// Nozzle manufacturing finish: `"dmls"` (monolithic additive DMLS, default for VR900)
+    /// or `"spun_welded"` (heritage flow-formed/welded bell with circumferential weld ribs).
+    #[serde(default = "default_mfg_finish")]
+    pub manufacturing_finish: String,
+}
+
+fn default_mfg_finish() -> String {
+    "dmls".to_owned()
 }
 
 fn default_bell_mode() -> String {

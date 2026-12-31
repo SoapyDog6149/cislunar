@@ -17,7 +17,7 @@ axis_body = [0.0, 0.0, 1.0]
 radius_m = 0.78
 half_height_m = 1.48
 
-# 2) Protruding spherical LOX & LCH4 propellant tanks (gold MLI spheres on +/-X sides)
+# 2) Protruding vertical domed MLI propellant tank fairings (+/-Y lobes measured from model.gltf)
 [[primitives]]
 part_id = "tank_lox_stbd"
 category = "tank"
@@ -26,9 +26,10 @@ damage_threshold_mps = 2.0
 restitution = 0.06
 friction = 0.58
 [primitives.shape]
-kind = "sphere"
-center_body_m = [0.0, 0.94, 0.12]
-radius_m = 0.36
+kind = "capsule"
+a_body_m = [0.0, 0.78, -0.10]
+b_body_m = [0.0, 0.78, 0.45]
+radius_m = 0.285
 
 [[primitives]]
 part_id = "tank_lch4_port"
@@ -38,11 +39,12 @@ damage_threshold_mps = 2.0
 restitution = 0.06
 friction = 0.58
 [primitives.shape]
-kind = "sphere"
-center_body_m = [0.0, -0.88, 0.12]
-radius_m = 0.36
+kind = "capsule"
+a_body_m = [0.0, -0.72, -0.06]
+b_body_m = [0.0, -0.72, 0.24]
+radius_m = 0.280
 
-# 3) Top hexagonal solar-array slab
+# 3) Top tilted solar-array slab (OBB measured from model.gltf: 20.00 deg tilt around +X, normal=[0,-0.3420,0.9397])
 [[primitives]]
 part_id = "solar_array_top"
 category = "solar_array"
@@ -52,8 +54,9 @@ restitution = 0.05
 friction = 0.50
 [primitives.shape]
 kind = "box"
-center_body_m = [0.0, 0.031, 2.06]
-half_extents_m = [0.84, 0.76, 0.10]
+center_body_m = [0.0, 0.028, 2.053]
+half_extents_m = [0.795, 0.690, 0.025]
+rot_deg = [20.0, 0.0, 0.0]
 
 # 4) VR900 engine bell cone frustum (rigged to live TVC pitch/yaw; synced 1:1 with visual bell!)
 # model.toml axis_xz=[0, +0.031] -> body_xy=[0, -0.031]; throat_y=0.805 -> z=-1.275; exit_y=0.211 -> z=-1.869
@@ -236,3 +239,100 @@ kind = "capsule"
 a_body_m = [0.98, -1.66, -2.00]
 b_body_m = [0.40, -0.68, -0.78]
 radius_m = 0.045
+
+# 7) Outer-hull flight-hardware appendages (HGA, NavPods, top truss, NDL, HazCam/SCALPSS boom, radiator wings)
+[[primitives]]
+part_id = "hga_fixed"
+category = "appendage"
+crush_threshold_mps = 0.8
+damage_threshold_mps = 1.4
+restitution = 0.06
+friction = 0.55
+[primitives.shape]
+kind = "box"
+center_body_m = [0.303, -0.754, 1.335]
+half_extents_m = [0.18, 0.16, 0.18]
+
+[[primitives]]
+part_id = "navpod_stbd"
+category = "appendage"
+crush_threshold_mps = 1.0
+damage_threshold_mps = 1.8
+restitution = 0.06
+friction = 0.55
+[primitives.shape]
+kind = "box"
+center_body_m = [1.015, -0.125, 1.576]
+half_extents_m = [0.11, 0.11, 0.07]
+
+[[primitives]]
+part_id = "navpod_port"
+category = "appendage"
+crush_threshold_mps = 1.0
+damage_threshold_mps = 1.8
+restitution = 0.06
+friction = 0.55
+[primitives.shape]
+kind = "box"
+center_body_m = [-1.015, -0.121, 1.576]
+half_extents_m = [0.11, 0.11, 0.07]
+
+[[primitives]]
+part_id = "top_truss_frame"
+category = "appendage"
+crush_threshold_mps = 1.4
+damage_threshold_mps = 2.4
+restitution = 0.08
+friction = 0.60
+[primitives.shape]
+kind = "box"
+center_body_m = [0.0, 0.030, 1.860]
+half_extents_m = [0.64, 0.48, 0.18]
+
+[[primitives]]
+part_id = "ndl_head"
+category = "appendage"
+crush_threshold_mps = 0.9
+damage_threshold_mps = 1.6
+restitution = 0.06
+friction = 0.55
+[primitives.shape]
+kind = "box"
+center_body_m = [0.788, 0.030, 0.198]
+half_extents_m = [0.11, 0.11, 0.09]
+
+[[primitives]]
+part_id = "cam_hazard_scalpss_boom"
+category = "appendage"
+crush_threshold_mps = 0.9
+damage_threshold_mps = 1.6
+restitution = 0.06
+friction = 0.55
+[primitives.shape]
+kind = "box"
+center_body_m = [0.0, 0.873, 1.475]
+half_extents_m = [0.24, 0.10, 0.09]
+
+[[primitives]]
+part_id = "rad_wing_stbd"
+category = "appendage"
+crush_threshold_mps = 1.0
+damage_threshold_mps = 1.8
+restitution = 0.06
+friction = 0.55
+[primitives.shape]
+kind = "box"
+center_body_m = [0.828, 0.030, 1.095]
+half_extents_m = [0.13, 0.12, 0.23]
+
+[[primitives]]
+part_id = "rad_wing_port"
+category = "appendage"
+crush_threshold_mps = 1.0
+damage_threshold_mps = 1.8
+restitution = 0.06
+friction = 0.55
+[primitives.shape]
+kind = "box"
+center_body_m = [-0.831, 0.033, 1.095]
+half_extents_m = [0.13, 0.12, 0.23]

@@ -1893,6 +1893,7 @@ pub struct LookdevSession {
     active_craft_id: String,
     rigging_joint_values: Vec<(String, f32)>,
     leg_compression_m: [f32; 6],
+    static_fire_cutaway: bool,
     nozzle_thermal_override: Option<([f32; 24], [f32; 24], [f32; 24])>,
     glow_gpu_mesh: Option<GpuMesh>,
     plume_gpu_mesh: Option<GpuMesh>,
@@ -3107,6 +3108,7 @@ impl LookdevSession {
             active_craft_id: init_craft_id,
             rigging_joint_values: Vec::new(),
             leg_compression_m: [0.0; 6],
+            static_fire_cutaway: false,
             nozzle_thermal_override: None,
             glow_gpu_mesh: None,
             plume_gpu_mesh: None,
@@ -3144,6 +3146,11 @@ impl LookdevSession {
         peak_temp_k: [f32; 24],
     ) {
         self.nozzle_thermal_override = Some((temp_k, inner_temp_k, peak_temp_k));
+    }
+
+    /// Toggle isolated static-fire cutaway (hides occluding body/skirt meshes, keeps bell+collar+EMAs).
+    pub fn set_static_fire_cutaway(&mut self, enabled: bool) {
+        self.static_fire_cutaway = enabled;
     }
 
     /// Clear explicit 24-ring nozzle thermal override (falls back to `bell_heat` scalar).
@@ -6030,7 +6037,7 @@ impl LookdevSession {
                 self.lander_gpu_meshes.resize(body_meshes.len(), None);
             }
             let t_lander = std::time::Instant::now();
-            for (mi, cpu) in body_meshes.iter().enumerate() {
+            for (mi, cpu) in body_meshes.iter().enumerate() { if self.static_fire_cutaway { continue; }
                 let rel: Vec<[f32; 3]> = cpu
                     .vertices
                     .iter()
@@ -6125,6 +6132,8 @@ impl LookdevSession {
                 bell_mat.plume_exit_radius_m = 0.208;
                 bell_mat.plume_throttle = throttle_frame;
                 bell_mat.plume_tan_theta = bell_heat_frame;
+                let is_dmls_bell = self.craft_model_config.engine_bell_split.as_ref().map(|r| r.manufacturing_finish != "spun_welded").unwrap_or(true);
+                bell_mat.plume_volumetric = if is_dmls_bell { 1.0 } else { 0.0 };
                 let pack24 = |a: &[f32; 24]| -> [[f32; 4]; 6] {
                     let mut out = [[0.0_f32; 4]; 6];
                     for g in 0..6 {
@@ -6196,7 +6205,7 @@ impl LookdevSession {
                 draws.push(DrawItem { mesh, bind_group: bg, role: DrawRole::Other });
             }
             if self.craft_model_config.engine_bell_split.as_ref().map(|r| r.procedural_tvc_struts).unwrap_or(false) {
-                let struts_cpu = plume::tvc_actuator_struts_mesh(&tvc_cur);
+                let struts_cpu = plume::tvc_actuator_ema_mesh(&tvc_cur);
                 let mut verts = Vec::with_capacity(struts_cpu.vertices.len());
                 for v in &struts_cpu.vertices {
                     verts.push(Vertex {

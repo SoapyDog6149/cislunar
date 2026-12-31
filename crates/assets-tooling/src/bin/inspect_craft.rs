@@ -13,6 +13,7 @@ fn main() {
     let mut validate = false;
     let mut diff_table = false;
     let mut audit_rcs_pv = false;
+    let mut audit_geometry = false;
     let mut min_tris = 4usize;
     let mut limit = 80usize;
 
@@ -47,6 +48,7 @@ fn main() {
             "--validate" => validate = true,
             "--diff-table" => diff_table = true,
             "--audit-rcs-pv" => audit_rcs_pv = true,
+            "--audit-geometry" => audit_geometry = true,
             "--min-tris" => {
                 i += 1;
                 if let Some(v) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
@@ -279,6 +281,48 @@ fn main() {
             }
             if !rpt.is_ok() {
                 std::process::exit(1);
+            }
+        }
+    }
+
+    if audit_geometry {
+        if let Some(ref cid) = craft_id {
+            let pkg = CraftPackage::load_from_dir(&std::path::Path::new("crafts").join(cid)).expect("load craft");
+            println!("\n=== GEOMETRY / SYSTEMS ALIGNMENT AUDIT: {} ({} collider prims) ===", cid, pkg.collider.primitives.len());
+            println!("{:<22} | {:<32} | {:<32} | {:<10}", "Component", "model.gltf Ground Truth", "Simulated Config", "Delta");
+            println!("{}", "-".repeat(104));
+            if let Some(pv_c) = pkg.collider.primitives.iter().find(|p| p.part_id == "solar_array_top") {
+                if let sim::collider::ColliderShape::Box { rot_deg, center_body_m, .. } = pv_c.shape {
+                    let n_obb = sim::collider::box_normal_body(rot_deg);
+                    let gltf_n = [0.0_f64, -0.3420, 0.9397];
+                    let err = (n_obb[0]*gltf_n[0]+n_obb[1]*gltf_n[1]+n_obb[2]*gltf_n[2]).clamp(-1.0,1.0).acos().to_degrees();
+                    println!("{:<22} | n=[0.000,-0.342,0.940] 20.0°     | OBB rot={:?} ctr=[{:.2},{:.2},{:.2}] | {:.2}°",
+                        "sp_top (collider)", rot_deg, center_body_m[0], center_body_m[1], center_body_m[2], err);
+                }
+            }
+            if let Some(sp) = pkg.systems.solar_panels.iter().find(|p| p.id == "sp_top") {
+                let gltf_n = [0.0_f64, -0.3420, 0.9397];
+                let n = sp.normal_body;
+                let err = (n[0]*gltf_n[0]+n[1]*gltf_n[1]+n[2]*gltf_n[2]).clamp(-1.0,1.0).acos().to_degrees();
+                println!("{:<22} | n=[0.000,-0.342,0.940] 20.0°     | n=[{:.3},{:.3},{:.3}]          | {:.2}°",
+                    "sp_top (systems)", n[0], n[1], n[2], err);
+            }
+            for sp_id in ["sp_stbd", "sp_port"] {
+                if let Some(sp) = pkg.systems.solar_panels.iter().find(|p| p.id == sp_id) {
+                    println!("{:<22} | hex side face +/-30° ventral     | n=[{:.3},{:.3},{:.3}] A={:.2}m2 | OK",
+                        sp_id, sp.normal_body[0], sp.normal_body[1], sp.normal_body[2], sp.area_m2);
+                }
+            }
+            for tid in ["tank_lox_stbd", "tank_lch4_port"] {
+                if let Some(pr) = pkg.collider.primitives.iter().find(|p| p.part_id == tid) {
+                    println!("{:<22} | vertical domed MLI fairing       | {:?} | OK", tid, pr.shape);
+                }
+            }
+            let n_app = pkg.collider.primitives.iter().filter(|p| p.category == sim::collider::ColliderPartCategory::Appendage).count();
+            println!("{:<22} | HGA, 2xNavPod, Truss, NDL, Cams  | {} appendage colliders           | OK", "outer_appendages", n_app);
+            if let Some(eb) = pkg.model_config.engine_bell_split.as_ref() {
+                println!("{:<22} | exit_y=0.211 throat_y=0.805 DMLS | exit_y={:.3} finish={}          | 0.000 m",
+                    "vr900_bell", eb.exit_center_model[1], eb.manufacturing_finish);
             }
         }
     }

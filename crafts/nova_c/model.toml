@@ -29,7 +29,7 @@ mode = "radial_region"
 material = "M-1_A"
 axis_xz = [0.0, 0.031]
 pivot_model = [0.0, 1.055, 0.031]
-exit_center_model = [0.0, 0.195, 0.031]
+exit_center_model = [0.0, 0.211, 0.031]
 exit_radius_m = 0.208
 plume_length_m = 0.54
 y_min = 0.185
@@ -39,6 +39,7 @@ y_max_throat = 1.090
 r_throat = 0.088
 procedural_collar = true
 procedural_tvc_struts = true
+manufacturing_finish = "dmls"
 
 [[debris_groups]]
 id = "leg_0"

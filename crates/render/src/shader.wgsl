@@ -914,7 +914,7 @@ fn sample_shadow_lander_bell(cam_rel: vec3<f32>, geom_n: vec3<f32>, ndotl: f32) 
     if (ndotl <= 0.0) {
         return 0.0;
     }
-    let pos_biased = cam_rel + geom_n * 0.022;
+    let pos_biased = cam_rel + geom_n * 0.016;
     let light_clip = frame.light_view_proj * vec4<f32>(pos_biased, 1.0);
     let ndc = light_clip.xyz / max(light_clip.w, 1e-6);
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
@@ -1438,7 +1438,8 @@ fn lit_lunar_micro(
     let world_p = cam_rel + frame.camera_pos_world_f32;
     let up_terr_s = safe_normalize3(world_p, n);
     let dist_cam_m = length(cam_rel);
-    let terr_n_off = up_terr_s * clamp(dist_cam_m * 0.0014, 0.024, 0.050);
+    let terr_min_off = select(0.024, 0.007, dist_cam_m < 18.0);
+    let terr_n_off = up_terr_s * clamp(dist_cam_m * 0.0012, terr_min_off, 0.050);
     let local_shadow_raw = sample_shadow(cam_rel + terr_n_off, max(raw_ndotl, 0.0));
     let local_shadow = mix(1.0, local_shadow_raw, smoothstep(0.0, 0.20, max(raw_ndotl, 0.0)));
     let h_info = sample_horizon_info(world_p, sun);
@@ -1650,42 +1651,54 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
         n_mapped = n;
         let tang_ax = safe_normalize3(cross(tang_circ, n_mapped), bell_up_m);
 
-        // Concentric spun/lathed tool marks along diverging bell (s >= 0.28)
-        let groove1 = sin(s_ax * 520.0 + 0.18 * sin(theta * 3.0));
-        let groove2 = sin(s_ax * 1180.0 + 1.7);
-        let lathe_h = 0.62 * groove1 + 0.38 * groove2;
-        let lathe_w = smoothstep(0.24, 0.32, s_ax);
-
-        // Fine DMLS additive-manufacturing micro-grain on upper chamber/throat (s < 0.28)
-        let dmls_u = vec2<f32>(theta * 38.0, s_ax * 190.0);
-        let dmls_n = vnoise2(dmls_u) * 0.65 + vnoise2(dmls_u * 2.4 + vec2<f32>(7.1, 3.3)) * 0.35;
-        let dmls_w = 1.0 - lathe_w;
-
-        // Circumferential weld stiffening rings at regen flange (s=0.28) and mid-bell (s=0.66)
-        let weld1 = exp(-pow((s_ax - 0.28) / 0.011, 2.0));
-        let weld2 = exp(-pow((s_ax - 0.66) / 0.009, 2.0));
-        let weld_w = max(weld1, weld2);
-        let haz_w = clamp(exp(-pow((s_ax - 0.28) / 0.032, 2.0)) + exp(-pow((s_ax - 0.66) / 0.024, 2.0)), 0.0, 1.0) * (1.0 - weld_w);
-
-        // Refractory alloy base (C-103 Nb / Inconel-718) + subtle circumferential anisotropic sheen
-        let base_alloy = mix(vec3<f32>(0.112, 0.116, 0.126), vec3<f32>(0.135, 0.138, 0.146), dmls_w);
+        // Data-driven nozzle finish: material.plume_volumetric > 0.5 => monolithic DMLS additive finish
+        // (isotropic powder-bed / bead-blasted micro-roughness, ZERO mid-bell weld ribs or lathe striations);
+        // <= 0.5 => heritage spun/welded finish with concentric turning marks and weld seams.
+        let is_dmls_finish = material.plume_volumetric > 0.5;
         let peak_t = sample_nozzle_ring_24(2u, s_ax);
-        var noz_albedo = nozzle_heat_tint(base_alloy, peak_t);
-        noz_albedo = noz_albedo * (1.0 + 0.07 * lathe_h * lathe_w - 0.09 * haz_w + 0.14 * weld_w);
-        // Darken soot/char slightly on inner liner
         let is_in_m = smoothstep(0.05, -0.35, dot(n_mapped, r_hat_m));
-        noz_albedo = mix(noz_albedo, noz_albedo * 0.62, is_in_m);
-
-        albedo = noz_albedo;
-        metallic = clamp(0.86 - 0.12 * is_in_m + 0.06 * weld_w, 0.55, 0.94);
-        roughness = clamp(
-            0.31 + 0.065 * lathe_h * lathe_w + 0.11 * dmls_w + 0.04 * (dmls_n - 0.5) * dmls_w - 0.08 * weld_w + 0.10 * is_in_m,
-            0.18,
-            0.62
-        );
-        // Perturb normal along axial tangent for crisp spun-groove specular anisotropy
-        let n_pert = tang_ax * (0.042 * lathe_h * lathe_w) + tang_circ * (0.022 * (dmls_n - 0.5) * dmls_w);
-        n_mapped = safe_normalize3(n_mapped + n_pert, n_mapped);
+        if (is_dmls_finish) {
+            // Isotropic fine bead-blasted / powder-bed DMLS micro-grain (2 octaves, world-isotropic)
+            let p_iso = vec2<f32>(theta * 145.0, s_ax * 420.0);
+            let g1 = hash31_micro(vec3<f32>(floor(p_iso), 3.7)) - 0.5;
+            let g2 = hash31_micro(vec3<f32>(floor(p_iso * 2.3), 9.1)) - 0.5;
+            let dmls_iso = 0.65 * g1 + 0.35 * g2;
+            let base_alloy = mix(vec3<f32>(0.128, 0.132, 0.142), vec3<f32>(0.114, 0.118, 0.128), s_ax);
+            var noz_albedo = nozzle_heat_tint(base_alloy, peak_t);
+            noz_albedo = noz_albedo * (1.0 + 0.025 * dmls_iso);
+            noz_albedo = mix(noz_albedo, noz_albedo * 0.64, is_in_m);
+            albedo = noz_albedo;
+            metallic = clamp(0.84 - 0.12 * is_in_m, 0.55, 0.92);
+            // Smooth monotonic axial roughness shift (slightly finer blast near exit) + fine isotropic grain
+            roughness = clamp(0.39 - 0.05 * s_ax + 0.032 * dmls_iso + 0.09 * is_in_m, 0.24, 0.60);
+            let n_pert = tang_ax * (0.014 * g1) + tang_circ * (0.014 * g2);
+            n_mapped = safe_normalize3(n_mapped + n_pert, n_mapped);
+        } else {
+            // Heritage flow-formed / spun & welded bell finish
+            let groove1 = sin(s_ax * 520.0 + 0.18 * sin(theta * 3.0));
+            let groove2 = sin(s_ax * 1180.0 + 1.7);
+            let lathe_h = 0.62 * groove1 + 0.38 * groove2;
+            let lathe_w = smoothstep(0.24, 0.32, s_ax);
+            let dmls_n = hash31_micro(vec3<f32>(theta * 38.0, s_ax * 140.0, 4.7));
+            let dmls_w = 1.0 - lathe_w;
+            let w1 = exp(-pow((s_ax - 0.28) / 0.015, 2.0));
+            let w2 = exp(-pow((s_ax - 0.66) / 0.013, 2.0));
+            let weld_w = clamp(w1 + w2, 0.0, 1.0);
+            let haz_w = clamp(exp(-pow((s_ax - 0.28) / 0.042, 2.0)) + 0.7 * exp(-pow((s_ax - 0.66) / 0.036, 2.0)), 0.0, 1.0) * (1.0 - weld_w * 0.7);
+            let base_alloy = mix(vec3<f32>(0.112, 0.116, 0.126), vec3<f32>(0.135, 0.138, 0.146), dmls_w);
+            var noz_albedo = nozzle_heat_tint(base_alloy, peak_t);
+            noz_albedo = noz_albedo * (1.0 + 0.07 * lathe_h * lathe_w - 0.09 * haz_w + 0.14 * weld_w);
+            noz_albedo = mix(noz_albedo, noz_albedo * 0.62, is_in_m);
+            albedo = noz_albedo;
+            metallic = clamp(0.86 - 0.12 * is_in_m + 0.06 * weld_w, 0.55, 0.94);
+            roughness = clamp(
+                0.31 + 0.065 * lathe_h * lathe_w + 0.11 * dmls_w + 0.04 * (dmls_n - 0.5) * dmls_w - 0.08 * weld_w + 0.10 * is_in_m,
+                0.18,
+                0.62
+            );
+            let n_pert = tang_ax * (0.042 * lathe_h * lathe_w) + tang_circ * (0.022 * (dmls_n - 0.5) * dmls_w);
+            n_mapped = safe_normalize3(n_mapped + n_pert, n_mapped);
+        }
     } else if (is_footpad_zone > 0.02) {
         // Footpads -> anodized titanium/aluminum with solid silhouette contrast against bright lunar regolith.
         let pad_base = select(vec3<f32>(0.68, 0.70, 0.74), vec3<f32>(0.38, 0.40, 0.44), geo.params0.x > 0.5);
@@ -1745,10 +1758,13 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
     let ndotl = max(dot(n_mapped, l), 0.0);
     let ndotv = max(dot(n_mapped, v), 0.001);
     let eclipse_vis = lunar_eclipse_visibility(world_pbr, l);
+    // Use smooth bilinear 5x5 PCF with tight normal offset on engine bell, footpads, struts, and
+    // lower octagonal skirt (h_body < 1.65 m) to eliminate C0 shadow checkerboard diamonds & pad gaps.
+    let use_smooth_pcf = is_engine_bell || is_footpad_zone > 0.02 || is_yellow_gold < 0.01;
     let shadow_raw = select(
         sample_shadow_lander(cam_rel, n, ndotl),
         sample_shadow_lander_bell(cam_rel, n, ndotl),
-        is_engine_bell
+        use_smooth_pcf
     );
     let shadow = shadow_raw * eclipse_vis;
 
@@ -3597,8 +3613,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             let dp_hat = dp / max(rp, 1e-4);
                             let berm_n = (tang_e * dp_hat.x + tang_n * dp_hat.y) * (0.13 * berm_slope * foot_s);
                             lunar_n = safe_normalize3(lunar_n + berm_n, lunar_n);
-                            albedo = albedo * (1.0 - 0.26 * bowl * foot_s - 0.08 * apron * blotch * foot_s + 0.04 * berm_r * blotch * foot_s);
-                            micro_cavity_ao = micro_cavity_ao * (1.0 - 0.24 * bowl * foot_s - 0.08 * berm_r * foot_s);
+                            // Tight perimeter contact AO ring directly under physical pad rim (r_pad=0.16 m -> 1.0..1.28x r_pad)
+                            let lip_ao = 1.0 - smoothstep(0.125, 0.208, rp_i);
+                            albedo = albedo * (1.0 - 0.42 * lip_ao * foot_s - 0.18 * bowl * foot_s - 0.07 * apron * blotch * foot_s + 0.05 * berm_r * blotch * foot_s);
+                            micro_cavity_ao = micro_cavity_ao * (1.0 - 0.40 * lip_ao * foot_s - 0.20 * bowl * foot_s - 0.08 * berm_r * foot_s);
                         }
                     }
                 }

@@ -368,7 +368,7 @@ hardpoint_id = "sp_top"
 area_m2 = 2.147
 efficiency = 0.295
 pos_body_m = [0.000, 0.028, 2.053]
-normal_body = [0.000, -0.3278, 0.9447]
+normal_body = [0.0000, -0.3420, 0.9397]
 self_shadow_factor = 0.98
 sun_tracking = false
 

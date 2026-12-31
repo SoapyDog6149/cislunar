@@ -789,9 +789,9 @@ NDL lidar_trn (c337, upper bus) does NOT emit vapor
             // Orbit ~35 deg from the previous view into the gap between leg struts.
             // Orbit around to the +north/+east gap between legs so no strut crosses the bell,
             // aimed at the VR900 throat gimbal pivot (model [0, 1.055, 0.031]).
-            let bell_center = craft + up * 0.62 - north * 0.031;
-            let eye = bell_center + east * 0.35 - north * 3.35 - up * 0.04;
-            let target = bell_center;
+            let bell_center = craft + up * 0.58 - north * 0.031;
+            let eye = bell_center + east * 0.72 - north * 2.85 - up * 0.32;
+            let target = bell_center + up * 0.04;
             let pose = LookdevCameraPose {
                 eye,
                 target,
@@ -799,7 +799,7 @@ NDL lidar_trn (c337, upper bus) does NOT emit vapor
                 z_near: 0.06,
                 fovy_deg: 26.0,
                 sun_dir: Some(sun_dir),
-                ambient: Some(0.012),
+                ambient: Some(0.042),
                 exposure: Some(2.35),
             };
             let live = LiveSimLanderPose {
@@ -1185,6 +1185,7 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
             dark_pose.sun_dir = Some((-up * 0.85 - east * 0.52).normalize().as_vec3());
             dark_pose.ambient = Some(0.004);
             let half_w = w / 2;
+            session.set_static_fire_cutaway(true);
             let dark_half = render_rgb(
                 &mut session,
                 &assets,
@@ -1195,6 +1196,7 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
                 Some(live_t50.clone()),
                 None,
             );
+            session.set_static_fire_cutaway(false);
             let sun_half = render_rgb(
                 &mut session,
                 &assets,
@@ -1215,10 +1217,9 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
                     sf_cmp[di_r..di_r + 4].copy_from_slice(&sun_half[si..si + 4]);
                 }
             }
-            image::RgbaImage::from_raw(w, h, sf_cmp)
-                .unwrap()
-                .save(out_dir.join("vr900_static_fire_comparison_1080p.png"))
-                .unwrap();
+            let sf_img = image::RgbaImage::from_raw(w, h, sf_cmp).unwrap();
+            sf_img.save(out_dir.join("vr900_static_fire_comparison_1080p.png")).unwrap();
+            sf_img.save(out_dir.join("vr900_static_fire_vs_daylight_1080p.png")).unwrap();
             println!("wrote vr900_static_fire_comparison_1080p.png");
         }
         session.clear_nozzle_thermal();
@@ -1345,12 +1346,16 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
                         for k in 0..16 { lines.push((ring[k], ring[(k + 1) % 16])); }
                     }
                 }
-                sim::collider::ColliderShape::Box { center_body_m, half_extents_m } => {
+                sim::collider::ColliderShape::Box { center_body_m, half_extents_m, rot_deg } => {
                     let c = center_body_m; let h = half_extents_m;
+                    let r_obb = sim::collider::euler_zyx_deg_to_mat3(rot_deg);
                     let corners: Vec<[f32; 2]> = [
                         [-1.0,-1.0,-1.0],[1.0,-1.0,-1.0],[1.0,1.0,-1.0],[-1.0,1.0,-1.0],
                         [-1.0,-1.0, 1.0],[1.0,-1.0, 1.0],[1.0,1.0, 1.0],[-1.0,1.0, 1.0],
-                    ].iter().map(|s| proj(rot_tvc([c[0]+s[0]*h[0], c[1]+s[1]*h[1], c[2]+s[2]*h[2]]))).collect();
+                    ].iter().map(|s| {
+                        let off = sim::collider::mat3_mul_vec3(r_obb, [s[0]*h[0], s[1]*h[1], s[2]*h[2]]);
+                        proj(rot_tvc([c[0]+off[0], c[1]+off[1], c[2]+off[2]]))
+                    }).collect();
                     for &(a, b) in &[(0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),(0,4),(1,5),(2,6),(3,7)] {
                         lines.push((corners[a], corners[b]));
                     }
@@ -1378,8 +1383,32 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
                     }
                     for k in 0..12 { lines.push((ring[k], ring[(k + 1) % 12])); }
                 }
-                sim::collider::ColliderShape::Capsule { a_body_m, b_body_m, .. } => {
-                    lines.push((proj(rot_tvc(a_body_m)), proj(rot_tvc(b_body_m))));
+                sim::collider::ColliderShape::Capsule { a_body_m, b_body_m, radius_m } => {
+                    if radius_m > 0.10 {
+                        // Draw vertical domed tank capsule as top/mid/bot rings + 4 longitudinal ribs
+                        let mut rings: [Vec<[f32; 2]>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                        let zs = [a_body_m[2], 0.5 * (a_body_m[2] + b_body_m[2]), b_body_m[2]];
+                        let rs = [radius_m * 0.85, radius_m, radius_m * 0.85];
+                        for ri in 0..3 {
+                            for k in 0..14 {
+                                let ang = (k as f64) * std::f64::consts::TAU / 14.0;
+                                rings[ri].push(proj(rot_tvc([
+                                    a_body_m[0] + rs[ri] * ang.cos(),
+                                    a_body_m[1] + rs[ri] * ang.sin(),
+                                    zs[ri],
+                                ])));
+                            }
+                            for k in 0..14 {
+                                lines.push((rings[ri][k], rings[ri][(k + 1) % 14]));
+                            }
+                        }
+                        for k in (0..14).step_by(3) {
+                            lines.push((rings[0][k], rings[1][k]));
+                            lines.push((rings[1][k], rings[2][k]));
+                        }
+                    } else {
+                        lines.push((proj(rot_tvc(a_body_m)), proj(rot_tvc(b_body_m))));
+                    }
                 }
             }
             let cat = format!("{:?}", pr.category);

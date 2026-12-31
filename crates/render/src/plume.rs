@@ -450,59 +450,167 @@ impl RcsPulseState {
 
 /// Build two articulated metallic TVC actuator struts connecting the fixed upper engine deck
 /// mount to the gimbaled bell mid-collar.
-pub fn tvc_actuator_struts_mesh(tvc: &TvcState) -> CpuMesh {
-    let mounts: [([f32; 3], [f32; 3]); 2] = [
-        // Pitch actuator (+X side, tucked cleanly inside recessed shroud collar)
-        ([0.195, 0.89, 0.031], [0.105, 0.70, 0.031]),
-        // Yaw actuator (+Z side, tucked cleanly inside recessed shroud collar)
-        ([0.0, 0.89, 0.225], [0.0, 0.70, 0.135]),
+/// Analytical two-point vector IK solution for one electromechanical TVC actuator (EMA).
+#[derive(Clone, Copy, Debug)]
+pub struct TvcEmaIkSolution {
+    pub frame_lug: [f32; 3],
+    pub bell_lug: [f32; 3],
+    pub barrel_end: [f32; 3],
+    pub axis_dir: [f32; 3],
+    pub length_m: f32,
+    pub stroke_m: f32,
+}
+
+/// Fixed upper thrust-frame clevis lugs (inner skirt/baffle ring) and neutral moving bell-collar lugs
+/// for the two orthogonal (+X pitch, +Z yaw, 90 deg apart) VR900 TVC electromechanical actuators.
+pub const TVC_EMA_ANCHORS: [([f32; 3], [f32; 3]); 2] = [
+    // Pitch EMA (+X side, bridged from inner skirt frame lug down to VR900 upper collar lug)
+    ([0.235, 0.802, 0.031], [0.118, 0.660, 0.031]),
+    // Yaw EMA (+Z side, 90 deg orthogonal, bridged from inner skirt frame lug to VR900 upper collar lug)
+    ([0.000, 0.802, 0.266], [0.000, 0.660, 0.149]),
+];
+
+/// Pure analytical 2-point vector IK solver for one TVC EMA across arbitrary pitch & yaw gimbal angles.
+pub fn solve_tvc_ema_ik(
+    frame_lug: [f32; 3],
+    bell_lug_neutral: [f32; 3],
+    tvc: &TvcState,
+) -> TvcEmaIkSolution {
+    let bell_lug = tvc.transform_point(bell_lug_neutral);
+    let d = [
+        bell_lug[0] - frame_lug[0],
+        bell_lug[1] - frame_lug[1],
+        bell_lug[2] - frame_lug[2],
     ];
+    let length_m = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-5);
+    let axis_dir = [d[0] / length_m, d[1] / length_m, d[2] / length_m];
+    let d0 = [
+        bell_lug_neutral[0] - frame_lug[0],
+        bell_lug_neutral[1] - frame_lug[1],
+        bell_lug_neutral[2] - frame_lug[2],
+    ];
+    let l0 = (d0[0] * d0[0] + d0[1] * d0[1] + d0[2] * d0[2]).sqrt().max(1e-5);
+    let barrel_len = (l0 * 0.54).min(length_m * 0.72);
+    let barrel_end = [
+        frame_lug[0] + axis_dir[0] * barrel_len,
+        frame_lug[1] + axis_dir[1] * barrel_len,
+        frame_lug[2] + axis_dir[2] * barrel_len,
+    ];
+    TvcEmaIkSolution {
+        frame_lug,
+        bell_lug,
+        barrel_end,
+        axis_dir,
+        length_m,
+        stroke_m: length_m - l0,
+    }
+}
+
+/// Mechanically connected two-part telescoping TVC EMA actuators (motor/gearbox barrel + translating
+/// titanium pushrod shaft + upper frame clevis lug + lower moving bell-collar clevis pin), solved via
+/// exact two-point vector IK every frame.
+pub fn tvc_actuator_ema_mesh(tvc: &TvcState) -> CpuMesh {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
-    let segs = 8u32;
-    let rad = 0.011_f32;
-
-    for (top_fixed, bot_local) in mounts {
-        let p0 = Vec3::from_array(top_fixed);
-        let p1 = Vec3::from_array(tvc.transform_point(bot_local));
-        let axis = (p1 - p0).normalize_or_zero();
-        let ref_v = if axis.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
-        let u = ref_v.cross(axis).normalize();
-        let v = axis.cross(u).normalize();
-        let base = vertices.len() as u32;
-        for end in 0..2 {
-            let c = if end == 0 { p0 } else { p1 };
-            for s in 0..=segs {
-                let ang = (s as f32 / segs as f32) * std::f32::consts::TAU;
-                let n = u * ang.cos() + v * ang.sin();
-                let pos = c + n * rad;
-                vertices.push(Vertex {
-                    position: pos.to_array(),
-                    normal: n.to_array(),
-                    uv: [0.02, 0.02],
-                });
+    let push_cyl = |verts: &mut Vec<Vertex>,
+                    inds: &mut Vec<u32>,
+                    p0: Vec3,
+                    p1: Vec3,
+                    r0: f32,
+                    r1: f32,
+                    segs: u32,
+                    uv: [f32; 2]| {
+        let dir = (p1 - p0).normalize_or_zero();
+        if dir.length_squared() < 1e-6 {
+            return;
+        }
+        let up_ref = if dir.y.abs() < 0.92 { Vec3::Y } else { Vec3::X };
+        let u = dir.cross(up_ref).normalize();
+        let v = dir.cross(u).normalize();
+        let base = verts.len() as u32;
+        for i in 0..=segs {
+            let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+            let n = (u * a.cos() + v * a.sin()).normalize();
+            verts.push(Vertex { position: (p0 + n * r0).to_array(), normal: n.to_array(), uv });
+            verts.push(Vertex { position: (p1 + n * r1).to_array(), normal: n.to_array(), uv });
+        }
+        for i in 0..segs {
+            let k = base + i * 2;
+            inds.extend_from_slice(&[k, k + 2, k + 1, k + 1, k + 2, k + 3]);
+        }
+    };
+    let push_sphere = |verts: &mut Vec<Vertex>,
+                       inds: &mut Vec<u32>,
+                       ctr: Vec3,
+                       rad: f32,
+                       uv: [f32; 2]| {
+        let lat_s = 6u32;
+        let lon_s = 10u32;
+        let base = verts.len() as u32;
+        for la in 0..=lat_s {
+            let th = (la as f32 / lat_s as f32) * std::f32::consts::PI;
+            let st = th.sin();
+            let ct = th.cos();
+            for lo in 0..=lon_s {
+                let ph = (lo as f32 / lon_s as f32) * std::f32::consts::TAU;
+                let n = Vec3::new(st * ph.cos(), ct, st * ph.sin());
+                verts.push(Vertex { position: (ctr + n * rad).to_array(), normal: n.to_array(), uv });
             }
         }
-        let ring = segs + 1;
-        for s in 0..segs {
-            let a = base + s;
-            let b = base + s + 1;
-            let c = base + ring + s;
-            let d = base + ring + s + 1;
-            indices.extend_from_slice(&[a, c, b, b, c, d]);
+        let ring = lon_s + 1;
+        for la in 0..lat_s {
+            for lo in 0..lon_s {
+                let a = base + la * ring + lo;
+                let b = a + 1;
+                let c = a + ring;
+                let d = c + 1;
+                inds.extend_from_slice(&[a, c, b, b, c, d]);
+            }
         }
+    };
+
+    // Dark neutral anodized titanium UV for motor barrels/lugs; light metallic UV for pushrod shaft & pins
+    let uv_dark = [0.02, 0.02];
+    let uv_rod = [0.8906, 0.5747];
+
+    for (frame_lug, bell_lug_neutral) in TVC_EMA_ANCHORS {
+        let ik = solve_tvc_ema_ik(frame_lug, bell_lug_neutral, tvc);
+        let p_frame = Vec3::from_array(ik.frame_lug);
+        let p_bell = Vec3::from_array(ik.bell_lug);
+        let p_mid = Vec3::from_array(ik.barrel_end);
+        let dir = Vec3::from_array(ik.axis_dir);
+
+        // 1) Fixed upper thrust-frame mounting bracket + spherical clevis joint
+        push_cyl(&mut vertices, &mut indices, p_frame + Vec3::new(0.0, 0.032, 0.0), p_frame, 0.022, 0.019, 10, uv_dark);
+        push_sphere(&mut vertices, &mut indices, p_frame, 0.021, uv_rod);
+
+        // 2) EMA motor/gearbox outer barrel (upper half from frame lug to barrel_end)
+        push_cyl(&mut vertices, &mut indices, p_frame + dir * 0.010, p_mid, 0.019, 0.017, 14, uv_dark);
+        // Collar wipe seal ring at barrel exit
+        push_cyl(&mut vertices, &mut indices, p_mid - dir * 0.008, p_mid + dir * 0.006, 0.020, 0.016, 12, uv_rod);
+
+        // 3) Translating chrome/titanium pushrod shaft (extends smoothly from barrel_end to bell clevis)
+        push_cyl(&mut vertices, &mut indices, p_mid - dir * 0.010, p_bell - dir * 0.006, 0.0105, 0.0105, 12, uv_rod);
+
+        // 4) Moving lower nozzle-collar clevis lug + pin rigidly attached to VR900 bell ring
+        push_sphere(&mut vertices, &mut indices, p_bell, 0.018, uv_rod);
+        let radial_in = Vec3::new(-bell_lug_neutral[0], 0.0, -(bell_lug_neutral[2] - 0.031)).normalize_or_zero();
+        let lug_root = Vec3::from_array(tvc.transform_point((Vec3::from_array(bell_lug_neutral) + radial_in * 0.028).to_array()));
+        push_cyl(&mut vertices, &mut indices, p_bell, lug_root, 0.016, 0.018, 10, uv_dark);
     }
 
     CpuMesh {
         vertices,
         indices,
-        material: "M-1_A".into(),
+        material: "M-1_A".to_owned(),
     }
 }
 
-/// Recessed 64-segment circular dark-titanium gimbal shroud / heatshield collar
-/// plus internal thermal cavity baffle seated cleanly beneath Nova-C's octagonal lower skirt
-/// (`y = 0.78..0.96 m`) with full clearance for `±5.5°` VR900 TVC swing and zero rear-bracket poke-through.
+/// Legacy neutral-pose wrapper kept for callers without a live TvcState.
+pub fn tvc_actuator_struts_mesh() -> CpuMesh {
+    tvc_actuator_ema_mesh(&TvcState::default())
+}
+
 pub fn gimbal_collar_mesh() -> CpuMesh {
     let [cx, cz] = BELL_AXIS_XZ;
     let segs = 64u32;
@@ -569,6 +677,7 @@ pub fn procedural_vr900_bell_mesh(
     exit_radius_m: f32,
     throat_radius_m: f32,
     material: &str,
+    is_dmls: bool,
 ) -> CpuMesh {
     let [cx, cz] = axis_xz;
     let segs = 72u32;
@@ -580,12 +689,16 @@ pub fn procedural_vr900_bell_mesh(
         // Smooth Rao-style parabolic contour matching Nova-C VR900 silhouette
         let shape = 1.0 - (1.0 - sc).powf(1.58);
         let base_r = throat_radius_m + (exit_radius_m - throat_radius_m) * shape;
-        // Subtle circumferential weld flange at regen->radiative transition (s=0.28)
-        // and mid-bell stiffening band (s=0.66)
-        let rib1 = (-((sc - 0.28) / 0.014).powi(2)).exp() * 0.0042;
-        let rib2 = (-((sc - 0.66) / 0.012).powi(2)).exp() * 0.0028;
-        let exit_bead = (-((sc - 0.992) / 0.010).powi(2)).exp() * 0.0022;
-        base_r + rib1 + rib2 + exit_bead
+        // Monolithic additively manufactured DMLS VR900 has NO mid-bell weld ribs;
+        // heritage spun/welded bells retain circumferential weld bands at s=0.28 & s=0.66.
+        let exit_bead = (-((sc - 0.992) / 0.010).powi(2)).exp() * 0.0018;
+        if is_dmls {
+            base_r + exit_bead
+        } else {
+            let rib1 = (-((sc - 0.28) / 0.014).powi(2)).exp() * 0.0042;
+            let rib2 = (-((sc - 0.66) / 0.012).powi(2)).exp() * 0.0028;
+            base_r + rib1 + rib2 + exit_bead
+        }
     };
 
     // Build continuous closed profile: outer wall (throat -> exit) -> rounded exit lip -> inner liner (exit -> throat)
@@ -1036,6 +1149,41 @@ mod tests {
         for i in 0..16 {
             if (m_roll & (1u16 << i)) != 0 {
                 assert_eq!(mounts[i].torque_sign[0], -1, "thruster {} wrong roll sign", mounts[i].id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tvc_ema_ik_tests {
+    use super::*;
+
+    #[test]
+    fn tvc_ema_two_point_ik_pin_continuity_across_envelope() {
+        let angles_deg = [-5.5_f32, -2.75, 0.0, 2.75, 5.5];
+        for &p_deg in &angles_deg {
+            for &y_deg in &angles_deg {
+                let tvc = TvcState { pitch_rad: p_deg.to_radians(), yaw_rad: y_deg.to_radians() };
+                for (frame_lug, bell_lug_neutral) in TVC_EMA_ANCHORS {
+                    let ik = solve_tvc_ema_ik(frame_lug, bell_lug_neutral, &tvc);
+                    let expected_bell = tvc.transform_point(bell_lug_neutral);
+                    // Verify reconstructed endpoint frame_lug + axis_dir * length_m == bell_lug (< 1 mm!)
+                    let recon = [
+                        ik.frame_lug[0] + ik.axis_dir[0] * ik.length_m,
+                        ik.frame_lug[1] + ik.axis_dir[1] * ik.length_m,
+                        ik.frame_lug[2] + ik.axis_dir[2] * ik.length_m,
+                    ];
+                    let err_m = ((recon[0] - expected_bell[0]).powi(2)
+                        + (recon[1] - expected_bell[1]).powi(2)
+                        + (recon[2] - expected_bell[2]).powi(2))
+                    .sqrt();
+                    assert!(
+                        err_m < 0.001,
+                        "TVC EMA pin error {err_m:.6} m >= 1 mm at pitch={p_deg} yaw={y_deg}"
+                    );
+                    assert!(ik.length_m > 0.12 && ik.length_m < 0.30, "unphysical EMA length {}", ik.length_m);
+                    assert!(ik.stroke_m.abs() < 0.05, "unphysical EMA stroke {}", ik.stroke_m);
+                }
             }
         }
     }

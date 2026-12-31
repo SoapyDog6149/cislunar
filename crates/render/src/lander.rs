@@ -666,6 +666,7 @@ impl LanderCpu {
                         rule.exit_radius_m,
                         0.063,
                         &bell_mat,
+                        rule.manufacturing_finish != "spun_welded",
                     ))
                 } else {
                     Some(CpuMesh {
@@ -698,6 +699,7 @@ impl LanderCpu {
             r_throat: 0.088,
             procedural_collar: true,
             procedural_tvc_struts: true,
+            manufacturing_finish: "dmls".to_owned(),
         };
         let (body, _, bell) = self.split_engine_bell_with_rule(Some(&default_rule));
         (body, bell)
@@ -939,6 +941,7 @@ impl LanderCpu {
             r_throat: 0.088,
             procedural_collar: true,
             procedural_tvc_struts: true,
+            manufacturing_finish: "dmls".to_owned(),
         };
         self.partition_debris_meshes_with_rule(groups, body_origin_y_m, Some(&default_rule))
     }

@@ -22,6 +22,7 @@ pub enum ColliderPartCategory {
     Tank,
     SolarArray,
     Nozzle,
+    Appendage,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -36,6 +37,10 @@ pub enum ColliderShape {
     Box {
         center_body_m: [f64; 3],
         half_extents_m: [f64; 3],
+        /// Optional ZYX Euler rotation in body frame (degrees): `[rx, ry, rz]`, `R = Rz * Ry * Rx`.
+        /// Default `[0, 0, 0]` preserves axis-aligned box behavior for all existing configs.
+        #[serde(default)]
+        rot_deg: [f64; 3],
     },
     Sphere {
         center_body_m: [f64; 3],
@@ -99,7 +104,7 @@ fn default_schema_v() -> u32 { 1 }
 #[derive(Clone, Copy, Debug)]
 enum CompiledShape {
     Cylinder { center: [f64; 3], axis: [f64; 3], r: f64, hh: f64 },
-    Box { center: [f64; 3], half: [f64; 3] },
+    Box { center: [f64; 3], half: [f64; 3], rot: [[f64; 3]; 3] },
     Sphere { center: [f64; 3], r: f64 },
     Capsule { a: [f64; 3], b: [f64; 3], r: f64 },
     ConeFrustum { top: [f64; 3], bot: [f64; 3], r_top: f64, r_bot: f64 },
@@ -248,8 +253,12 @@ impl CompoundColliderRuntime {
                         hh: half_height_m.max(0.01),
                     }
                 }
-                ColliderShape::Box { center_body_m, half_extents_m } => {
-                    CompiledShape::Box { center: center_body_m, half: half_extents_m }
+                ColliderShape::Box { center_body_m, half_extents_m, rot_deg } => {
+                    CompiledShape::Box {
+                        center: center_body_m,
+                        half: half_extents_m,
+                        rot: euler_zyx_deg_to_mat3(rot_deg),
+                    }
                 }
                 ColliderShape::Sphere { center_body_m, radius_m } => {
                     CompiledShape::Sphere { center: center_body_m, r: radius_m.max(0.01) }
@@ -528,20 +537,20 @@ fn emit_sample_points(
                 push(add3(center, off), thick * 0.5);
             }
         }
-        CompiledShape::Box { center, half } => {
+        CompiledShape::Box { center, half, rot } => {
             for sx in [-1.0, 1.0] {
                 for sy in [-1.0, 1.0] {
                     for sz in [-1.0, 1.0] {
-                        push(
-                            [
-                                center[0] + sx * half[0],
-                                center[1] + sy * half[1],
-                                center[2] + sz * half[2],
-                            ],
-                            0.02,
-                        );
+                        let loc = [sx * half[0], sy * half[1], sz * half[2]];
+                        let r = mat3_mul_vec3(rot, loc);
+                        push([center[0] + r[0], center[1] + r[1], center[2] + r[2]], 0.02);
                     }
                 }
+            }
+            // Add +/-Z face centers so thin tilted OBB decks (e.g. top PV) catch boulders cleanly
+            for sz in [-1.0, 1.0] {
+                let r = mat3_mul_vec3(rot, [0.0, 0.0, sz * half[2]]);
+                push([center[0] + r[0], center[1] + r[1], center[2] + r[2]], 0.02);
             }
         }
         CompiledShape::Cylinder { center, axis, r, hh } => {
@@ -621,6 +630,36 @@ fn ortho_basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     [nq[0] / l, nq[1] / l, nq[2] / l, nq[3] / l]
 }
 
+
+/// Build a 3x3 body-frame rotation matrix `R = Rz(rz) * Ry(ry) * Rx(rx)` from Euler degrees.
+#[inline]
+pub fn euler_zyx_deg_to_mat3(rot_deg: [f64; 3]) -> [[f64; 3]; 3] {
+    let (sx, cx) = rot_deg[0].to_radians().sin_cos();
+    let (sy, cy) = rot_deg[1].to_radians().sin_cos();
+    let (sz, cz) = rot_deg[2].to_radians().sin_cos();
+    [
+        [cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
+        [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
+        [-sy, cy * sx, cy * cx],
+    ]
+}
+
+#[inline]
+pub fn mat3_mul_vec3(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+/// Outward local +Z normal of an oriented box in body frame.
+#[inline]
+pub fn box_normal_body(rot_deg: [f64; 3]) -> [f64; 3] {
+    let r = euler_zyx_deg_to_mat3(rot_deg);
+    normalize3([r[0][2], r[1][2], r[2][2]], [0.0, 0.0, 1.0])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -637,7 +676,7 @@ mod tests {
         let apollo = CraftPackage::load_from_dir(&root.join("apollo_lm_block2")).expect("apollo_lm_block2");
         let probe = CraftPackage::load_from_dir(&root.join("_test_probe")).expect("_test_probe");
 
-        assert_eq!(nova.collider.primitives.len(), 17, "Nova-C: 1 bus + 2 tanks + 1 array + 1 TVC bell + 6 pads + 6 struts");
+        assert_eq!(nova.collider.primitives.len(), 25, "Nova-C: 1 bus + 2 tanks + 1 tilted OBB array + 1 TVC bell + 6 pads + 6 struts + 8 appendages");
         assert_eq!(yocto.collider.primitives.len(), nova.collider.primitives.len(), "nova_c_yocto inherits nova_c collider.toml");
         assert_eq!(apollo.collider.primitives.len(), 7);
         assert_eq!(probe.collider.primitives.len(), 5);
@@ -745,5 +784,101 @@ mod tests {
                 p.clearance_mm
             );
         }
+    }
+
+    #[test]
+    fn top_solar_obb_and_systems_normal_match_gltf_and_track_tilted_sun() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crafts");
+        let pkg = CraftPackage::load_from_dir(&root.join("nova_c")).expect("load nova_c");
+
+        // Measured directly from crafts/nova_c/model/model.gltf top planar deck: 20.00 deg tilt around +X
+        let gltf_normal = [0.0_f64, -0.34202014, 0.93969262];
+
+        // 1) Collider OBB normal agrees with model.gltf within < 2 deg
+        let pv_prim = pkg
+            .collider
+            .primitives
+            .iter()
+            .find(|p| p.part_id == "solar_array_top")
+            .expect("solar_array_top collider primitive");
+        let obb_n = match pv_prim.shape {
+            ColliderShape::Box { rot_deg, .. } => box_normal_body(rot_deg),
+            _ => panic!("solar_array_top must be an oriented Box"),
+        };
+        let obb_err_deg = (obb_n[0] * gltf_normal[0] + obb_n[1] * gltf_normal[1] + obb_n[2] * gltf_normal[2])
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees();
+        assert!(obb_err_deg < 2.0, "OBB normal {obb_n:?} differs from model.gltf by {obb_err_deg:.2} deg");
+
+        // 2) systems.toml sp_top normal_body agrees with model.gltf within < 2 deg
+        let sp_top = pkg
+            .systems
+            .solar_panels
+            .iter()
+            .find(|p| p.id == "sp_top")
+            .expect("sp_top in systems.toml");
+        let sys_n = normalize3(sp_top.normal_body, [0.0, 0.0, 1.0]);
+        let sys_err_deg = (sys_n[0] * gltf_normal[0] + sys_n[1] * gltf_normal[1] + sys_n[2] * gltf_normal[2])
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees();
+        assert!(sys_err_deg < 2.0, "systems.toml sp_top normal {sys_n:?} differs by {sys_err_deg:.2} deg");
+
+        // 3) Peak simulated solar power on sp_top tracks the tilted sun vector, NOT zenith [0, 0, +1]
+        let p_tilted = (sys_n[0] * gltf_normal[0] + sys_n[1] * gltf_normal[1] + sys_n[2] * gltf_normal[2]).max(0.0)
+            * sp_top.area_m2
+            * sp_top.efficiency
+            * 1361.0;
+        let p_zenith = sys_n[2].max(0.0) * sp_top.area_m2 * sp_top.efficiency * 1361.0;
+        assert!(
+            p_tilted > p_zenith * 1.05,
+            "tilted sun power ({p_tilted:.1} W) must exceed zenith power ({p_zenith:.1} W)"
+        );
+    }
+
+    #[test]
+    fn appendages_and_tilted_obb_collide_zero_alloc_under_1ms() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crafts");
+        let pkg = CraftPackage::load_from_dir(&root.join("nova_c")).expect("load nova_c");
+        assert_eq!(pkg.collider.primitives.len(), 25);
+        let rt = CompoundColliderRuntime::compile(&pkg.collider);
+        let params = RegolithContactParams::default();
+
+        // Boulder positioned to strike the protruding fixed HGA appendage (c462)
+        let hga_boulder = BoulderCollider {
+            base_enu_m: [0.30, -0.78, 3.05],
+            radius_m: 0.45,
+            full_height_m: 0.70,
+            embed_frac: 0.20,
+        };
+        let mut st = LanderContactState::nova_c_dry([0.0, 0.0, 2.08], [0.0, -1.2, -0.5]);
+        let rep_app = rt.step_compound_contact(&mut st, |_, _| 0.0, &[hga_boulder], 0.0, 0.0, &params, 0.005);
+        assert!(
+            rep_app.active_events().iter().any(|e| e.category == ColliderPartCategory::Appendage),
+            "expected appendage (HGA) boulder contact"
+        );
+
+        // Inverted tip-over onto tilted top solar array OBB
+        let mut inv = LanderContactState::nova_c_dry([0.0, 0.0, 2.15], [0.0, 0.0, -1.5]);
+        inv.quat = [0.0, 1.0, 0.0, 0.0]; // 180 deg pitch
+        let rep_pv = rt.step_compound_contact(&mut inv, |_, _| 0.0, &[], 0.0, 0.0, &params, 0.005);
+        assert!(
+            rep_pv.active_events().iter().any(|e| e.category == ColliderPartCategory::SolarArray),
+            "expected tilted top solar OBB terrain contact"
+        );
+
+        // 200 Hz zero-alloc timing benchmark across 25 primitives
+        let mut times_us = [0.0_f64; 100];
+        for k in 0..100 {
+            let mut s = LanderContactState::nova_c_dry([0.0, 0.0, 2.06], [0.0, 0.0, -0.8]);
+            let t0 = Instant::now();
+            let _ = rt.step_compound_contact(&mut s, |_, _| 0.0, &[hga_boulder], 0.08, -0.04, &params, 0.005);
+            times_us[k] = t0.elapsed().as_secs_f64() * 1e6;
+        }
+        times_us.sort_by(|a, b| a.total_cmp(b));
+        let p95_us = times_us[94];
+        println!("Stage 3f compound collider (25 prims): p95 = {p95_us:.2} us @ 200 Hz");
+        assert!(p95_us < 1000.0, "p95={p95_us:.2} us must be << 1000 us");
     }
 }
