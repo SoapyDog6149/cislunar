@@ -326,8 +326,8 @@ fn build_live_pose(
     prv_vent_intensity: f32,
     bus_power_level: f32,
     beacon_enabled: bool,
-            rolses_enabled: false,
-            rolses_deploy_frac: 0.0,
+    rolses_enabled: bool,
+    rolses_deploy_frac: f32,
     sess: &LookdevSession,
 ) -> LiveSimLanderPose {
     let (body_east, body_north, body_up) = pose_basis_from_quat(telem.quat_body_to_mci);
@@ -363,6 +363,8 @@ fn build_live_pose(
         prv_vent_intensity,
         bus_power_level,
         beacon_enabled,
+        rolses_enabled,
+        rolses_deploy_frac,
     }
 }
 
@@ -938,6 +940,8 @@ impl LiveFlightSession {
             prv_vent_intensity,
             bus_power_level,
             false,
+            false,
+            0.0,
             &self.session,
         );
         let ground_r_at_dir = |up: DVec3| -> f64 {
@@ -1372,6 +1376,8 @@ impl RealScenarioLoader {
                     0.0,
                     1.0,
                     false,
+                    false,
+                    0.0,
                     &sess,
                 );
                 let init_cg = sim.vehicle_systems().map(|s| s.mass_ledger.cg_body_m).unwrap_or([0.0; 3]);
