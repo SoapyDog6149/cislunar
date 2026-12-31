@@ -31,3 +31,7 @@ settings.toml
 *.key
 *credentials*.json
 *token*.json
+
+# Local benchmark and test run logs (mirrored to Google Drive, never committed)
+/logs/
+phase11_rtx3060_bench/
