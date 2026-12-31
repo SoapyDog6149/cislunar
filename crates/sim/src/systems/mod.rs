@@ -909,10 +909,16 @@ impl VehicleSystemsState {
         let fc_frame = crate::flight_computer::FlightTelemetryFrame {
             phase_tag: if ext.landed_contacts > 0 {
                 "landed".to_owned()
+            } else if let Some(tag) = ext.sim_phase_tag {
+                if tag == "landed_rest" {
+                    "landed".to_owned()
+                } else {
+                    tag.to_owned()
+                }
             } else if inp.main_throttle > 0.02 {
                 "powered".to_owned()
             } else {
-                "coast".to_owned()
+                "orbit".to_owned()
             },
             hat_m: inp.alt_agl_m,
             v_vert_mps: 0.0,

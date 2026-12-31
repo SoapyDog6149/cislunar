@@ -20,8 +20,8 @@ use sim::systems::hardware::{
 use crate::flight::LiveFlightSession;
 
 const TEXT_HI: Color32 = Color32::from_rgb(232, 234, 236);
-const TEXT_MID: Color32 = Color32::from_rgb(174, 178, 184);
-const TEXT_DIM: Color32 = Color32::from_rgb(122, 126, 132);
+const TEXT_MID: Color32 = Color32::from_rgb(204, 210, 218);
+const TEXT_DIM: Color32 = Color32::from_rgb(168, 174, 184);
 const ACCENT_ICE: Color32 = Color32::from_rgb(156, 200, 232);
 const ACCENT_OK: Color32 = Color32::from_rgb(120, 204, 142);
 const ACCENT_WARN: Color32 = Color32::from_rgb(230, 174, 78);

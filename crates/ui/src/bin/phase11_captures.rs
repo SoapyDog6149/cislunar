@@ -636,6 +636,159 @@ fn main() {
     let mut frame_ms: Vec<f64> = Vec::new();
     let mut timing_log = String::new();
 
+    // ── Shot 01: Earth v3 Close-up + Apollo 8 Earthrise Horizon (1080p) ────────────────
+    {
+        let jd = julian_day_utc(2026, 1, 17, 0, 0, 0.0);
+        flight.session.runtime_settings.epoch_jd_utc = Some(jd);
+        let make_req = || render::LookdevRequest {
+            assets_root: Path::new("assets"),
+            out_png: None,
+            width: phys_w,
+            height: phys_h,
+            backend: render::GraphicsBackend::default(),
+            tier_selection: render::TierSelection::Manual,
+            manual_tier: render::QualityTier::High,
+            terrain_stride: 1,
+            view: render::LookdevView::EarthLimb,
+            camera_override: None,
+            live_sim_pose: None,
+        };
+        unsafe { std::env::set_var("NOVA_EARTH_AIM", "0"); }
+        unsafe { std::env::set_var("NOVA_EARTH_FOVY", "20.0"); }
+        let t0 = Instant::now();
+        let horizon_rgba = flight.session.render_frame(make_req()).expect("Earth horizon").rgba;
+        frame_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+        unsafe { std::env::set_var("NOVA_EARTH_AIM", "1"); }
+        unsafe { std::env::set_var("NOVA_EARTH_FOVY", "4.2"); }
+        let t1 = Instant::now();
+        let close_rgba = flight.session.render_frame(make_req()).expect("Earth close-up").rgba;
+        let dt_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        frame_ms.push(dt_ms);
+        unsafe { std::env::remove_var("NOVA_EARTH_AIM"); }
+        unsafe { std::env::remove_var("NOVA_EARTH_FOVY"); }
+
+        let mut pair = vec![0u8; (phys_w * phys_h * 4) as usize];
+        let half_w = (phys_w / 2) as usize;
+        for y in 0..phys_h as usize {
+            for x in 0..half_w {
+                let sx = x + half_w / 2;
+                let si = (y * phys_w as usize + sx) * 4;
+                let di_l = (y * phys_w as usize + x) * 4;
+                let di_r = (y * phys_w as usize + (x + half_w)) * 4;
+                pair[di_l..di_l + 4].copy_from_slice(&close_rgba[si..si + 4]);
+                pair[di_r..di_r + 4].copy_from_slice(&horizon_rgba[si..si + 4]);
+            }
+        }
+        for y in 0..phys_h as usize {
+            for dx in 0..2 {
+                let di = (y * phys_w as usize + (half_w + dx)) * 4;
+                pair[di..di + 4].copy_from_slice(&[74, 78, 84, 255]);
+            }
+        }
+        let pair_tex = ctx.load_texture(
+            "earth_v3_pair",
+            egui::ColorImage::from_rgba_unmultiplied([phys_w as usize, phys_h as usize], &pair),
+            egui::TextureOptions::LINEAR,
+        );
+        run_egui_capture(&ctx, &mut textures, phys_w, phys_h, ppp, &out_dir.join("01_earth_v3_closeup_and_earthrise_1080p.png"), |_ctx, ui| {
+            let r = ui.max_rect();
+            ui.painter().image(pair_tex.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            let src_tag = if Path::new("assets/earth/albedo_8k.bc7").is_file() && Path::new("assets/earth/clouds_8k.bc4").is_file() {
+                "REAL_ASSETS_8K"
+            } else {
+                "PROCEDURAL_FALLBACK"
+            };
+            ui.painter().text(Pos2::new(16.0, 18.0), egui::Align2::LEFT_CENTER, format!("PHASE 11d EARTH v3 - CLOSE-UP [{src_tag} | TAMED SHELF | CIRRUS PARALLAX | EXP(-TAU_SUN)]"), egui::FontId::monospace(10.0), Color32::from_rgb(232, 234, 236));
+            ui.painter().text(Pos2::new(r.center().x + 16.0, 18.0), egui::Align2::LEFT_CENTER, "PHASE 11d APOLLO 8 EARTHRISE HORIZON (HORIZONTAL LUNAR LIMB + RISING EARTH)", egui::FontId::monospace(10.0), Color32::from_rgb(232, 234, 236));
+        });
+        timing_log.push_str(&format!("Shot 01 (Earth v3 Close-Up + Earthrise): close_ms={dt_ms:.1}\n"));
+    }
+
+    // ── Shot 01b: Earth v3 Terminator Audit — First Quarter (50%) + Thin Crescent (~15%) ──
+    {
+        // Scan Jan 2026 in 3-hour steps to find exact epochs for 50% illuminated (phase_cos ~ 0.0)
+        // and ~15% thin crescent (phase_cos ~ -0.70, illuminated fraction = (1 + phase_cos)/2 ~ 0.15).
+        let jd0 = julian_day_utc(2026, 1, 1, 0, 0, 0.0);
+        let mut best_q_jd = jd0;
+        let mut best_q_err = 1e9_f64;
+        let mut best_q_illum = 0.5_f64;
+        let mut best_c_jd = jd0;
+        let mut best_c_err = 1e9_f64;
+        let mut best_c_illum = 0.15_f64;
+        for step in 0..(30 * 8) {
+            let jd = jd0 + step as f64 * 0.125;
+            let sky = sim::ephemeris::lunar_sky(jd);
+            // From the Moon, camera-from-Earth direction is -earth_dir_mci
+            let phase_cos = -(sky.earth_dir[0] * sky.sun_dir[0] + sky.earth_dir[1] * sky.sun_dir[1] + sky.earth_dir[2] * sky.sun_dir[2]);
+            let illum = 0.5 * (1.0 + phase_cos);
+            let q_err = (illum - 0.50).abs();
+            if q_err < best_q_err {
+                best_q_err = q_err;
+                best_q_jd = jd;
+                best_q_illum = illum;
+            }
+            let c_err = (illum - 0.15).abs();
+            if c_err < best_c_err {
+                best_c_err = c_err;
+                best_c_jd = jd;
+                best_c_illum = illum;
+            }
+        }
+        let make_req = || render::LookdevRequest {
+            assets_root: Path::new("assets"),
+            out_png: None,
+            width: phys_w,
+            height: phys_h,
+            backend: render::GraphicsBackend::default(),
+            tier_selection: render::TierSelection::Manual,
+            manual_tier: render::QualityTier::High,
+            terrain_stride: 1,
+            view: render::LookdevView::EarthLimb,
+            camera_override: None,
+            live_sim_pose: None,
+        };
+        unsafe { std::env::set_var("NOVA_EARTH_AIM", "1"); }
+        unsafe { std::env::set_var("NOVA_EARTH_FOVY", "4.2"); }
+        flight.session.runtime_settings.epoch_jd_utc = Some(best_q_jd);
+        let q_rgba = flight.session.render_frame(make_req()).expect("Earth quarter").rgba;
+        flight.session.runtime_settings.epoch_jd_utc = Some(best_c_jd);
+        let c_rgba = flight.session.render_frame(make_req()).expect("Earth crescent").rgba;
+        unsafe { std::env::remove_var("NOVA_EARTH_AIM"); }
+        unsafe { std::env::remove_var("NOVA_EARTH_FOVY"); }
+
+        let mut pair = vec![0u8; (phys_w * phys_h * 4) as usize];
+        let half_w = (phys_w / 2) as usize;
+        for y in 0..phys_h as usize {
+            for x in 0..half_w {
+                let sx = x + half_w / 2;
+                let si = (y * phys_w as usize + sx) * 4;
+                let di_l = (y * phys_w as usize + x) * 4;
+                let di_r = (y * phys_w as usize + (x + half_w)) * 4;
+                pair[di_l..di_l + 4].copy_from_slice(&q_rgba[si..si + 4]);
+                pair[di_r..di_r + 4].copy_from_slice(&c_rgba[si..si + 4]);
+            }
+        }
+        for y in 0..phys_h as usize {
+            for dx in 0..2 {
+                let di = (y * phys_w as usize + (half_w + dx)) * 4;
+                pair[di..di + 4].copy_from_slice(&[74, 78, 84, 255]);
+            }
+        }
+        let term_tex = ctx.load_texture(
+            "earth_v3_term_pair",
+            egui::ColorImage::from_rgba_unmultiplied([phys_w as usize, phys_h as usize], &pair),
+            egui::TextureOptions::LINEAR,
+        );
+        run_egui_capture(&ctx, &mut textures, phys_w, phys_h, ppp, &out_dir.join("01b_earth_v3_quarter_and_crescent_terminator_1080p.png"), |_ctx, ui| {
+            let r = ui.max_rect();
+            ui.painter().image(term_tex.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            ui.painter().text(Pos2::new(16.0, 18.0), egui::Align2::LEFT_CENTER, format!("PHASE 11d EARTH v3 - FIRST QUARTER ({:.1}% ILLUM | ALT-OFFSET CLOUD TWILIGHT + RAYLEIGH/OZONE)", best_q_illum * 100.0), egui::FontId::monospace(10.0), Color32::from_rgb(232, 234, 236));
+            ui.painter().text(Pos2::new(r.center().x + 16.0, 18.0), egui::Align2::LEFT_CENTER, format!("PHASE 11d EARTH v3 - THIN CRESCENT ({:.1}% ILLUM | CIVIL TWILIGHT + NIGHTSIDE BLACK MARBLE)", best_c_illum * 100.0), egui::FontId::monospace(10.0), Color32::from_rgb(232, 234, 236));
+        });
+        timing_log.push_str(&format!("Shot 01b (Earth v3 Quarter {:.1}% + Crescent {:.1}%): OK\n", best_q_illum * 100.0, best_c_illum * 100.0));
+    }
+
     // ── Shot 2: Avionics & Bus Schematic + Pin-Level Fault Injection + Component Inspector ──
     {
         let nova_pkg = reg.get("nova_c_im3").expect("nova_c_im3").clone();
@@ -689,7 +842,7 @@ fn main() {
             id: v_id,
         });
         hud_state.avionics_schematic.fault_drawer_open = true;
-        run_egui_capture(&ctx, &mut textures, phys_w, phys_h, ppp, &out_dir.join("02_avionics_bus_schematic_fault_inspector_1080p.png"), |ctx, ui| {
+        run_egui_capture(&ctx, &mut textures, phys_w, phys_h, ppp, &out_dir.join("04_schematic_legible_1080p.png"), |ctx, ui| {
             let _ = hud::show(ctx, ui, &vehicle, &scenario, &mut flight, &mut hud_state, &mut live_settings, &mut viewport_tex);
         });
         timing_log.push_str(&format!("Shot 02 (Avionics & Bus Schematic + Fault Inspector): render_ms={dt_ms:.1}\n"));
@@ -812,13 +965,18 @@ fn main() {
         let vp = (MOON_MU_M3_S2 * (2.0 / rp - 1.0 / a)).sqrt();
         let (east, north, up) = enu_basis(0.0, 0.0);
         set_craft_state(&mut flight, [rp, 0.0, 0.0], [0.0, vp * 0.45, vp * 0.893], upright_quat(east, north, up), 100_000.0);
+        flight.sim.phase = PdiPhase::Orbit;
+        flight.paused = false;
+        flight.sim.advance_sim_s(0.05);
+        if let Some(sys) = flight.sim.vehicle_systems() {
+            assert_eq!(sys.flight_computer.current_situation, "ORBITAL COAST", "Map View orbital coast capture must report ORBITAL COAST");
+        }
 
         let mut hud_state = HudState::default();
         hud_state.windows_initialized = true;
         hud_state.map_view.active = true;
         hud_state.map_view.reset_framing(flight.current_telem().pos_mci, flight.current_telem().vel_mci, jd_map);
         hud_state.map_view.distance_m = 11_500_000.0;
-        hud_state.map_view.show_nrho_arc = true;
         hud_state.map_view.show_3sigma_ellipse = true;
         hud_state.map_view.place_maneuver_node(flight.current_telem().t_s + 650.0, [-32.5, 6.0, -4.0]);
         hud_state.win_orbit_info = true;
@@ -828,7 +986,7 @@ fn main() {
         flight.render_current_frame_now();
         let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
         frame_ms.push(dt_ms);
-        run_egui_capture(&ctx, &mut textures, phys_w, phys_h, ppp, &out_dir.join("04a_map_view_smooth_nrho_3sigma_1080p.png"), |ctx, ui| {
+        run_egui_capture(&ctx, &mut textures, phys_w, phys_h, ppp, &out_dir.join("02_map_view_clean_no_nrho_1080p.png"), |ctx, ui| {
             let _ = hud::show(ctx, ui, &vehicle, &scenario, &mut flight, &mut hud_state, &mut live_settings, &mut viewport_tex);
         });
         flight.map_camera_override = None;
@@ -867,7 +1025,7 @@ fn main() {
             sys.flight_computer.vintage_vm.dsky_verb = 16;
             sys.flight_computer.vintage_vm.dsky_noun = 68;
         }
-        run_egui_capture(&ctx, &mut textures, phys_w, phys_h, ppp, &out_dir.join("04b_virtual_cockpit_clean_iva_1080p.png"), |ctx, ui| {
+        run_egui_capture(&ctx, &mut textures, phys_w, phys_h, ppp, &out_dir.join("03_virtual_cockpit_sharp_window_1080p.png"), |ctx, ui| {
             let _ = hud::show(ctx, ui, &vehicle, &scenario, &mut flight, &mut hud_state, &mut live_settings, &mut viewport_tex);
         });
         flight.hide_exterior_mesh = false;

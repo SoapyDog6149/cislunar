@@ -489,6 +489,233 @@ fn elevation_to_tangent_normal(
     out
 }
 
+
+fn smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn sample_mask_bilinear(mask: &[u8], mw: u32, mh: u32, u: f32, v: f32) -> f32 {
+    let fx = u.rem_euclid(1.0) * mw as f32 - 0.5;
+    let fy = v.clamp(0.0, 1.0) * mh as f32 - 0.5;
+    let x0 = (fx.floor() as i32).rem_euclid(mw as i32) as u32;
+    let x1 = (x0 + 1) % mw;
+    let y0 = (fy.floor() as i32).clamp(0, mh as i32 - 1) as u32;
+    let y1 = (y0 + 1).min(mh - 1);
+    let tx = fx - fx.floor();
+    let ty = fy - fy.floor();
+    let s00 = mask[(y0 * mw + x0) as usize] as f32 / 255.0;
+    let s10 = mask[(y0 * mw + x1) as usize] as f32 / 255.0;
+    let s01 = mask[(y1 * mw + x0) as usize] as f32 / 255.0;
+    let s11 = mask[(y1 * mw + x1) as usize] as f32 / 255.0;
+    let a = s00 + (s10 - s00) * tx;
+    let b = s01 + (s11 - s01) * tx;
+    a + (b - a) * ty
+}
+
+/// Tame broad BMNG Topo+Bathy continental shelf collars (e.g. Gulf of Carpentaria 5.23x jump)
+/// strongly down toward uniform dark oceanic sapphire while preserving true shallow coral reefs
+/// / atolls (Great Barrier Reef, Bahamas) and bright polar sea ice.
+fn tame_bmng_shelf_bathymetry(
+    albedo: &mut ImageBuffer<Rgba<u8>, Vec<u8>>,
+    land_mask_4k: &[u8],
+    mw: u32,
+    mh: u32,
+) {
+    let (w, h) = albedo.dimensions();
+    let raw = albedo.as_mut();
+    for y in 0..h {
+        let v = (y as f32 + 0.5) / h as f32;
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let land_w = sample_mask_bilinear(land_mask_4k, mw, mh, u, v);
+            let ocean_w = (1.0 - land_w).clamp(0.0, 1.0);
+            if ocean_w < 0.01 {
+                continue;
+            }
+            let idx = ((y * w + x) * 4) as usize;
+            let r = raw[idx] as f32;
+            let g = raw[idx + 1] as f32;
+            let b = raw[idx + 2] as f32;
+
+            // Preserve bright polar sea ice (high neutral luminance)
+            let min_c = r.min(g).min(b);
+            let ice_preserve = smoothstep_f32(115.0, 168.0, min_c);
+
+            // Preserve true shallow coral reefs/atolls (turquoise high G/B chroma + bright green)
+            let gb_ratio = g / b.max(1.0);
+            let reef_preserve = smoothstep_f32(0.70, 0.86, gb_ratio) * smoothstep_f32(84.0, 132.0, g);
+
+            let preserve = ice_preserve.max(reef_preserve).clamp(0.0, 1.0);
+            let tame_w = ocean_w * (1.0 - preserve) * 0.92;
+
+            // Compress bright shelf collars down toward physical dark oceanic sapphire while
+            // retaining subtle mid-ocean ridge & abyssal bathymetry variation.
+            let target_r = 3.2 + 0.11 * r;
+            let target_g = 9.2 + 0.13 * g;
+            let target_b = 28.5 + 0.18 * b;
+
+            let nr = r + (target_r - r) * tame_w;
+            let ng = g + (target_g - g) * tame_w;
+            let nb = b + (target_b - b) * tame_w;
+
+            raw[idx] = nr.clamp(0.0, 255.0).round() as u8;
+            raw[idx + 1] = ng.clamp(0.0, 255.0).round() as u8;
+            raw[idx + 2] = nb.clamp(0.0, 255.0).round() as u8;
+        }
+    }
+}
+
+/// Scrub faint coastline residual/noise over clear land (e.g. central Australia 8-100 DN bleed)
+/// using land_water_mask + local neighborhood coherence soft-knee, and soften extreme >40 DN/px
+/// cloud-edge steps slightly without introducing hard cutouts.
+fn scrub_and_soften_clouds(
+    gray: &mut [u8],
+    w: u32,
+    h: u32,
+    land_mask_4k: Option<&[u8]>,
+    mw: u32,
+    mh: u32,
+) {
+    let wi = w as usize;
+    let hi = h as usize;
+    let mut f = vec![0.0f32; wi * hi];
+    for i in 0..wi * hi {
+        f[i] = gray[i] as f32 / 255.0;
+    }
+
+    // 1. Separable 9-tap box average for local synoptic coherence (distinguishes real cloud decks from coastline speckle).
+    let mut tmp = vec![0.0f32; wi * hi];
+    for y in 0..hi {
+        let row = y * wi;
+        for x in 0..wi {
+            let mut acc = 0.0f32;
+            for d in -4i32..=4i32 {
+                let sx = (x as i32 + d).rem_euclid(wi as i32) as usize;
+                acc += f[row + sx];
+            }
+            tmp[row + x] = acc / 9.0;
+        }
+    }
+    let mut local_mean = vec![0.0f32; wi * hi];
+    for y in 0..hi {
+        for x in 0..wi {
+            let mut acc = 0.0f32;
+            for d in -4i32..=4i32 {
+                let sy = (y as i32 + d).clamp(0, hi as i32 - 1) as usize;
+                acc += tmp[sy * wi + x];
+            }
+            local_mean[y * wi + x] = acc / 9.0;
+        }
+    }
+
+    // 2. Soft-knee despeckle over clear land using land_water_mask.
+    if let Some(mask) = land_mask_4k {
+        for y in 0..hi {
+            let v = (y as f32 + 0.5) / h as f32;
+            for x in 0..wi {
+                let u = (x as f32 + 0.5) / w as f32;
+                let land_w = sample_mask_bilinear(mask, mw, mh, u, v);
+                if land_w < 0.05 {
+                    continue;
+                }
+                let idx = y * wi + x;
+                let val = f[idx];
+                let mean = local_mean[idx];
+                // Real broad cloud decks have high local coherence; faint desert/coastline bleed has low mean & low val.
+                let coh = smoothstep_f32(0.06, 0.24, mean);
+                let knee = smoothstep_f32(0.06, 0.22, val);
+                let keep = (0.18 + 0.82 * coh) * knee;
+                let mut cleaned = val * (1.0 + (keep - 1.0) * land_w);
+                // Smoothly taper residual sub-5 DN land noise to 0 without hard thresholding.
+                cleaned *= smoothstep_f32(0.012, 0.036, cleaned);
+                f[idx] = cleaned;
+            }
+        }
+    }
+
+    // 3. Two-pass 5-tap Gaussian softening blended strongly on steep edges to cut >40 DN/px hard steps while preserving cores.
+    const K: [f32; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625];
+    let mut blur = f.clone();
+    for _pass in 0..2 {
+        for y in 0..hi {
+            let row = y * wi;
+            for x in 0..wi {
+                let mut s = 0.0f32;
+                for d in -2i32..=2i32 {
+                    let sx = (x as i32 + d).rem_euclid(wi as i32) as usize;
+                    s += blur[row + sx] * K[(d + 2) as usize];
+                }
+                tmp[row + x] = s;
+            }
+        }
+        for y in 0..hi {
+            for x in 0..wi {
+                let mut s = 0.0f32;
+                for d in -2i32..=2i32 {
+                    let sy = (y as i32 + d).clamp(0, hi as i32 - 1) as usize;
+                    s += tmp[sy * wi + x] * K[(d + 2) as usize];
+                }
+                blur[y * wi + x] = s;
+            }
+        }
+    }
+
+    for y in 0..hi {
+        let row = y * wi;
+        let ym = y.saturating_sub(1) * wi;
+        let yp = (y + 1).min(hi - 1) * wi;
+        for x in 0..wi {
+            let idx = row + x;
+            let xm = if x == 0 { wi - 1 } else { x - 1 };
+            let xp = if x + 1 == wi { 0 } else { x + 1 };
+            let gx = (f[row + xp] - f[row + xm]).abs() * 0.5;
+            let gy = (f[yp + x] - f[ym + x]).abs() * 0.5;
+            let grad_dn = gx.hypot(gy) * 255.0;
+            // Universal gentle feather (0.55) + strong softening (0.98) on steep >18 DN/px steps.
+            let edge_w = 0.55 + 0.43 * smoothstep_f32(14.0, 34.0, grad_dn);
+            let out_v = f[idx] + (blur[idx] - f[idx]) * edge_w;
+            gray[idx] = (out_v * 255.0).clamp(0.0, 255.0).round() as u8;
+        }
+    }
+}
+
+fn save_australia_crop_rgba(img: &ImageBuffer<Rgba<u8>, Vec<u8>>, out_path: &Path) -> Result<(), String> {
+    let (w, h) = img.dimensions();
+    // 100E..165E => u in [(100+180)/360, (165+180)/360] = [0.7778, 0.9583]
+    // 0S..45S    => v in [90/180, 135/180] = [0.50, 0.75]
+    let x0 = ((w as f32) * (280.0 / 360.0)).round() as u32;
+    let x1 = ((w as f32) * (345.0 / 360.0)).round() as u32;
+    let y0 = h / 2;
+    let y1 = (h * 3) / 4;
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    let mut crop = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(cw, ch);
+    for y in 0..ch {
+        for x in 0..cw {
+            crop.put_pixel(x, y, *img.get_pixel(x0 + x, y0 + y));
+        }
+    }
+    crop.save(out_path).map_err(|e| format!("{}: {e}", out_path.display()))
+}
+
+fn save_australia_crop_gray(gray: &[u8], w: u32, h: u32, out_path: &Path) -> Result<(), String> {
+    let x0 = ((w as f32) * (280.0 / 360.0)).round() as u32;
+    let x1 = ((w as f32) * (345.0 / 360.0)).round() as u32;
+    let y0 = h / 2;
+    let y1 = (h * 3) / 4;
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    let mut crop = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(cw, ch);
+    for y in 0..ch {
+        for x in 0..cw {
+            let v = gray[((y0 + y) * w + (x0 + x)) as usize];
+            crop.put_pixel(x, y, Rgba([v, v, v, 255]));
+        }
+    }
+    crop.save(out_path).map_err(|e| format!("{}: {e}", out_path.display()))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut albedo_in: Option<PathBuf> = None;
@@ -587,7 +814,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    // Keep albedo 4K copy for polar ice normal attenuation before consuming albedo.
+    if let Some(ref mask) = derived_land_mask_4k {
+        tame_bmng_shelf_bathymetry(&mut albedo, mask, mw, mh);
+    }
+    if let Ok(crop_dir) = std::env::var("NOVA_EARTH_DUMP_CROPS_DIR") {
+        let dir = PathBuf::from(crop_dir);
+        let _ = fs::create_dir_all(&dir);
+        let _ = save_australia_crop_rgba(&albedo, &dir.join("albedo_australia_crop.png"));
+    }
+
+        // Keep albedo 4K copy for polar ice normal attenuation before consuming albedo.
     let albedo_4k_ref = if use_bc && elev_in.is_some() {
         Some(image::imageops::resize(&albedo, TARGET_NORMAL_BC_W, TARGET_NORMAL_BC_H, FilterType::Triangle))
     } else {
@@ -633,6 +869,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Preserve continuous soft edges and roll off clipped core slightly so cloud deck keeps volume.
                 let soft = (l.powf(1.06) * 248.0).clamp(0.0, 255.0).round() as u8;
                 gray.push(soft);
+            }
+            scrub_and_soften_clouds(&mut gray, cw, ch, derived_land_mask_4k.as_deref(), mw, mh);
+            if let Ok(crop_dir) = std::env::var("NOVA_EARTH_DUMP_CROPS_DIR") {
+                let dir = PathBuf::from(crop_dir);
+                let _ = fs::create_dir_all(&dir);
+                let _ = save_australia_crop_gray(&gray, cw, ch, &dir.join("clouds_australia_crop.png"));
             }
             let out_bc4 = out_dir.join("clouds_8k.bc4");
             let bytes = write_ebck_bc4(&out_bc4, cw, ch, gray)?;

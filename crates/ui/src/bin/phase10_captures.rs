@@ -586,7 +586,6 @@ fn main() {
         hud_state.map_view.active = true;
         hud_state.map_view.reset_framing(flight.current_telem().pos_mci, flight.current_telem().vel_mci, jd_map);
         hud_state.map_view.distance_m = 11_500_000.0;
-        hud_state.map_view.show_nrho_arc = true;
         hud_state.map_view.show_3sigma_ellipse = true;
         hud_state.map_view.place_maneuver_node(flight.current_telem().t_s + 650.0, [-32.5, 6.0, -4.0]);
         hud_state.win_orbit_info = true;

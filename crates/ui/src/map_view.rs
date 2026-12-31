@@ -13,7 +13,6 @@ use sim::constants::MOON_RADIUS_M;
 use sim::constants::MOON_MU_M3_S2;
 use sim::maneuver::{evaluate_maneuver_node, pnr_basis, ManeuverNode, ManeuverPreview, SoiCrossing};
 use sim::monte_carlo::{run_monte_carlo, MonteCarloConfig, MonteCarloSummary};
-use sim::nbody::{cr3bp_to_mci, step_cr3bp_rk4, OrbitProfilePreset, MU_EARTH_MOON};
 use sim::orbit::{full_orbital_elements, propagate_kepler, sample_orbit_trajectory, FullOrbitalElements};
 
 /// Focus target for the Map View orbital camera.
@@ -74,10 +73,6 @@ pub struct MapViewState {
     pub show_3sigma_ellipse: bool,
     /// Phase 10: Cached or JSON-loaded `3σ` landing dispersal summary.
     pub mc_summary: Option<MonteCarloSummary>,
-    /// Phase 10: Toggleable Gateway L2 9:2 NRHO / Halo reference arc overlay.
-    pub show_nrho_arc: bool,
-    /// Phase 10: Selected NRHO / Halo reference preset.
-    pub nrho_preset: OrbitProfilePreset,
 }
 
 impl Default for MapViewState {
@@ -98,8 +93,6 @@ impl Default for MapViewState {
             dragging_handle: None,
             show_3sigma_ellipse: false,
             mc_summary: None,
-            show_nrho_arc: false,
-            nrho_preset: OrbitProfilePreset::L2Southern9To2Nrho,
         }
     }
 }
@@ -642,12 +635,12 @@ pub fn paint_map_overlay(
                 let col = Color32::from_rgba_unmultiplied(92, 206, 244, a);
                 draw_apsis_pin(&p, sp, "Ap", col);
                 let detail = format!("{}  {}", fmt_map_alt(elems.apoapsis_alt_m), fmt_map_eta(elems.time_to_ap_s));
-                // Push Ap badge radially outward away from Moon center so it stays off the bright limb.
+                // Push Ap badge well outward away from Moon center so it stays cleanly off the bright right limb.
                 let rad = (sp - moon_center_2d).normalized();
                 let pref = if rad.length_sq() > 0.25 {
-                    Vec2::new(rad.x * 26.0, rad.y * 22.0 - 8.0)
+                    Vec2::new(rad.x * 46.0 + 10.0, rad.y * 30.0 - 12.0)
                 } else {
-                    Vec2::new(16.0, -20.0)
+                    Vec2::new(28.0, -24.0)
                 };
                 draw_map_badge_avoid(&p, &mut placed_badges, viewport, sp, pref, "Ap", &detail, col, occ);
             }
@@ -664,7 +657,7 @@ pub fn paint_map_overlay(
                     let col = Color32::from_rgba_unmultiplied(158, 224, 96, a);
                     draw_apsis_pin(&p, sp, "Pe", col);
                     let detail = format!("{}  {}", fmt_map_alt(elems.periapsis_alt_m), fmt_map_eta(elems.time_to_pe_s));
-                    draw_map_badge_avoid(&p, &mut placed_badges, viewport, sp, Vec2::new(14.0, 14.0), "Pe", &detail, col, occ);
+                    draw_map_badge_avoid(&p, &mut placed_badges, viewport, sp, Vec2::new(-126.0, 20.0), "Pe", &detail, col, occ);
                 }
             }
         }
@@ -709,48 +702,10 @@ pub fn paint_map_overlay(
                     }
                 }
             }
-            draw_map_badge_avoid(&p, &mut placed_badges, viewport, sp, Vec2::new(14.0, -26.0), "NOVA-C", &fmt_map_alt(craft3.length() - MOON_RADIUS_M), ring, craft_occ);
+            draw_map_badge_avoid(&p, &mut placed_badges, viewport, sp, Vec2::new(18.0, -34.0), "NOVA-C", &fmt_map_alt(craft3.length() - MOON_RADIUS_M), ring, craft_occ);
         }
     }
 
-
-    // 8. Phase 10/11: High-density smooth Gateway L2 9:2 NRHO / Halo reference arc overlay.
-    if map_state.show_nrho_arc {
-        let (s0, period_tu) = map_state.nrho_preset.cr3bp_initial_state();
-        let steps = 512usize;
-        let dt_tu = period_tu / steps as f64;
-        let mut s_cur = s0;
-        let mut nrho_pts: Vec<Pos2> = Vec::with_capacity(steps + 1);
-        for _ in 0..=steps {
-            let (r_mci, _) = cr3bp_to_mci(s_cur, MU_EARTH_MOON);
-            let p3 = DVec3::from_array(r_mci);
-            if let Some((sp, _)) = basis.project(p3, viewport) {
-                nrho_pts.push(sp);
-            }
-            s_cur = step_cr3bp_rk4(s_cur, dt_tu, MU_EARTH_MOON);
-        }
-        let nrho_col = Color32::from_rgba_unmultiplied(178, 152, 244, 205);
-        for pair in nrho_pts.windows(2) {
-            if (viewport.expand(40.0).contains(pair[0]) || viewport.expand(40.0).contains(pair[1]))
-                && pair[0].distance_sq(pair[1]) < 40_000.0
-            {
-                p.line_segment([pair[0], pair[1]], Stroke::new(1.7, nrho_col));
-            }
-        }
-        if let Some(lbl_pt) = nrho_pts.iter().find(|pt| pt.x > viewport.left() + 80.0 && pt.x < viewport.right() - 220.0 && pt.y > viewport.top() + 130.0 && pt.y < viewport.center().y - 40.0).or_else(|| nrho_pts.iter().find(|pt| viewport.shrink(48.0).contains(**pt))) {
-            draw_map_badge_avoid(
-                &p,
-                &mut placed_badges,
-                viewport,
-                *lbl_pt,
-                Vec2::new(12.0, -14.0),
-                "NRHO",
-                map_state.nrho_preset.label(),
-                nrho_col,
-                false,
-            );
-        }
-    }
 
     // 9. Phase 10/11: Toggleable Monte Carlo 3-sigma landing ellipse overlay.
     if map_state.show_3sigma_ellipse {
@@ -1026,7 +981,7 @@ fn draw_map_badge_avoid(
             (anchor.y + off.y).clamp(safe.top(), (safe.bottom() - h).max(safe.top())),
         );
         let cand = Rect::from_min_size(pos, Vec2::new(w, h));
-        if !placed.iter().any(|r| r.expand(3.0).intersects(cand)) {
+        if !placed.iter().any(|r| r.expand(6.0).intersects(cand)) {
             chosen = cand;
             break;
         }
@@ -1231,9 +1186,6 @@ pub fn draw_map_controls_bar(
                         }
                         if mini_map_btn(ui, "3σ Ellipse", map_state.show_3sigma_ellipse, 66.0).clicked() {
                             map_state.show_3sigma_ellipse = !map_state.show_3sigma_ellipse;
-                        }
-                        if mini_map_btn(ui, "NRHO Arc", map_state.show_nrho_arc, 62.0).clicked() {
-                            map_state.show_nrho_arc = !map_state.show_nrho_arc;
                         }
                     });
                 });

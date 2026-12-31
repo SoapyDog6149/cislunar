@@ -7,7 +7,7 @@
 #     --elevation /tmp/gebco_08_rev_elev_21600x10800.jpg \
 #     --nightlights /tmp/BlackMarble_2016_3km.jpg \
 #     --format bc --out assets/earth
-# Runtime GPU VRAM total: 81.33 MiB (strictly <= 90.00 MiB cap)
+# Runtime GPU VRAM total: 82.67 MiB (strictly <= 90.00 MiB cap)
 
 [pack]
 format = "EBCK_BC7_BC5_BC4"
@@ -16,7 +16,7 @@ clouds_resolution = "8192x4096"
 normal_resolution = "4096x2048"
 mask_resolution = "4096x2048"
 nightlights_resolution = "2048x1024"
-total_vram_mib = 81.33
+total_vram_mib = 82.67
 vram_cap_mib = 90.00
 source_tag = "REAL_ASSETS"
 
@@ -26,7 +26,7 @@ wgpu_format = "Bc7RgbaUnormSrgb"
 dimensions = "8192x4096"
 bytes = 44739324
 vram_mib = 42.67
-sha256 = "4c34d89c7befab86a4139225d7fdb5b1fd6e365dddb836e6fd491a8509f15e78"
+sha256 = "ab680920bca9bf362aa48a70face44efbfb905f2e68a46eb507add3da9e557b1"
 channels = "RGB=NASA BMNG January 2004 Topography+Bathymetry (21600x10800 -> Lanczos 8192x4096, 0/360 wrap feathered, NO flat-ocean paint-over)"
 
 [[outputs]]
@@ -35,7 +35,7 @@ wgpu_format = "Bc4RUnorm"
 dimensions = "8192x4096"
 bytes = 22369668
 vram_mib = 21.33
-sha256 = "cf954a6201bdffd941b4cb23d09b06cfe603f433f798bfa1dbc477159c67c055"
+sha256 = "300d59ce9deb611498a92bc1ccc2013bb67d424dfed9de3608f38adf22ac22b9"
 channels = "R=Seamless NASA Blue Marble global cloud optical density (8192x4096, 0/360 wrap feathered, zero VIIRS orbital swath seams)"
 
 [[outputs]]
@@ -44,7 +44,7 @@ wgpu_format = "Bc5RgUnorm"
 dimensions = "4096x2048"
 bytes = 11184904
 vram_mib = 10.67
-sha256 = "21de80ea65ea8f780f6b0d0aeb1e5c988f5a2940b099ad56579b88e01ad78f05"
+sha256 = "5f219cf6fda3511224a0d4f7c58df7c24c9c5511909d99fe0a66b55a8d7a953e"
 channels = "RG=Tangent-space land normal from 5-tap Gaussian pre-smoothed NASA GEBCO_08 21600x10800 elevation (0.0 over ocean, 0.14x over polar ice)"
 
 [[outputs]]
@@ -64,6 +64,14 @@ bytes = 1398120
 vram_mib = 1.33
 sha256 = "4a2c75e2908ff1b4113030bf9c65fcf0b14f8c5746bb92e330a02759ace71925"
 channels = "R=NASA Black Marble 2016 VIIRS DNB city lights (13500x6750 -> 2048x1024, strictly masked to land)"
+
+[[outputs]]
+file = "runtime:cirrus_parallax_1024"
+wgpu_format = "R8Unorm"
+dimensions = "1024x1024"
+bytes = 1398101
+vram_mib = 1.33
+channels = "R=Seamless tileable 1024x1024 drifting upper-altitude (~12.5 km) wispy cirrus parallax layer (synthesized deterministically at Earth renderer init)"
 
 [[sources]]
 id = "nasa_bmng_jan_topo_bathy_21600"

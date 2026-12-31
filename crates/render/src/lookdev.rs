@@ -3223,11 +3223,15 @@ impl LookdevSession {
         let is_llo_parity = matches!(req.view, LookdevView::LowLunarOrbit)
             && req.camera_override.is_none()
             && req.live_sim_pose.is_none();
-        let geo_u = if is_llo_parity {
+        let mut geo_u = if is_llo_parity {
             crate::geo_detail::GeoDetailUniforms::legacy_llo_parity()
         } else {
             crate::geo_detail::GeoDetailUniforms::hdr_for_settings(&settings)
         };
+        if !is_llo_parity && self.hide_exterior_mesh {
+            // Tighten mip sharpness inside IVA Virtual Cockpit exterior window camera so low-altitude ground stays crisp.
+            geo_u.params0[3] = (geo_u.params0[3] - 0.35).clamp(-0.85, 0.0);
+        }
         self.geo_detail.update_uniforms(queue, &geo_u);
 
         let (sky, _sky_label) = if !is_llo_parity {
@@ -4190,7 +4194,7 @@ impl LookdevSession {
                                 let collar_density = if is_llo_parity {
                                     1.0
                                 } else {
-                                    settings.collar_density_scale * self.runtime_settings.terrain_lod_scale
+                                    settings.collar_density_scale * self.runtime_settings.terrain_lod_scale * if self.hide_exterior_mesh { 1.25 } else { 1.0 }
                                 };
                                 std::thread::spawn(move || {
                                     let levels = tier.scaled_levels(collar_density);
@@ -4249,7 +4253,7 @@ impl LookdevSession {
                             let collar_density = if is_llo_parity {
                                 1.0
                             } else {
-                                settings.collar_density_scale * self.runtime_settings.terrain_lod_scale
+                                settings.collar_density_scale * self.runtime_settings.terrain_lod_scale * if self.hide_exterior_mesh { 1.25 } else { 1.0 }
                             };
                             let levels = tier.scaled_levels(collar_density);
                             let (mut collar_mesh, mut pos64, tj) =

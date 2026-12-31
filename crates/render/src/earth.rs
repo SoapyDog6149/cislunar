@@ -644,6 +644,142 @@ fn enrich_satellite_clouds(rgba: &mut [u8], w: u32, h: u32, land_mask: &[u8]) {
 }
 
 /// Upload RGBA8 equirectangular texture with full mip chain.
+
+/// Estimate total GPU VRAM bytes for an R8Unorm texture with a full mip chain.
+pub fn r8_mipchain_bytes(w: u32, h: u32) -> usize {
+    let mut total = 0usize;
+    let mut mw = w.max(1) as usize;
+    let mut mh = h.max(1) as usize;
+    loop {
+        total += mw * mh;
+        if mw == 1 && mh == 1 {
+            break;
+        }
+        mw = (mw / 2).max(1);
+        mh = (mh / 2).max(1);
+    }
+    total
+}
+
+fn tileable_hash2(ix: i32, iy: i32, px: i32, py: i32) -> f32 {
+    let x = ix.rem_euclid(px) as u32;
+    let y = iy.rem_euclid(py) as u32;
+    let mut h = x.wrapping_mul(374_761_393).wrapping_add(y.wrapping_mul(668_265_263));
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    ((h ^ (h >> 16)) & 0x00FF_FFFF) as f32 / 16_777_215.0
+}
+
+fn tileable_vnoise2(u: f32, v: f32, px: i32, py: i32) -> f32 {
+    let x = u * px as f32;
+    let y = v * py as f32;
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - ix as f32;
+    let fy = y - iy as f32;
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+    let c00 = tileable_hash2(ix, iy, px, py);
+    let c10 = tileable_hash2(ix + 1, iy, px, py);
+    let c01 = tileable_hash2(ix, iy + 1, px, py);
+    let c11 = tileable_hash2(ix + 1, iy + 1, px, py);
+    let a = c00 + (c10 - c00) * sx;
+    let b = c01 + (c11 - c01) * sx;
+    a + (b - a) * sy
+}
+
+/// Synthesize a lightweight seamless 1024x1024 upper-troposphere wispy cirrus parallax map (1.33 MiB R8Unorm w/ mips).
+fn generate_seamless_cirrus_1024() -> Vec<u8> {
+    const W: usize = 1024;
+    const H: usize = 1024;
+    let mut out = vec![0u8; W * H];
+    for y in 0..H {
+        let v = (y as f32 + 0.5) / H as f32;
+        for x in 0..W {
+            let u = (x as f32 + 0.5) / W as f32;
+            // Domain-warped sheared jet-stream cirrus wisps (tileable in both U and V).
+            let wx = tileable_vnoise2(u, v, 6, 12) - 0.5;
+            let wy = tileable_vnoise2(u + 0.37, v + 0.19, 8, 16) - 0.5;
+            let su = (u + wx * 0.08).rem_euclid(1.0);
+            let sv = (v + wy * 0.05).rem_euclid(1.0);
+            let n1 = tileable_vnoise2(su, sv, 8, 24);
+            let n2 = tileable_vnoise2(su, sv, 16, 48);
+            let n3 = tileable_vnoise2(su, sv, 32, 96);
+            let n4 = tileable_vnoise2(su, sv, 64, 192);
+            let fbm = n1 * 0.44 + n2 * 0.30 + n3 * 0.17 + n4 * 0.09;
+            // Ridged feathery filaments
+            let ridge = 1.0 - (fbm * 2.0 - 1.0).abs();
+            let wisp = ((ridge - 0.48) / 0.48).clamp(0.0, 1.0);
+            let env = ((n1 - 0.30) / 0.55).clamp(0.0, 1.0);
+            let val = (wisp * wisp * env * 0.92).clamp(0.0, 1.0);
+            out[y * W + x] = (val * 255.0).round() as u8;
+        }
+    }
+    out
+}
+
+fn upload_mips_r8(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    w: u32,
+    h: u32,
+    top: Vec<u8>,
+) -> wgpu::TextureView {
+    let mip_levels = (32 - w.max(h).leading_zeros()).max(1);
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: mip_levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut cur = top;
+    let mut cw = w;
+    let mut ch = h;
+    for level in 0..mip_levels {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &cur,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(cw),
+                rows_per_image: Some(ch),
+            },
+            wgpu::Extent3d { width: cw, height: ch, depth_or_array_layers: 1 },
+        );
+        if level + 1 < mip_levels {
+            let nw = (cw / 2).max(1);
+            let nh = (ch / 2).max(1);
+            let mut next = vec![0u8; (nw * nh) as usize];
+            for y in 0..nh {
+                let sy0 = (y * 2).min(ch - 1);
+                let sy1 = (y * 2 + 1).min(ch - 1);
+                for x in 0..nw {
+                    let sx0 = (x * 2).min(cw - 1);
+                    let sx1 = (x * 2 + 1).min(cw - 1);
+                    let s = cur[(sy0 * cw + sx0) as usize] as u32
+                        + cur[(sy0 * cw + sx1) as usize] as u32
+                        + cur[(sy1 * cw + sx0) as usize] as u32
+                        + cur[(sy1 * cw + sx1) as usize] as u32;
+                    next[(y * nw + x) as usize] = ((s + 2) / 4) as u8;
+                }
+            }
+            cur = next;
+            cw = nw;
+            ch = nh;
+        }
+    }
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
 fn upload_mips_rgba(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1038,7 +1174,12 @@ pub fn build_earth_pass_msaa_hdr(
         upload_mips_rgba(device, queue, "earth-night-fallback", 4, 4, black, false)
     };
 
-    let source_tag = if using_dropin_albedo && using_dropin_clouds {
+    // 6. Lightweight seamless 1024x1024 drifting upper-altitude cirrus parallax layer (1.33 MiB R8Unorm w/ mips).
+    let cirrus_data = generate_seamless_cirrus_1024();
+    vram_bytes += r8_mipchain_bytes(1024, 1024);
+    let cirrus_view = upload_mips_r8(device, queue, "earth-cirrus-1k", 1024, 1024, cirrus_data);
+
+        let source_tag = if using_dropin_albedo && using_dropin_clouds {
         "REAL_ASSETS"
     } else {
         "PROCEDURAL_FALLBACK"
@@ -1140,6 +1281,16 @@ pub fn build_earth_pass_msaa_hdr(
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     });
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1173,6 +1324,10 @@ pub fn build_earth_pass_msaa_hdr(
             wgpu::BindGroupEntry {
                 binding: 6,
                 resource: wgpu::BindingResource::TextureView(&night_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(&cirrus_view),
             },
         ],
     });
