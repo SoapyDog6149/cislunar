@@ -1,0 +1,28 @@
+schema_version = 1
+
+[[rf_amps]]
+id = "sspa_probe"
+kind = "sspa"
+p_rf_max_w = 6.0
+backoff_db = 1.5
+pae_max = 0.40
+thermal_node = "avionics_bay"
+
+[[lnas]]
+id = "lna_probe"
+nf_ref_db = 1.5
+gain_db = 24.0
+thermal_node = "avionics_bay"
+
+[[pyro_banks]]
+id = "pyro_probe_a"
+string_id = 0
+capacitance_f = 0.0022
+v_charge_target_v = 24.0
+safe_plug_removed = true
+
+[[pyro_initiators]]
+id = "pyro_wing_rel"
+bank_id = "pyro_probe_a"
+bridgewire_nom_ohm = 1.1
+fire_energy_req_j = 0.15

@@ -1,0 +1,36 @@
+schema_version = 1
+
+[[actuators]]
+id = "rw_x"
+kind = "rw_bldc"
+k_e_v_s_rad = 0.04
+k_t_nm_a = 0.04
+r_w_20c_ohm = 2.2
+l_w_h = 0.0015
+gear_ratio = 1.0
+gear_eff = 0.98
+backlash_rad = 0.0
+stiction_nm = 0.002
+inertia_kg_m2 = 0.008
+i_nom_a = 1.2
+encoder_kind = "hall"
+encoder_bits = 12
+sspc_id = "sspc_rw"
+bus_id = "can_probe"
+thermal_node = "avionics_bay"
+
+[[actuators]]
+id = "sada_wing_p"
+kind = "sada"
+r_w_20c_ohm = 3.8
+l_w_h = 0.002
+gear_ratio = 120.0
+gear_eff = 0.80
+limit_min_rad = -3.14
+limit_max_rad = 3.14
+i_nom_a = 0.8
+encoder_kind = "optical"
+encoder_bits = 14
+rail_id = "rail_5v_probe"
+bus_id = "can_probe"
+thermal_node = "solar_arrays"

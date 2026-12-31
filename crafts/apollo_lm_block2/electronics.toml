@@ -1,0 +1,72 @@
+schema_version = 1
+
+[[chargers]]
+id = "det_lm_bus"
+topology = "det"
+peak_efficiency = 0.92
+tracking_ripple_v = 0.25
+max_shunt_w = 180.0
+thermal_node = "avionics_bay"
+
+[[regulators]]
+id = "rail_12v_lm"
+topology = "dc_dc_buck"
+v_in_nom = 28.0
+v_out_nom = 12.0
+v_dropout = 1.4
+pgood_min_frac = 0.88
+i_max_a = 14.0
+nominal_efficiency = 0.89
+base_load_a = 2.0
+thermal_shutdown_k = 398.15
+feeds_fcc = false
+thermal_node = "avionics_bay"
+
+[[regulators]]
+id = "rail_5v_agc"
+topology = "pol_ldo"
+parent_rail = "rail_12v_lm"
+v_in_nom = 12.0
+v_out_nom = 5.0
+v_dropout = 0.80
+pgood_min_frac = 0.90
+i_max_a = 6.0
+nominal_efficiency = 0.55
+base_load_a = 1.8
+thermal_shutdown_k = 393.15
+feeds_fcc = true
+thermal_node = "avionics_bay"
+
+[[sspcs]]
+id = "sspc_dps_gimbal"
+i_rated_a = 10.0
+i2t_trip_a2s = 30.0
+soft_start_s = 0.020
+latching = true
+retry_delay_s = 2.0
+r_ds_on_ohm = 0.020
+thermal_node = "avionics_bay"
+
+[[converters]]
+id = "adc_lm_pcm"
+bits = 12
+v_ref_v = 5.0
+v_ref_tempco_ppm_k = 20.0
+sample_hold_tau_s = 0.001
+mux_channels = 16
+rail_id = "rail_5v_agc"
+
+[[clocks]]
+id = "ocxo_agc_2mhz"
+kind = "ocxo"
+freq_hz = 2048000.0
+ppm_per_k = 0.10
+ref_temp_k = 298.15
+pll_pull_range_ppm = 40.0
+rail_id = "rail_5v_agc"
+
+[[supervisors]]
+id = "sup_agc_restart"
+monitored_rail = "rail_5v_agc"
+watchdog_ms = 200.0
+fpga_glue = false

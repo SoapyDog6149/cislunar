@@ -1,0 +1,18 @@
+schema_version = 1
+
+[[valves]]
+id = "lv_mono_main"
+kind = "solenoid_latch"
+coil_r_20c_ohm = 16.0
+initially_open = true
+bus_id = "can_probe"
+thermal_node = "lox_tank"
+
+[[regulators]]
+id = "reg_probe_n2"
+p_set_bar = 14.0
+droop_bar_per_kg_s = 0.6
+
+[[burst_discs]]
+id = "bd_probe"
+burst_p_bar = 22.0

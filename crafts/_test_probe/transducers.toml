@@ -1,0 +1,21 @@
+schema_version = 1
+
+[[transducers]]
+id = "pt100_probe"
+kind = "pt100"
+source = "avionics_temp_k"
+range_min = 180.0
+range_max = 380.0
+adc_id = "adc_probe"
+bus_id = "i2c_probe"
+rail_id = "rail_3v3_probe"
+
+[[transducers]]
+id = "vmon_probe"
+kind = "strain_gauge_p"
+source = "bus_voltage_v"
+range_min = 0.0
+range_max = 36.0
+adc_id = "adc_probe"
+bus_id = "can_probe"
+rail_id = "rail_3v3_probe"

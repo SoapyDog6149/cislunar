@@ -1,0 +1,34 @@
+schema_version = 1
+
+[[buses]]
+id = "can_probe"
+protocol = "can"
+bitrate_bps = 500000
+extended_id = false
+terminated_120_ohm = true
+rail_id = "rail_3v3_probe"
+nodes = ["obc_probe", "rw_ctrl", "eps_probe"]
+
+[[buses]]
+id = "i2c_probe"
+protocol = "i2c"
+bitrate_bps = 400000
+rail_id = "rail_3v3_probe"
+nodes = ["obc_probe", "temp_probe"]
+
+[[harnesses]]
+id = "harn_probe_28v"
+awg = 18
+length_m = 1.1
+connector_r_ohm = 0.012
+source_id = "batt_probe"
+sink_id = "obc_probe"
+thermal_node = "avionics_bay"
+
+[[analog_lines]]
+id = "an_probe_0_5v"
+kind = "v0_to5"
+nominal_val = 1.8
+shield_factor = 0.75
+source_id = "eps_probe"
+sink_id = "adc_probe"

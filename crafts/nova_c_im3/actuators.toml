@@ -1,0 +1,130 @@
+schema_version = 1
+
+[[actuators]]
+id = "tvc_pitch"
+kind = "tvc_ema"
+k_e_v_s_rad = 0.085
+k_t_nm_a = 0.085
+r_w_20c_ohm = 1.6
+l_w_h = 0.0028
+r_ds_on_ohm = 0.022
+f_sw_hz = 20000.0
+e_sw_j = 8.5e-6
+gear_ratio = 60.0
+gear_eff = 0.86
+backlash_rad = 0.0010
+stiction_nm = 0.05
+inertia_kg_m2 = 0.005
+limit_min_rad = -0.14
+limit_max_rad = 0.14
+i_nom_a = 3.0
+i2t_limit_a2s = 16.0
+encoder_kind = "resolver"
+encoder_bits = 14
+driver_trip_temp_k = 398.15
+sspc_id = "sspc_tvc"
+bus_id = "can_a"
+thermal_node = "vr900_chamber"
+
+[[actuators]]
+id = "tvc_yaw"
+kind = "tvc_ema"
+k_e_v_s_rad = 0.085
+k_t_nm_a = 0.085
+r_w_20c_ohm = 1.6
+l_w_h = 0.0028
+r_ds_on_ohm = 0.022
+f_sw_hz = 20000.0
+e_sw_j = 8.5e-6
+gear_ratio = 60.0
+gear_eff = 0.86
+backlash_rad = 0.0010
+stiction_nm = 0.05
+inertia_kg_m2 = 0.005
+limit_min_rad = -0.14
+limit_max_rad = 0.14
+i_nom_a = 3.0
+i2t_limit_a2s = 16.0
+encoder_kind = "resolver"
+encoder_bits = 14
+driver_trip_temp_k = 398.15
+sspc_id = "sspc_tvc"
+bus_id = "can_a"
+thermal_node = "vr900_chamber"
+
+[[actuators]]
+id = "hga_az"
+kind = "hga_gimbal"
+k_e_v_s_rad = 0.06
+k_t_nm_a = 0.06
+r_w_20c_ohm = 2.4
+l_w_h = 0.0032
+r_ds_on_ohm = 0.030
+gear_ratio = 100.0
+gear_eff = 0.82
+backlash_rad = 0.0015
+stiction_nm = 0.03
+inertia_kg_m2 = 0.003
+limit_min_rad = -1.57
+limit_max_rad = 1.57
+i_nom_a = 1.5
+i2t_limit_a2s = 10.0
+encoder_kind = "optical"
+encoder_bits = 16
+rail_id = "rail_12v_act"
+bus_id = "can_a"
+thermal_node = "avionics_bay"
+
+[[actuators]]
+id = "hga_el"
+kind = "hga_gimbal"
+k_e_v_s_rad = 0.06
+k_t_nm_a = 0.06
+r_w_20c_ohm = 2.4
+l_w_h = 0.0032
+r_ds_on_ohm = 0.030
+gear_ratio = 100.0
+gear_eff = 0.82
+backlash_rad = 0.0015
+stiction_nm = 0.03
+inertia_kg_m2 = 0.003
+limit_min_rad = -1.20
+limit_max_rad = 1.20
+i_nom_a = 1.5
+i2t_limit_a2s = 10.0
+encoder_kind = "optical"
+encoder_bits = 16
+rail_id = "rail_12v_act"
+bus_id = "can_a"
+thermal_node = "avionics_bay"
+
+[[actuators]]
+id = "rcs_sol_q0"
+kind = "rcs_solenoid"
+r_w_20c_ohm = 11.5
+l_w_h = 0.014
+r_ds_on_ohm = 0.025
+f_sw_hz = 25000.0
+hold_duty = 0.30
+pull_in_s = 0.012
+i_nom_a = 1.8
+i2t_limit_a2s = 12.0
+sspc_id = "sspc_rcs"
+bus_id = "can_a"
+thermal_node = "rcs_quad_0"
+
+[[actuators]]
+id = "louver_rad"
+kind = "louver"
+r_w_20c_ohm = 4.2
+l_w_h = 0.002
+gear_ratio = 80.0
+gear_eff = 0.80
+limit_min_rad = 0.0
+limit_max_rad = 1.57
+i_nom_a = 0.8
+encoder_kind = "hall"
+encoder_bits = 10
+rail_id = "rail_12v_act"
+bus_id = "can_a"
+thermal_node = "outer_hull_mli"

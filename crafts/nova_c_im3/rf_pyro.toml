@@ -1,0 +1,56 @@
+schema_version = 1
+
+[[rf_amps]]
+id = "sspa_xband_a"
+kind = "sspa"
+p_rf_max_w = 15.0
+backoff_db = 2.0
+pae_max = 0.42
+rail_id = "rail_12v_act"
+thermal_node = "avionics_bay"
+
+[[lnas]]
+id = "lna_xband_rx"
+nf_ref_db = 1.35
+gain_db = 28.0
+thermal_node = "avionics_bay"
+
+[[waveguides]]
+id = "wg_hga_feed"
+loss_db_per_m = 0.32
+length_m = 1.85
+
+[[rf_switches]]
+id = "rf_sw_xband"
+insertion_loss_db = 0.35
+default_antenna = 1
+
+[[pyro_banks]]
+id = "pyro_bank_a"
+string_id = 0
+capacitance_f = 0.0047
+v_charge_target_v = 28.0
+r_charge_ohm = 20.0
+r_discharge_ohm = 1.1
+safe_plug_removed = true
+
+[[pyro_banks]]
+id = "pyro_bank_b"
+string_id = 1
+capacitance_f = 0.0047
+v_charge_target_v = 28.0
+r_charge_ohm = 20.0
+r_discharge_ohm = 1.1
+safe_plug_removed = true
+
+[[pyro_initiators]]
+id = "pyro_leg_deploy_a"
+bank_id = "pyro_bank_a"
+bridgewire_nom_ohm = 1.05
+fire_energy_req_j = 0.25
+
+[[pyro_initiators]]
+id = "pyro_he_iso_b"
+bank_id = "pyro_bank_b"
+bridgewire_nom_ohm = 1.05
+fire_energy_req_j = 0.25

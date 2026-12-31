@@ -1,0 +1,154 @@
+schema_version = 1
+
+[[chargers]]
+id = "mppt_solar_a"
+topology = "mppt"
+peak_efficiency = 0.96
+tracking_ripple_v = 0.14
+max_shunt_w = 240.0
+thermal_node = "avionics_bay"
+
+[[regulators]]
+id = "rail_12v_act"
+topology = "dc_dc_buck"
+v_in_nom = 28.0
+v_out_nom = 12.0
+v_dropout = 1.2
+pgood_min_frac = 0.90
+i_max_a = 12.0
+nominal_efficiency = 0.93
+base_load_a = 1.2
+thermal_shutdown_k = 398.15
+feeds_fcc = false
+thermal_node = "avionics_bay"
+
+[[regulators]]
+id = "rail_5v_avn"
+topology = "dc_dc_buck"
+parent_rail = "rail_12v_act"
+v_in_nom = 12.0
+v_out_nom = 5.0
+v_dropout = 0.65
+pgood_min_frac = 0.90
+i_max_a = 8.0
+nominal_efficiency = 0.91
+base_load_a = 1.5
+thermal_shutdown_k = 398.15
+feeds_fcc = false
+thermal_node = "avionics_bay"
+
+[[regulators]]
+id = "rail_3v3_fcc"
+topology = "pol_ldo"
+parent_rail = "rail_5v_avn"
+v_in_nom = 5.0
+v_out_nom = 3.3
+v_dropout = 0.45
+pgood_min_frac = 0.91
+i_max_a = 4.0
+nominal_efficiency = 0.66
+base_load_a = 1.1
+thermal_shutdown_k = 393.15
+feeds_fcc = true
+thermal_node = "avionics_bay"
+
+[[regulators]]
+id = "rail_p15v_ana"
+topology = "dc_dc_buck"
+v_in_nom = 28.0
+v_out_nom = 15.0
+v_dropout = 1.0
+pgood_min_frac = 0.90
+i_max_a = 2.0
+nominal_efficiency = 0.89
+base_load_a = 0.35
+thermal_shutdown_k = 398.15
+feeds_fcc = false
+thermal_node = "avionics_bay"
+
+[[regulators]]
+id = "rail_m15v_ana"
+topology = "dc_dc_buck"
+v_in_nom = 28.0
+v_out_nom = -15.0
+v_dropout = 1.0
+pgood_min_frac = 0.90
+i_max_a = 1.5
+nominal_efficiency = 0.88
+base_load_a = 0.25
+thermal_shutdown_k = 398.15
+feeds_fcc = false
+thermal_node = "avionics_bay"
+
+[[sspcs]]
+id = "sspc_tvc"
+i_rated_a = 8.0
+i2t_trip_a2s = 24.0
+soft_start_s = 0.015
+latching = true
+retry_delay_s = 2.0
+r_ds_on_ohm = 0.016
+thermal_node = "avionics_bay"
+
+[[sspcs]]
+id = "sspc_rcs"
+i_rated_a = 6.0
+i2t_trip_a2s = 15.0
+soft_start_s = 0.010
+latching = false
+retry_delay_s = 1.0
+r_ds_on_ohm = 0.020
+thermal_node = "avionics_bay"
+
+[[sspcs]]
+id = "sspc_rf"
+rail_id = "rail_12v_act"
+i_rated_a = 5.0
+i2t_trip_a2s = 12.0
+soft_start_s = 0.020
+latching = false
+retry_delay_s = 1.5
+r_ds_on_ohm = 0.022
+thermal_node = "avionics_bay"
+
+[[converters]]
+id = "adc_cryo"
+bits = 24
+v_ref_v = 2.5
+v_ref_tempco_ppm_k = 5.0
+sample_hold_tau_s = 0.0008
+mux_channels = 8
+rail_id = "rail_3v3_fcc"
+
+[[converters]]
+id = "adc_prop"
+bits = 16
+v_ref_v = 2.5
+v_ref_tempco_ppm_k = 10.0
+sample_hold_tau_s = 0.0004
+mux_channels = 8
+rail_id = "rail_3v3_fcc"
+
+[[clocks]]
+id = "ocxo_master"
+kind = "ocxo"
+freq_hz = 10000000.0
+ppm_per_k = 0.05
+ref_temp_k = 298.15
+pll_pull_range_ppm = 30.0
+rail_id = "rail_3v3_fcc"
+
+[[clocks]]
+id = "tcxo_backup"
+kind = "tcxo"
+freq_hz = 25000000.0
+ppm_per_k = 0.8
+ref_temp_k = 293.15
+pll_pull_range_ppm = 60.0
+rail_id = "rail_3v3_fcc"
+
+[[supervisors]]
+id = "sup_fcc_a"
+monitored_rail = "rail_3v3_fcc"
+watchdog_ms = 120.0
+fpga_glue = true

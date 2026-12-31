@@ -1,0 +1,76 @@
+schema_version = 1
+
+[[transducers]]
+id = "pt100_lox"
+kind = "pt100"
+source = "lox_temp_k"
+excitation_a = 0.0025
+dissipation_mw_k = 1.2
+range_min = 60.0
+range_max = 320.0
+adc_id = "adc_cryo"
+bus_id = "spi_adc"
+rail_id = "rail_3v3_fcc"
+
+[[transducers]]
+id = "ntc_avn"
+kind = "ntc"
+source = "avionics_temp_k"
+excitation_a = 0.0005
+dissipation_mw_k = 2.0
+range_min = 180.0
+range_max = 420.0
+adc_id = "adc_cryo"
+bus_id = "i2c_housekeeping"
+rail_id = "rail_3v3_fcc"
+
+[[transducers]]
+id = "sg_pc_chamber"
+kind = "strain_gauge_p"
+source = "chamber_pressure_bar"
+range_min = 0.0
+range_max = 60.0
+adc_id = "adc_prop"
+bus_id = "spi_adc"
+rail_id = "rail_3v3_fcc"
+
+[[transducers]]
+id = "fm_main_prop"
+kind = "flowmeter"
+source = "main_mass_flow_kg_s"
+range_min = 0.0
+range_max = 4.0
+adc_id = "adc_prop"
+bus_id = "can_a"
+rail_id = "rail_5v_avn"
+
+[[transducers]]
+id = "diode_lox_lvl"
+kind = "silicon_diode_level"
+source = "lox_liquid_frac"
+range_min = 0.0
+range_max = 1.0
+adc_id = "adc_cryo"
+bus_id = "i2c_housekeeping"
+rail_id = "rail_3v3_fcc"
+
+[[transducers]]
+id = "vmon_bus_28v"
+kind = "strain_gauge_p"
+source = "bus_voltage_v"
+range_min = 0.0
+range_max = 36.0
+adc_id = "adc_prop"
+bus_id = "i2c_housekeeping"
+rail_id = "rail_3v3_fcc"
+
+[[transducers]]
+id = "enc_tvc_pitch"
+kind = "encoder"
+source = "actuator_angle_rad"
+source_index = 0
+range_min = -0.3
+range_max = 0.3
+adc_id = "adc_prop"
+bus_id = "can_a"
+rail_id = "rail_5v_avn"

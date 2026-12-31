@@ -1,0 +1,116 @@
+schema_version = 1
+
+[[valves]]
+id = "lv_lox_main"
+kind = "solenoid_latch"
+coil_r_20c_ohm = 12.0
+pull_in_a = 1.8
+hold_a = 0.0
+ramp_rate_per_s = 35.0
+seat_leak_kg_s = 1.0e-7
+initially_open = true
+bus_id = "can_a"
+thermal_node = "lox_tank"
+
+[[valves]]
+id = "lv_lch4_main"
+kind = "solenoid_latch"
+coil_r_20c_ohm = 12.0
+pull_in_a = 1.8
+hold_a = 0.0
+ramp_rate_per_s = 35.0
+seat_leak_kg_s = 1.0e-7
+initially_open = true
+bus_id = "can_a"
+thermal_node = "lch4_tank"
+
+[[valves]]
+id = "tv_vr900_throttle"
+kind = "proportional_stepper"
+coil_r_20c_ohm = 6.5
+pull_in_a = 2.0
+hold_a = 0.6
+ramp_rate_per_s = 12.0
+seat_leak_kg_s = 2.0e-7
+initially_open = false
+rail_id = "rail_12v_act"
+bus_id = "can_a"
+thermal_node = "vr900_chamber"
+
+[[valves]]
+id = "sv_rcs_bank_a"
+kind = "spring_return_thruster"
+coil_r_20c_ohm = 14.0
+pull_in_a = 1.5
+hold_a = 0.42
+ramp_rate_per_s = 60.0
+seat_leak_kg_s = 5.0e-8
+initially_open = false
+bus_id = "can_a"
+thermal_node = "rcs_quad_0"
+
+[[regulators]]
+id = "reg_he_press"
+p_set_bar = 22.0
+droop_bar_per_kg_s = 1.1
+lockup_bar = 0.45
+seat_creep_bar_s = 0.0006
+water_hammer_gain_bar_s_kg = 2.8
+
+[[burst_discs]]
+id = "bd_lox_overp"
+burst_p_bar = 30.0
+line_id = "lox_ullage"
+
+[[burst_discs]]
+id = "bd_lch4_overp"
+burst_p_bar = 30.0
+line_id = "lch4_ullage"
+
+[[check_valves]]
+id = "cv_he_lox"
+crack_dp_bar = 0.18
+reverse_leak_kg_s = 1.0e-8
+
+[[check_valves]]
+id = "cv_he_lch4"
+crack_dp_bar = 0.18
+reverse_leak_kg_s = 1.0e-8
+
+[[prvs]]
+id = "prv_lox"
+crack_bar = 24.5
+reseat_bar = 23.2
+max_vent_kg_s = 0.030
+
+[[prvs]]
+id = "prv_lch4"
+crack_bar = 24.5
+reseat_bar = 23.2
+max_vent_kg_s = 0.025
+
+[[filters]]
+id = "flt_lox_inlet"
+clean_k_bar_per_kg2s2 = 0.14
+clog_rate_per_kg = 0.00035
+
+[[filters]]
+id = "flt_lch4_inlet"
+clean_k_bar_per_kg2s2 = 0.12
+clog_rate_per_kg = 0.00035
+
+[[pmds]]
+id = "pmd_lox"
+bubble_point_bar = 0.045
+tank_id = "lox"
+
+[[pmds]]
+id = "pmd_lch4"
+bubble_point_bar = 0.040
+tank_id = "lch4"
+
+[[heat_exchangers]]
+id = "hx_vr900_regen"
+ua_w_k = 95.0
+nominal_dp_bar = 0.72
+thermal_node = "vr900_chamber"

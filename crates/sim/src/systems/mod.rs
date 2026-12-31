@@ -11,6 +11,7 @@ pub mod combustion_db;
 pub mod comms;
 pub mod dsn;
 pub mod eps;
+pub mod hardware;
 pub mod health;
 pub mod plumbing;
 pub mod propulsion_sys;
@@ -37,6 +38,10 @@ pub use dsn::{CommBand, DsnLinkSnapshot, GroundStationCatalogFile, StationHandov
 pub use eps::{
     BatteryPack, BreakerState, EpsState, EpsStepInput, FuseState, PowerBranchId, PowerGenerator,
     PowerGeneratorKind, SolarPanelSpec, SolarPanelTelemetry,
+};
+pub use hardware::{
+    CraftHardwareFiles, HardwareGraphState, HardwareStepInput, HardwareStepOutput,
+    HardwareTargetKind, PinFaultCommand, PinFaultKind,
 };
 pub use health::{
     CrushCoreState, FaultCommand, HealthState, SubsystemHealth, SubsystemId, WearCounters,
@@ -251,6 +256,8 @@ pub struct VehicleSystemsState {
     pub avionics: AvionicsState,
     #[serde(default)]
     pub flight_computer: crate::flight_computer::FlightComputerState,
+    #[serde(default)]
+    pub hardware: HardwareGraphState,
 }
 
 fn default_craft_id() -> String {
@@ -305,6 +312,7 @@ impl VehicleSystemsState {
             plumbing: PlumbingGraph::nova_c_default(),
             avionics: AvionicsState::default(),
             flight_computer: crate::flight_computer::FlightComputerState::default(),
+            hardware: HardwareGraphState::default(),
         };
         s.recompute_mass_ledger();
         s
@@ -341,6 +349,7 @@ impl VehicleSystemsState {
         let mut ssr = ScienceBuffer::default();
         ssr.capacity_mb = pkg.systems.comms.ssr_capacity_mb.max(64.0);
         let transfer_ports = spec.default_transfer_ports();
+        let hardware = HardwareGraphState::compile(&pkg.hardware);
         let mut s = Self {
             craft_id: pkg.manifest.id.clone(),
             config,
@@ -379,6 +388,7 @@ impl VehicleSystemsState {
             plumbing,
             avionics,
             flight_computer,
+            hardware,
         };
         s.recompute_mass_ledger();
         s
@@ -826,6 +836,73 @@ impl VehicleSystemsState {
         self.health.wear.battery_cycles = self.eps.battery.equivalent_cycles;
         self.health.wear.thermal_cycles = self.thermal.thermal_cycles_count;
 
+        // 10b. Component-level electronics, heterogeneous buses, actuators, valves, RF/pyro & transducers
+        let mut hw_bus_v = self.eps.battery.bus_voltage_v;
+        let mut hw_pc_bar = self.propulsion.chamber_pressure_bar;
+        if self.hardware.enabled {
+            let mut node_temps = [293.15f64; 12];
+            for (k, node) in self.thermal.nodes.iter().enumerate().take(12) {
+                node_temps[k] = node.temp_k;
+            }
+            let lox_cap = (self.propulsion.lox.liquid_kg + self.propulsion.lox.vapor_kg).max(1.0);
+            let lch4_cap = (self.propulsion.lch4.liquid_kg + self.propulsion.lch4.vapor_kg).max(1.0);
+            let hw_inp = HardwareStepInput {
+                main_bus_v: self.eps.battery.bus_voltage_v,
+                main_bus_current_a: self.eps.battery.current_a.abs(),
+                solar_in_w: self.eps.solar_w,
+                battery_soc: self.eps.battery.soc,
+                thermal_node_temps_k: node_temps,
+                copv_bar: self.propulsion.pressurization.copv_pressure_bar,
+                tank_p_bar: self.propulsion.lox.pressure_bar.max(self.propulsion.lch4.pressure_bar),
+                chamber_p_bar: self.propulsion.chamber_pressure_bar,
+                lox_p_bar: self.propulsion.lox.pressure_bar,
+                lch4_p_bar: self.propulsion.lch4.pressure_bar,
+                lox_temp_k: self.propulsion.lox.temp_k,
+                lch4_temp_k: self.propulsion.lch4.temp_k,
+                lox_liquid_frac: (self.propulsion.lox.liquid_kg / lox_cap).clamp(0.0, 1.0),
+                lch4_liquid_frac: (self.propulsion.lch4.liquid_kg / lch4_cap).clamp(0.0, 1.0),
+                main_mdot_kg_s: mdot_lox + mdot_lch4,
+                settled: self.propulsion.ullage_settled > 0.5,
+                axial_accel_m_s2: inp.axial_accel_m_s2,
+                tx_active: !self.comms.earth_occulted && comms_powered,
+                radial_vel_mps: 0.0,
+                radial_accel_mps2: inp.axial_accel_m_s2,
+                gimbal_activity: inp.gimbal_activity,
+                active_rcs_mask: inp.active_rcs_mask,
+                ignition_pulse: inp.main_throttle > 0.05 && self.propulsion.chamber_pressure_bar < 2.0,
+            };
+            let hw_out = self.hardware.step(dt_s, &hw_inp);
+            if dt_s > 0.0 {
+                for (k, node) in self.thermal.nodes.iter_mut().enumerate().take(12) {
+                    let q_w = hw_out.node_heat_w[k];
+                    if q_w > 0.0 {
+                        let c_j_k = node.heat_cap_j_k.max(500.0);
+                        node.temp_k = (node.temp_k + (q_w * dt_s) / c_j_k).clamp(50.0, 500.0);
+                    }
+                }
+            }
+            let q_len = self.hardware.anomaly_queue.len as usize;
+            for idx in 0..q_len {
+                let entry = self.hardware.anomaly_queue.entries[idx];
+                self.log_anomaly(
+                    entry.code.severity(),
+                    entry.code.category(),
+                    entry.code.code_str(),
+                    entry.code.message_str(),
+                );
+            }
+            if matches!(preset, RealismPreset::Realistic) {
+                if hw_out.fcc_pgood_reset {
+                    hw_bus_v = 0.0;
+                } else if hw_out.bus_telem.has_bus_voltage {
+                    hw_bus_v = hw_out.bus_telem.bus_voltage_v;
+                }
+                if hw_out.bus_telem.has_chamber_p {
+                    hw_pc_bar = hw_out.bus_telem.chamber_p_bar;
+                }
+            }
+        }
+
         self.update_status_anomalies(eclipse_vis);
         self.recompute_mass_ledger();
 
@@ -843,10 +920,10 @@ impl VehicleSystemsState {
             throttle: inp.main_throttle,
             omega_body: inp.omega_body,
             rcs_mask: inp.active_rcs_mask,
-            bus_voltage_v: self.eps.battery.bus_voltage_v,
+            bus_voltage_v: hw_bus_v,
             min_bus_v: 21.5,
             battery_soc: self.eps.battery.soc,
-            pc_bar: self.propulsion.chamber_pressure_bar,
+            pc_bar: hw_pc_bar,
             of_ratio: self.propulsion.live_of_ratio,
             crashed: false,
         };
@@ -885,6 +962,11 @@ impl VehicleSystemsState {
             bus_power_level: self.eps.bus_power_level(),
             crush_core_yielded: crush_yielded,
         }
+    }
+
+    /// Inject a pin-level hardware fault into the craft's compiled SoA hardware graph.
+    pub fn inject_hardware_fault(&mut self, cmd: &PinFaultCommand) -> bool {
+        self.hardware.inject_fault(cmd)
     }
 
     fn update_status_anomalies(&mut self, eclipse_vis: f64) {

@@ -1,0 +1,93 @@
+schema_version = 1
+
+[[buses]]
+id = "can_a"
+protocol = "can_fd"
+bitrate_bps = 2000000
+extended_id = true
+redundant_partner = "can_b"
+terminated_120_ohm = true
+rail_id = "rail_5v_avn"
+nodes = ["fcc_a", "eps_pdu", "tvc_pitch", "tvc_yaw", "prop_ctrl", "rcs_drv"]
+
+[[buses]]
+id = "can_b"
+protocol = "can_fd"
+bitrate_bps = 2000000
+extended_id = true
+redundant_partner = "can_a"
+terminated_120_ohm = true
+rail_id = "rail_5v_avn"
+nodes = ["fcc_b", "eps_pdu", "tvc_pitch", "tvc_yaw", "prop_ctrl", "rcs_drv"]
+
+[[buses]]
+id = "spw_nav"
+protocol = "space_wire"
+bitrate_bps = 100000000
+max_credits = 48
+rail_id = "rail_3v3_fcc"
+nodes = ["fcc_a", "trn_cam", "lidar_hd", "ssr_nand"]
+
+[[buses]]
+id = "i2c_housekeeping"
+protocol = "i2c"
+bitrate_bps = 400000
+rail_id = "rail_3v3_fcc"
+nodes = ["fcc_a", "temp_mux", "eps_ina", "clk_tcxo"]
+
+[[buses]]
+id = "spi_adc"
+protocol = "spi"
+bitrate_bps = 8000000
+rail_id = "rail_3v3_fcc"
+nodes = ["fcc_a", "adc_cryo", "adc_prop"]
+
+[[buses]]
+id = "rs422_imu"
+protocol = "rs422"
+bitrate_bps = 921600
+rail_id = "rail_5v_avn"
+nodes = ["fcc_a", "imu_core", "star_tracker"]
+
+[[harnesses]]
+id = "harn_main_28v"
+awg = 12
+length_m = 2.6
+connector_r_ohm = 0.006
+source_id = "batt_28v"
+sink_id = "pdu_main"
+thermal_node = "battery_pack"
+
+[[harnesses]]
+id = "harn_tvc_pwr"
+awg = 16
+length_m = 2.1
+connector_r_ohm = 0.010
+source_id = "sspc_tvc"
+sink_id = "tvc_pitch"
+thermal_node = "vr900_chamber"
+
+[[harnesses]]
+id = "harn_avn_bus"
+awg = 20
+length_m = 1.8
+connector_r_ohm = 0.012
+source_id = "pdu_main"
+sink_id = "fcc_a"
+thermal_node = "avionics_bay"
+
+[[analog_lines]]
+id = "an_pc_4_20ma"
+kind = "ma4_to20"
+nominal_val = 12.0
+shield_factor = 0.88
+source_id = "pt_chamber"
+sink_id = "adc_prop"
+
+[[analog_lines]]
+id = "an_tvc_cmd_0_5v"
+kind = "v0_to5"
+nominal_val = 2.5
+shield_factor = 0.80
+source_id = "fcc_a"
+sink_id = "tvc_pitch"

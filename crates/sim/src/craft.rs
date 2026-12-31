@@ -848,6 +848,7 @@ pub struct CraftPackage {
     pub audio: AudioProfile,
     pub flight_computer: crate::flight_computer::FlightComputerFile,
     pub sensors_profile: SensorsProfileFile,
+    pub hardware: crate::systems::hardware::CraftHardwareFiles,
     pub model_abs: PathBuf,
     pub thumbnail_abs: Option<PathBuf>,
 }
@@ -938,6 +939,28 @@ impl CraftPackage {
             SensorsProfileFile::default()
         };
 
+        let load_hw = |name: &str| -> PathBuf { resolve_file(name) };
+        let buses_p = load_hw("buses.toml");
+        let buses = if buses_p.is_file() { read_toml(&buses_p)? } else { Default::default() };
+        let elec_p = load_hw("electronics.toml");
+        let electronics = if elec_p.is_file() { read_toml(&elec_p)? } else { Default::default() };
+        let act_p = load_hw("actuators.toml");
+        let actuators = if act_p.is_file() { read_toml(&act_p)? } else { Default::default() };
+        let valv_p = load_hw("valves.toml");
+        let valves = if valv_p.is_file() { read_toml(&valv_p)? } else { Default::default() };
+        let rf_p = load_hw("rf_pyro.toml");
+        let rf_pyro = if rf_p.is_file() { read_toml(&rf_p)? } else { Default::default() };
+        let tr_p = load_hw("transducers.toml");
+        let transducers = if tr_p.is_file() { read_toml(&tr_p)? } else { Default::default() };
+        let hardware = crate::systems::hardware::CraftHardwareFiles {
+            buses,
+            electronics,
+            actuators,
+            valves,
+            rf_pyro,
+            transducers,
+        };
+
         let model_candidate = dir.join(&manifest.model_path);
         let model_abs = if model_candidate.is_file() {
             model_candidate
@@ -983,6 +1006,7 @@ impl CraftPackage {
             audio,
             flight_computer,
             sensors_profile,
+            hardware,
             model_abs,
             thumbnail_abs,
         };

@@ -1,0 +1,41 @@
+schema_version = 1
+
+[[rf_amps]]
+id = "twta_sband_lm"
+kind = "twta"
+p_rf_max_w = 20.0
+backoff_db = 1.5
+pae_max = 0.48
+rail_id = "rail_12v_lm"
+thermal_node = "avionics_bay"
+
+[[lnas]]
+id = "lna_sband_lm"
+nf_ref_db = 1.9
+gain_db = 24.0
+thermal_node = "avionics_bay"
+
+[[waveguides]]
+id = "wg_lm_steerable"
+loss_db_per_m = 0.25
+length_m = 2.2
+
+[[rf_switches]]
+id = "rf_sw_sband"
+insertion_loss_db = 0.40
+default_antenna = 1
+
+[[pyro_banks]]
+id = "lm_ed_batt_a"
+string_id = 0
+capacitance_f = 0.0068
+v_charge_target_v = 28.0
+r_charge_ohm = 18.0
+r_discharge_ohm = 1.0
+safe_plug_removed = true
+
+[[pyro_initiators]]
+id = "pyro_stage_sep_a"
+bank_id = "lm_ed_batt_a"
+bridgewire_nom_ohm = 1.00
+fire_energy_req_j = 0.30

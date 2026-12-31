@@ -1,0 +1,57 @@
+schema_version = 1
+
+[[chargers]]
+id = "mppt_probe"
+topology = "mppt"
+peak_efficiency = 0.94
+thermal_node = "avionics_bay"
+
+[[regulators]]
+id = "rail_5v_probe"
+topology = "dc_dc_buck"
+v_in_nom = 28.0
+v_out_nom = 5.0
+v_dropout = 0.8
+i_max_a = 4.0
+base_load_a = 0.5
+feeds_fcc = false
+thermal_node = "avionics_bay"
+
+[[regulators]]
+id = "rail_3v3_probe"
+topology = "pol_ldo"
+parent_rail = "rail_5v_probe"
+v_in_nom = 5.0
+v_out_nom = 3.3
+v_dropout = 0.40
+i_max_a = 2.0
+base_load_a = 0.4
+feeds_fcc = true
+thermal_node = "avionics_bay"
+
+[[sspcs]]
+id = "sspc_rw"
+i_rated_a = 3.0
+i2t_trip_a2s = 8.0
+latching = false
+retry_delay_s = 1.0
+thermal_node = "avionics_bay"
+
+[[converters]]
+id = "adc_probe"
+bits = 16
+v_ref_v = 2.5
+rail_id = "rail_3v3_probe"
+
+[[clocks]]
+id = "tcxo_probe"
+kind = "tcxo"
+freq_hz = 16000000.0
+ppm_per_k = 0.5
+rail_id = "rail_3v3_probe"
+
+[[supervisors]]
+id = "sup_probe"
+monitored_rail = "rail_3v3_probe"
+watchdog_ms = 100.0
+fpga_glue = false

@@ -1,0 +1,33 @@
+schema_version = 1
+
+[[transducers]]
+id = "pt100_lm_ox"
+kind = "pt100"
+source = "lox_temp_k"
+excitation_a = 0.002
+dissipation_mw_k = 1.5
+range_min = 200.0
+range_max = 350.0
+adc_id = "adc_lm_pcm"
+bus_id = "mil1553b_a"
+rail_id = "rail_5v_agc"
+
+[[transducers]]
+id = "sg_dps_pc"
+kind = "strain_gauge_p"
+source = "chamber_pressure_bar"
+range_min = 0.0
+range_max = 40.0
+adc_id = "adc_lm_pcm"
+bus_id = "mil1553b_a"
+rail_id = "rail_5v_agc"
+
+[[transducers]]
+id = "vmon_lm_28v"
+kind = "strain_gauge_p"
+source = "bus_voltage_v"
+range_min = 0.0
+range_max = 36.0
+adc_id = "adc_lm_pcm"
+bus_id = "mil1553b_a"
+rail_id = "rail_5v_agc"
