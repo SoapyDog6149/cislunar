@@ -298,6 +298,22 @@ fn camera_agl_m(eye: DVec3, ground_h_m: f64) -> f64 {
     (eye.length() - (MOON_RADIUS_M + ground_h_m)).max(0.0)
 }
 
+fn exclude_rocks_near_lander(
+    rocks: Vec<crate::rocks::WorldRock>,
+    live: Option<&LiveSimLanderPose>,
+) -> Vec<crate::rocks::WorldRock> {
+    let Some(sp) = live else { return rocks };
+    let lo = DVec3::from_array(sp.lander_origin_mci);
+    let up_l = lo.normalize();
+    rocks
+        .into_iter()
+        .filter(|r| {
+            let d = r.world_pos - lo;
+            (d - up_l * d.dot(up_l)).length() >= 3.0
+        })
+        .collect()
+}
+
 pub fn lookdev_includes_nac_for_band(_band: GlobeLodBand) -> bool {
     false
 }
@@ -1838,6 +1854,10 @@ pub struct LookdevSession {
     prev_eye_world: Option<DVec3>,
     /// Cached anchor-relative GPU rock+pebble instance buffers (rebuilt only on cell/altitude/drift threshold).
     rock_gpu_cache: Option<((i64, i64), bool, DVec3, Option<crate::rocks::RockFrameDraws>)>,
+    /// CPU copy of the rock+pebble instances uploaded for `rock_gpu_cache` (baseline DEM grounding,
+    /// anchor = upload eye) plus the NAC-enabled flag they were uploaded with. Lets a Baseline/NAC
+    /// toggle re-ground the exact same rocks on the NAC surface without re-scattering.
+    rock_cpu_cache: Option<(DVec3, bool, Vec<Vec<crate::rocks::RockInstance>>)>,
     /// Reusable lander GPU meshes (in-place vertex updates).
     lander_gpu_meshes: Vec<Option<GpuMesh>>,
     bell_gpu_mesh: Option<GpuMesh>,
@@ -3051,6 +3071,7 @@ impl LookdevSession {
             rock_worker_in_flight_q: None,
             prev_eye_world: None,
             rock_gpu_cache: None,
+            rock_cpu_cache: None,
             lander_gpu_meshes: Vec::new(),
             bell_gpu_mesh: None,
             gimbal_collar_gpu_mesh: None,
@@ -6496,6 +6517,7 @@ impl LookdevSession {
                         &height_src,
                         4,
                     );
+                    let world_rocks = exclude_rocks_near_lander(world_rocks, req.live_sim_pose.as_ref());
                     if lookdev_profile() || lookdev_verbose() {
                         eprintln!(
                             "rock world scatter cache miss q={:?} n={} in {:.2} ms",
@@ -6533,11 +6555,25 @@ impl LookdevSession {
             } else {
                 12.0
             };
+            let nac_rocks_on = self.nac_patches.is_enabled();
             let gpu_cache_hit = req.live_sim_pose.is_some()
                 && !worker_swapped
                 && self.rock_gpu_cache.as_ref().is_some_and(|(_cq, peb, anc, _)| {
                     *peb == include_pebbles && (*anc - eye_out).length() <= anchor_tol_m
-                });
+                })
+                && self
+                    .rock_cpu_cache
+                    .as_ref()
+                    .is_some_and(|(_, nac_cached, _)| *nac_cached == nac_rocks_on);
+            // Same eye as the cached upload: reuse the exact CPU instance list (same seeds, scales,
+            // meshes) and only re-ground it when the NAC toggle changed.
+            let cpu_reuse = !gpu_cache_hit
+                && req.live_sim_pose.is_some()
+                && !worker_swapped
+                && self
+                    .rock_cpu_cache
+                    .as_ref()
+                    .is_some_and(|(e, _, _)| (*e - eye_out).length() <= 1e-6);
             let draws = if gpu_cache_hit {
                 let (_, _, anc, cached) = self.rock_gpu_cache.as_ref().unwrap();
                 uniforms.rock_anchor_cam = [
@@ -6547,6 +6583,48 @@ impl LookdevSession {
                     0.0,
                 ];
                 cached.clone()
+            } else if cpu_reuse {
+                uniforms.rock_anchor_cam = [0.0; 4];
+                let (anchor_eye, _, base_grouped) = self.rock_cpu_cache.as_ref().unwrap();
+                let mut grouped = base_grouped.clone();
+                if nac_rocks_on {
+                    let lander_dir = req
+                        .live_sim_pose
+                        .as_ref()
+                        .map(|sp| DVec3::from_array(sp.lander_origin_mci).normalize());
+                    let patch = lander_dir.and_then(|d| {
+                        let lat = d.y.clamp(-1.0, 1.0).asin().to_degrees();
+                        let lon = d.z.atan2(d.x).to_degrees();
+                        self.nac_patches.get_or_load_for_coord(lat, lon).cloned()
+                    });
+                    if let Some(patch) = patch {
+                        let sim_patch = patch.to_sim_height_patch();
+                        for g in grouped.iter_mut() {
+                            for inst in g.iter_mut() {
+                                let rel = DVec3::new(
+                                    inst.pos_scale[0] as f64,
+                                    inst.pos_scale[1] as f64,
+                                    inst.pos_scale[2] as f64,
+                                );
+                                let world = rel + *anchor_eye;
+                                let dir = world.normalize();
+                                let dh = sim_patch.eval_delta_height_m([dir.x, dir.y, dir.z]) as f64 * 0.15;
+                                let moved = world + dir * dh - *anchor_eye;
+                                inst.pos_scale[0] = moved.x as f32;
+                                inst.pos_scale[1] = moved.y as f32;
+                                inst.pos_scale[2] = moved.z as f32;
+                            }
+                        }
+                    }
+                }
+                let uploaded = self.rock_renderer.upload_instances(device, &grouped);
+                if let Some((cq, peb, anc, _)) = self.rock_gpu_cache.as_ref() {
+                    self.rock_gpu_cache = Some((*cq, *peb, *anc, uploaded.clone()));
+                }
+                if let Some(c) = self.rock_cpu_cache.as_mut() {
+                    c.1 = nac_rocks_on;
+                }
+                uploaded
             } else {
                 uniforms.rock_anchor_cam = [0.0; 4];
                 let mut grouped = {
@@ -6576,9 +6654,28 @@ impl LookdevSession {
                     );
                     grouped.extend(pebbles);
                 }
+                // Footpad clear zone: drop rocks/pebbles whose centre is within 3.0 m (horizontal)
+                // of the live lander CG. Applied identically for Baseline and NAC.
+                if let Some(sp) = req.live_sim_pose.as_ref() {
+                    let lo = DVec3::from_array(sp.lander_origin_mci);
+                    let up_l = lo.normalize();
+                    for g in grouped.iter_mut() {
+                        g.retain(|inst| {
+                            let world = DVec3::new(
+                                inst.pos_scale[0] as f64,
+                                inst.pos_scale[1] as f64,
+                                inst.pos_scale[2] as f64,
+                            ) + eye_out;
+                            let d = world - lo;
+                            let horiz = (d - up_l * d.dot(up_l)).length();
+                            horiz >= 3.0
+                        });
+                    }
+                }
                 let uploaded = self.rock_renderer.upload_instances(device, &grouped);
                 if req.live_sim_pose.is_some() {
                     self.rock_gpu_cache = Some((center_q, include_pebbles, eye_out, uploaded.clone()));
+                    self.rock_cpu_cache = Some((eye_out, nac_rocks_on, grouped));
                 }
                 uploaded
             };
@@ -6670,7 +6767,9 @@ impl LookdevSession {
             self.pri_dust_renderer.prepare_frame(device, queue, view_proj, &state)
         } else if let Some(ref sp) = req.live_sim_pose {
             let need_prv = sp.prv_vent_intensity > 0.01 && self.runtime_settings.fx_psi_dust;
-            let need_beacon = sp.beacon_enabled && sp.bus_power_level > 0.02;
+            // The exterior status beacon is a non-physical glowing billboard sphere; it stays OFF by default
+            // (Phase 13 Stage 3b) regardless of the live-pose beacon flag.
+            let need_beacon = false && sp.beacon_enabled && sp.bus_power_level > 0.02;
             let need_pri = (sp.hat_m < 50.0 && (sp.throttle > 0.02 || sp.time_since_cutoff_s < 2.2))
                 || sp.rcs_mask != 0
                 || need_prv

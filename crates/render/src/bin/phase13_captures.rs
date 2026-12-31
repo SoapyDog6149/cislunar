@@ -314,8 +314,8 @@ fn main() {
         // Low camera (~2.0 m AGL), tilted slightly upward (+7.1 deg) toward the lunar limb
         // so both the Nova-C lander (with boulders) AND pitch-black starry sky above the
         // horizon are clearly in frame. Identical camera, sun, and exposure on both halves.
-        let eye = craft - north * 13.5 + up * 2.0 + east * 0.35;
-        let target = craft + north * 12.0 + up * 5.2;
+        let eye = craft - north * 9.6 + up * 1.9 + east * 3.4;
+        let target = craft + north * 12.0 + up * 4.6 + east * 1.2;
         let fovy_deg = 42.0_f32;
         let look = target - eye;
         let look_up = look.dot(up);
@@ -359,7 +359,7 @@ fn main() {
             sim_time_s: 90.0,
             prv_vent_intensity: 0.0,
             bus_power_level: 1.0,
-            beacon_enabled: true,
+            beacon_enabled: false,
         };
         // Enable BSC5 stars on sunlit surface view; keep identical auto_ev/bloom/exposure on both halves.
         unsafe {
@@ -472,7 +472,7 @@ Matched full-frame A/B (zero offset); black starry sky above limb; restrained NA
             sim_time_s: 120.0,
             prv_vent_intensity: 0.0,
             bus_power_level: 1.0,
-            beacon_enabled: true,
+            beacon_enabled: false,
         };
         session.nac_patches.set_enabled(false);
         let _rgba = render_rgb(
@@ -560,8 +560,9 @@ Matched full-frame A/B (zero offset); black starry sky above limb; restrained NA
         // vent_prv_stbd plume shoots along +0.884*east - 0.462*north + 0.080*up.
         // Place camera north-side looking south-east across the vent + plume against black sky,
         // with NDL c337 (~0.9 m higher on the bus) clearly visible and vapor-free.
-        let eye = vent_world - east * 0.25 + north * 4.4 - up * 0.15;
-        let target = vent_world + east * 0.85 - north * 0.30 + up * 0.45;
+        // Small lateral shift keeps the c362 plume in frame while sliding the foreground pit off the right edge.
+        let eye = vent_world + east * 0.85 + north * 4.3 - up * 0.05;
+        let target = vent_world + east * 1.35 - north * 0.25 + up * 0.55;
         let sun_dir = (-east * 0.45 + up * 0.20 - north * 0.85).normalize().as_vec3();
         let pose = LookdevCameraPose {
             eye,
@@ -596,7 +597,7 @@ Matched full-frame A/B (zero offset); black starry sky above limb; restrained NA
             sim_time_s: 140.0,
             prv_vent_intensity: 1.0,
             bus_power_level: 1.0,
-            beacon_enabled: true,
+            beacon_enabled: false,
         };
         session.nac_patches.set_enabled(false);
         let _rgba = render_rgb(
@@ -657,8 +658,17 @@ NDL lidar_trn (c337, upper bus) does NOT emit vapor
         session.set_rigging_pose(vec![], [0.0; 6]);
         for (si, (lbl, pitch)) in tvc_angles.iter().enumerate() {
             // Side-on tight crop of VR900 bell (nozzle sits ~0.45..1.10 m above footpad sole)
-            let eye = craft + east * 2.45 + up * 0.85 + north * 0.10;
-            let target = craft + up * 0.72;
+            // Orbit around to the +north/+east gap between legs so no strut crosses the bell,
+            // aimed at the VR900 throat gimbal pivot (model [0, 1.055, 0.031]).
+            let pivot = craft + up * 1.055 - north * 0.031;
+            // Gap between the +east and +north legs, far enough back that the whole bell
+            // and skirt fit and no strut crosses the nozzle. Target = throat pivot so the
+            // strip-centre cyan line lands on the gimbal pivot.
+            // Orbit ~35 deg from the previous view into the gap between leg struts.
+            // Orbit around to the +north/+east gap between legs so no strut crosses the bell,
+            // aimed at the VR900 throat gimbal pivot (model [0, 1.055, 0.031]).
+            let eye = pivot + east * 0.35 - north * 3.15 + up * 0.02;
+            let target = pivot;
             let pose = LookdevCameraPose {
                 eye,
                 target,
@@ -683,12 +693,12 @@ NDL lidar_trn (c337, upper bus) does NOT emit vapor
                 pad_contact_load_n: 0.0,
                 tvc_pitch_rad: *pitch,
                 tvc_yaw_rad: 0.0,
-                bell_heat: 0.55,
+                bell_heat: 0.0,
                 rcs_mask: 0,
                 sim_time_s: 50.0 + si as f32,
                 prv_vent_intensity: 0.0,
                 bus_power_level: 1.0,
-                beacon_enabled: true,
+                beacon_enabled: false,
             };
             let strip = render_rgb(
                 &mut session,
@@ -732,12 +742,12 @@ NDL lidar_trn (c337, upper bus) does NOT emit vapor
                 pad_contact_load_n: 0.0,
                 tvc_pitch_rad: 5.5_f32.to_radians(),
                 tvc_yaw_rad: 0.0,
-                bell_heat: 0.55,
+                bell_heat: 0.0,
                 rcs_mask: 0,
                 sim_time_s: 55.0,
                 prv_vent_intensity: 0.0,
                 bus_power_level: 1.0,
-                beacon_enabled: true,
+                beacon_enabled: false,
             };
             let cell = render_rgb(
                 &mut session,
@@ -788,7 +798,7 @@ NDL lidar_trn (c337, upper bus) does NOT emit vapor
                 sim_time_s: 60.0 + ci as f32,
                 prv_vent_intensity: 0.0,
                 bus_power_level: 1.0,
-                beacon_enabled: true,
+                beacon_enabled: false,
             };
             let strip = render_rgb(
                 &mut session,
@@ -815,17 +825,13 @@ NDL lidar_trn (c337, upper bus) does NOT emit vapor
                 ],
                 [0.0; 6],
             );
-            let body_origin_y = apollo.manifest.body_origin_y_m;
-            let (target, eye) = if let Some(hp) = apollo.hardpoints.find("hga_dish") {
-                let pm = sim::craft::body_to_model_point(hp.pos_body_m, body_origin_y);
-                let dish = craft
-                    + east * pm[0]
-                    + body_north_rh * (-pm[2])
-                    + up * pm[1];
-                (dish, dish + east * 2.6 + up * 1.1 - north * 2.2)
-            } else {
-                (craft + up * 3.3, craft + east * 4.5 + up * 4.2 - north * 3.5)
-            };
+            // Dish centre of the boom-mounted HGA (model ~[1.77, 3.41, 1.32]), outside the cabin wall.
+            let dish = craft + east * 1.55 + body_north_rh * (-1.15) + up * 3.30;
+            let target = dish;
+            // Pull back and drop so the dish, boom and yoke sit centered; view from the sunlit side.
+            // View from the sunlit side (sun ~ +east +up -north) so dish, boom and yoke are lit.
+            let sun_local = (east * 0.65 + up * 0.45 - north * 0.25).normalize();
+            let eye = dish + sun_local * 3.6 + up * 0.55;
             let pose = LookdevCameraPose {
                 eye,
                 target,

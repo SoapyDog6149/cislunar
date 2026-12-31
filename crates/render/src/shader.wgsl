@@ -528,7 +528,7 @@ fn displace_terrain_cam_rel(in_pos: vec3<f32>) -> vec3<f32> {
             }
             if (nac.params0.x > 0.5) {
                 let nac_en = nac_world_to_en(world);
-                dh += nac_eval_delta_height_en(nac_en).x;
+                dh += nac_eval_delta_height_en(nac_en).x * 0.15;
             }
             cam_rel = cam_rel + up_v * dh;
         }

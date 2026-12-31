@@ -515,14 +515,22 @@ pub fn build_pri_instances(state: &PriDustState) -> Vec<PriInstance> {
         let sun_floor = if state.ambient > 0.002 { 0.25 } else { 0.08 };
         let sun_vis = (back_lit * shadow_vis).max(sun_floor).clamp(0.08, 1.0);
         let len = 1.1 + 1.0 * inten;
-        for si in 0..5usize {
-            let f = (si as f32 + 0.5) / 5.0;
-            let dist = 0.06 + f * len;
-            let r = 0.045 + dist * 0.24;
-            let shimmer = 1.0 + 0.08 * (t_s * 0.9 + f).sin();
-            let pos = vent.origin_cam + dir * dist;
-            let fade = (-f * 1.45).exp() * (1.0 - f).powf(0.65);
-            let opacity = (0.28 * inten * fade * shimmer).clamp(0.0, 0.30);
+        let side = dir.cross(Vec3::Y).normalize_or_zero();
+        let side = if side.length_squared() < 0.25 { dir.cross(Vec3::X).normalize_or_zero() } else { side };
+        let upv = side.cross(dir).normalize_or_zero();
+        // ~28 overlapping jittered micro-wisps: low varying alpha, irregular spacing,
+        // so the plume reads as one feathered volume instead of a few circular shells.
+        for si in 0..28usize {
+            let jitter = ((si as f32) * 1.37 + 0.21).sin() * 0.35;
+            let f = ((si as f32 + 0.5 + jitter) / 28.0).clamp(0.02, 0.98);
+            let dist = 0.03 + f * len * 0.96;
+            let r = 0.055 + dist * 0.28;
+            let shimmer = 0.85 + 0.15 * (t_s * 0.7 + si as f32 * 0.41).sin();
+            let j1 = ((si as f32) * 2.17 + 0.4).sin() * (0.012 + 0.055 * f);
+            let j2 = ((si as f32) * 1.63 + 1.1).cos() * (0.010 + 0.048 * f);
+            let pos = vent.origin_cam + dir * dist + side * j1 + upv * j2;
+            let fade = (-f * 1.35).exp() * (1.0 - f).powf(0.65);
+            let opacity = (0.045 * inten * fade * shimmer).clamp(0.0, 0.07);
             if opacity > 0.004 {
                 out.push(PriInstance {
                     pos_radius: [pos.x, pos.y, pos.z, r],
@@ -1171,9 +1179,13 @@ fn fs_pri(in: VsOut) -> @location(0) vec4<f32> {
 
     // Backlit cryogenic PRV boiloff vapor wisp (kind = 5): soft expanding vacuum puff.
     if (kind > 4.5) {
-        let trans = exp(-in.uv.y * in.uv.y * 3.4);
-        let axial = (1.0 - in.uv.x * in.uv.x) * smoothstep(-1.0, -0.45, in.uv.x);
-        let a = clamp(in.color_alpha.a * trans * axial, 0.0, 0.45);
+        // Continuous feathered vapor: Gaussian core multiplied by a window that reaches exactly
+        // zero (value and slope) at the card boundary, so no card edge can draw a hard arc.
+        let rr = in.uv.x * in.uv.x + in.uv.y * in.uv.y;
+        let edge_w = 1.0 - smoothstep(0.25, 1.0, rr);
+        let puff = exp(-rr * 1.7) * edge_w * edge_w;
+        let axial = smoothstep(-1.0, -0.35, in.uv.x);
+        let a = clamp(in.color_alpha.a * puff * axial, 0.0, 0.45);
         if (a < 0.002) {
             discard;
         }
@@ -1299,7 +1311,7 @@ mod tests {
             intensity: 0.85,
         });
         let inst = build_pri_instances(&st);
-        assert_eq!(inst.len(), 5);
+        assert!(inst.len() >= 20 && inst.len() <= 28, "micro-wisp count {}", inst.len());
         for item in &inst {
             assert!((item.params[2] - 5.0).abs() < 1e-4);
             assert!(item.params[0] > 0.0 && item.params[0] <= 0.30);

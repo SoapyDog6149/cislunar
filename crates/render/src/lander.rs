@@ -1009,6 +1009,32 @@ pub fn apply_rigging_pose(
         }
     }
 
+    // Merged-CAD crush cores (telescoping legs with region_bounds, e.g. Nova-C): the footpads stay
+    // locked to the surface and the bus + skirt + bell settle DOWN by the mean leg compression.
+    // (Separate leg-node crafts such as apollo_lm_block2 keep the legacy +axis strut translation.)
+    let mut crush_regions: Vec<([f32; 6], f32)> = Vec::new();
+    for j in &rigging.joints {
+        if j.kind != RigJointKind::TelescopingLeg {
+            continue;
+        }
+        let Some(b) = j.region_bounds else { continue };
+        let raw_v = val_map
+            .get(j.id.as_str())
+            .copied()
+            .or_else(|| j.leg_index.and_then(|li| leg_compression_m.get(li).copied()))
+            .unwrap_or(j.home_value);
+        let v = raw_v.clamp(j.min_limit.min(j.max_limit), j.min_limit.max(j.max_limit));
+        crush_regions.push((b, v.max(0.0)));
+    }
+    let body_drop_m = if crush_regions.is_empty() {
+        0.0
+    } else {
+        crush_regions.iter().map(|(_, v)| *v).sum::<f32>() / crush_regions.len() as f32
+    };
+    let inside = |p: [f32; 3], b: &[f32; 6]| {
+        p[0] >= b[0] && p[0] <= b[3] && p[1] >= b[1] && p[1] <= b[4] && p[2] >= b[2] && p[2] <= b[5]
+    };
+
     // Transform body meshes
     let mut out_body = body_meshes.to_vec();
     for (mi, mesh) in out_body.iter_mut().enumerate() {
@@ -1037,13 +1063,8 @@ pub fn apply_rigging_pose(
                     {
                         continue;
                     }
-                    // Smooth taper on telescoping_leg inside merged CAD mesh so upper hull mount stays sealed.
+                    // Merged-CAD crush core: handled after the joint loop (feet fixed, body settles down).
                     if j.kind == RigJointKind::TelescopingLeg {
-                        let y_span = (b[4] - b[1]).max(0.1);
-                        let t = ((b[4] - p[1]) / y_span).clamp(0.0, 1.0);
-                        let w = t * t * (3.0 - 2.0 * t);
-                        let delta = mat.w_axis.truncate() * w;
-                        v.position = [p[0] + delta.x, p[1] + delta.y, p[2] + delta.z];
                         continue;
                     }
                 }
@@ -1053,6 +1074,25 @@ pub fn apply_rigging_pose(
                 if tn.length_squared() > 1e-6 {
                     v.normal = tn.to_array();
                 }
+            }
+        }
+    }
+
+    if body_drop_m > 1e-6 {
+        for mesh in out_body.iter_mut() {
+            for v in &mut mesh.vertices {
+                let p = v.position;
+                // Leg region: fixed at the foot (bottom), follows the bus at the top mount.
+                let leg = crush_regions.iter().find(|(b, _)| inside(p, b));
+                let dy = match leg {
+                    Some((b, comp)) => {
+                        let span = (b[4] - b[1]).max(0.1);
+                        let u = ((p[1] - b[1]) / span).clamp(0.0, 1.0);
+                        -comp * u * u * (3.0 - 2.0 * u)
+                    }
+                    None => -body_drop_m,
+                };
+                v.position[1] = p[1] + dy;
             }
         }
     }
@@ -1086,6 +1126,16 @@ pub fn apply_rigging_pose(
         }
         out
     });
+    let out_bell = if body_drop_m > 1e-6 {
+        out_bell.map(|mut bm| {
+            for v in &mut bm.vertices {
+                v.position[1] -= body_drop_m;
+            }
+            bm
+        })
+    } else {
+        out_bell
+    };
 
     (out_body, out_bell)
 }
