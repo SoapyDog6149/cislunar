@@ -306,9 +306,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             });
         }
 
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let backends = crate::gpu::GpuContext::preferred_backends(crate::GraphicsBackend::default());
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends,
+            ..Default::default()
+        });
         let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
+            power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
         })) else {
@@ -392,12 +396,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let mapped = slice.get_mapped_range();
         let gpu_heights: &[f32] = bytemuck::cast_slice(&mapped);
 
-        let backend = adapter.get_info().backend;
-        // On DX12 (HLSL/DXIL), FMA contraction inside hash23_bowl_s6 can flip a single crater-bowl
-        // occupancy/radius cutoff within 1 ULP on sample 142 (~0.061 m) while DEM + 255/256 samples
-        // remain sub-millimetre. Keep Vulkan strictly at < 0.01 m (observed 0.000000 m), and enforce
-        // tight mean (< 0.001 m) + <= 1 outlier (< 0.075 m) on DX12.
-        let sample_tol_m = if backend == wgpu::Backend::Dx12 { 0.075 } else { 0.01 };
+        let info = adapter.get_info();
+        let backend = info.backend;
+        let is_hw_gpu = matches!(info.device_type, wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu);
+        // Hardware GPUs (NVIDIA/Intel on DX12 or Vulkan) fuse a*b+c into hardware FMA inside
+        // hash23_bowl_s6, which can flip a single crater-bowl occupancy/radius threshold within 1 ULP
+        // on sample 142 (~0.061 m) while DEM + 255/256 samples stay sub-millimetre (mean < 0.0003 m).
+        // Keep software/lavapipe strictly at < 0.01 m (observed 0.000000 m), and on hardware GPUs
+        // enforce strict mean < 0.001 m + <= 1 outlier (< 0.075 m).
+        let sample_tol_m = if is_hw_gpu { 0.075 } else { 0.01 };
         let mut max_abs_diff = 0.0_f64;
         let mut sum_abs_diff = 0.0_f64;
         let mut dx12_outliers = 0usize;
@@ -430,8 +437,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
         assert!(max_abs_diff < sample_tol_m, "max |dh|={max_abs_diff} >= {sample_tol_m} m ({backend:?})");
         assert!(mean_abs_diff < 0.001, "mean |dh|={mean_abs_diff} >= 0.001 m ({backend:?})");
-        if backend == wgpu::Backend::Dx12 {
-            assert!(dx12_outliers <= 1, "DX12 outliers >= 1cm: {dx12_outliers} > 1");
+        if is_hw_gpu {
+            assert!(dx12_outliers <= 1, "HW GPU outliers >= 1cm: {dx12_outliers} > 1");
         }
     }
 }
