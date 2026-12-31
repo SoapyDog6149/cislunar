@@ -1,0 +1,178 @@
+# Cislunar — Phase 12 Regional LROC NAC Terrain & Single-Channel BC4 Ortho Manifest
+# Attribution: NASA / GSFC / Arizona State University (LROC PDS RDR Archive, Public Domain)
+# Binary .nacpak files are .gitignore'd and mirrored to Google Drive (G:\My Drive\cislunar\paks\nac\).
+#
+# Monochrome NAC / WAC Channel Fusion & Optional Multispectral Pansharpening:
+#   - LROC NAC orthos are single-channel panchromatic (grayscale) and packed strictly as BC4 (Bc4RUnorm,
+#     8 bytes per 4x4 block = half the VRAM of BC7).
+#   - Each BC4 texel encodes the shadow-clamped, lowpass-debiased normalized high-frequency reflectance ratio:
+#       ratio = clamp(R_nac_clamped / box_blur(R_nac_clamped, r=24..32px), 0.72, 1.28)
+#       encoded_u8 = round((mix(1.0, ratio, w_c2_ortho) - 0.5) * 255)   [128 = 1.000x neutral]
+#   - In shader.wgsl, BC4 modulates the global WAC albedo BEFORE lit_lunar applies the Hapke/solar warm-neutral
+#     regolith tint (R-B ~ +4..+8 sRGB). NAC never bypasses tinting as cold neutral grey.
+#   - Optional WAC multispectral chroma tint (c_R, c_G, c_B) is derived from official NASA LROC WAC_HAPKE_3BAND
+#     calibrated visible mosaics (689 / 566 / 415 nm, 399 m/px), clamped strictly to [0.97, 1.03] subtle lunar
+#     variance (cooler Ti-rich Mare Tranquillitatis vs warmer Tycho highlands), and toggleable via
+#     CISLUNAR_DISABLE_WAC_TINT=1 (fallback-safe to [1.0, 1.0, 1.0]).
+
+format_version = 2
+container_magic = "LNAC"
+height_format = "R32Float_SLDEM2015_Residual_m"
+ortho_format = "BC4_R_UNORM_HF_Reflectance_Ratio"
+feather_curve = "C2_quintic_radial_18pct"
+
+[[site]]
+site_id = "reiner_gamma"
+catalog_code = "RG-01"
+display_name = "Reiner Gamma (Nominal)"
+status = "PACKED"
+center_lat_deg = 7.50
+center_lon_east_deg = -58.90
+half_extent_m = 2560.0
+grid_size = 1024
+dtm_meters_per_px = 5.0
+ortho_meters_per_px = 5.0
+datum_bias_m = 0.29
+border_rms_m = 0.260
+radiometric_jump_dn = 0.00
+quality_gate = "PASS"
+pds_dtm_product = "NAC_DTM_REINER"
+pds_dtm_url = "https://pds.lroc.im-ldi.com/data/LRO-L-LROC-5-RDR-V1.0/LROLRC_2001/DATA/SDP/NAC_DTM/REINER/NAC_DTM_REINER.TIF"
+pds_ortho_product = "NAC_DTM_REINER_MOSAIC_5M"
+pds_ortho_url = "https://pds.lroc.im-ldi.com/data/LRO-L-LROC-5-RDR-V1.0/LROLRC_2001/EXTRAS/BROWSE/NAC_DTM/REINER/NAC_DTM_REINER_MOSAIC_5M.TIF"
+wac_multispectral_source = "WAC_HAPKE_3BAND_E350N3150"
+wac_multispectral_url = "https://pds.lroc.im-ldi.com/data/LRO-L-LROC-5-RDR-V1.0/LROLRC_2001/DATA/MDR/WAC_HAPKE/WAC_HAPKE_3BAND_E350N3150.TIF"
+wac_chroma_rgb = [0.992, 1.002, 1.012]
+file = "reiner_gamma.nacpak"
+bytes = 3317713
+sha256 = "e8baed8e064e76dbb68f32fd77ac91db3a8da00e19ad2fda12a6caba93ffe7c6"
+attribution = "NASA/GSFC/Arizona State University (LROC PDS RDR)"
+license = "Public Domain (NASA PDS)"
+
+[[site]]
+site_id = "reiner_gamma_north"
+catalog_code = "RG-02"
+display_name = "Reiner Gamma North (Off-Site)"
+status = "PACKED"
+center_lat_deg = 8.20
+center_lon_east_deg = -58.90
+half_extent_m = 1024.0
+grid_size = 512
+dtm_meters_per_px = 5.0
+ortho_meters_per_px = 5.0
+datum_bias_m = 0.14
+border_rms_m = 0.377
+radiometric_jump_dn = 0.00
+quality_gate = "PASS"
+pds_dtm_product = "NAC_DTM_REINER"
+pds_dtm_url = "https://pds.lroc.im-ldi.com/data/LRO-L-LROC-5-RDR-V1.0/LROLRC_2001/DATA/SDP/NAC_DTM/REINER/NAC_DTM_REINER.TIF"
+pds_ortho_product = "NAC_DTM_REINER_MOSAIC_5M"
+pds_ortho_url = "https://pds.lroc.im-ldi.com/data/LRO-L-LROC-5-RDR-V1.0/LROLRC_2001/EXTRAS/BROWSE/NAC_DTM/REINER/NAC_DTM_REINER_MOSAIC_5M.TIF"
+wac_multispectral_source = "WAC_HAPKE_3BAND_E350N3150"
+wac_multispectral_url = "https://pds.lroc.im-ldi.com/data/LRO-L-LROC-5-RDR-V1.0/LROLRC_2001/DATA/MDR/WAC_HAPKE/WAC_HAPKE_3BAND_E350N3150.TIF"
+wac_chroma_rgb = [0.990, 1.002, 1.015]
+file = "reiner_gamma_north.nacpak"
+bytes = 831583
+sha256 = "89750a6e2aa9228936668a9d02014f7679845c990086963a68b50e34c45994ba"
+attribution = "NASA/GSFC/Arizona State University (LROC PDS RDR)"
+license = "Public Domain (NASA PDS)"
+
+[[site]]
+site_id = "mare_tranquillitatis"
+catalog_code = "MT-01"
+display_name = "Mare Tranquillitatis (Apollo 11)"
+status = "PACKED"
+center_lat_deg = 0.67
+center_lon_east_deg = 23.47
+half_extent_m = 1024.0
+grid_size = 1024
+dtm_meters_per_px = 2.0
+ortho_meters_per_px = 2.0
+datum_bias_m = -1.44
+border_rms_m = 0.245
+radiometric_jump_dn = 0.00
+quality_gate = "PASS"
+pds_dtm_product = "NAC_DTM_APOLLO11"
+pds_dtm_url = "https://pds.lroc.im-ldi.com/data/LRO-L-LROC-5-RDR-V1.0/LROLRC_2001/DATA/SDP/NAC_DTM/APOLLO11/NAC_DTM_APOLLO11.TIF"
+pds_ortho_product = "NAC_DTM_APOLLO11_M150361817_2M"
+pds_ortho_url = "https://pds.lroc.im-ldi.com/data/LRO-L-LROC-5-RDR-V1.0/LROLRC_2001/EXTRAS/BROWSE/NAC_DTM/APOLLO11/NAC_DTM_APOLLO11_M150361817_2M.TIF"
+wac_multispectral_source = "WAC_HAPKE_3BAND_E350N0450"
+wac_multispectral_url = "https://pds.lroc.im-ldi.com/data/LRO-L-LROC-5-RDR-V1.0/LROLRC_2001/DATA/MDR/WAC_HAPKE/WAC_HAPKE_3BAND_E350N0450.TIF"
+wac_chroma_rgb = [0.985, 1.000, 1.022]
+file = "mare_tranquillitatis.nacpak"
+bytes = 3274947
+sha256 = "69f8d353bdfad6568eb69d2d5d68b8bf0199675a0104fbdb1a051374f5c8ec24"
+attribution = "NASA/GSFC/Arizona State University (LROC PDS RDR)"
+license = "Public Domain (NASA PDS)"
+
+[[site]]
+site_id = "tycho_crater"
+catalog_code = "TC-01"
+display_name = "Tycho Crater"
+status = "PACKED"
+center_lat_deg = -43.31
+center_lon_east_deg = -11.36
+half_extent_m = 1024.0
+grid_size = 1024
+dtm_meters_per_px = 2.0
+ortho_meters_per_px = 2.0
+datum_bias_m = -14.18
+border_rms_m = 1.217
+radiometric_jump_dn = 0.00
+quality_gate = "PASS"
+pds_dtm_product = "NAC_DTM_TYCHOPK"
+pds_dtm_url = "https://pds.lroc.im-ldi.com/data/LRO-L-LROC-5-RDR-V1.0/LROLRC_2001/DATA/SDP/NAC_DTM/TYCHOPK/NAC_DTM_TYCHOPK.TIF"
+pds_ortho_product = "NAC_DTM_TYCHOPK_MOSAIC_2M"
+pds_ortho_url = "https://pds.lroc.im-ldi.com/data/LRO-L-LROC-5-RDR-V1.0/LROLRC_2001/EXTRAS/BROWSE/NAC_DTM/TYCHOPK/NAC_DTM_TYCHOPK_MOSAIC_2M.TIF"
+wac_multispectral_source = "WAC_HAPKE_3BAND_E350S3150"
+wac_multispectral_url = "https://pds.lroc.im-ldi.com/data/LRO-L-LROC-5-RDR-V1.0/LROLRC_2001/DATA/MDR/WAC_HAPKE/WAC_HAPKE_3BAND_E350S3150.TIF"
+wac_chroma_rgb = [1.010, 1.002, 0.988]
+file = "tycho_crater.nacpak"
+bytes = 3360672
+sha256 = "332a6e4b7aa4b8e54086d846617f53e49e418dd2bb079d07776b7ebe4aa950eb"
+attribution = "NASA/GSFC/Arizona State University (LROC PDS RDR)"
+license = "Public Domain (NASA PDS)"
+
+[[site]]
+site_id = "malapert_massif"
+catalog_code = "MM-01"
+display_name = "Malapert Massif"
+status = "FALLBACK"
+center_lat_deg = -84.90
+center_lon_east_deg = 0.00
+quality_gate = "FALLBACK (0.0% valid stereo overlap at exact -84.90S, 0.00E inside NAC_DTM_MALAPERT02)"
+pds_dtm_product = "NAC_DTM_MALAPERT02 (edge NoData)"
+attribution = "Fallback: SLDEM2015 + LROC WAC"
+
+[[site]]
+site_id = "shackleton_rim"
+catalog_code = "SR-01"
+display_name = "Shackleton Rim"
+status = "FALLBACK"
+center_lat_deg = -89.67
+center_lon_east_deg = 0.00
+quality_gate = "FALLBACK (no NASA NAC stereo DTM at 0.00E; nearest NAC_DTM_ESALL_SR12 covers 180.8-226.6E)"
+pds_dtm_product = "none"
+attribution = "Fallback: SLDEM2015 + LROC WAC"
+
+[[site]]
+site_id = "nobile_rim"
+catalog_code = "NC-01"
+display_name = "Nobile Crater Rim"
+status = "FALLBACK"
+center_lat_deg = -85.20
+center_lon_east_deg = 53.50
+quality_gate = "FALLBACK (no NASA NAC stereo DTM at 53.50E; nearest NAC_DTM_NOBILE01..04 cover 23.2-42.1E)"
+pds_dtm_product = "none"
+attribution = "Fallback: SLDEM2015 + LROC WAC"
+
+[[site]]
+site_id = "schrodinger_basin"
+catalog_code = "SB-01"
+display_name = "Schrodinger Basin"
+status = "FALLBACK"
+center_lat_deg = -75.00
+center_lon_east_deg = 132.40
+quality_gate = "FALLBACK (no NASA NAC stereo DTM at 132.40E; nearest NAC_DTM_SCHRODNGR01 covers 133.49-134.36E)"
+pds_dtm_product = "none"
+attribution = "Fallback: SLDEM2015 + LROC WAC"

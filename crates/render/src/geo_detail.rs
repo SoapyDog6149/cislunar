@@ -115,6 +115,28 @@ pub struct BakedGeoDetail {
 }
 
 /// GPU texture arrays + sampler + uniform buffer for Bind Group 2.
+/// GPU uniforms for the active regional LROC NAC patch (bound at @group(2) @binding(8)).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct NacPatchUniforms {
+    /// x = enabled (0 or 1), y = center_lat_deg, z = center_lon_east_deg, w = half_extent_m
+    pub params0: [f32; 4],
+    /// x = feather_frac, y = dtm_width_f32, z = dtm_height_f32, w = wac_tint_strength (0..1)
+    pub params1: [f32; 4],
+    /// xyz = WAC multispectral chroma ratio (c_R, c_G, c_B), w = ortho_hf_strength (0..1)
+    pub wac_chroma: [f32; 4],
+}
+
+impl Default for NacPatchUniforms {
+    fn default() -> Self {
+        Self {
+            params0: [0.0, 0.0, 0.0, 1024.0],
+            params1: [0.18, 1.0, 1.0, 0.0],
+            wac_chroma: [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+}
+
 pub struct GeoDetailGpu {
     pub normal_tex: wgpu::Texture,
     pub normal_view: wgpu::TextureView,
@@ -128,6 +150,15 @@ pub struct GeoDetailGpu {
     pub bg: wgpu::BindGroup,
     pub size: u32,
     pub vram_bytes: usize,
+    pub bc_supported: bool,
+    pub nac_delta_h_tex: wgpu::Texture,
+    pub nac_delta_h_view: wgpu::TextureView,
+    pub nac_ortho_tex: wgpu::Texture,
+    pub nac_ortho_view: wgpu::TextureView,
+    pub nac_ortho_samp: wgpu::Sampler,
+    pub nac_ubuf: wgpu::Buffer,
+    pub active_nac_site: Option<String>,
+    pub nac_vram_bytes: usize,
 }
 
 #[inline]
@@ -987,6 +1018,29 @@ impl GeoDetailGpu {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             },
         );
+        let (nac_delta_h_tex, nac_delta_h_view) = create_nac_delta_h_tex(device, queue, 1, 1, &[0.0f32]);
+        let neutral_bc4 = crate::nac_patch::encode_bc4_r_unorm(&[128u8; 16], 4, 4);
+        let (nac_ortho_tex, nac_ortho_view) =
+            create_nac_ortho_tex(device, queue, 4, 4, bc_supported, &neutral_bc4, &[128u8; 16]);
+        let nac_ortho_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nac-ortho-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            anisotropy_clamp: aniso_clamp.clamp(1, 16),
+            ..Default::default()
+        });
+        let nac_ubuf = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("nac-patch-uniforms"),
+                contents: bytemuck::bytes_of(&NacPatchUniforms::default()),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            },
+        );
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("geo-detail-bgl"),
             entries: &[
@@ -1036,6 +1090,42 @@ impl GeoDetailGpu {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1062,6 +1152,22 @@ impl GeoDetailGpu {
                     binding: 4,
                     resource: ubuf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&nac_delta_h_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&nac_ortho_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::Sampler(&nac_ortho_samp),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: nac_ubuf.as_entire_binding(),
+                },
             ],
         });
         Self {
@@ -1077,11 +1183,300 @@ impl GeoDetailGpu {
             bg,
             size: baked.size,
             vram_bytes: baked.vram_bytes,
+            bc_supported,
+            nac_delta_h_tex,
+            nac_delta_h_view,
+            nac_ortho_tex,
+            nac_ortho_view,
+            nac_ortho_samp,
+            nac_ubuf,
+            active_nac_site: None,
+            nac_vram_bytes: 0,
         }
     }
 
     pub fn update_uniforms(&self, queue: &wgpu::Queue, u: &GeoDetailUniforms) {
         queue.write_buffer(&self.ubuf, 0, bytemuck::bytes_of(u));
+    }
+
+    /// Upload or clear the active regional LROC NAC patch on the GPU (R32Float residual DTM
+    /// + single-channel BC4 normalized HF reflectance ratio). No-op if the same site is already bound.
+    pub fn set_nac_patch(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        patch: Option<&crate::nac_patch::LoadedNacPatch>,
+        wac_tint_enabled: bool,
+    ) {
+        let wanted = patch.map(|p| p.manifest.site_id.as_str());
+        if self.active_nac_site.as_deref() == wanted {
+            if let Some(p) = patch {
+                let u = NacPatchUniforms {
+                    params0: [
+                        1.0,
+                        p.manifest.center_lat_deg as f32,
+                        p.manifest.center_lon_east_deg as f32,
+                        p.manifest.half_extent_m as f32,
+                    ],
+                    params1: [
+                        p.manifest.feather_frac,
+                        p.dtm_width as f32,
+                        p.dtm_height as f32,
+                        if wac_tint_enabled { 1.0 } else { 0.0 },
+                    ],
+                    wac_chroma: [
+                        p.manifest.wac_chroma_rgb[0],
+                        p.manifest.wac_chroma_rgb[1],
+                        p.manifest.wac_chroma_rgb[2],
+                        1.0,
+                    ],
+                };
+                queue.write_buffer(&self.nac_ubuf, 0, bytemuck::bytes_of(&u));
+            } else {
+                queue.write_buffer(&self.nac_ubuf, 0, bytemuck::bytes_of(&NacPatchUniforms::default()));
+            }
+            return;
+        }
+        if let Some(p) = patch {
+            let (dh_tex, dh_view) = create_nac_delta_h_tex(
+                device,
+                queue,
+                p.dtm_width,
+                p.dtm_height,
+                &p.dtm_m,
+            );
+            let (ort_tex, ort_view) = create_nac_ortho_tex(
+                device,
+                queue,
+                p.ortho_width,
+                p.ortho_height,
+                self.bc_supported && !p.ortho_bc4.is_empty(),
+                &p.ortho_bc4,
+                &p.ortho_u8,
+            );
+            self.nac_delta_h_tex = dh_tex;
+            self.nac_delta_h_view = dh_view;
+            self.nac_ortho_tex = ort_tex;
+            self.nac_ortho_view = ort_view;
+            self.active_nac_site = Some(p.manifest.site_id.clone());
+            self.nac_vram_bytes = p.vram_bytes;
+            let u = NacPatchUniforms {
+                params0: [
+                    1.0,
+                    p.manifest.center_lat_deg as f32,
+                    p.manifest.center_lon_east_deg as f32,
+                    p.manifest.half_extent_m as f32,
+                ],
+                params1: [
+                    p.manifest.feather_frac,
+                    p.dtm_width as f32,
+                    p.dtm_height as f32,
+                    if wac_tint_enabled { 1.0 } else { 0.0 },
+                ],
+                wac_chroma: [
+                    p.manifest.wac_chroma_rgb[0],
+                    p.manifest.wac_chroma_rgb[1],
+                    p.manifest.wac_chroma_rgb[2],
+                    1.0,
+                ],
+            };
+            queue.write_buffer(&self.nac_ubuf, 0, bytemuck::bytes_of(&u));
+        } else {
+            let (dh_tex, dh_view) = create_nac_delta_h_tex(device, queue, 1, 1, &[0.0f32]);
+            let neutral_bc4 = crate::nac_patch::encode_bc4_r_unorm(&[128u8; 16], 4, 4);
+            let (ort_tex, ort_view) = create_nac_ortho_tex(
+                device,
+                queue,
+                4,
+                4,
+                self.bc_supported,
+                &neutral_bc4,
+                &[128u8; 16],
+            );
+            self.nac_delta_h_tex = dh_tex;
+            self.nac_delta_h_view = dh_view;
+            self.nac_ortho_tex = ort_tex;
+            self.nac_ortho_view = ort_view;
+            self.active_nac_site = None;
+            self.nac_vram_bytes = 0;
+            queue.write_buffer(&self.nac_ubuf, 0, bytemuck::bytes_of(&NacPatchUniforms::default()));
+        }
+        self.bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("geo-detail-bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.normal_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.height_ao_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.albedo_rough_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.ubuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&self.nac_delta_h_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&self.nac_ortho_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::Sampler(&self.nac_ortho_samp),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: self.nac_ubuf.as_entire_binding(),
+                },
+            ],
+        });
+    }
+}
+
+fn create_nac_delta_h_tex(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    delta_h: &[f32],
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let w = width.max(1);
+    let h = height.max(1);
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("nac-delta-h-r32f"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(delta_h),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w * 4),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn create_nac_ortho_tex(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    use_bc4: bool,
+    bc4_data: &[u8],
+    u8_data: &[u8],
+) -> (wgpu::Texture, wgpu::TextureView) {
+    if use_bc4 && width >= 4 && height >= 4 && width % 4 == 0 && height % 4 == 0 {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("nac-ortho-hf-bc4"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bc4RUnorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let blocks_x = width / 4;
+        let blocks_y = height / 4;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bc4_data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(blocks_x * 8),
+                rows_per_image: Some(blocks_y),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        (tex, view)
+    } else {
+        let w = width.max(1);
+        let h = height.max(1);
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("nac-ortho-hf-r8"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            u8_data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        (tex, view)
     }
 }
 

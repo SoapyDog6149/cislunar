@@ -5,7 +5,7 @@
 //! bicubic interpolation, seam wrap, and `R16 -> m` decode identically, with zero GPU readback.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::constants::MOON_RADIUS_M;
 
@@ -340,6 +340,87 @@ impl LruInner {
 
 /// Unified CPU `terrain_eval` backed by an LRU cache of lossless `delta-R16` `L8` tiles
 /// plus sparse weathered 5–50 m crater bowls. Zero GPU readback.
+/// C² quintic Perlin smootherstep radial feather weight over the outer `feather_frac` ring.
+/// Guarantees `w = 1, w' = 0, w'' = 0` at inner radius `1 - feather_frac` and
+/// `w = 0, w' = 0, w'' = 0` at perimeter `r_norm >= 1.0`. Matches WGSL `nac_c2_quintic_feather`.
+#[inline]
+pub fn c2_quintic_feather_weight(r_norm: f32, feather_frac: f32) -> f32 {
+    let f = feather_frac.clamp(0.02, 0.50);
+    let inner = 1.0 - f;
+    if r_norm <= inner {
+        1.0
+    } else if r_norm >= 1.0 {
+        0.0
+    } else {
+        let t = ((r_norm - inner) / f).clamp(0.0, 1.0);
+        let s = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+        1.0 - s
+    }
+}
+
+/// Single-source-of-truth regional LROC NAC residual heightfield (`delta_h = h_nac_aligned - h_sldem`)
+/// shared identically between CPU `TerrainEval` (contact, Bekker-Wong sinkage, LiDAR, debris)
+/// and GPU `shader.wgsl` (`R32Float` manual bilinear `textureLoad`).
+#[derive(Clone, Debug)]
+pub struct NacHeightPatch {
+    pub site_id: String,
+    pub center_lat_deg: f64,
+    pub center_lon_east_deg: f64,
+    pub half_extent_m: f64,
+    pub feather_frac: f32,
+    pub width: u32,
+    pub height: u32,
+    /// Row-major north-up (row 0 = +half_extent_m north, col 0 = -half_extent_m east) residual height in metres.
+    pub delta_height_m: Vec<f32>,
+}
+
+impl NacHeightPatch {
+    /// Evaluate C²-feathered NAC residual height in metres at Moon-fixed unit direction `dir_unit_f64`.
+    /// Uses exact f32 bilinear interpolation matching WGSL `nac_eval_delta_height_m`.
+    pub fn eval_delta_height_m(&self, dir_unit_f64: [f64; 3]) -> f32 {
+        if self.width < 2 || self.height < 2 || self.half_extent_m <= 1.0 {
+            return 0.0;
+        }
+        let expected = (self.width as usize) * (self.height as usize);
+        if self.delta_height_m.len() < expected {
+            return 0.0;
+        }
+        let [east_m, north_m] = dir_to_site_east_north_f32(
+            dir_unit_f64,
+            self.center_lat_deg,
+            self.center_lon_east_deg,
+        );
+        let half = self.half_extent_m as f32;
+        let r_norm = (east_m * east_m + north_m * north_m).sqrt() / half;
+        if r_norm >= 1.0 {
+            return 0.0;
+        }
+        let w = c2_quintic_feather_weight(r_norm, self.feather_frac);
+        if w <= 0.0 {
+            return 0.0;
+        }
+        let u = (east_m / half) * 0.5 + 0.5;
+        let v = 0.5 - (north_m / half) * 0.5;
+        let fx = (u * (self.width - 1) as f32).clamp(0.0, (self.width - 1) as f32);
+        let fy = (v * (self.height - 1) as f32).clamp(0.0, (self.height - 1) as f32);
+        let x0 = (fx.floor() as usize).min(self.width as usize - 1);
+        let y0 = (fy.floor() as usize).min(self.height as usize - 1);
+        let x1 = (x0 + 1).min(self.width as usize - 1);
+        let y1 = (y0 + 1).min(self.height as usize - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let stride = self.width as usize;
+        let h00 = self.delta_height_m[y0 * stride + x0];
+        let h10 = self.delta_height_m[y0 * stride + x1];
+        let h01 = self.delta_height_m[y1 * stride + x0];
+        let h11 = self.delta_height_m[y1 * stride + x1];
+        let h0 = h00 + (h10 - h00) * tx;
+        let h1 = h01 + (h11 - h01) * tx;
+        let dh = h0 + (h1 - h0) * ty;
+        if dh.is_finite() { dh * w } else { 0.0 }
+    }
+}
+
 pub struct TerrainEval<P: TileHeightProvider> {
     provider: P,
     cache: Mutex<LruInner>,
@@ -348,6 +429,8 @@ pub struct TerrainEval<P: TileHeightProvider> {
     pub site_lon_east_deg: f64,
     pub enable_crater_bowls: bool,
     pub fallback_height_m: f32,
+    /// Optional regional LROC NAC residual height patch (single source of truth with GPU).
+    pub nac_patch: Mutex<Option<Arc<NacHeightPatch>>>,
 }
 
 impl<P: TileHeightProvider> TerrainEval<P> {
@@ -365,6 +448,7 @@ impl<P: TileHeightProvider> TerrainEval<P> {
             site_lon_east_deg,
             enable_crater_bowls: true,
             fallback_height_m: 0.0,
+            nac_patch: Mutex::new(None),
         }
     }
 
@@ -430,6 +514,13 @@ impl<P: TileHeightProvider> TerrainEval<P> {
     }
 
     /// Evaluate combined height (DEM + sparse 5–50 m crater bowls) in metres.
+    /// Attach or clear the active regional LROC NAC residual height patch.
+    pub fn set_nac_patch(&self, patch: Option<Arc<NacHeightPatch>>) {
+        if let Ok(mut g) = self.nac_patch.lock() {
+            *g = patch;
+        }
+    }
+
     pub fn eval_height_only_m(&self, dir_unit_f64: [f64; 3]) -> (f32, u8) {
         let (dem_h, face) = self.eval_dem_height_m(dir_unit_f64);
         let bowl_h = if self.enable_crater_bowls {
@@ -438,7 +529,13 @@ impl<P: TileHeightProvider> TerrainEval<P> {
         } else {
             0.0
         };
-        (dem_h + bowl_h, face)
+        let nac_dh = self
+            .nac_patch
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|p| p.eval_delta_height_m(dir_unit_f64)))
+            .unwrap_or(0.0);
+        (dem_h + bowl_h + nac_dh, face)
     }
 
     /// Evaluate combined height, radius, and unit outward surface normal at `dir_unit_f64`.

@@ -110,6 +110,95 @@ struct GeoDetailUniforms {
 @group(2) @binding(3) var geo_detail_samp: sampler;
 @group(2) @binding(4) var<uniform> geo: GeoDetailUniforms;
 
+struct NacPatchUniforms {
+    // x = enabled (0 or 1), y = center_lat_deg, z = center_lon_east_deg, w = half_extent_m
+    params0: vec4<f32>,
+    // x = feather_frac, y = dtm_width_f32, z = dtm_height_f32, w = wac_tint_strength (0..1)
+    params1: vec4<f32>,
+    // xyz = WAC multispectral chroma ratio (c_R, c_G, c_B), w = ortho_hf_strength (0..1)
+    wac_chroma: vec4<f32>,
+};
+
+@group(2) @binding(5) var nac_delta_h_tex: texture_2d<f32>;
+@group(2) @binding(6) var nac_ortho_bc4_tex: texture_2d<f32>;
+@group(2) @binding(7) var nac_ortho_samp: sampler;
+@group(2) @binding(8) var<uniform> nac: NacPatchUniforms;
+
+// Phase 12 Stage 2: C² quintic radial feather matching CPU sim::terrain_eval::c2_quintic_feather_weight.
+fn nac_c2_quintic_feather(r_norm: f32, feather_frac: f32) -> f32 {
+    let f = clamp(feather_frac, 0.02, 0.50);
+    let inner = 1.0 - f;
+    if (r_norm <= inner) {
+        return 1.0;
+    }
+    if (r_norm >= 1.0) {
+        return 0.0;
+    }
+    let t = clamp((r_norm - inner) / f, 0.0, 1.0);
+    let s = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    return 1.0 - s;
+}
+
+fn nac_world_to_en(world: vec3<f32>) -> vec2<f32> {
+    let r = max(length(world), 1.0);
+    let lat = degrees(asin(clamp(world.y / r, -1.0, 1.0)));
+    var lon = degrees(atan2(world.z, world.x));
+    if (lon < 0.0) {
+        lon += 360.0;
+    }
+    var clon = nac.params0.z;
+    if (clon < 0.0) {
+        clon += 360.0;
+    }
+    var dlon = lon - clon;
+    if (dlon > 180.0) {
+        dlon -= 360.0;
+    } else if (dlon < -180.0) {
+        dlon += 360.0;
+    }
+    let cos_lat0 = max(cos(radians(nac.params0.y)), 1e-6);
+    let north_m = radians(lat - nac.params0.y) * MOON_RADIUS_M;
+    let east_m = radians(dlon) * MOON_RADIUS_M * cos_lat0;
+    return vec2<f32>(east_m, north_m);
+}
+
+// Exact f32 bilinear R32Float sample matching CPU NacHeightPatch::eval_delta_height_m bit-for-bit.
+fn nac_eval_delta_height_en(en_m: vec2<f32>) -> vec2<f32> {
+    if (nac.params0.x < 0.5) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let half = max(nac.params0.w, 1.0);
+    let r_norm = length(en_m) / half;
+    if (r_norm >= 1.0) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let w = nac_c2_quintic_feather(r_norm, nac.params1.x);
+    if (w <= 0.0) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let u = (en_m.x / half) * 0.5 + 0.5;
+    let v = 0.5 - (en_m.y / half) * 0.5;
+    let wf = max(nac.params1.y - 1.0, 1.0);
+    let hf = max(nac.params1.z - 1.0, 1.0);
+    let fx = clamp(u * wf, 0.0, wf);
+    let fy = clamp(v * hf, 0.0, hf);
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let x1 = min(x0 + 1, i32(wf));
+    let y1 = min(y0 + 1, i32(hf));
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let h00 = textureLoad(nac_delta_h_tex, vec2<i32>(x0, y0), 0).r;
+    let h10 = textureLoad(nac_delta_h_tex, vec2<i32>(x1, y0), 0).r;
+    let h01 = textureLoad(nac_delta_h_tex, vec2<i32>(x0, y1), 0).r;
+    let h11 = textureLoad(nac_delta_h_tex, vec2<i32>(x1, y1), 0).r;
+    let h0 = h00 + (h10 - h00) * tx;
+    let h1 = h01 + (h11 - h01) * tx;
+    let dh = h0 + (h1 - h0) * ty;
+    return vec2<f32>(select(0.0, dh * w, is_finite_f32(dh)), w);
+}
+
+
 struct VsIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -436,6 +525,10 @@ fn displace_terrain_cam_rel(in_pos: vec3<f32>) -> vec3<f32> {
                     dot(cam_rel, frame.global_detail_dv.xyz),
                 );
                 dh += eval_step6_crater_bowls_en(en_m) * bowl_w * ring_w;
+            }
+            if (nac.params0.x > 0.5) {
+                let nac_en = nac_world_to_en(world);
+                dh += nac_eval_delta_height_en(nac_en).x;
             }
             cam_rel = cam_rel + up_v * dh;
         }
@@ -2850,6 +2943,27 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (frame.local_n_half_deg > 0.5 && material.lighting_mode < 0.5) {
         albedo = desaturate_bc1_albedo(albedo);
     }
+    // Phase 12 Stage 2: Single-channel BC4 LROC NAC normalized HF reflectance ratio + optional
+    // WAC multispectral chroma pansharpening, strictly BEFORE lit_lunar warm-neutral Hapke tint.
+    if (nac.params0.x > 0.5 && material.lighting_mode < 0.5 && material._plume_pad > 0.5) {
+        let nac_world = in.cam_rel + frame.camera_pos_world_f32;
+        let nac_en = nac_world_to_en(nac_world);
+        let nac_half = max(nac.params0.w, 1.0);
+        let nac_r = length(nac_en) / nac_half;
+        if (nac_r < 1.0) {
+            let nac_w = nac_c2_quintic_feather(nac_r, nac.params1.x);
+            if (nac_w > 0.001) {
+                let nac_uv = vec2<f32>(
+                    clamp((nac_en.x / nac_half) * 0.5 + 0.5, 0.0, 1.0),
+                    clamp(0.5 - (nac_en.y / nac_half) * 0.5, 0.0, 1.0),
+                );
+                let bc4_val = textureSampleLevel(nac_ortho_bc4_tex, nac_ortho_samp, nac_uv, 0.0).r;
+                let hf_ratio = mix(1.0, 0.5 + bc4_val, nac_w * nac.wac_chroma.w);
+                let chroma = mix(vec3<f32>(1.0), nac.wac_chroma.rgb, nac_w * nac.params1.w);
+                albedo = albedo * hf_ratio * chroma;
+            }
+        }
+    }
     let mode = material.lighting_mode;
 
     if (material.surround_half_extent_m > 0.5) {
@@ -2907,6 +3021,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let radial = normalize(world_p);
         let soften = smoothstep(2500.0, 11000.0, dist_m);
         lunar_n = normalize(mix(lunar_n, radial, soften * 0.88));
+    }
+    if (nac.params0.x > 0.5 && mode < 0.5 && material._plume_pad > 0.5) {
+        let nac_world_n = in.cam_rel + frame.camera_pos_world_f32;
+        let nac_en_n = nac_world_to_en(nac_world_n);
+        let nac_half_n = max(nac.params0.w, 1.0);
+        if (length(nac_en_n) < nac_half_n) {
+            let step_m = max((2.0 * nac_half_n) / max(nac.params1.y, 1.0), 1.5);
+            let he_p = nac_eval_delta_height_en(nac_en_n + vec2<f32>(step_m, 0.0)).x;
+            let he_m = nac_eval_delta_height_en(nac_en_n - vec2<f32>(step_m, 0.0)).x;
+            let hn_p = nac_eval_delta_height_en(nac_en_n + vec2<f32>(0.0, step_m)).x;
+            let hn_m = nac_eval_delta_height_en(nac_en_n - vec2<f32>(0.0, step_m)).x;
+            let dh_de = (he_p - he_m) / (2.0 * step_m);
+            let dh_dn = (hn_p - hn_m) / (2.0 * step_m);
+            let up_nac = safe_normalize3(nac_world_n, geom_n);
+            let east_nac = safe_normalize3(vec3<f32>(-up_nac.z, 0.0, up_nac.x), vec3<f32>(1.0, 0.0, 0.0));
+            let north_nac = safe_normalize3(cross(east_nac, up_nac), vec3<f32>(0.0, 1.0, 0.0));
+            lunar_n = safe_normalize3(lunar_n - east_nac * dh_de - north_nac * dh_dn, lunar_n);
+        }
     }
     if (surface_detail_active(mode)) {
         lunar_n = perturb_surface_detail_normal(lunar_n, in.cam_rel, dist_m);
@@ -3498,436 +3630,3 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     dom_relief,
                     px_g_m,
                     sun_dir_g,
-                    sun_tan_g,
-                    dom_layer,
-                    steps_i,
-                );
-                geo_micro_shadow = mix(1.0, ms_raw, clamp(dom_w * det_str * 0.72, 0.0, 0.75));
-            }
-        }
-        micro_shadow = micro_shadow * geo_micro_shadow;
-        micro_cavity_ao = micro_cavity_ao * geo_cavity_ao;
-    }
-
-    // Grazing-horizon guard (t190): when the shading normal turns away from the
-    // view (dot(N, V) < 0.02), blend it toward smooth up so the horizon does not
-    // go black. Only on the height-tile path (local_n_half_deg > 0).
-    if (frame.local_n_half_deg > 0.5 && mode < 1.5) {
-        let cam_alt_g = max(length(frame.camera_pos_world_f32) - MOON_RADIUS_M, 0.0);
-        let ndv = dot(lunar_n, view_dir);
-        if (cam_alt_g >= 60000.0) {
-            // Keep 100 km LLO bit-identical.
-            if (ndv < 0.02) {
-                let wp_g = in.cam_rel + frame.camera_pos_world_f32;
-                let up_g = normalize(wp_g);
-                let w_g = clamp((0.02 - ndv) / 0.02, 0.0, 1.0);
-                lunar_n = normalize(mix(lunar_n, up_g, w_g));
-            }
-        } else if (ndv < 0.10) {
-            // Smooth tilt toward view_dir preserves sunlit slope azimuth (eliminates
-            // sharp flat-grey rim specks on alt_8.5km / alt_4.0km & slope puddles).
-            let push = max(0.04 - ndv, 0.0) * smoothstep(0.10, -0.02, ndv);
-            lunar_n = safe_normalize3(lunar_n + view_dir * push, lunar_n);
-        }
-    }
-
-    // Diagnostic: coverage (NOVA_DIAG_TERMS=5). Every terrain fragment writes magenta.
-    if (frame.diag_wireframe > 4.5 && frame.diag_wireframe < 5.5 && mode < 1.5) {
-        return vec4<f32>(1.0, 0.0, 1.0, 1.0);
-    }
-    // Diagnostic: unencoded terms (NOVA_DIAG_TERMS=6): R=N.L, G=N.V, B=shadow, raw [0,1] mapping of dots without 0.5 bias: store saturate.
-    if (frame.diag_wireframe > 5.5 && frame.diag_wireframe < 6.5 && mode < 1.5) {
-        return vec4<f32>(saturate(dot(lunar_n, sun)), saturate(dot(lunar_n, view_dir)), sample_shadow(in.cam_rel, max(dot(lunar_n, sun), 0.0)), 1.0);
-    }
-
-    // Diagnostic 7 (t196): shaded-path NaN / negative / alpha flags, evaluated before the return.
-    // R = any NaN in lit or tonemapped colour, G = any negative lit component,
-    // B = shaded output alpha (tex.a). Terrain only.
-    if (frame.diag_wireframe > 6.5 && frame.diag_wireframe < 7.5 && mode < 1.5) {
-        let lit_d = lit_lunar(albedo, lunar_n, sun, view_dir, in.cam_rel);
-        let col_d = tonemap_filmic(lit_d * frame.exposure);
-        let nan_any = !(is_finite_vec3(lit_d) && is_finite_vec3(col_d) && is_finite_f32(tex.a) && is_finite_vec3(albedo) && is_finite_vec3(lunar_n));
-        let neg_any = lit_d.r < 0.0 || lit_d.g < 0.0 || lit_d.b < 0.0 || col_d.r < 0.0 || col_d.g < 0.0 || col_d.b < 0.0;
-        return vec4<f32>(select(0.0, 1.0, nan_any), select(0.0, 1.0, neg_any), tex.a, 1.0);
-    }
-    // Diagnostic 8 (t196): shaded colour with output alpha forced to 1 (tests alpha blending).
-    if (frame.diag_wireframe > 7.5 && frame.diag_wireframe < 8.5 && mode < 1.5) {
-        let lit_o = lit_lunar(albedo, lunar_n, sun, view_dir, in.cam_rel);
-        return vec4<f32>(tonemap_filmic(lit_o * frame.exposure), 1.0);
-    }
-    // Diagnostic 9 (t196): linear HDR lit colour x4, alpha 1 (before tonemap).
-    if (frame.diag_wireframe > 8.5 && frame.diag_wireframe < 9.5 && mode < 1.5) {
-        let lit_h = lit_lunar(albedo, lunar_n, sun, view_dir, in.cam_rel);
-        return vec4<f32>(saturate(lit_h * 4.0), 1.0);
-    }
-    // Diagnostic 10 (t196): albedo as sampled (site atlas), alpha 1.
-    if (frame.diag_wireframe > 9.5 && mode < 1.5) {
-        return vec4<f32>(albedo, 1.0);
-    }
-
-    // Diagnostic 11 (t199): split non-finite sources. R = albedo not finite, G = lunar_n not finite,
-    // B = lit not finite while albedo and lunar_n are finite. Alpha 1.
-    if (frame.diag_wireframe > 10.5 && frame.diag_wireframe < 11.5 && mode < 1.5) {
-        let lit_s = lit_lunar(albedo, lunar_n, sun, view_dir, in.cam_rel);
-        let a_bad = !is_finite_vec3(albedo);
-        let n_bad = !is_finite_vec3(lunar_n);
-        let l_bad = !is_finite_vec3(lit_s) && !a_bad && !n_bad;
-        return vec4<f32>(select(0.0, 1.0, a_bad), select(0.0, 1.0, n_bad), select(0.0, 1.0, l_bad), 1.0);
-    }
-    // Diagnostic 12 (t199): split more. R = tex.a not finite, G = view_dir or sun not finite,
-    // B = raw tex.rgb not finite. Alpha 1.
-    if (frame.diag_wireframe > 11.5 && mode < 1.5) {
-        return vec4<f32>(select(0.0, 1.0, !is_finite_f32(tex.a)), select(0.0, 1.0, !(is_finite_vec3(view_dir) && is_finite_vec3(sun) && is_finite_vec3(in.cam_rel))), select(0.0, 1.0, !is_finite_vec3(tex.rgb)), 1.0);
-    }
-
-    // Diagnostic: post-normal lighting terms (NOVA_DIAG_TERMS=3).
-    // R = N.L, G = N.V, B = shadow factor, A = albedo luminance. Raw, no tonemap.
-    if (frame.diag_wireframe > 2.5 && frame.diag_wireframe < 3.5 && mode < 1.5) {
-        let ndl = dot(lunar_n, sun);
-        let ndv2 = dot(lunar_n, view_dir);
-        let sh = sample_shadow(in.cam_rel, max(ndl, 0.0));
-        let alb = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
-        return vec4<f32>(ndl * 0.5 + 0.5, ndv2 * 0.5 + 0.5, sh, alb);
-    }
-    // Diagnostic: geometric terms (NOVA_DIAG_TERMS=4).
-    // R = geom face normal . V, G = up . V, B = geom face normal . L, A = final lit luminance proxy.
-    if (frame.diag_wireframe > 3.5 && mode < 1.5) {
-        var nf = normalize(cross(ddx_cam_rel, ddy_cam_rel));
-        if (dot(nf, view_dir) < 0.0) { nf = -nf; }
-        let wp = in.cam_rel + frame.camera_pos_world_f32;
-        let up = normalize(wp);
-        let lit = lit_lunar(albedo, lunar_n, sun, view_dir, in.cam_rel);
-        let lum = dot(lit, vec3<f32>(0.2126, 0.7152, 0.0722));
-        return vec4<f32>(dot(nf, view_dir) * 0.5 + 0.5, dot(up, view_dir) * 0.5 + 0.5, dot(nf, sun) * 0.5 + 0.5, clamp(lum, 0.0, 1.0));
-    }
-
-    // Diagnostic: interpolated vertex normal readback (NOVA_DIAG_VERTEX_NORMAL=1).
-    // Outputs geom_n (= in.normal after finite/normalize guard) as color = n*0.5+0.5.
-    // Does not sample equirect DEM normal_tex — this is the mesh attribute only.
-    if (frame.diag_wireframe > 1.5 && mode < 1.5) {
-        return vec4<f32>(geom_n * 0.5 + 0.5, 1.0);
-    }
-
-    // Diagnostic: triangle-density / LOD overlay (NOVA_DIAG_WIREFRAME=1).
-    // Colours by screen-space footprint (coarse rings read warmer) and darkens
-    // edges where geometric normal differs from shading normal.
-    if (frame.diag_wireframe > 0.5 && frame.diag_wireframe < 1.5 && mode < 1.5) {
-        let fw = fw_cam_rel;
-        let tri_m = length(fw);
-        let lod_t = saturate(log2(max(tri_m, 1.0)) / 8.0);
-        let lod_rgb = mix(vec3<f32>(0.15, 0.55, 1.0), vec3<f32>(1.0, 0.35, 0.08), lod_t);
-        let n_geo = normalize(cross(ddx_cam_rel, ddy_cam_rel));
-        let facet = saturate(1.0 - max(dot(n_geo, lunar_n), 0.0));
-        albedo = mix(albedo, lod_rgb, 0.55);
-        albedo = mix(albedo, vec3<f32>(0.02, 0.9, 0.2), facet * 0.65);
-    }
-
-    // Mode 4 (incandescent engine-bell combustion chamber, inner thermal wall & exit-lip glow).
-    if (mode > 3.5) {
-        let heat = clamp(material.plume_throttle, 0.0, 1.0);
-        if (heat < 0.004) {
-            discard;
-        }
-        let cherry_rgb = vec3<f32>(0.90, 0.16, 0.04);
-        let amber_rgb  = vec3<f32>(1.00, 0.52, 0.14);
-        let core_rgb   = vec3<f32>(1.00, 0.94, 0.78);
-        var g: f32;
-        var out_rgb: vec3<f32>;
-        if (in.normal.x < 1.5) {
-            let d = length(in.uv * 2.0 - 1.0);
-            let core_profile = pow(saturate(1.0 - d), 1.45) * 1.15 + exp(-d * d * 5.2) * 1.10;
-            let t_local = saturate(heat * (1.0 - 0.42 * d));
-            out_rgb = mix(mix(cherry_rgb, amber_rgb, smoothstep(0.08, 0.52, t_local)), core_rgb, smoothstep(0.55, 0.96, t_local));
-            g = core_profile * pow(heat, 1.35);
-        } else if (in.normal.x < 2.5) {
-            let v_ax = saturate(in.uv.y);
-            let wall_temp = saturate(heat * (0.92 - 0.65 * v_ax));
-            out_rgb = mix(mix(cherry_rgb, amber_rgb, smoothstep(0.06, 0.50, wall_temp)), core_rgb, smoothstep(0.62, 0.98, wall_temp));
-            let axial_intensity = mix(1.05, 0.28, pow(v_ax, 0.90));
-            g = axial_intensity * pow(heat, 1.45);
-        } else {
-            let rim_fade = (1.0 - saturate(in.uv.y)) * smoothstep(0.0, 0.15, 1.0 - saturate(in.uv.y));
-            let rim_temp = saturate(heat * 0.45);
-            out_rgb = mix(cherry_rgb, amber_rgb, smoothstep(0.05, 0.65, rim_temp));
-            g = rim_fade * 0.42 * pow(heat, 1.55);
-        }
-        if (geo.params0.x > 0.5) {
-            // Physically calibrated linear HDR thermal roll-off for AgX (no flat-white LED disc):
-            // compact incandescent pale yellow-white throat center -> rich golden-amber mid-wall ->
-            // deep glowing cherry-orange outer liner with subtle radiative rib striations.
-            let cherry_hdr = vec3<f32>(0.85, 0.11, 0.015);
-            let amber_hdr  = vec3<f32>(1.00, 0.38, 0.045);
-            let core_hdr   = vec3<f32>(1.00, 0.88, 0.52);
-            if (in.normal.x < 1.5) {
-                let p2 = in.uv * 2.0 - 1.0;
-                let d = length(p2);
-                let ang = atan2(p2.y, p2.x);
-                let rib = 0.90 + 0.10 * sin(ang * 24.0) * smoothstep(0.18, 0.65, d);
-                let t_c = saturate(heat * (1.0 - 0.82 * d));
-                let col = mix(mix(cherry_hdr, amber_hdr, smoothstep(0.08, 0.48, t_c)), core_hdr, smoothstep(0.58, 0.94, t_c));
-                let intensity = (exp(-d * d * 4.8) * 1.65 + pow(saturate(1.0 - d), 1.6) * 0.65) * pow(heat, 1.35) * rib;
-                return vec4<f32>(col * intensity, 0.0);
-            } else if (in.normal.x < 2.5) {
-                let v_ax = saturate(in.uv.y);
-                let rib = 0.88 + 0.12 * sin(in.uv.x * 150.796);
-                let wall_t = saturate(heat * (0.85 - 0.72 * v_ax));
-                let col = mix(mix(cherry_hdr, amber_hdr, smoothstep(0.06, 0.46, wall_t)), core_hdr, smoothstep(0.68, 0.98, wall_t));
-                let intensity = mix(0.92, 0.18, pow(v_ax, 0.85)) * pow(heat, 1.45) * rib;
-                return vec4<f32>(col * intensity, 0.0);
-            } else {
-                let rim_fade = (1.0 - saturate(in.uv.y)) * smoothstep(0.0, 0.18, 1.0 - saturate(in.uv.y));
-                let col = mix(cherry_hdr, amber_hdr, smoothstep(0.08, 0.72, heat * 0.40));
-                return vec4<f32>(col * (rim_fade * 0.32 * pow(heat, 1.55)), 0.0);
-            }
-        }
-        return vec4<f32>(tonemap_filmic(out_rgb * g), 0.0);
-    } else if (mode > 2.5) {
-        // Phase 4C: Physically restrained vacuum methalox exhaust — very faint / barely visible shimmer.
-        let throttle = clamp(material.plume_throttle, 0.0, 1.0);
-        if (throttle < 0.005) {
-            discard;
-        }
-        let along = saturate(in.uv.y);
-        let t_flicker = material._plume_pad;
-        let flicker = 1.0 + 0.05 * sin(t_flicker * 290.0 + along * 9.0) * cos(t_flicker * 470.0 - in.uv.x * 6.28318);
-        let core_col = vec3<f32>(0.86, 0.91, 1.00);
-        let outer_col = vec3<f32>(0.58, 0.70, 0.96);
-        var a: f32;
-        var plume_rgb: vec3<f32>;
-        if (material.plume_volumetric > 0.5) {
-            a = raymarch_plume(in.cam_rel) * throttle * flicker * 0.032;
-            plume_rgb = mix(core_col, outer_col, saturate(along * 1.4));
-        } else {
-            let frac = clamp(in.normal.x, 0.0, 1.0);
-            let lip_in = smoothstep(0.0, 0.06, along);
-            let axial = exp(-along * (4.2 + 2.5 * (1.0 - throttle))) * pow(1.0 - along, 2.0) * lip_in;
-            let shell = mix(0.18, 0.02, pow(frac, 0.9));
-            let gn = normalize(cross(ddx_cam_rel, ddy_cam_rel));
-            let facing = abs(dot(gn, normalize(-in.cam_rel)));
-            let soft = smoothstep(0.12, 0.70, facing);
-            let core = (1.0 - frac) * (1.0 - frac) * exp(-along * 9.0) * lip_in * 0.22;
-            a = (shell * axial * soft + core * soft) * throttle * flicker * 0.055;
-            plume_rgb = mix(core_col, outer_col, saturate(frac * 0.7 + along * 0.6));
-        }
-        a = clamp(a, 0.0, 0.065);
-        if (a < 0.0006) {
-            discard;
-        }
-        return vec4<f32>(plume_rgb * a, 0.0);
-    } else if (mode > 0.5 && mode < 1.5) {
-        // NAC / surround: relight from DEM normals with lunar photometric law.
-        var lit: vec3<f32>;
-        if (micro_w_active > 0.0001) {
-            lit = lit_lunar_micro(albedo, lunar_n, sun, view_dir, in.cam_rel, micro_w_active, micro_shadow, micro_cavity_ao);
-        } else {
-            lit = lit_lunar(albedo, lunar_n, sun, view_dir, in.cam_rel) * geo_micro_shadow * geo_cavity_ao;
-        }
-        if (geo.params0.x > 0.5) {
-            return vec4<f32>(max(lit, vec3<f32>(0.0)), tex.a);
-        }
-        let color = tonemap_filmic(lit * frame.exposure);
-        return vec4<f32>(color, tex.a);
-    } else if (mode < 0.5) {
-        var lit: vec3<f32>;
-        if (micro_w_active > 0.0001) {
-            lit = lit_lunar_micro(albedo, lunar_n, sun, view_dir, in.cam_rel, micro_w_active, micro_shadow, micro_cavity_ao);
-        } else {
-            lit = lit_lunar(albedo, lunar_n, sun, view_dir, in.cam_rel) * geo_micro_shadow * geo_cavity_ao;
-        }
-        // Soft contact AO under the lander body / footpads (planted look, not hovering).
-        if (frame.lander_origin_cam.w > 0.5) {
-            let rel_l = in.cam_rel - frame.lander_origin_cam.xyz;
-            let up_l = safe_normalize3(frame.lander_body_up.xyz, vec3<f32>(0.0, 1.0, 0.0));
-            let along_up = dot(rel_l, up_l);
-            let horiz = rel_l - up_l * along_up;
-            let rh = length(horiz);
-            let under_body = (1.0 - smoothstep(0.6, 3.8, rh)) * (1.0 - smoothstep(0.35, 2.8, abs(along_up)));
-            // Soft contact AO directly beneath each of the 6 hexagonal footpads (matched to glTF mesh, r ≈ 2.01 m).
-            var pad_ao = 0.0;
-            if (rh < 3.2 && abs(along_up) < 1.2) {
-                let te_l = safe_normalize3(cross(vec3<f32>(0.0, 1.0, 0.0), up_l), vec3<f32>(1.0, 0.0, 0.0));
-                let tn_l = cross(up_l, te_l);
-                let pe = dot(horiz, te_l);
-                let pn = dot(horiz, tn_l);
-                let vert_w = 1.0 - smoothstep(0.18, 1.15, abs(along_up));
-                var pads_ao = array<vec2<f32>, 6>(
-                    vec2<f32>( 2.0125,  0.0319),
-                    vec2<f32>( 1.0058,  1.7745),
-                    vec2<f32>(-1.0067,  1.7739),
-                    vec2<f32>(-2.0125,  0.0308),
-                    vec2<f32>(-1.0058, -1.7118),
-                    vec2<f32>( 1.0067, -1.7112),
-                );
-                var min_d2 = 99.0;
-                for (var pi = 0; pi < 6; pi++) {
-                    let dp = vec2<f32>(pe, pn) - pads_ao[pi];
-                    min_d2 = min(min_d2, dot(dp, dp));
-                }
-                pad_ao = (1.0 - smoothstep(0.16, 0.55, sqrt(min_d2))) * vert_w;
-            }
-            lit *= 1.0 - 0.30 * under_body - 0.34 * pad_ao;
-        }
-        // Step 9b: Dynamic ground impingement glow pool beneath active thruster (< 40 m AGL).
-        // Ground impingement glow: strictly < 40 m AGL, pool radius capped
-        // (pri_glow_params.w is HAT; using it raw made a ~140 m white disk at 167 m).
-        if (frame.pri_glow_params.x > 0.001 && frame.pri_glow_params.w < 40.0) {
-            let d_g = in.cam_rel - frame.vfx_origin_cam.xyz;
-            let r_g = length(d_g);
-            let pool_r = clamp(3.2 + frame.pri_glow_params.w * 0.22, 3.2, 12.0);
-            let atten = 1.0 / (1.0 + (r_g / pool_r) * (r_g / pool_r) * 2.2);
-            let edge = 1.0 - smoothstep(pool_r * 0.85, pool_r * 1.35, r_g);
-            let glow_col = vec3<f32>(1.0, 0.78, 0.54) * (frame.pri_glow_params.x * atten * edge * 0.10);
-            lit += albedo * min(glow_col, vec3<f32>(0.015));
-        }
-        if (geo.params0.x > 0.5) {
-            // Phase 8: Keep grazing sunlit lunar horizon peaks crisp without pinpoint white bloom beads
-            // (passive lunar regolith carries restrained HDR bloom alpha while Sun/bell/plume stay 1.0).
-            let graze_v = smoothstep(0.02, 0.24, max(dot(geom_n, view_dir), 0.0));
-            let lit_clamped = max(lit, vec3<f32>(0.0));
-            let lit_limb = mix(lit_clamped / (vec3<f32>(1.0) + lit_clamped * 0.42), lit_clamped, graze_v);
-            let terrain_bloom_a = mix(0.08, 0.30, graze_v) * tex.a;
-            return vec4<f32>(lit_limb, terrain_bloom_a);
-        }
-        let color = tonemap_filmic(lit * frame.exposure);
-        return vec4<f32>(color, tex.a);
-    } else {
-        // Spacecraft PBR (mode 2).
-        let lit_p = lit_pbr(albedo, geom_n, sun, view_dir, in.cam_rel, in.uv);
-        if (geo.params0.x > 0.5) {
-            return vec4<f32>(max(lit_p.rgb, vec3<f32>(0.0)), lit_p.a);
-        }
-        let color = tonemap_filmic(lit_p.rgb * frame.exposure);
-        return vec4<f32>(color, tex.a);
-    }
-}
-
-@fragment
-fn fs_nac_stencil(in: VsOut) -> @location(0) vec4<f32> {
-    let tex = textureSample(albedo_tex, albedo_samp, in.uv);
-    if (tex.a < 0.98) {
-        discard;
-    }
-    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
-}
-
-// ---- Step 4: Deterministic GPU-instanced 3D faceted basalt rocks ----
-struct RockInstIn {
-    @location(3) pos_scale: vec4<f32>,
-    @location(4) rot_quat: vec4<f32>,
-    @location(5) tint_ao: vec4<f32>,
-};
-
-struct VsRockOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) normal: vec3<f32>,
-    @location(1) cam_rel: vec3<f32>,
-    @location(2) tint_ao: vec4<f32>,
-    @location(3) local_y: f32,
-    @location(4) local_pos: vec3<f32>,
-};
-
-fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
-    let t = 2.0 * cross(q.xyz, v);
-    return v + q.w * t + cross(q.xyz, t);
-}
-
-@vertex
-fn vs_rock(in: VsIn, inst: RockInstIn) -> VsRockOut {
-    var out: VsRockOut;
-    let world_local = quat_rotate(inst.rot_quat, in.position * inst.pos_scale.w);
-    let cam_rel = inst.pos_scale.xyz + frame.rock_anchor_cam.xyz + world_local;
-    out.clip_pos = frame.view_proj * vec4<f32>(cam_rel, 1.0);
-    out.normal = safe_normalize3(quat_rotate(inst.rot_quat, in.normal), vec3<f32>(0.0, 1.0, 0.0));
-    out.cam_rel = cam_rel;
-    out.tint_ao = inst.tint_ao;
-    out.local_y = in.uv.y;
-    out.local_pos = in.position * inst.pos_scale.w;
-    return out;
-}
-
-@vertex
-fn vs_rock_shadow(in: VsIn, inst: RockInstIn) -> @builtin(position) vec4<f32> {
-    let world_local = quat_rotate(inst.rot_quat, in.position * inst.pos_scale.w);
-    let cam_rel = inst.pos_scale.xyz + frame.rock_anchor_cam.xyz + world_local;
-    return frame.light_view_proj * vec4<f32>(cam_rel, 1.0);
-}
-
-@fragment
-fn fs_rock(in: VsRockOut) -> @location(0) vec4<f32> {
-    let base_n = safe_normalize3(in.normal, vec3<f32>(0.0, 1.0, 0.0));
-    let sun = normalize(frame.sun_dir_world);
-    let view_dir = normalize(-in.cam_rel);
-    let world = in.cam_rel + frame.camera_pos_world_f32;
-    let up_dir = safe_normalize3(world, vec3<f32>(0.0, 1.0, 0.0));
-
-    // High-frequency rough stone micro-normal perturbation (band-limited by distance)
-    let dist_m = max(length(in.cam_rel), 0.25);
-    let stone_w = 1.0 - smoothstep(18.0, 110.0, dist_m);
-    var n = base_n;
-    if (stone_w > 0.01) {
-        // True 3D object-space gradient noise (isotropic basalt pitting, zero 2D corduroy striping or camera swim).
-        let p = in.local_pos * 10.0;
-        let eps = 0.12;
-        let n0 = gnoise3(p) + 0.45 * gnoise3(p * 2.35 + vec3<f32>(11.3, -7.1, 5.7));
-        let nx = gnoise3(p + vec3<f32>(eps, 0.0, 0.0)) + 0.45 * gnoise3((p + vec3<f32>(eps, 0.0, 0.0)) * 2.35 + vec3<f32>(11.3, -7.1, 5.7));
-        let ny = gnoise3(p + vec3<f32>(0.0, eps, 0.0)) + 0.45 * gnoise3((p + vec3<f32>(0.0, eps, 0.0)) * 2.35 + vec3<f32>(11.3, -7.1, 5.7));
-        let nz = gnoise3(p + vec3<f32>(0.0, 0.0, eps)) + 0.45 * gnoise3((p + vec3<f32>(0.0, 0.0, eps)) * 2.35 + vec3<f32>(11.3, -7.1, 5.7));
-        let g = vec3<f32>(nx - n0, ny - n0, nz - n0) / eps;
-        let tang_g = g - base_n * dot(g, base_n);
-        n = safe_normalize3(base_n - tang_g * (0.16 * stone_w), base_n);
-    }
-
-    // Step 7C: tight rock-to-regolith contact AO + lower embedded dust skirt + +up lunar dust coat.
-    let contact_ao = mix(1.0 - in.tint_ao.w * 0.92, 1.0, smoothstep(-0.36, 0.24, in.local_y));
-    let lower_skirt = (1.0 - smoothstep(-0.34, 0.18, in.local_y)) * 0.42;
-    let top_dust = smoothstep(0.35, 0.88, dot(n, up_dir)) * 0.30;
-    let dust_w = clamp(top_dust + lower_skirt, 0.0, 0.65);
-    // Weathered mid-gray lunar basalt close to regolith dust luminance so front-lit rocks sit
-    // anchored rather than chalky, while keeping crisp sunlit/shadow contrast under cross-light.
-    let dust_albedo = vec3<f32>(0.072, 0.072, 0.072);
-    var base_albedo = mix(in.tint_ao.rgb * 0.66, dust_albedo, dust_w);
-    let r_lum = dot(base_albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let r_lum_c = 0.14 * pow(max(r_lum, 1e-5) / 0.14, 1.08);
-    base_albedo = base_albedo * (r_lum_c / max(r_lum, 1e-5));
-    let albedo = base_albedo * contact_ao * select(vec3<f32>(1.0), vec3<f32>(1.032, 1.000, 0.952), geo.params0.x > 0.5);
-
-    let ndotl = max(dot(n, sun), 0.0);
-    let ndotv = max(dot(n, view_dir), 0.001);
-    let ls = ndotl / max(ndotl + ndotv, 0.001);
-    let on_diff = oren_nayar_factor(n, sun, view_dir, 0.56);
-    var photo = mix(mix(ndotl, on_diff, 0.78), ls, GLOBE_LS_MIX * 0.85);
-    let phase = lunar_phase_angle(sun, view_dir);
-    photo = photo * lunar_opposition_surge(phase);
-    let graze = pow(max(ndotl, 0.0), 0.15);
-    photo = photo * mix(0.84, 1.0, graze);
-    // Normal-offset shadow sample + smooth grazing terminator eliminates vertical faceted
-    // self-shadowing striping on large foreground boulders.
-    let rock_n_off = base_n * clamp(dist_m * 0.0035, 0.02, 0.09);
-    let shadow_raw = sample_shadow(in.cam_rel + rock_n_off, ndotl);
-    let shadow = mix(1.0, shadow_raw, smoothstep(0.02, 0.14, ndotl));
-    var gain = SUN_IRRADIANCE * 0.44 * GLOBE_LIGHT_GAIN * close_regolith_lift_gain(1.0);
-    if (geo.params0.x > 0.5) {
-        gain = gain * 1.48;
-    }
-    // Subtle sunlit-regolith ground bounce softens pure-black shadow faces on 3D boulders.
-    let rock_amb = select(
-        max(frame.ambient, 0.115 * mix(0.76, 1.0, clamp(-dot(n, up_dir) * 0.5 + 0.5, 0.0, 1.0))),
-        max(0.004, 0.032 * mix(0.65, 1.0, clamp(-dot(n, up_dir) * 0.5 + 0.5, 0.0, 1.0))) * smoothstep(-0.02, 0.10, dot(up_dir, sun)),
-        geo.params0.x > 0.5,
-    );
-    var lit = albedo * (rock_amb + (1.0 - rock_amb) * photo * shadow) * gain / PI;
-    // Step 9b: Ground impingement glow pool illuminates pebbles & rocks beneath active thruster.
-    if (frame.pri_glow_params.x > 0.001 && frame.pri_glow_params.w < 40.0) {
-        let d_gr = in.cam_rel - frame.vfx_origin_cam.xyz;
-        let r_gr = length(d_gr);
-        let pool_r = clamp(3.2 + frame.pri_glow_params.w * 0.22, 3.2, 12.0);
-        let atten = 1.0 / (1.0 + (r_gr / pool_r) * (r_gr / pool_r) * 2.2);
-        let edge = 1.0 - smoothstep(pool_r * 0.85, pool_r * 1.35, r_gr);
-        lit += albedo * min(vec3<f32>(1.0, 0.78, 0.54) * (frame.pri_glow_params.x * atten * edge * 0.10), vec3<f32>(0.015));
-    }
-    if (geo.params0.x > 0.5) {
-        return vec4<f32>(max(lit, vec3<f32>(0.0)), 1.0);
-    }
-    let color = tonemap_filmic(lit * frame.exposure);
-    return vec4<f32>(color, 1.0);
-}

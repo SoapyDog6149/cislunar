@@ -7,3 +7,11 @@
 - **NASA Black Marble 2016:** Public-domain nightside city lights (`BlackMarble_2016_3km.jpg`, VIIRS DNB, NASA GSFC Earth Observatory). See `assets/earth/MANIFEST.toml` for exact URLs, dimensions, byte sizes, and SHA-256 digests.
 - **VirtualAGC (`yaAGC`):** Optional out-of-process Apollo Guidance Computer Block II emulator by Ronald S. Burkey and contributors (<https://www.ibiblio.org/apollo/>), licensed under **GPLv2**. Interfaced strictly out-of-process via TCP IPC in `crates/fc-yaagc`; no GPLv2 code or ROMs are embedded in this repository.
 - **Yocto Project / Poky (Scarthgap) & CROPS:** Optional ARM64 Linux flight-computer guest image build pipeline (`yocto/meta-cislunar/`).
+
+## Regional LROC NAC Stereo DTMs, Orthoimagery & WAC Multispectral Mosaics (Phase 12)
+- **LROC NAC Stereo DTMs & Co-Registered Orthoimagery** — NASA / GSFC / Arizona State University (LRO-L-LROC-5-RDR-V1.0, Public Domain):
+  - `NAC_DTM_REINER` & `NAC_DTM_REINER_MOSAIC_5M` (5.0 m/px — Reiner Gamma `RG-01` & `RG-02`)
+  - `NAC_DTM_APOLLO11` & `NAC_DTM_APOLLO11_M150361817_2M` (2.0 m/px — Mare Tranquillitatis / Apollo 11 `MT-01`)
+  - `NAC_DTM_TYCHOPK` & `NAC_DTM_TYCHOPK_MOSAIC_2M` (2.0 m/px — Tycho Crater Central Peak `TC-01`)
+  - Verified URLs and SHA-256 checksums tracked in `assets/paks/nac/MANIFEST.toml`.
+- **LROC WAC 3-Band Hapke Calibrated Multispectral Visible Mosaics** — NASA / GSFC / Arizona State University (`WAC_HAPKE_3BAND_E350N3150`, `E350N0450`, `E350S3150`, 399 m/px, 689 / 566 / 415 nm, Public Domain): used optionally to derive subtle clamped low-frequency chroma ratios `(c_R, c_G, c_B)` pansharpened with single-channel `BC4` NAC reflectance ratios.

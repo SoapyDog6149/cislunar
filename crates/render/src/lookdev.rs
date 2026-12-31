@@ -2909,6 +2909,7 @@ impl LookdevSession {
             t_init.elapsed().as_secs_f64() * 1e3
         );
 
+        let nac_tier_budget = crate::nac_patch::nac_cache_budget_for_tier(gpu.settings.tier);
         Ok(Self {
             gpu,
             aniso_active: aniso_u16,
@@ -2966,7 +2967,22 @@ impl LookdevSession {
             horizon_runner,
             global_ldem,
             global_sldem,
-            nac_patches: crate::nac_patch::NacPatchCache::new(assets_root, crate::nac_patch::DEFAULT_NAC_CACHE_BUDGET_BYTES),
+            nac_patches: {
+                let mut c = crate::nac_patch::NacPatchCache::new(
+                    assets_root,
+                    nac_tier_budget,
+                );
+                if let Ok(pd) = std::env::var("CISLUNAR_PAK_DIR") {
+                    c.add_search_dir(std::path::PathBuf::from(pd).join("nac"));
+                }
+                if let Ok(nd) = std::env::var("CISLUNAR_NAC_DIR") {
+                    c.add_search_dir(std::path::PathBuf::from(nd));
+                }
+                if std::env::var("CISLUNAR_DISABLE_NAC").ok().as_deref() == Some("1") {
+                    c.set_enabled(false);
+                }
+                c
+            },
             offscreen: None,
             color_format,
             depth_format,
@@ -3263,6 +3279,34 @@ impl LookdevSession {
             geo_u.params0[1] = (geo_u.params0[1] * 1.35).min(1.6);
         }
         self.geo_detail.update_uniforms(queue, &geo_u);
+        // Phase 12 Stage 2: Single-source-of-truth regional LROC NAC patch (GPU R32Float + BC4 & CPU TerrainEval).
+        // Strictly disabled for LLO parity so 100 km LLO stays bit-identical.
+        if is_llo_parity || !self.nac_patches.is_enabled() {
+            self.geo_detail.set_nac_patch(device, queue, None, false);
+            if let Some(te) = &self.pak_terrain_eval {
+                te.set_nac_patch(None);
+            }
+        } else {
+            let (nac_lat, nac_lon) = if let Some(ref pose) = req.live_sim_pose {
+                let p = pose.lander_origin_mci;
+                let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1.0);
+                let lat = (p[1] / r).clamp(-1.0, 1.0).asin().to_degrees();
+                let lon = p[2].atan2(p[0]).to_degrees();
+                (lat, lon)
+            } else {
+                lookdev_site_deg()
+            };
+            let active_patch = self
+                .nac_patches
+                .get_or_load_for_coord(nac_lat, nac_lon)
+                .cloned();
+            let wac_tint = std::env::var("CISLUNAR_DISABLE_WAC_TINT").ok().as_deref() != Some("1");
+            self.geo_detail
+                .set_nac_patch(device, queue, active_patch.as_ref(), wac_tint);
+            if let Some(te) = &self.pak_terrain_eval {
+                te.set_nac_patch(active_patch.as_ref().map(|p| p.to_sim_height_patch()));
+            }
+        }
 
         let (sky, _sky_label) = if !is_llo_parity {
             if let Some(jd) = self.runtime_settings.epoch_jd_utc {
