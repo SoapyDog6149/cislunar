@@ -676,7 +676,7 @@ mod tests {
         let apollo = CraftPackage::load_from_dir(&root.join("apollo_lm_block2")).expect("apollo_lm_block2");
         let probe = CraftPackage::load_from_dir(&root.join("_test_probe")).expect("_test_probe");
 
-        assert_eq!(nova.collider.primitives.len(), 25, "Nova-C: 1 bus + 2 tanks + 1 tilted OBB array + 1 TVC bell + 6 pads + 6 struts + 8 appendages");
+        assert_eq!(nova.collider.primitives.len(), 29, "Nova-C: 1 bus + 2 tanks + 1 tilted OBB array + 1 TVC bell + 6 pads + 6 struts + 12 appendages (incl. 4 ROLSES boom capsules)");
         assert_eq!(yocto.collider.primitives.len(), nova.collider.primitives.len(), "nova_c_yocto inherits nova_c collider.toml");
         assert_eq!(apollo.collider.primitives.len(), 7);
         assert_eq!(probe.collider.primitives.len(), 5);
@@ -841,7 +841,7 @@ mod tests {
     fn appendages_and_tilted_obb_collide_zero_alloc_under_1ms() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crafts");
         let pkg = CraftPackage::load_from_dir(&root.join("nova_c")).expect("load nova_c");
-        assert_eq!(pkg.collider.primitives.len(), 25);
+        assert_eq!(pkg.collider.primitives.len(), 29);
         let rt = CompoundColliderRuntime::compile(&pkg.collider);
         let params = RegolithContactParams::default();
 

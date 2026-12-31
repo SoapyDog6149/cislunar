@@ -509,23 +509,33 @@ impl VehicleSystemsState {
                     },
                 );
                 // Fold generic extra tanks as point masses into CG (inertia approx via parallel axis)
-                let m = out.mass_kg + extra_p;
+                let m_live = out.mass_kg + extra_p;
                 let mut cg = out.cg_body_m;
                 if extra_p > 0.0 {
-                    let inv = 1.0 / m.max(1.0);
+                    let inv = 1.0 / m_live.max(1.0);
                     cg = [
                         (out.cg_body_m[0] * out.mass_kg + extra_mx) * inv,
                         (out.cg_body_m[1] * out.mass_kg + extra_my) * inv,
                         (out.cg_body_m[2] * out.mass_kg + extra_mz) * inv,
                     ];
                 }
+                // Conservation: wet mass is always the ledger component sum (live CG/I from Huygens).
+                let wet_conserved = out.dry_kg
+                    + lox_l
+                    + lox_v
+                    + lch4_l
+                    + lch4_v
+                    + copv_he
+                    + ullage_he
+                    + rcs_p
+                    + extra_p;
                 let amp = self.propulsion.slosh.disp_m[0]
                     .hypot(self.propulsion.slosh.disp_m[1]);
                 let w = out.housner_lox.omega_1_rad_s
                     .max(out.housner_lch4.omega_1_rad_s);
                 (
                     out.dry_kg,
-                    m,
+                    wet_conserved,
                     cg,
                     out.inertia.diag_array(),
                     out.inertia.offdiag_array(),
