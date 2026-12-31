@@ -326,6 +326,8 @@ fn build_live_pose(
     prv_vent_intensity: f32,
     bus_power_level: f32,
     beacon_enabled: bool,
+            rolses_enabled: false,
+            rolses_deploy_frac: 0.0,
     sess: &LookdevSession,
 ) -> LiveSimLanderPose {
     let (body_east, body_north, body_up) = pose_basis_from_quat(telem.quat_body_to_mci);
