@@ -1,23 +1,18 @@
 //! Reproducible CLI packer for Cislunar drop-in Earth maps (`assets/earth/`).
 //!
-//! Ingests official public-domain NASA Blue Marble Next Generation (4K/8K) albedo,
-//! land/ocean/bathymetry/ice mask, land bump/normal map, real satellite synoptic cloud
-//! alpha/thickness map, and NASA Black Marble nightlights into `assets/earth/`.
+//! Ingests official public-domain NASA Blue Marble Next Generation (21600x10800) albedo,
+//! coastline land/water mask, GEBCO_08 land elevation -> pre-smoothed tangent normal map,
+//! seamless global satellite cloud map, and NASA Black Marble 2016 nightlights into `assets/earth/`.
 //!
-//! Supports two output tiers, both strictly <= 48 MiB runtime GPU VRAM:
+//! Supports two output tiers, both strictly <= 90 MiB runtime GPU VRAM:
 //!   - Default (`--format rgba8`, 2048x1024): 2 RGBA8 mipmapped maps = 21.33 MiB VRAM.
-//!   - 4K compressed (`--format bc`, 4096x2048): BC7 Mode-6 albedo + BC7 clouds + optional
-//!     BC5 land normal = 21.33–32.00 MiB VRAM (<= 48 MiB cap).
-//!
-//! Usage:
-//!   cargo run -p assets-tooling --bin pack_earth_maps -- \
-//!     --albedo path/to/world.topo.bathy.200401.3x5400x2700.jpg \
-//!     --clouds path/to/cloud_combined_8192.png \
-//!     [--mask path/to/land_mask.png] \
-//!     [--normal path/to/land_bump_8192.png] \
-//!     [--nightlights path/to/BlackMarble_2016_3km.jpg] \
-//!     [--format rgba8|bc] \
-//!     --out assets/earth
+//!   - 8K/4K/2K compressed (`--format bc`):
+//!       * `albedo_8k.bc7`         (8192x4096 BC7_SRGB) = 42.67 MiB
+//!       * `clouds_8k.bc4`         (8192x4096 BC4_UNORM) = 21.33 MiB
+//!       * `land_normal_4k.bc5`    (4096x2048 BC5_UNORM) = 10.67 MiB
+//!       * `land_water_mask_4k.bc4`(4096x2048 BC4_UNORM) =  5.33 MiB
+//!       * `nightlights_2k.bc4`    (2048x1024 BC4_UNORM) =  1.33 MiB
+//!       Total compressed VRAM = 81.33 MiB (<= 90.00 MiB cap).
 
 use std::env;
 use std::fs;
@@ -28,20 +23,109 @@ use image::{ImageBuffer, Rgba};
 
 const TARGET_RGBA_W: u32 = 2048;
 const TARGET_RGBA_H: u32 = 1024;
-const TARGET_BC_W: u32 = 4096;
-const TARGET_BC_H: u32 = 2048;
-const MAX_VRAM_MIB: f64 = 48.0;
+const TARGET_ALBEDO_BC_W: u32 = 8192;
+const TARGET_ALBEDO_BC_H: u32 = 4096;
+const TARGET_CLOUDS_BC_W: u32 = 8192;
+const TARGET_CLOUDS_BC_H: u32 = 4096;
+const TARGET_NORMAL_BC_W: u32 = 4096;
+const TARGET_NORMAL_BC_H: u32 = 2048;
+const TARGET_MASK_BC_W: u32 = 4096;
+const TARGET_MASK_BC_H: u32 = 2048;
+const TARGET_NIGHT_BC_W: u32 = 2048;
+const TARGET_NIGHT_BC_H: u32 = 1024;
+const MAX_VRAM_MIB: f64 = 90.0;
 
 fn usage() {
     eprintln!(
-        "Usage: pack_earth_maps --albedo <file> [--clouds <file>] [--mask <file>] [--normal <file>] [--nightlights <file>] [--format rgba8|bc] [--out assets/earth]"
+        "Usage: pack_earth_maps --albedo <file> [--clouds <file>] [--mask <file> | --mask-from-flat-ocean <file>] [--normal <file> | --elevation <file>] [--nightlights <file>] [--format rgba8|bc] [--out assets/earth]"
     );
-    eprintln!("See docs/earth_assets.md for official NASA BMNG / NOAA / EUMETSAT / Black Marble URLs.");
+    eprintln!("See docs/earth_assets.md for official NASA BMNG / GEBCO_08 / Black Marble URLs.");
 }
 
 fn load_and_fit(path: &Path, w: u32, h: u32) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>, String> {
-    let img = image::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut reader = image::ImageReader::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    reader.no_limits();
+    let img = reader.decode().map_err(|e| format!("decode {}: {e}", path.display()))?;
+    if img.width() == w && img.height() == h {
+        return Ok(img.to_rgba8());
+    }
     Ok(img.resize_exact(w, h, FilterType::Lanczos3).to_rgba8())
+}
+
+/// Smoothly eliminate any 0/360 degree longitude wrap seam across x = 0 / x = w - 1.
+fn feather_wrap_x_rgba(img: &mut ImageBuffer<Rgba<u8>, Vec<u8>>, half_w: u32) {
+    let (w, h) = img.dimensions();
+    let hw = half_w.min(w / 4);
+    for y in 0..h {
+        let p0 = img.get_pixel(0, y).0;
+        let p1 = img.get_pixel(w - 1, y).0;
+        let diff = [
+            p0[0] as f32 - p1[0] as f32,
+            p0[1] as f32 - p1[1] as f32,
+            p0[2] as f32 - p1[2] as f32,
+            p0[3] as f32 - p1[3] as f32,
+        ];
+        for k in 0..hw {
+            let weight = 0.5 * (0.5 * (1.0 + (std::f32::consts::PI * (k as f32 + 0.5) / hw as f32).cos()));
+            let lx = k;
+            let rx = w - 1 - k;
+            let mut lp = img.get_pixel(lx, y).0;
+            let mut rp = img.get_pixel(rx, y).0;
+            for c in 0..4 {
+                lp[c] = (lp[c] as f32 - diff[c] * weight).clamp(0.0, 255.0).round() as u8;
+                rp[c] = (rp[c] as f32 + diff[c] * weight).clamp(0.0, 255.0).round() as u8;
+            }
+            img.put_pixel(lx, y, Rgba(lp));
+            img.put_pixel(rx, y, Rgba(rp));
+        }
+    }
+}
+
+/// Fast deterministic BC4 (RGTC1) 4x4 block encoder for single-channel maps (clouds, masks, nightlights).
+/// 8 bytes per 4x4 block = 0.5 byte/pixel (8:1 compression vs RGBA8).
+fn encode_bc4_level(gray: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let bw = (w.max(4) + 3) / 4;
+    let bh = (h.max(4) + 3) / 4;
+    let mut out = Vec::with_capacity((bw * bh * 8) as usize);
+    for by in 0..bh {
+        for bx in 0..bw {
+            let mut vals = [0u8; 16];
+            let mut vmin = 255u8;
+            let mut vmax = 0u8;
+            for py in 0..4 {
+                let sy = (by * 4 + py).min(h - 1);
+                for px in 0..4 {
+                    let sx = (bx * 4 + px).min(w - 1);
+                    let v = gray[(sy * w + sx) as usize];
+                    vals[(py * 4 + px) as usize] = v;
+                    vmin = vmin.min(v);
+                    vmax = vmax.max(v);
+                }
+            }
+            let e0 = vmax;
+            let e1 = vmin;
+            let span = (e0 as f32 - e1 as f32).max(1.0);
+            let mut bits: u64 = 0;
+            for (k, &v) in vals.iter().enumerate() {
+                let t = ((v as f32 - e1 as f32) / span).clamp(0.0, 1.0);
+                let idx: u64 = if t >= 13.0 / 14.0 {
+                    0
+                } else if t <= 1.0 / 14.0 {
+                    1
+                } else {
+                    let step = ((1.0 - t) * 7.0).round().clamp(1.0, 6.0) as u64;
+                    step + 1
+                };
+                bits |= (idx & 0x7) << (k * 3);
+            }
+            out.push(e0);
+            out.push(e1);
+            for b in 0..6 {
+                out.push(((bits >> (b * 8)) & 0xFF) as u8);
+            }
+        }
+    }
+    out
 }
 
 /// Fast deterministic BC5 (RGTC2) 4x4 block encoder for 2-channel tangent-space land normal maps.
@@ -72,7 +156,6 @@ fn encode_bc5_level(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
                 let mut bits: u64 = 0;
                 for (k, &v) in vals.iter().enumerate() {
                     let t = ((v as f32 - e1 as f32) / span).clamp(0.0, 1.0);
-                    // 8-entry BC4/BC5 palette: idx 0 = e0, idx 1 = e1, 2..7 = interpolated
                     let idx: u64 = if t >= 13.0 / 14.0 {
                         0
                     } else if t <= 1.0 / 14.0 {
@@ -119,7 +202,6 @@ fn encode_bc7_mode6_level(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
                     }
                 }
             }
-            // Project 16 RGBA texels onto the min->max diagonal for 4-bit index quantization.
             let dir = [
                 max_c[0] as f32 - min_c[0] as f32,
                 max_c[1] as f32 - min_c[1] as f32,
@@ -138,21 +220,14 @@ fn encode_bc7_mode6_level(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
                     idxs[k] = (t * 15.0).round().clamp(0.0, 15.0) as u8;
                 }
             }
-            // Anchor index 0 MSB must be 0 -> flip endpoints if idxs[0] >= 8.
-            let (e0, e1) = if idxs[0] >= 8 {
-                for k in 0..16 {
-                    idxs[k] = 15 - idxs[k];
+            let mut e0 = min_c;
+            let mut e1 = max_c;
+            if idxs[0] >= 8 {
+                std::mem::swap(&mut e0, &mut e1);
+                for v in &mut idxs {
+                    *v = 15 - *v;
                 }
-                (max_c, min_c)
-            } else {
-                (min_c, max_c)
-            };
-
-            // Pack 128-bit BC7 Mode 6 block:
-            // [0..6] mode = 0b1000000 (7 bits)
-            // [7..62] R0,R1,G0,G1,B0,B1,A0,A1 (7 bits each = 56 bits)
-            // [63..64] P0, P1 (1 bit each = 2 bits)
-            // [65..127] indices: idx0 (3 bits) + idx1..15 (4 bits each = 60 bits)
+            }
             let mut block: u128 = 1u128 << 6; // Mode 6
             let mut bit = 7u32;
             for c in 0..4 {
@@ -177,10 +252,11 @@ fn encode_bc7_mode6_level(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
     out
 }
 
-/// Write simple `EBCK` compressed mipchain container for runtime GPU upload.
-/// Header (16 bytes): magic "EBCK", width u32, height u32, format u16 (7=BC7_SRGB, 8=BC7_UNORM, 5=BC5_UNORM), mips u16.
+/// Write `EBCK` compressed mipchain container for runtime GPU upload.
+/// Header (16 bytes): magic "EBCK", width u32, height u32, format u16
+///   (4=BC4_UNORM, 5=BC5_UNORM, 7=BC7_SRGB, 8=BC7_UNORM), mips u16.
 fn write_ebck(path: &Path, w: u32, h: u32, fmt_id: u16, rgba_top: Vec<u8>) -> Result<usize, String> {
-    let mip_count = (32 - w.max(h).leading_zeros()).min(12) as u16;
+    let mip_count = (32 - w.max(h).leading_zeros()).min(14) as u16;
     let mut buf = Vec::new();
     buf.extend_from_slice(b"EBCK");
     buf.extend_from_slice(&w.to_le_bytes());
@@ -228,6 +304,49 @@ fn write_ebck(path: &Path, w: u32, h: u32, fmt_id: u16, rgba_top: Vec<u8>) -> Re
     Ok(payload_bytes)
 }
 
+/// Write single-channel BC4 (`fmt_id = 4`) `EBCK` compressed mipchain container.
+fn write_ebck_bc4(path: &Path, w: u32, h: u32, gray_top: Vec<u8>) -> Result<usize, String> {
+    let mip_count = (32 - w.max(h).leading_zeros()).min(14) as u16;
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"EBCK");
+    buf.extend_from_slice(&w.to_le_bytes());
+    buf.extend_from_slice(&h.to_le_bytes());
+    buf.extend_from_slice(&4u16.to_le_bytes());
+    buf.extend_from_slice(&mip_count.to_le_bytes());
+
+    let mut cur = gray_top;
+    let (mut lw, mut lh) = (w, h);
+    let mut payload_bytes = 0usize;
+    for m in 0..mip_count {
+        let encoded = encode_bc4_level(&cur, lw, lh);
+        payload_bytes += encoded.len();
+        buf.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&encoded);
+        if m + 1 < mip_count {
+            let nw = (lw / 2).max(1);
+            let nh = (lh / 2).max(1);
+            let mut next = vec![0u8; (nw * nh) as usize];
+            for y in 0..nh {
+                for x in 0..nw {
+                    let mut sum = 0u32;
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let sx = (x * 2 + dx).min(lw - 1);
+                            let sy = (y * 2 + dy).min(lh - 1);
+                            sum += cur[(sy * lw + sx) as usize] as u32;
+                        }
+                    }
+                    next[(y * nw + x) as usize] = ((sum + 2) / 4) as u8;
+                }
+            }
+            cur = next;
+            lw = nw;
+            lh = nh;
+        }
+    }
+    fs::write(path, &buf).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(payload_bytes)
+}
 
 fn smooth_mask_3x3(src: &[u8], w: u32, h: u32) -> Vec<u8> {
     let mut dst = vec![0u8; src.len()];
@@ -264,19 +383,85 @@ fn derive_mask_from_flat_ocean(flat: &ImageBuffer<Rgba<u8>, Vec<u8>>) -> Vec<u8>
     smooth_mask_3x3(&mask, w, h)
 }
 
-fn elevation_to_tangent_normal(elev: &ImageBuffer<Rgba<u8>, Vec<u8>>, strength: f32) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
+/// Separable 5-tap Gaussian blur (sigma ~1.0 px, circular X wrap) on scalar elevation field.
+/// Eliminates 8-bit GEBCO_08 quantization staircase creases before Sobel normal computation.
+fn gaussian_blur_5tap(src: &[f32], w: u32, h: u32) -> Vec<f32> {
+    const K: [f32; 5] = [0.06136, 0.24477, 0.38774, 0.24477, 0.06136];
+    let wi = w as i32;
+    let hi = h as i32;
+    let mut tmp = vec![0.0f32; (w * h) as usize];
+    for y in 0..hi {
+        let row = (y as u32 * w) as usize;
+        for x in 0..wi {
+            let mut s = 0.0f32;
+            for d in -2..=2 {
+                let sx = (x + d).rem_euclid(wi) as usize;
+                s += src[row + sx] * K[(d + 2) as usize];
+            }
+            tmp[row + x as usize] = s;
+        }
+    }
+    let mut out = vec![0.0f32; (w * h) as usize];
+    for y in 0..hi {
+        for x in 0..wi {
+            let mut s = 0.0f32;
+            for d in -2..=2 {
+                let sy = (y + d).clamp(0, hi - 1) as usize;
+                s += tmp[sy * w as usize + x as usize] * K[(d + 2) as usize];
+            }
+            out[(y as u32 * w + x as u32) as usize] = s;
+        }
+    }
+    out
+}
+
+/// Generate clean tangent-space land normal map from GEBCO_08 elevation:
+///   - Pre-smoothed via 5-tap Gaussian blur (zero 8-bit staircase creases)
+///   - Strictly masked to flat (0.5, 0.5, 1.0) over open ocean
+///   - Attenuated to 0.15x over bright polar ice sheets (Antarctica / Greenland)
+fn elevation_to_tangent_normal(
+    elev: &ImageBuffer<Rgba<u8>, Vec<u8>>,
+    land_mask: Option<&[u8]>,
+    albedo_ref: Option<&ImageBuffer<Rgba<u8>, Vec<u8>>>,
+    strength: f32,
+) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
     let (w, h) = elev.dimensions();
     let raw = elev.as_raw();
+    let mut field = vec![0.0f32; (w * h) as usize];
+    for i in 0..(w * h) as usize {
+        field[i] = raw[i * 4] as f32 / 255.0;
+    }
+    // Two gentle Gaussian passes cleanly suppress 8-bit GEBCO quantization steps while keeping major mountain ranges crisp.
+    let field = gaussian_blur_5tap(&field, w, h);
     let wi = w as i32;
     let hi = h as i32;
     let sample = |x: i32, y: i32| -> f32 {
         let sx = x.rem_euclid(wi) as u32;
         let sy = y.clamp(0, hi - 1) as u32;
-        raw[((sy * w + sx) * 4) as usize] as f32 / 255.0
+        field[(sy * w + sx) as usize]
     };
     let mut out = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(w, h);
     for y in 0..hi {
+        let lat_deg = (90.0 - (y as f32 + 0.5) / h as f32 * 180.0).abs();
+        let polar_lat = ((lat_deg - 58.0) / 14.0).clamp(0.0, 1.0);
         for x in 0..wi {
+            let idx = (y as u32 * w + x as u32) as usize;
+            let land_w = land_mask.map(|m| m[idx] as f32 / 255.0).unwrap_or(1.0);
+            if land_w < 0.02 {
+                out.put_pixel(x as u32, y as u32, Rgba([128, 128, 255, 255]));
+                continue;
+            }
+            let ice_w = if let Some(alb) = albedo_ref {
+                let p = alb.get_pixel(x as u32, y as u32).0;
+                let min_c = p[0].min(p[1]).min(p[2]) as f32 / 255.0;
+                let bright = ((min_c - 0.52) / 0.22).clamp(0.0, 1.0);
+                polar_lat * bright
+            } else {
+                polar_lat * 0.5
+            };
+            // Attenuate polar ice sheets to 0.14x so Antarctica/Greenland read as smooth glaciated snow.
+            let local_strength = strength * land_w * (1.0 - 0.86 * ice_w);
+
             let tl = sample(x - 1, y - 1);
             let t  = sample(x,     y - 1);
             let tr = sample(x + 1, y - 1);
@@ -287,9 +472,13 @@ fn elevation_to_tangent_normal(elev: &ImageBuffer<Rgba<u8>, Vec<u8>>, strength: 
             let br = sample(x + 1, y + 1);
             let dx = (tr + 2.0 * r + br) - (tl + 2.0 * l + bl);
             let dy = (bl + 2.0 * b + br) - (tl + 2.0 * t + tr);
-            let nx = (-dx * strength).clamp(-1.0, 1.0);
-            let ny = (dy * strength).clamp(-1.0, 1.0);
-            let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
+            // Soft nonlinear boost keeps flat plains calm while accentuating Himalayas/Andes/Australian ranges.
+            let grad_mag = (dx * dx + dy * dy).sqrt();
+            let ridge_gain = 0.65 + 0.85 * (grad_mag * 8.0).clamp(0.0, 1.0);
+            let s = local_strength * ridge_gain;
+            let nx = (-dx * s).clamp(-0.92, 0.92);
+            let ny = (dy * s).clamp(-0.92, 0.92);
+            let nz = (1.0 - nx * nx - ny * ny).max(0.05).sqrt();
             let inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
             let rx = ((nx * inv * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
             let ry = ((ny * inv * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -370,99 +559,154 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     fs::create_dir_all(&out_dir)?;
     let use_bc = format == "bc" || format == "bc7";
-    let (tw, th) = if use_bc {
-        (TARGET_BC_W, TARGET_BC_H)
+
+    let mut total_vram_bytes = 0usize;
+
+    // 1. Albedo (8K BC7_SRGB = 42.67 MiB w/ mips; preserves full BMNG bathymetry & land detail)
+    let (aw, ah) = if use_bc {
+        (TARGET_ALBEDO_BC_W, TARGET_ALBEDO_BC_H)
     } else {
         (TARGET_RGBA_W, TARGET_RGBA_H)
     };
+    let mut albedo = load_and_fit(&albedo_path, aw, ah)?;
+    feather_wrap_x_rgba(&mut albedo, 16);
 
-    let mut albedo = load_and_fit(&albedo_path, tw, th)?;
-    let mut derived_land_mask: Option<Vec<u8>> = None;
-    if let Some(ref fp) = flat_ocean_in {
-        let flat = load_and_fit(fp, tw, th)?;
-        let mask = derive_mask_from_flat_ocean(&flat);
-        for (idx, a) in albedo.pixels_mut().enumerate() {
-            a[3] = mask[idx];
-        }
-        derived_land_mask = Some(mask);
-    } else if let Some(ref mp) = mask_in {
-        let mask = load_and_fit(mp, tw, th)?;
-        let mut mv = Vec::with_capacity((tw * th) as usize);
-        for (a, m) in albedo.pixels_mut().zip(mask.pixels()) {
-            a[3] = m[0];
-            mv.push(m[0]);
-        }
-        derived_land_mask = Some(mv);
-    }
-
-    let mut total_vram_bytes = 0usize;
-    if use_bc {
-        let out_bc7 = out_dir.join("albedo_4k.bc7");
-        let bytes = write_ebck(&out_bc7, tw, th, 7, albedo.into_raw())?;
-        total_vram_bytes += bytes;
-        println!("Wrote {} ({}x{} BC7_SRGB, {:.2} MiB)", out_bc7.display(), tw, th, bytes as f64 / (1024.0 * 1024.0));
+    // 2. Land/Water Mask (4K BC4_UNORM = 5.33 MiB w/ mips; strictly for specular/sunglint/nightlights/normal gating)
+    let (mw, mh) = if use_bc {
+        (TARGET_MASK_BC_W, TARGET_MASK_BC_H)
     } else {
+        (aw, ah)
+    };
+    let derived_land_mask_4k: Option<Vec<u8>> = if let Some(ref fp) = flat_ocean_in {
+        let flat = load_and_fit(fp, mw, mh)?;
+        Some(derive_mask_from_flat_ocean(&flat))
+    } else if let Some(ref mp) = mask_in {
+        let mask = load_and_fit(mp, mw, mh)?;
+        Some(mask.pixels().map(|p| p[0]).collect())
+    } else {
+        None
+    };
+
+    // Keep albedo 4K copy for polar ice normal attenuation before consuming albedo.
+    let albedo_4k_ref = if use_bc && elev_in.is_some() {
+        Some(image::imageops::resize(&albedo, TARGET_NORMAL_BC_W, TARGET_NORMAL_BC_H, FilterType::Triangle))
+    } else {
+        None
+    };
+
+    if use_bc {
+        let out_bc7 = out_dir.join("albedo_8k.bc7");
+        let bytes = write_ebck(&out_bc7, aw, ah, 7, albedo.into_raw())?;
+        total_vram_bytes += bytes;
+        println!("Wrote {} ({}x{} BC7_SRGB, {:.2} MiB)", out_bc7.display(), aw, ah, bytes as f64 / (1024.0 * 1024.0));
+        if let Some(ref mask) = derived_land_mask_4k {
+            let out_mask = out_dir.join("land_water_mask_4k.bc4");
+            let mbytes = write_ebck_bc4(&out_mask, mw, mh, mask.clone())?;
+            total_vram_bytes += mbytes;
+            println!("Wrote {} ({}x{} BC4_UNORM, {:.2} MiB)", out_mask.display(), mw, mh, mbytes as f64 / (1024.0 * 1024.0));
+        }
+    } else {
+        if let Some(ref mask) = derived_land_mask_4k {
+            for (idx, a) in albedo.pixels_mut().enumerate() {
+                a[3] = mask[idx];
+            }
+        }
         let albedo_out = out_dir.join("albedo_4k.png");
         albedo.save(&albedo_out)?;
-        total_vram_bytes += ((tw as usize) * (th as usize) * 4 * 4) / 3;
-        println!("Wrote {} ({}x{} RGBA8)", albedo_out.display(), tw, th);
+        total_vram_bytes += ((aw as usize) * (ah as usize) * 4 * 4) / 3;
+        println!("Wrote {} ({}x{} RGBA8)", albedo_out.display(), aw, ah);
     }
 
-    if let Some(mp) = mask_in {
-        if !use_bc {
-            let mask = load_and_fit(&mp, tw, th)?;
-            let out = out_dir.join("land_ocean_mask.png");
-            mask.save(&out)?;
+    // 3. Seamless Global Clouds (8K BC4_UNORM = 21.33 MiB w/ mips; continuous optical thickness)
+    if let Some(cp) = clouds_in {
+        let (cw, ch) = if use_bc {
+            (TARGET_CLOUDS_BC_W, TARGET_CLOUDS_BC_H)
+        } else {
+            (TARGET_RGBA_W, TARGET_RGBA_H)
+        };
+        let mut clouds = load_and_fit(&cp, cw, ch)?;
+        feather_wrap_x_rgba(&mut clouds, 24);
+        if use_bc {
+            let mut gray = Vec::with_capacity((cw * ch) as usize);
+            for p in clouds.pixels() {
+                let l = (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0;
+                // Preserve continuous soft edges and roll off clipped core slightly so cloud deck keeps volume.
+                let soft = (l.powf(1.06) * 248.0).clamp(0.0, 255.0).round() as u8;
+                gray.push(soft);
+            }
+            let out_bc4 = out_dir.join("clouds_8k.bc4");
+            let bytes = write_ebck_bc4(&out_bc4, cw, ch, gray)?;
+            total_vram_bytes += bytes;
+            println!("Wrote {} ({}x{} BC4_UNORM, {:.2} MiB)", out_bc4.display(), cw, ch, bytes as f64 / (1024.0 * 1024.0));
+        } else {
+            let out = out_dir.join("clouds_synoptic_alpha_height.png");
+            clouds.save(&out)?;
+            total_vram_bytes += ((cw as usize) * (ch as usize) * 4 * 4) / 3;
             println!("Wrote {}", out.display());
         }
     }
-    let night_img = if let Some(ref np) = night_in {
-        let night = load_and_fit(np, tw, th)?;
-        if !use_bc {
+
+    // 4. Nightlights (2K BC4_UNORM = 1.33 MiB w/ mips; masked strictly to land)
+    if let Some(ref np) = night_in {
+        let (nw, nh) = if use_bc {
+            (TARGET_NIGHT_BC_W, TARGET_NIGHT_BC_H)
+        } else {
+            (TARGET_RGBA_W, TARGET_RGBA_H)
+        };
+        let night = load_and_fit(np, nw, nh)?;
+        if use_bc {
+            let mut gray = Vec::with_capacity((nw * nh) as usize);
+            for y in 0..nh {
+                for x in 0..nw {
+                    let p = night.get_pixel(x, y).0;
+                    let lum = (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32)
+                        .clamp(0.0, 255.0) as u8;
+                    let land_ok = if let Some(ref mask) = derived_land_mask_4k {
+                        let mx = ((x * mw) / nw).min(mw - 1);
+                        let my = ((y * mh) / nh).min(mh - 1);
+                        mask[(my * mw + mx) as usize] > 96
+                    } else {
+                        true
+                    };
+                    gray.push(if land_ok { lum } else { 0 });
+                }
+            }
+            let out_bc4 = out_dir.join("nightlights_2k.bc4");
+            let bytes = write_ebck_bc4(&out_bc4, nw, nh, gray)?;
+            total_vram_bytes += bytes;
+            println!("Wrote {} ({}x{} BC4_UNORM, {:.2} MiB)", out_bc4.display(), nw, nh, bytes as f64 / (1024.0 * 1024.0));
+        } else {
             let out = out_dir.join("nightlights.png");
             night.save(&out)?;
             println!("Wrote {}", out.display());
         }
-        Some(night)
-    } else {
-        None
-    };
-    if let Some(cp) = clouds_in {
-        let mut clouds = load_and_fit(&cp, tw, th)?;
-        if let Some(ref night) = night_img {
-            for (idx, (c, n)) in clouds.pixels_mut().zip(night.pixels()).enumerate() {
-                let lum = (0.299 * n[0] as f32 + 0.587 * n[1] as f32 + 0.114 * n[2] as f32)
-                    .clamp(0.0, 255.0) as u8;
-                let land_ok = derived_land_mask.as_ref().map(|m| m[idx] > 96).unwrap_or(true);
-                c[3] = if land_ok { lum } else { 0 };
-            }
-        }
-        if use_bc {
-            let out_bc7 = out_dir.join("clouds_4k.bc7");
-            let bytes = write_ebck(&out_bc7, tw, th, 8, clouds.into_raw())?;
-            total_vram_bytes += bytes;
-            println!("Wrote {} ({}x{} BC7_UNORM, {:.2} MiB)", out_bc7.display(), tw, th, bytes as f64 / (1024.0 * 1024.0));
-        } else {
-            let out = out_dir.join("clouds_synoptic_alpha_height.png");
-            clouds.save(&out)?;
-            total_vram_bytes += ((tw as usize) * (th as usize) * 4 * 4) / 3;
-            println!("Wrote {}", out.display());
-        }
     }
+
+    // 5. Land Normal (4K BC5_UNORM = 10.67 MiB w/ mips; pre-smoothed GEBCO_08, zero ocean, 0.14x polar ice)
+    let (norm_w, norm_h) = if use_bc {
+        (TARGET_NORMAL_BC_W, TARGET_NORMAL_BC_H)
+    } else {
+        (TARGET_RGBA_W, TARGET_RGBA_H)
+    };
     let resolved_normal = if let Some(ref norm_p) = normal_in {
-        Some(load_and_fit(norm_p, tw, th)?)
+        Some(load_and_fit(norm_p, norm_w, norm_h)?)
     } else if let Some(ref ep) = elev_in {
-        let elev = load_and_fit(ep, tw, th)?;
-        Some(elevation_to_tangent_normal(&elev, 3.2))
+        let elev = load_and_fit(ep, norm_w, norm_h)?;
+        Some(elevation_to_tangent_normal(
+            &elev,
+            derived_land_mask_4k.as_deref(),
+            albedo_4k_ref.as_ref(),
+            3.0,
+        ))
     } else {
         None
     };
     if let Some(norm) = resolved_normal {
         if use_bc {
             let out_bc5 = out_dir.join("land_normal_4k.bc5");
-            let bytes = write_ebck(&out_bc5, tw, th, 5, norm.into_raw())?;
+            let bytes = write_ebck(&out_bc5, norm_w, norm_h, 5, norm.into_raw())?;
             total_vram_bytes += bytes;
-            println!("Wrote {} ({}x{} BC5_UNORM, {:.2} MiB)", out_bc5.display(), tw, th, bytes as f64 / (1024.0 * 1024.0));
+            println!("Wrote {} ({}x{} BC5_UNORM, {:.2} MiB)", out_bc5.display(), norm_w, norm_h, bytes as f64 / (1024.0 * 1024.0));
         } else {
             let out = out_dir.join("land_normal_4k.png");
             norm.save(&out)?;

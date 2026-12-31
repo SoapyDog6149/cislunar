@@ -3250,17 +3250,25 @@ impl LookdevSession {
     let (eye, target, z_near, fovy_deg, sun_dir, ambient, exposure) = match req.view {
         LookdevView::EarthLimb => {
             let e = DVec3::from_array(sky.earth_dir).normalize();
-            let mut side = DVec3::Y.cross(e);
-            if side.length() < 1e-6 {
-                side = DVec3::Z.cross(e);
-            }
-            let side = side.normalize();
-            // Apollo 8 Earthrise orbital geometry: ~188 km altitude, slightly behind the limb
-            // along -e so the curved sunlit lunar horizon sits ~7.7 deg beside the rising Earth.
-            let eye = side * (MOON_RADIUS_M * 1.055) - e * (MOON_RADIUS_M * 0.34);
-            // Tilt ~4.6 deg toward the Moon so both curved lunar limb and crisp Earth share the frame.
-            let look = (e - side * 0.08).normalize();
-            // NOVA_EARTH_AIM=1 points the judgment camera at Earth itself.
+            let s = DVec3::from_array(sky.sun_dir).normalize();
+            // Choose limb-up perpendicular to Earth direction toward the sunlit lunar hemisphere
+            // so the curved lunar horizon sits HORIZONTALLY along the bottom (Apollo 8 Earthrise)
+            // with crisp cross-lit craters and Earth rising cleanly above the limb.
+            let s_perp = s - e * s.dot(e);
+            let up_limb = if s_perp.length() > 1e-3 {
+                s_perp.normalize()
+            } else {
+                let mut u = DVec3::Y - e * DVec3::Y.dot(e);
+                if u.length() < 1e-6 {
+                    u = DVec3::Z - e * DVec3::Z.dot(e);
+                }
+                u.normalize()
+            };
+            // ~120 km orbital altitude above the sunlit lunar limb, stepped back along -e so the
+            // curved horizontal lunar limb fills the bottom ~42% of the frame with normal mid-range LOD.
+            let eye = up_limb * (MOON_RADIUS_M * 1.058) - e * (MOON_RADIUS_M * 0.36);
+            let look = (e - up_limb * 0.085).normalize();
+            // NOVA_EARTH_AIM=1 points the judgment camera directly at Earth itself.
             let look = if std::env::var("NOVA_EARTH_AIM").as_deref() == Ok("1") {
                 (DVec3::from_array(sky.earth_dir) * sky.earth_distance_m - eye).normalize()
             } else {
@@ -3268,15 +3276,12 @@ impl LookdevSession {
             };
             let target = eye + look * (MOON_RADIUS_M * 3.0);
             let sun = Vec3::from_array(sky.sun_dir.map(|v| v as f32)).normalize();
-            // Judgment framing only: NOVA_EARTH_FOVY narrows the lens so the
-            // physical ~1.9 deg disk is large enough to judge. It does not change
-            // the angular diameter.
             let fovy = std::env::var("NOVA_EARTH_FOVY")
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok())
                 .filter(|v| *v > 1.0 && *v < 120.0)
-                .unwrap_or(40.0_f32);
-            (eye, target, (MOON_RADIUS_M * 0.05) as f32, fovy, sun, 0.0083_f32, 1.55_f32)
+                .unwrap_or(20.0_f32);
+            (eye, target, 1_000.0_f32, fovy, sun, 0.0083_f32, 1.55_f32)
         }
         LookdevView::NearField | LookdevView::NearFieldLowSun => {
             // Mid-altitude above Reiner Gamma (~12 km up, ~24 km east).
@@ -3682,6 +3687,9 @@ impl LookdevSession {
         let lat = lookdev_site_deg().0.to_radians();
         let lon = lookdev_site_deg().1.to_radians();
         DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin())
+    } else if matches!(req.view, LookdevView::EarthLimb) && std::env::var("NOVA_EARTH_AIM").as_deref() != Ok("1") {
+        // Local lunar radial up keeps the curved lunar horizon horizontal at the bottom (Apollo 8 Earthrise).
+        eye.normalize()
     } else {
         DVec3::Y
     };
