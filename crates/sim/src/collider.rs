@@ -652,8 +652,8 @@ mod tests {
 
         // (a) Tipped 90 deg onto side: protruding tank + bus + solar array strike terrain
         let mut tipped = LanderContactState::nova_c_dry([0.0, 0.0, 0.90], [0.0, 0.0, -2.2]);
-        let half = std::f64::consts::FRAC_PI_4; // 90 deg roll about Y
-        tipped.quat = [half.cos(), 0.0, half.sin(), 0.0];
+        let half = std::f64::consts::FRAC_PI_4; // 90 deg roll about X (drops +/-Y protruding tank + bus + solar array onto terrain)
+        tipped.quat = [half.cos(), half.sin(), 0.0, 0.0];
         let rep_tip = rt.step_compound_contact(&mut tipped, |_, _| 0.0, &[], 0.0, 0.0, &params, 0.005);
         assert!(rep_tip.terrain_hits >= 2, "expected multi-part terrain hits on 90 deg tip-over");
         let has_tank_or_bus = rep_tip

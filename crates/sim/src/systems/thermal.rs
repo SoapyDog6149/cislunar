@@ -684,7 +684,7 @@ impl NozzleThermalSpec {
         Self {
             wall_material: "Inconel-718_regen / C-103_Nb_radiative".to_owned(),
             density_kg_m3: 8850.0,
-            thickness_m: 0.00095,
+            thickness_m: 0.00165,
             k_base_w_mk: 37.0,
             k_slope_w_mk2: 0.018,
             cp_base_j_kgk: 285.0,

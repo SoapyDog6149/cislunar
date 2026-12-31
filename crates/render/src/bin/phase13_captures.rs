@@ -387,12 +387,84 @@ fn main() {
             nac_dz != 0.0,
             session.nac_patches.is_enabled()
         );
+        // Independently sample 1.0x NAC terrain height under ALL 6 Nova-C footpads and settle
+        // the lander support plane + per-leg crush within < 5 mm (Bekker-Wong 3 mm sinkage).
+        let nova_pads_xy: [[f64; 2]; 6] = [
+            [ 2.0125,  0.0319],
+            [ 1.0058,  1.7745],
+            [-1.0067,  1.7739],
+            [-2.0125,  0.0308],
+            [-1.0058, -1.7118],
+            [ 1.0067, -1.7112],
+        ];
+        let r_ref = moon_radius_m();
+        let nac_patch_sim = session
+            .nac_patches
+            .get_or_load("reiner_gamma")
+            .map(|p| p.to_sim_height_patch());
+        let deg_per_m = 180.0 / (std::f64::consts::PI * r_ref);
+        let cos_lat = lat.to_radians().cos().max(1e-4);
+        let sample_nac_h = |e_m: f64, n_m: f64| -> f64 {
+            let p_lat = lat + n_m * deg_per_m;
+            let p_lon = lon + (e_m * deg_per_m) / cos_lat;
+            let h_base = session.sample_ground_h_m(p_lat, p_lon);
+            let u_p = (up * r_ref + east * e_m + north * n_m).normalize();
+            let dh = nac_patch_sim
+                .as_ref()
+                .map(|p| p.eval_delta_height_m([u_p.x, u_p.y, u_p.z]) as f64)
+                .unwrap_or(0.0);
+            h_base + dh
+        };
+        let grounding = sim::contact::settle_lander_pads_on_terrain(&nova_pads_xy, 0.003, sample_nac_h);
+        println!("=== RG-01 1.0x NAC Per-Pad Grounding Audit (6 Nova-C pads) ===");
+        let mut audit_txt = String::from("pad,east_m,north_m,terrain_h_m,pad_bottom_h_m,clearance_mm,leg_crush_mm,sinkage_mm
+");
+        for p in &grounding.pads {
+            println!(
+                "  pad_{}: e={:+.3}m n={:+.3}m terrain_h={:.4}m pad_h={:.4}m clearance={:+.2}mm crush={:.2}mm sinkage={:.2}mm",
+                p.pad_index, p.east_m, p.north_m, p.terrain_h_m, p.pad_bottom_h_m,
+                p.clearance_mm, p.leg_crush_m * 1000.0, p.sinkage_m * 1000.0
+            );
+            audit_txt.push_str(&format!(
+                "{},{:.4},{:.4},{:.4},{:.4},{:+.3},{:.3},{:.3}
+",
+                p.pad_index, p.east_m, p.north_m, p.terrain_h_m, p.pad_bottom_h_m,
+                p.clearance_mm, p.leg_crush_m * 1000.0, p.sinkage_m * 1000.0
+            ));
+        }
+        println!(
+            "  max_abs_clearance_mm = {:.3} mm (slope_e={:+.4}, slope_n={:+.4})",
+            grounding.max_abs_clearance_mm, grounding.slope_east, grounding.slope_north
+        );
+        std::fs::write(out_dir.join("rg01_pad_grounding_audit.csv"), &audit_txt).ok();
+
+        let body_up_nac = (east * grounding.body_up_enu[0]
+            + north * grounding.body_up_enu[1]
+            + up * grounding.body_up_enu[2])
+            .normalize();
+        let body_east_nac = (east - body_up_nac * east.dot(body_up_nac)).normalize();
+        let body_north_nac = body_up_nac.cross(body_east_nac).normalize();
+        let craft_nac = up * (r_ref + grounding.center_h_m);
+        let crush_f32 = [
+            grounding.leg_crush_m[0] as f32,
+            grounding.leg_crush_m[1] as f32,
+            grounding.leg_crush_m[2] as f32,
+            grounding.leg_crush_m[3] as f32,
+            grounding.leg_crush_m[4] as f32,
+            grounding.leg_crush_m[5] as f32,
+        ];
+        session.set_rigging_pose(vec![], crush_f32);
+
         // Re-ground lander and camera by the exact 1.0x NAC height residual so both halves
         // share identical AGL, framing, sun, and exposure on one single height source of truth.
         let mut live_nac = live;
-        let lo = DVec3::from_array(live_nac.lander_origin_mci);
-        live_nac.lander_origin_mci = (lo + lo.normalize() * nac_dz).to_array();
-        live_nac.ground_r_m += nac_dz;
+        live_nac.lander_origin_mci = craft_nac.to_array();
+        live_nac.body_east_mci = body_east_nac.to_array();
+        live_nac.body_north_mci = body_north_nac.to_array();
+        live_nac.body_up_mci = body_up_nac.to_array();
+        live_nac.hat_m = 0.0;
+        live_nac.footpad_imprint = 0.72;
+        live_nac.ground_r_m = r_ref + grounding.center_h_m;
         let mut pose_nac = pose;
         pose_nac.eye = pose.eye + up * nac_dz;
         pose_nac.target = pose.target + up * nac_dz;
@@ -403,9 +475,37 @@ fn main() {
             h,
             pose_nac,
             LookdevView::LanderPad,
-            Some(live_nac),
+            Some(live_nac.clone()),
             Some(&out_dir.join("rg01_touchdown_10m_nac.png")),
         );
+
+        // Ground-level close-up of settled Nova-C footpads on 1.0x RG-01 NAC (contact AO + Bekker-Wong berm)
+        {
+            let eye_fp = craft_nac + east * 4.5 - north * 3.1 + up * 0.68;
+            let target_fp = craft_nac + east * 0.85 - north * 0.25 + up * 0.22;
+            let pose_fp = LookdevCameraPose {
+                eye: eye_fp,
+                target: target_fp,
+                up: Some(up),
+                z_near: 0.08,
+                fovy_deg: 28.0,
+                sun_dir: Some(sun_east),
+                ambient: Some(0.0083),
+                exposure: Some(2.40),
+            };
+            let _ = render_rgb(
+                &mut session,
+                &assets,
+                w,
+                h,
+                pose_fp,
+                LookdevView::LanderPad,
+                Some(live_nac),
+                Some(&out_dir.join("rg01_footpad_grounding_closeup_1080p.png")),
+            );
+            println!("wrote rg01_footpad_grounding_closeup_1080p.png");
+        }
+        session.set_rigging_pose(vec![], [0.0; 6]);
         unsafe {
             std::env::remove_var("NOVA_STARS_NAV");
         }
@@ -454,7 +554,7 @@ Matched full-frame A/B (1.0x NAC relief); identical AGL, sun & shadow floor; bla
         let body_north_rh = up.cross(east).normalize();
         let body_origin_y = pkg.manifest.body_origin_y_m;
         // 3/4 elevated view of the BUS (not the footpads) so NDL / HGA / LGAs are on the hull
-        let eye = craft + east * 6.8 + up * 3.6 - north * 2.2;
+        let eye = craft + east * 6.3 + up * 3.6 - north * 3.0;
         let target = craft + up * 2.35 + east * 0.1;
         let sun_dir = (east * 0.55 + up * 0.55 + north * 0.35).normalize().as_vec3();
         let pose = LookdevCameraPose {
@@ -518,7 +618,15 @@ Matched full-frame A/B (1.0x NAC relief); identical AGL, sun & shadow floor; bla
         for (id, label) in labels_spec {
             let Some(hp) = pkg.hardpoints.find(id) else { continue };
             // Match lookdev: body → model → east*x + north*(-z) + up*y
-            let pm = sim::craft::body_to_model_point(hp.pos_body_m, body_origin_y);
+            let mut pb = hp.pos_body_m;
+            if *id == "vent_prv_port" {
+                if let Some(d) = hp.dir_body {
+                    pb[0] += d[0] * 0.14;
+                    pb[1] += d[1] * 0.14;
+                    pb[2] += d[2] * 0.14;
+                }
+            }
+            let pm = sim::craft::body_to_model_point(pb, body_origin_y);
             let world = craft
                 + east * pm[0]
                 + body_north_rh * (-pm[2])
@@ -905,6 +1013,272 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
 ",
         )
         .ok();
+    }
+
+    // ── 4b) VR900 Blackbody Heat-Progression Contact Sheet (T+2s | T+30s | T+180s | MECO+20s) ──
+    {
+        use sim::systems::{NozzleThermalSpec, NozzleThermalState};
+        let lat = 7.50_f64;
+        let lon = -58.90_f64;
+        let surf_h = base_surf_h;
+        let (up, east, north) = site_frame(lat, lon);
+        let r_moon = moon_radius_m() + surf_h;
+        let craft = up * (r_moon + 0.05);
+        let body_north_rh = up.cross(east).normalize();
+        // Low-angle dramatic rim sun so Planckian blackbody HDR emission + spun-grain PBR both pop
+        let sun_dir = (east * 0.55 + up * 0.30 - north * 0.45).normalize().as_vec3();
+        let cell_w = w / 2;
+        let cell_h = h / 2;
+        let mut heat_sheet = vec![0u8; (w * h * 4) as usize];
+        let blit_h = |sheet: &mut [u8], src: &[u8], ox: u32, oy: u32| {
+            for y in 0..cell_h {
+                for x in 0..cell_w {
+                    let si = ((y * cell_w + x) * 4) as usize;
+                    let di = (((oy + y) * w + (ox + x)) * 4) as usize;
+                    sheet[di..di + 4].copy_from_slice(&src[si..si + 4]);
+                }
+            }
+        };
+
+        let mut nz = NozzleThermalState::new(NozzleThermalSpec::vr900_default(), 220.0);
+        let stages: &[(&str, f64, f64, u32, u32)] = &[
+            ("T+2 s (ignition onset)", 2.0, 1.0, 0, 0),
+            ("T+30 s (axial propagation)", 28.0, 1.0, cell_w, 0),
+            ("T+180 s (radiative steady-state)", 150.0, 1.0, 0, cell_h),
+            ("MECO+20 s (soakback & cooldown)", 20.0, 0.0, cell_w, cell_h),
+        ];
+
+        // Slightly upward-angled tight crop showing BOTH outer wall (regen flange, spun grain, weld ribs)
+        // AND the hotter inner bell liner + beveled exit lip!
+        let bell_center = craft + up * 0.58 - north * 0.031;
+        let eye = bell_center + east * 0.30 - north * 2.15 - up * 0.28;
+        let target = bell_center + up * 0.04;
+        let pose = LookdevCameraPose {
+            eye,
+            target,
+            up: Some(up),
+            z_near: 0.05,
+            fovy_deg: 27.0,
+            sun_dir: Some(sun_dir),
+            ambient: Some(0.008),
+            exposure: Some(2.30),
+        };
+        session.nac_patches.set_enabled(false);
+        session.set_rigging_pose(vec![], [0.0; 6]);
+        let mut heat_meta = String::new();
+        for (lbl, dt_stage, thr, ox, oy) in stages {
+            let steps = (*dt_stage / 0.05).round() as usize;
+            let pc = if *thr > 0.01 { 45.0 } else { 1.0 };
+            for _ in 0..steps {
+                nz.step(0.05, *thr, pc, 3.5);
+            }
+            let tmax = nz.max_temp_k();
+            let t_exit = nz.temp_k[23];
+            let t_in_max = nz.inner_temp_k.iter().copied().fold(0.0_f32, f32::max);
+            println!("VR900 thermal {lbl}: outer_max={tmax:.0}K inner_max={t_in_max:.0}K exit={t_exit:.0}K");
+            heat_meta.push_str(&format!("{lbl} | T_out_max={tmax:.0} K · T_in_max={t_in_max:.0} K · T_exit={t_exit:.0} K
+"));
+            session.set_nozzle_thermal(nz.temp_k, nz.inner_temp_k, nz.peak_temp_k);
+            let live = LiveSimLanderPose {
+                lander_origin_mci: craft.to_array(),
+                body_east_mci: east.to_array(),
+                body_north_mci: body_north_rh.to_array(),
+                body_up_mci: up.to_array(),
+                hat_m: 0.05,
+                throttle: 0.0, // keep exhaust plume transparent so the glowing inner bell liner is crystal clear
+                scour_accum: 0.05,
+                footpad_imprint: 0.05,
+                ground_r_m: r_moon,
+                time_since_cutoff_s: if *thr > 0.01 { 0.0 } else { 20.0 },
+                pad_contact_load_n: 0.0,
+                tvc_pitch_rad: 0.0,
+                tvc_yaw_rad: 0.0,
+                bell_heat: nz.normalized_bell_heat(),
+                rcs_mask: 0,
+                sim_time_s: 100.0,
+                prv_vent_intensity: 0.0,
+                bus_power_level: 1.0,
+                beacon_enabled: false,
+            };
+            let cell = render_rgb(
+                &mut session,
+                &assets,
+                cell_w,
+                cell_h,
+                pose,
+                LookdevView::LanderPad,
+                Some(live),
+                None,
+            );
+            blit_h(&mut heat_sheet, &cell, *ox, *oy);
+        }
+        session.clear_nozzle_thermal();
+        image::RgbaImage::from_raw(w, h, heat_sheet)
+            .unwrap()
+            .save(out_dir.join("vr900_blackbody_heat_progression_1080p.png"))
+            .unwrap();
+        std::fs::write(out_dir.join("vr900_heat_labels.txt"), &heat_meta).ok();
+        println!("wrote vr900_blackbody_heat_progression_1080p.png");
+    }
+
+    // ── 4c) Compound Collider Wireframe Audit Base + 2D Projection JSON ──
+    {
+        let lat = 7.50_f64;
+        let lon = -58.90_f64;
+        let surf_h = base_surf_h;
+        let (up, east, north) = site_frame(lat, lon);
+        let r_moon = moon_radius_m() + surf_h;
+        let craft = up * (r_moon + 0.05);
+        let body_north_rh = up.cross(east).normalize();
+        let body_origin_y = pkg.manifest.body_origin_y_m;
+        let eye = craft + east * 7.6 + up * 2.9 + north * 2.4;
+        let target = craft + up * 2.05;
+        let sun_dir = (east * 0.65 + up * 0.45 - north * 0.25).normalize().as_vec3();
+        let pose = LookdevCameraPose {
+            eye,
+            target,
+            up: Some(up),
+            z_near: 0.10,
+            fovy_deg: 36.0,
+            sun_dir: Some(sun_dir),
+            ambient: Some(0.012),
+            exposure: Some(2.35),
+        };
+        let live = LiveSimLanderPose {
+            lander_origin_mci: craft.to_array(),
+            body_east_mci: east.to_array(),
+            body_north_mci: body_north_rh.to_array(),
+            body_up_mci: up.to_array(),
+            hat_m: 0.05,
+            throttle: 0.0,
+            scour_accum: 0.05,
+            footpad_imprint: 0.15,
+            ground_r_m: r_moon,
+            time_since_cutoff_s: 30.0,
+            pad_contact_load_n: 5000.0,
+            tvc_pitch_rad: 5.5_f32.to_radians(),
+            tvc_yaw_rad: 0.0,
+            bell_heat: 0.0,
+            rcs_mask: 0,
+            sim_time_s: 55.0,
+            prv_vent_intensity: 0.0,
+            bus_power_level: 1.0,
+            beacon_enabled: false,
+        };
+        let _ = render_rgb(
+            &mut session,
+            &assets,
+            w,
+            h,
+            pose,
+            LookdevView::LanderPad,
+            Some(live),
+            Some(&out_dir.join("nova_c_collider_overlay_1080p.png")),
+        );
+        let (vp_arr, _) = render::compute_camera_view_proj(pose, w, h);
+        let vp = Mat4::from_cols_array_2d(&vp_arr);
+        let proj = |p_body: [f64; 3]| -> [f32; 2] {
+            let pm = sim::craft::body_to_model_point(p_body, body_origin_y);
+            let world = craft + east * pm[0] + body_north_rh * (-pm[2]) + up * pm[1];
+            let cr = (world - eye).as_vec3();
+            let clip = vp * Vec4::new(cr.x, cr.y, cr.z, 1.0);
+            let ndc = clip.truncate() / clip.w.max(1e-4);
+            [(ndc.x * 0.5 + 0.5) * w as f32, (1.0 - (ndc.y * 0.5 + 0.5)) * h as f32]
+        };
+        // Export projected wireframe line segments for all 17 collider.toml primitives
+        let mut segs_json = String::from("{\n  \"primitives\": [\n");
+        let tvc_p = 5.5_f64.to_radians();
+        for (pi, pr) in pkg.collider.primitives.iter().enumerate() {
+            if pi > 0 { segs_json.push_str(",
+"); }
+            let rot_tvc = |p: [f64; 3]| -> [f64; 3] {
+                if pr.rig_joint.as_deref() == Some("tvc") {
+                    let piv = pr.pivot_body_m.unwrap_or([0.0, 0.031, -1.025]);
+                    let r = [p[0] - piv[0], p[1] - piv[1], p[2] - piv[2]];
+                    let (sp, cp) = tvc_p.sin_cos();
+                    [piv[0] + r[0], piv[1] + cp * r[1] - sp * r[2], piv[2] + sp * r[1] + cp * r[2]]
+                } else { p }
+            };
+            let mut lines: Vec<([f32; 2], [f32; 2])> = Vec::new();
+            match pr.shape {
+                sim::collider::ColliderShape::Cylinder { center_body_m, radius_m, half_height_m, .. } => {
+                    let mut top = Vec::new();
+                    let mut bot = Vec::new();
+                    for k in 0..16 {
+                        let a = (k as f64) * std::f64::consts::TAU / 16.0;
+                        top.push(proj(rot_tvc([center_body_m[0] + radius_m * a.cos(), center_body_m[1] + radius_m * a.sin(), center_body_m[2] + half_height_m])));
+                        bot.push(proj(rot_tvc([center_body_m[0] + radius_m * a.cos(), center_body_m[1] + radius_m * a.sin(), center_body_m[2] - half_height_m])));
+                    }
+                    for k in 0..16 {
+                        let kn = (k + 1) % 16;
+                        lines.push((top[k], top[kn]));
+                        lines.push((bot[k], bot[kn]));
+                        if k % 4 == 0 { lines.push((top[k], bot[k])); }
+                    }
+                }
+                sim::collider::ColliderShape::Sphere { center_body_m, radius_m } => {
+                    for plane in 0..2 {
+                        let mut ring = Vec::new();
+                        for k in 0..16 {
+                            let a = (k as f64) * std::f64::consts::TAU / 16.0;
+                            let p = if plane == 0 {
+                                [center_body_m[0] + radius_m * a.cos(), center_body_m[1] + radius_m * a.sin(), center_body_m[2]]
+                            } else {
+                                [center_body_m[0] + radius_m * a.cos(), center_body_m[1], center_body_m[2] + radius_m * a.sin()]
+                            };
+                            ring.push(proj(rot_tvc(p)));
+                        }
+                        for k in 0..16 { lines.push((ring[k], ring[(k + 1) % 16])); }
+                    }
+                }
+                sim::collider::ColliderShape::Box { center_body_m, half_extents_m } => {
+                    let c = center_body_m; let h = half_extents_m;
+                    let corners: Vec<[f32; 2]> = [
+                        [-1.0,-1.0,-1.0],[1.0,-1.0,-1.0],[1.0,1.0,-1.0],[-1.0,1.0,-1.0],
+                        [-1.0,-1.0, 1.0],[1.0,-1.0, 1.0],[1.0,1.0, 1.0],[-1.0,1.0, 1.0],
+                    ].iter().map(|s| proj(rot_tvc([c[0]+s[0]*h[0], c[1]+s[1]*h[1], c[2]+s[2]*h[2]]))).collect();
+                    for &(a, b) in &[(0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),(0,4),(1,5),(2,6),(3,7)] {
+                        lines.push((corners[a], corners[b]));
+                    }
+                }
+                sim::collider::ColliderShape::ConeFrustum { top_center_body_m, bottom_center_body_m, top_radius_m, bottom_radius_m } => {
+                    let mut top = Vec::new();
+                    let mut bot = Vec::new();
+                    for k in 0..16 {
+                        let a = (k as f64) * std::f64::consts::TAU / 16.0;
+                        top.push(proj(rot_tvc([top_center_body_m[0] + top_radius_m * a.cos(), top_center_body_m[1] + top_radius_m * a.sin(), top_center_body_m[2]])));
+                        bot.push(proj(rot_tvc([bottom_center_body_m[0] + bottom_radius_m * a.cos(), bottom_center_body_m[1] + bottom_radius_m * a.sin(), bottom_center_body_m[2]])));
+                    }
+                    for k in 0..16 {
+                        let kn = (k + 1) % 16;
+                        lines.push((top[k], top[kn]));
+                        lines.push((bot[k], bot[kn]));
+                        if k % 4 == 0 { lines.push((top[k], bot[k])); }
+                    }
+                }
+                sim::collider::ColliderShape::Disc { center_body_m, radius_m, .. } => {
+                    let mut ring = Vec::new();
+                    for k in 0..12 {
+                        let a = (k as f64) * std::f64::consts::TAU / 12.0;
+                        ring.push(proj(rot_tvc([center_body_m[0] + radius_m * a.cos(), center_body_m[1] + radius_m * a.sin(), center_body_m[2]])));
+                    }
+                    for k in 0..12 { lines.push((ring[k], ring[(k + 1) % 12])); }
+                }
+                sim::collider::ColliderShape::Capsule { a_body_m, b_body_m, .. } => {
+                    lines.push((proj(rot_tvc(a_body_m)), proj(rot_tvc(b_body_m))));
+                }
+            }
+            let cat = format!("{:?}", pr.category);
+            segs_json.push_str(&format!("    {{\"id\":\"{}\",\"category\":\"{}\",\"lines\":[", pr.part_id, cat));
+            for (li, (a, b)) in lines.iter().enumerate() {
+                if li > 0 { segs_json.push(','); }
+                segs_json.push_str(&format!("[{:.1},{:.1},{:.1},{:.1}]", a[0], a[1], b[0], b[1]));
+            }
+            segs_json.push_str("]}");
+        }
+        segs_json.push_str("\n  ]\n}\n");
+        std::fs::write(out_dir.join("nova_c_collider_overlay.json"), &segs_json).ok();
+        println!("wrote nova_c_collider_overlay_1080p.png + JSON");
     }
 
     // ── 5) Hardware SoA CPU timing ──

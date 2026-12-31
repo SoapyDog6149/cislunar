@@ -1461,15 +1461,49 @@ fn crinkle_foil_grad(p: vec3<f32>) -> vec3<f32> {
 }
 
 
-// Linearly sample a 24-ring 1D axial nozzle thermal array packed as array<vec4<f32>, 6>.
-fn sample_nozzle_ring_24(arr: array<vec4<f32>, 6>, s_in: f32) -> f32 {
+fn vec4_at(v: vec4<f32>, c: u32) -> f32 {
+    if (c == 0u) { return v.x; }
+    if (c == 1u) { return v.y; }
+    if (c == 2u) { return v.z; }
+    return v.w;
+}
+
+fn mat_nozzle_ring(which: u32, idx: u32) -> f32 {
+    let g = idx >> 2u;
+    let c = idx & 3u;
+    var v = vec4<f32>(0.0);
+    if (which == 0u) {
+        if (g == 0u) { v = material.nozzle_temps[0]; }
+        else if (g == 1u) { v = material.nozzle_temps[1]; }
+        else if (g == 2u) { v = material.nozzle_temps[2]; }
+        else if (g == 3u) { v = material.nozzle_temps[3]; }
+        else if (g == 4u) { v = material.nozzle_temps[4]; }
+        else { v = material.nozzle_temps[5]; }
+    } else if (which == 1u) {
+        if (g == 0u) { v = material.nozzle_inner_temps[0]; }
+        else if (g == 1u) { v = material.nozzle_inner_temps[1]; }
+        else if (g == 2u) { v = material.nozzle_inner_temps[2]; }
+        else if (g == 3u) { v = material.nozzle_inner_temps[3]; }
+        else if (g == 4u) { v = material.nozzle_inner_temps[4]; }
+        else { v = material.nozzle_inner_temps[5]; }
+    } else {
+        if (g == 0u) { v = material.nozzle_peaks[0]; }
+        else if (g == 1u) { v = material.nozzle_peaks[1]; }
+        else if (g == 2u) { v = material.nozzle_peaks[2]; }
+        else if (g == 3u) { v = material.nozzle_peaks[3]; }
+        else if (g == 4u) { v = material.nozzle_peaks[4]; }
+        else { v = material.nozzle_peaks[5]; }
+    }
+    return vec4_at(v, c);
+}
+
+// Linearly sample a 24-ring 1D axial nozzle thermal array (which: 0=outer, 1=inner, 2=peak).
+fn sample_nozzle_ring_24(which: u32, s_in: f32) -> f32 {
     let f = clamp(s_in, 0.0, 1.0) * 23.0;
     let i0 = u32(clamp(floor(f), 0.0, 23.0));
     let i1 = min(i0 + 1u, 23u);
     let t = fract(f);
-    let v0 = arr[i0 >> 2u][i0 & 3u];
-    let v1 = arr[i1 >> 2u][i1 & 3u];
-    return mix(v0, v1, t);
+    return mix(mat_nozzle_ring(which, i0), mat_nozzle_ring(which, i1), t);
 }
 
 // Physically based Planckian blackbody linear-sRGB chromaticity + Stefan-Boltzmann radiance.
@@ -1573,6 +1607,7 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
         let rad_m = dp_m - bell_up_m * dot(dp_m, bell_up_m);
         let r_hat_m = safe_normalize3(rad_m, vec3<f32>(1.0, 0.0, 0.0));
         let tang_circ = safe_normalize3(cross(bell_up_m, r_hat_m), vec3<f32>(0.0, 0.0, 1.0));
+        n_mapped = n;
         let tang_ax = safe_normalize3(cross(tang_circ, n_mapped), bell_up_m);
 
         // Concentric spun/lathed tool marks along diverging bell (s >= 0.28)
@@ -1594,7 +1629,7 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
 
         // Refractory alloy base (C-103 Nb / Inconel-718) + subtle circumferential anisotropic sheen
         let base_alloy = mix(vec3<f32>(0.112, 0.116, 0.126), vec3<f32>(0.135, 0.138, 0.146), dmls_w);
-        let peak_t = sample_nozzle_ring_24(material.nozzle_peaks, s_ax);
+        let peak_t = sample_nozzle_ring_24(2u, s_ax);
         var noz_albedo = nozzle_heat_tint(base_alloy, peak_t);
         noz_albedo = noz_albedo * (1.0 + 0.07 * lathe_h * lathe_w - 0.09 * haz_w + 0.14 * weld_w);
         // Darken soot/char slightly on inner liner
@@ -1769,8 +1804,8 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
     // Strictly inactive on all non-bell meshes (where is_engine_bell == false).
     if (is_engine_bell) {
         let s_ax = clamp(uv.y, 0.0, 1.0);
-        let t_out = sample_nozzle_ring_24(material.nozzle_temps, s_ax);
-        let t_in = sample_nozzle_ring_24(material.nozzle_inner_temps, s_ax);
+        let t_out = sample_nozzle_ring_24(0u, s_ax);
+        let t_in = sample_nozzle_ring_24(1u, s_ax);
         if (t_out > 650.0 || t_in > 650.0) {
             let bell_up = safe_normalize3(-material.plume_axis_cam, body_up);
             let dp = cam_rel - material.plume_origin_cam;

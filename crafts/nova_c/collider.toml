@@ -27,7 +27,7 @@ restitution = 0.06
 friction = 0.58
 [primitives.shape]
 kind = "sphere"
-center_body_m = [0.92, 0.031, 0.12]
+center_body_m = [0.0, 0.94, 0.12]
 radius_m = 0.36
 
 [[primitives]]
@@ -39,7 +39,7 @@ restitution = 0.06
 friction = 0.58
 [primitives.shape]
 kind = "sphere"
-center_body_m = [-0.92, 0.031, 0.12]
+center_body_m = [0.0, -0.88, 0.12]
 radius_m = 0.36
 
 # 3) Top hexagonal solar-array slab

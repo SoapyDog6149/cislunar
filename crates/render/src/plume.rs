@@ -509,20 +509,20 @@ pub fn gimbal_collar_mesh() -> CpuMesh {
     // (y, r, ny_hint): smooth outer skirt-seat flange -> recessed rounded circular shroud lip
     // -> deep internal shadow cavity -> sealed upper thermal baffle plate.
     let profile: &[(f32, f32, f32)] = &[
-        // Outer flange tucked cleanly into the octagonal lower skirt cutout
-        (0.915, 0.345, 0.15),
-        (0.860, 0.340, 0.00),
-        (0.832, 0.312, -0.55),
+        // Outer flange seated cleanly inside the octagonal lower skirt opening
+        (0.920, 0.395, 0.15),
+        (0.850, 0.385, 0.00),
+        (0.795, 0.345, -0.45),
         // Recessed circular gimbal heatshield lip (clears bell at ±5.5° TVC)
-        (0.818, 0.252, -0.92),
-        (0.814, 0.214, -0.98),
-        (0.822, 0.194, -0.60),
+        (0.775, 0.265, -0.92),
+        (0.772, 0.218, -0.98),
+        (0.785, 0.195, -0.55),
         // Inner vertical shroud bore rising into sealed dark cavity
-        (0.855, 0.184, 0.00),
-        (0.915, 0.172, 0.05),
-        // Sealed top thermal baffle closing the cavity behind the throat
-        (0.945, 0.130, -0.85),
-        (0.955, 0.048, -1.00),
+        (0.840, 0.185, 0.00),
+        (0.915, 0.175, 0.05),
+        // Sealed top thermal baffle closing the cavity behind the throat (blocks rear gold bracket)
+        (0.948, 0.130, -0.85),
+        (0.958, 0.042, -1.00),
     ];
     let mut vertices = Vec::with_capacity(profile.len() * (segs as usize + 1));
     let mut indices = Vec::with_capacity((profile.len() - 1) * segs as usize * 6);
