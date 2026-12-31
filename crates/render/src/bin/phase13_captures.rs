@@ -377,19 +377,33 @@ fn main() {
             Some(&out_dir.join("rg01_touchdown_10m_baseline.png")),
         );
         session.nac_patches.set_enabled(true);
-        let loaded = session.nac_patches.get_or_load("reiner_gamma").is_some();
+        let nac_dz = session
+            .nac_patches
+            .get_or_load("reiner_gamma")
+            .map(|p| p.to_sim_height_patch().eval_delta_height_m([up.x, up.y, up.z]) as f64)
+            .unwrap_or(0.0);
         eprintln!(
-            "NAC reiner_gamma pack loaded={loaded} enabled={}",
+            "NAC reiner_gamma pack loaded={} enabled={} nac_dz={nac_dz:+.4}m",
+            nac_dz != 0.0,
             session.nac_patches.is_enabled()
         );
+        // Re-ground lander and camera by the exact 1.0x NAC height residual so both halves
+        // share identical AGL, framing, sun, and exposure on one single height source of truth.
+        let mut live_nac = live;
+        let lo = DVec3::from_array(live_nac.lander_origin_mci);
+        live_nac.lander_origin_mci = (lo + lo.normalize() * nac_dz).to_array();
+        live_nac.ground_r_m += nac_dz;
+        let mut pose_nac = pose;
+        pose_nac.eye = pose.eye + up * nac_dz;
+        pose_nac.target = pose.target + up * nac_dz;
         let nac = render_rgb(
             &mut session,
             &assets,
             w,
             h,
-            pose,
+            pose_nac,
             LookdevView::LanderPad,
-            Some(live),
+            Some(live_nac),
             Some(&out_dir.join("rg01_touchdown_10m_nac.png")),
         );
         unsafe {
@@ -423,7 +437,7 @@ nac_full_lt5_pct={nd_all:.4}
         std::fs::write(
             out_dir.join("rg01_caption.txt"),
             "RG-01 10 m touchdown — Baseline (left) vs LROC NAC (right)
-Matched full-frame A/B (zero offset); black starry sky above limb; restrained NAC warm bounce
+Matched full-frame A/B (1.0x NAC relief); identical AGL, sun & shadow floor; black starry sky
 ",
         )
         .ok();
@@ -440,7 +454,7 @@ Matched full-frame A/B (zero offset); black starry sky above limb; restrained NA
         let body_north_rh = up.cross(east).normalize();
         let body_origin_y = pkg.manifest.body_origin_y_m;
         // 3/4 elevated view of the BUS (not the footpads) so NDL / HGA / LGAs are on the hull
-        let eye = craft + east * 5.2 + up * 3.6 - north * 4.8;
+        let eye = craft + east * 6.8 + up * 3.6 - north * 2.2;
         let target = craft + up * 2.35 + east * 0.1;
         let sun_dir = (east * 0.55 + up * 0.55 + north * 0.35).normalize().as_vec3();
         let pose = LookdevCameraPose {
@@ -562,7 +576,7 @@ Matched full-frame A/B (zero offset); black starry sky above limb; restrained NA
         // with NDL c337 (~0.9 m higher on the bus) clearly visible and vapor-free.
         // Small lateral shift keeps the c362 plume in frame while sliding the foreground pit off the right edge.
         let eye = vent_world + east * 0.85 + north * 4.3 - up * 0.05;
-        let target = vent_world + east * 1.35 - north * 0.25 + up * 0.55;
+        let target = vent_world + east * 1.15 - north * 0.25 + up * 0.72;
         let sun_dir = (-east * 0.45 + up * 0.20 - north * 0.85).normalize().as_vec3();
         let pose = LookdevCameraPose {
             eye,
@@ -667,14 +681,15 @@ NDL lidar_trn (c337, upper bus) does NOT emit vapor
             // Orbit ~35 deg from the previous view into the gap between leg struts.
             // Orbit around to the +north/+east gap between legs so no strut crosses the bell,
             // aimed at the VR900 throat gimbal pivot (model [0, 1.055, 0.031]).
-            let eye = pivot + east * 0.35 - north * 3.15 + up * 0.02;
-            let target = pivot;
+            let bell_center = craft + up * 0.62 - north * 0.031;
+            let eye = bell_center + east * 0.35 - north * 3.35 - up * 0.04;
+            let target = bell_center;
             let pose = LookdevCameraPose {
                 eye,
                 target,
                 up: Some(up),
                 z_near: 0.06,
-                fovy_deg: 28.0,
+                fovy_deg: 26.0,
                 sun_dir: Some(sun_dir),
                 ambient: Some(0.012),
                 exposure: Some(2.35),

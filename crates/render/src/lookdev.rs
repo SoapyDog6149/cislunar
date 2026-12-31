@@ -6573,7 +6573,7 @@ impl LookdevSession {
                 && self
                     .rock_cpu_cache
                     .as_ref()
-                    .is_some_and(|(e, _, _)| (*e - eye_out).length() <= 1e-6);
+                    .is_some_and(|(e, _, _)| (*e - eye_out).length() <= anchor_tol_m);
             let draws = if gpu_cache_hit {
                 let (_, _, anc, cached) = self.rock_gpu_cache.as_ref().unwrap();
                 uniforms.rock_anchor_cam = [
@@ -6584,8 +6584,13 @@ impl LookdevSession {
                 ];
                 cached.clone()
             } else if cpu_reuse {
-                uniforms.rock_anchor_cam = [0.0; 4];
                 let (anchor_eye, _, base_grouped) = self.rock_cpu_cache.as_ref().unwrap();
+                uniforms.rock_anchor_cam = [
+                    (anchor_eye.x - eye_out.x) as f32,
+                    (anchor_eye.y - eye_out.y) as f32,
+                    (anchor_eye.z - eye_out.z) as f32,
+                    0.0,
+                ];
                 let mut grouped = base_grouped.clone();
                 if nac_rocks_on {
                     let lander_dir = req
@@ -6608,7 +6613,7 @@ impl LookdevSession {
                                 );
                                 let world = rel + *anchor_eye;
                                 let dir = world.normalize();
-                                let dh = sim_patch.eval_delta_height_m([dir.x, dir.y, dir.z]) as f64 * 0.15;
+                                let dh = sim_patch.eval_delta_height_m([dir.x, dir.y, dir.z]) as f64;
                                 let moved = world + dir * dh - *anchor_eye;
                                 inst.pos_scale[0] = moved.x as f32;
                                 inst.pos_scale[1] = moved.y as f32;

@@ -528,7 +528,7 @@ fn displace_terrain_cam_rel(in_pos: vec3<f32>) -> vec3<f32> {
             }
             if (nac.params0.x > 0.5) {
                 let nac_en = nac_world_to_en(world);
-                dh += nac_eval_delta_height_en(nac_en).x * 0.15;
+                dh += nac_eval_delta_height_en(nac_en).x;
             }
             cam_rel = cam_rel + up_v * dh;
         }
@@ -1437,12 +1437,7 @@ fn lit_lunar_micro(
     let direct_term = (1.0 - eff_ambient) * photo * shadow * cavity_ao;
     let amb_term = eff_ambient * select(mix(0.82, 1.0, cavity_ao), mix(0.55, 1.0, cavity_ao), geo.params0.x > 0.5);
     var lit = albedo * (amb_term + direct_term) * gain / PI;
-    // Phase 13: NAC residual DTM deepens boulder contact shadows on regolith; add a warm
-    // lunar-bounce fill into the umbra so dark%<5lum tracks the baseline half.
-    if (nac.params0.x > 0.5) {
-        let nac_fill = (1.0 - shadow) * 0.030;
-        lit = lit + albedo * vec3<f32>(1.10, 1.00, 0.88) * nac_fill * gain / PI;
-    }
+    // Phase 13 Stage 3c: NAC shadow floor matches Baseline (zero artificial fill washout).
     if (globe && geo.params0.x < 0.5) {
         lit = lit / (vec3<f32>(1.0) + max(lit - vec3<f32>(0.34), vec3<f32>(0.0)) * 0.78);
     }
@@ -4063,12 +4058,8 @@ fn fs_rock(in: VsRockOut) -> @location(0) vec4<f32> {
         max(frame.ambient, 0.112 * face_up),
         geo.params0.x > 0.5,
     );
-    let nac_on = nac.params0.x > 0.5;
-    // Phase 13: NAC DTM deepens occlusion; warm lunar-regolith bounce into shadowed faces
-    // so boulder umbrae are filled (not pure black). Tuned so dark%<5lum tracks baseline.
-    let nac_shadow_bounce = select(0.0, 0.24, nac_on) * (1.0 - shadow) * face_up;
-    let nac_warm = select(vec3<f32>(1.0), vec3<f32>(1.06, 1.00, 0.92), nac_on);
-    var lit = albedo * nac_warm * (rock_amb + nac_shadow_bounce + (1.0 - rock_amb) * photo * shadow) * gain / PI;
+    // Phase 13 Stage 3c: Match rock shadow floor on NAC to Baseline (zero artificial fill washout).
+    var lit = albedo * (rock_amb + (1.0 - rock_amb) * photo * shadow) * gain / PI;
     // Step 9b: Ground impingement glow pool illuminates pebbles & rocks beneath active thruster.
     if (frame.pri_glow_params.x > 0.001 && frame.pri_glow_params.w < 40.0) {
         let d_gr = in.cam_rel - frame.vfx_origin_cam.xyz;
