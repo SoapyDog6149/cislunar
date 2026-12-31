@@ -3511,9 +3511,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             // Soft blotchy apron instead of a concentric rim ring.
                             let apron = smoothstep(0.12, 0.34, rp_i) * (1.0 - smoothstep(0.34, 0.52, rp_i));
                             let blotch = 0.55 + 0.45 * hash31_micro(vec3<f32>(dp.x * 9.0, dp.y * 9.0, 2.3 + f32(pi)));
-                            // Albedo/AO imprint only — no radial normal slope (that drew concentric rings).
-                            albedo = albedo * (1.0 - 0.22 * bowl * foot_s - 0.06 * apron * blotch * foot_s);
-                            micro_cavity_ao = micro_cavity_ao * (1.0 - 0.18 * bowl * foot_s);
+                            // Bekker-Wong regolith sinkage depression + subtle displaced dust berm around settled pad rim.
+                            let berm_r = smoothstep(0.16, 0.26, rp_i) * (1.0 - smoothstep(0.26, 0.44, rp_i));
+                            let berm_slope = (smoothstep(0.15, 0.24, rp_i) - smoothstep(0.27, 0.44, rp_i)) * (0.65 + 0.35 * blotch);
+                            let dp_hat = dp / max(rp, 1e-4);
+                            let berm_n = (tang_e * dp_hat.x + tang_n * dp_hat.y) * (0.13 * berm_slope * foot_s);
+                            lunar_n = safe_normalize3(lunar_n + berm_n, lunar_n);
+                            albedo = albedo * (1.0 - 0.26 * bowl * foot_s - 0.08 * apron * blotch * foot_s + 0.04 * berm_r * blotch * foot_s);
+                            micro_cavity_ao = micro_cavity_ao * (1.0 - 0.24 * bowl * foot_s - 0.08 * berm_r * foot_s);
                         }
                     }
                 }
@@ -3967,7 +3972,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let tn_l = cross(up_l, te_l);
                 let pe = dot(horiz, te_l);
                 let pn = dot(horiz, tn_l);
-                let vert_w = 1.0 - smoothstep(0.18, 1.15, abs(along_up));
+                // Strictly scale contact AO by pad-to-ground distance; zero cleanly when airborne (> 0.28 m).
+                let pad_hat = max(frame.csm_vfx_flags.w, 0.0);
+                let vert_w = (1.0 - smoothstep(0.02, 0.28, pad_hat)) * (1.0 - smoothstep(0.16, 0.65, abs(along_up)));
                 var pads_ao = array<vec2<f32>, 6>(
                     vec2<f32>( 2.0125,  0.0319),
                     vec2<f32>( 1.0058,  1.7745),
@@ -3981,9 +3988,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     let dp = vec2<f32>(pe, pn) - pads_ao[pi];
                     min_d2 = min(min_d2, dot(dp, dp));
                 }
-                pad_ao = (1.0 - smoothstep(0.16, 0.55, sqrt(min_d2))) * vert_w;
+                let d_pad = sqrt(min_d2);
+                let core_ao = 1.0 - smoothstep(0.14, 0.38, d_pad);
+                let rim_ao = (1.0 - smoothstep(0.18, 0.52, d_pad)) * 0.45;
+                pad_ao = clamp(core_ao + rim_ao, 0.0, 1.0) * vert_w;
             }
-            lit *= 1.0 - 0.30 * under_body - 0.34 * pad_ao;
+            let body_ao_w = 1.0 - smoothstep(0.25, 2.2, max(frame.csm_vfx_flags.w, 0.0));
+            lit *= 1.0 - 0.26 * under_body * body_ao_w - 0.48 * pad_ao;
         }
         // Step 9b: Dynamic ground impingement glow pool beneath active thruster (< 40 m AGL).
         // Ground impingement glow: strictly < 40 m AGL, pool radius capped

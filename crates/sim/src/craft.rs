@@ -1116,6 +1116,7 @@ pub struct CraftPackage {
     pub hardware: crate::systems::hardware::CraftHardwareFiles,
     pub model_config: CraftModelConfig,
     pub rigging: CraftRiggingFile,
+    pub collider: crate::collider::CraftColliderSpec,
     /// Resolved base directory containing `model.gltf` / `model.bin` (honors `base_model_dir`).
     pub model_dir_abs: PathBuf,
     /// This craft's own `model/` directory (checked first for per-variant texture/decal overrides).
@@ -1249,6 +1250,12 @@ impl CraftPackage {
             manifest.debris_groups = model_config.debris_groups.clone();
         }
 
+        let collider_path = resolve_file("collider.toml");
+        let collider: crate::collider::CraftColliderSpec = if collider_path.is_file() {
+            read_toml(&collider_path)?
+        } else {
+            crate::collider::CraftColliderSpec::default()
+        };
         let rigging_name = manifest.rigging_path.as_deref().unwrap_or("rigging.toml");
         let rigging_path = resolve_file(rigging_name);
         let rigging: CraftRiggingFile = if rigging_path.is_file() {
@@ -1332,6 +1339,7 @@ impl CraftPackage {
             hardware,
             model_config,
             rigging,
+            collider,
             model_dir_abs,
             local_model_dir_abs,
             model_abs,

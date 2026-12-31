@@ -1,0 +1,237 @@
+# Compound rigid-body collision primitives for Nova-C (body frame: +Z up, CG origin at model Y = 2.08 m).
+# Footpads at z = -2.08 m (model Y = 0.0), VR900 pivot at [0, 0.031, -1.025], exit at [0, 0.031, -1.885].
+schema_version = 1
+
+# 1) Main hexagonal/cylindrical spacecraft bus
+[[primitives]]
+part_id = "main_bus"
+category = "bus"
+crush_threshold_mps = 1.8
+damage_threshold_mps = 3.2
+restitution = 0.08
+friction = 0.62
+[primitives.shape]
+kind = "cylinder"
+center_body_m = [0.0, 0.031, 0.45]
+axis_body = [0.0, 0.0, 1.0]
+radius_m = 0.78
+half_height_m = 1.48
+
+# 2) Protruding spherical LOX & LCH4 propellant tanks (gold MLI spheres on +/-X sides)
+[[primitives]]
+part_id = "tank_lox_stbd"
+category = "tank"
+crush_threshold_mps = 1.2
+damage_threshold_mps = 2.0
+restitution = 0.06
+friction = 0.58
+[primitives.shape]
+kind = "sphere"
+center_body_m = [0.92, 0.031, 0.12]
+radius_m = 0.36
+
+[[primitives]]
+part_id = "tank_lch4_port"
+category = "tank"
+crush_threshold_mps = 1.2
+damage_threshold_mps = 2.0
+restitution = 0.06
+friction = 0.58
+[primitives.shape]
+kind = "sphere"
+center_body_m = [-0.92, 0.031, 0.12]
+radius_m = 0.36
+
+# 3) Top hexagonal solar-array slab
+[[primitives]]
+part_id = "solar_array_top"
+category = "solar_array"
+crush_threshold_mps = 0.8
+damage_threshold_mps = 1.5
+restitution = 0.05
+friction = 0.50
+[primitives.shape]
+kind = "box"
+center_body_m = [0.0, 0.031, 2.06]
+half_extents_m = [0.84, 0.76, 0.10]
+
+# 4) VR900 engine bell cone frustum (rigged to live TVC pitch/yaw!)
+[[primitives]]
+part_id = "vr900_bell"
+category = "nozzle"
+rig_joint = "tvc"
+pivot_body_m = [0.0, 0.031, -1.025]
+crush_threshold_mps = 0.9
+damage_threshold_mps = 1.6
+restitution = 0.05
+friction = 0.55
+[primitives.shape]
+kind = "cone_frustum"
+top_center_body_m = [0.0, 0.031, -1.14]
+bottom_center_body_m = [0.0, 0.031, -1.885]
+top_radius_m = 0.062
+bottom_radius_m = 0.210
+
+# 5) 6 hexagonal footpad discs (model Y = 0.0 -> body Z = -2.08 m, r_pad = 0.16 m)
+[[primitives]]
+part_id = "footpad_0"
+category = "footpad"
+crush_threshold_mps = 3.2
+damage_threshold_mps = 5.5
+restitution = 0.05
+friction = 0.72
+[primitives.shape]
+kind = "disc"
+center_body_m = [2.0125, 0.0319, -2.08]
+normal_body = [0.0, 0.0, 1.0]
+radius_m = 0.16
+thickness_m = 0.04
+
+[[primitives]]
+part_id = "footpad_1"
+category = "footpad"
+crush_threshold_mps = 3.2
+damage_threshold_mps = 5.5
+restitution = 0.05
+friction = 0.72
+[primitives.shape]
+kind = "disc"
+center_body_m = [1.0058, 1.7745, -2.08]
+normal_body = [0.0, 0.0, 1.0]
+radius_m = 0.16
+thickness_m = 0.04
+
+[[primitives]]
+part_id = "footpad_2"
+category = "footpad"
+crush_threshold_mps = 3.2
+damage_threshold_mps = 5.5
+restitution = 0.05
+friction = 0.72
+[primitives.shape]
+kind = "disc"
+center_body_m = [-1.0067, 1.7739, -2.08]
+normal_body = [0.0, 0.0, 1.0]
+radius_m = 0.16
+thickness_m = 0.04
+
+[[primitives]]
+part_id = "footpad_3"
+category = "footpad"
+crush_threshold_mps = 3.2
+damage_threshold_mps = 5.5
+restitution = 0.05
+friction = 0.72
+[primitives.shape]
+kind = "disc"
+center_body_m = [-2.0125, 0.0308, -2.08]
+normal_body = [0.0, 0.0, 1.0]
+radius_m = 0.16
+thickness_m = 0.04
+
+[[primitives]]
+part_id = "footpad_4"
+category = "footpad"
+crush_threshold_mps = 3.2
+damage_threshold_mps = 5.5
+restitution = 0.05
+friction = 0.72
+[primitives.shape]
+kind = "disc"
+center_body_m = [-1.0058, -1.7118, -2.08]
+normal_body = [0.0, 0.0, 1.0]
+radius_m = 0.16
+thickness_m = 0.04
+
+[[primitives]]
+part_id = "footpad_5"
+category = "footpad"
+crush_threshold_mps = 3.2
+damage_threshold_mps = 5.5
+restitution = 0.05
+friction = 0.72
+[primitives.shape]
+kind = "disc"
+center_body_m = [1.0067, -1.7112, -2.08]
+normal_body = [0.0, 0.0, 1.0]
+radius_m = 0.16
+thickness_m = 0.04
+
+# 6) 6 primary landing leg strut capsules (footpad -> bus root hinge)
+[[primitives]]
+part_id = "leg_strut_0"
+category = "leg_strut"
+crush_threshold_mps = 2.6
+damage_threshold_mps = 4.2
+restitution = 0.08
+friction = 0.62
+[primitives.shape]
+kind = "capsule"
+a_body_m = [1.95, 0.03, -2.00]
+b_body_m = [0.80, 0.03, -0.78]
+radius_m = 0.045
+
+[[primitives]]
+part_id = "leg_strut_1"
+category = "leg_strut"
+crush_threshold_mps = 2.6
+damage_threshold_mps = 4.2
+restitution = 0.08
+friction = 0.62
+[primitives.shape]
+kind = "capsule"
+a_body_m = [0.98, 1.72, -2.00]
+b_body_m = [0.40, 0.72, -0.78]
+radius_m = 0.045
+
+[[primitives]]
+part_id = "leg_strut_2"
+category = "leg_strut"
+crush_threshold_mps = 2.6
+damage_threshold_mps = 4.2
+restitution = 0.08
+friction = 0.62
+[primitives.shape]
+kind = "capsule"
+a_body_m = [-0.98, 1.72, -2.00]
+b_body_m = [-0.40, 0.72, -0.78]
+radius_m = 0.045
+
+[[primitives]]
+part_id = "leg_strut_3"
+category = "leg_strut"
+crush_threshold_mps = 2.6
+damage_threshold_mps = 4.2
+restitution = 0.08
+friction = 0.62
+[primitives.shape]
+kind = "capsule"
+a_body_m = [-1.95, 0.03, -2.00]
+b_body_m = [-0.80, 0.03, -0.78]
+radius_m = 0.045
+
+[[primitives]]
+part_id = "leg_strut_4"
+category = "leg_strut"
+crush_threshold_mps = 2.6
+damage_threshold_mps = 4.2
+restitution = 0.08
+friction = 0.62
+[primitives.shape]
+kind = "capsule"
+a_body_m = [-0.98, -1.66, -2.00]
+b_body_m = [-0.40, -0.68, -0.78]
+radius_m = 0.045
+
+[[primitives]]
+part_id = "leg_strut_5"
+category = "leg_strut"
+crush_threshold_mps = 2.6
+damage_threshold_mps = 4.2
+restitution = 0.08
+friction = 0.62
+[primitives.shape]
+kind = "capsule"
+a_body_m = [0.98, -1.66, -2.00]
+b_body_m = [0.40, -0.68, -0.78]
+radius_m = 0.045

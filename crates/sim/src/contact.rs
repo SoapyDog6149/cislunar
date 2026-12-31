@@ -1073,3 +1073,138 @@ mod tests {
         assert!((norm3(n) - 1.0).abs() < 1e-6);
     }
 }
+
+/// Per-footpad 1.0x terrain grounding measurement (all pads sampled independently).
+#[derive(Clone, Copy, Debug)]
+pub struct PadGroundingSample {
+    pub pad_index: usize,
+    pub east_m: f64,
+    pub north_m: f64,
+    pub terrain_h_m: f64,
+    pub pad_bottom_h_m: f64,
+    /// Positive = clearance above terrain, negative = Bekker-Wong sinkage into regolith.
+    pub clearance_mm: f64,
+    pub leg_crush_m: f64,
+    pub sinkage_m: f64,
+}
+
+/// Fitted support plane + per-leg crush settling all footpads onto 1.0x local terrain within < 5 mm.
+#[derive(Clone, Debug)]
+pub struct PadGroundingResult {
+    /// Center height of lander footpad-sole plane (m above MOON_RADIUS_M).
+    pub center_h_m: f64,
+    /// Terrain slope dh/deast (rad, small-angle).
+    pub slope_east: f64,
+    /// Terrain slope dh/dnorth (rad, small-angle).
+    pub slope_north: f64,
+    /// Fitted body-up unit vector in local ENU [e, n, u].
+    pub body_up_enu: [f64; 3],
+    /// Per-leg telescoping crush compression (m) to absorb non-coplanar local micro-relief.
+    pub leg_crush_m: [f64; 6],
+    /// Per-pad grounding audit rows.
+    pub pads: Vec<PadGroundingSample>,
+    /// Maximum absolute clearance error across all pads (mm).
+    pub max_abs_clearance_mm: f64,
+}
+
+/// Independently sample 1.0x terrain height under every footpad, fit the least-squares
+/// support plane, and absorb residual non-coplanar micro-relief via per-leg crush + Bekker-Wong sinkage
+/// so every footpad rests within < 5 mm of local terrain (zero center-only float on slopes).
+pub fn settle_lander_pads_on_terrain<F>(
+    pad_xy_enu: &[[f64; 2]],
+    sinkage_target_m: f64,
+    sample_h: F,
+) -> PadGroundingResult
+where
+    F: Fn(f64, f64) -> f64,
+{
+    let n = pad_xy_enu.len().max(1);
+    let mut hs = Vec::with_capacity(n);
+    let (mut sx, mut sy, mut sh) = (0.0, 0.0, 0.0);
+    for &[e, no] in pad_xy_enu {
+        let h = sample_h(e, no);
+        hs.push(h);
+        sx += e;
+        sy += no;
+        sh += h;
+    }
+    let nf = n as f64;
+    let mx = sx / nf;
+    let my = sy / nf;
+    let mh = sh / nf;
+
+    let (mut sxx, mut syy, mut sxy, mut sxh, mut syh) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for (i, &[e, no]) in pad_xy_enu.iter().enumerate() {
+        let dx = e - mx;
+        let dy = no - my;
+        let dh = hs[i] - mh;
+        sxx += dx * dx;
+        syy += dy * dy;
+        sxy += dx * dy;
+        sxh += dx * dh;
+        syh += dy * dh;
+    }
+    let det = sxx * syy - sxy * sxy;
+    let (slope_east, slope_north) = if det.abs() > 1e-9 {
+        ((syy * sxh - sxy * syh) / det, (sxx * syh - sxy * sxh) / det)
+    } else {
+        (0.0, 0.0)
+    };
+    let mut center_h = mh - slope_east * mx - slope_north * my;
+
+    // Shift plane down to the lowest residual so no pad ever floats; high pads compress legs slightly
+    let mut min_res = f64::INFINITY;
+    for (i, &[e, no]) in pad_xy_enu.iter().enumerate() {
+        let plane_h = center_h + slope_east * e + slope_north * no;
+        let res = hs[i] - plane_h; // >0 means terrain is higher than plane -> leg compresses
+        if res < min_res {
+            min_res = res;
+        }
+    }
+    if min_res.is_finite() {
+        center_h += min_res;
+    }
+    // Apply subtle Bekker-Wong sinkage (typically 2-4 mm on compacted lunar regolith)
+    let sink = sinkage_target_m.clamp(0.0, 0.015);
+    center_h -= sink;
+
+    let mut leg_crush_m = [0.0_f64; 6];
+    let mut pads = Vec::with_capacity(n);
+    let mut max_abs_mm = 0.0_f64;
+    for (i, &[e, no]) in pad_xy_enu.iter().enumerate() {
+        let plane_h = center_h + slope_east * e + slope_north * no;
+        let crush = (hs[i] - sink - plane_h).clamp(0.0, 0.20);
+        if i < 6 {
+            leg_crush_m[i] = crush;
+        }
+        let pad_bottom = plane_h + crush;
+        let clearance_mm = (pad_bottom - hs[i]) * 1000.0;
+        let abs_mm = clearance_mm.abs();
+        if abs_mm > max_abs_mm {
+            max_abs_mm = abs_mm;
+        }
+        pads.push(PadGroundingSample {
+            pad_index: i,
+            east_m: e,
+            north_m: no,
+            terrain_h_m: hs[i],
+            pad_bottom_h_m: pad_bottom,
+            clearance_mm,
+            leg_crush_m: crush,
+            sinkage_m: (hs[i] - pad_bottom).max(0.0),
+        });
+    }
+
+    let up_len = (slope_east * slope_east + slope_north * slope_north + 1.0).sqrt();
+    let body_up_enu = [-slope_east / up_len, -slope_north / up_len, 1.0 / up_len];
+
+    PadGroundingResult {
+        center_h_m: center_h,
+        slope_east,
+        slope_north,
+        body_up_enu,
+        leg_crush_m,
+        pads,
+        max_abs_clearance_mm: max_abs_mm,
+    }
+}

@@ -31,6 +31,7 @@ pub mod orbit;
 pub mod pilot;
 pub mod rcs_layout;
 pub mod replay;
+pub mod collider;
 pub mod contact;
 pub mod pdi_sim;
 pub mod servo;

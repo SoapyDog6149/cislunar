@@ -1,0 +1,54 @@
+# Compound rigid-body collision primitives for _test_probe.
+schema_version = 1
+
+[[primitives]]
+part_id = "probe_bus"
+category = "bus"
+[primitives.shape]
+kind = "cylinder"
+center_body_m = [0.0, 0.0, 0.0]
+axis_body = [0.0, 0.0, 1.0]
+radius_m = 0.45
+half_height_m = 0.45
+
+[[primitives]]
+part_id = "probe_nozzle"
+category = "nozzle"
+rig_joint = "tvc"
+pivot_body_m = [0.0, 0.0, -0.60]
+[primitives.shape]
+kind = "cone_frustum"
+top_center_body_m = [0.0, 0.0, -0.60]
+bottom_center_body_m = [0.0, 0.0, -0.78]
+top_radius_m = 0.03
+bottom_radius_m = 0.11
+
+[[primitives]]
+part_id = "footpad_0"
+category = "footpad"
+[primitives.shape]
+kind = "disc"
+center_body_m = [0.85, 0.0, -0.95]
+normal_body = [0.0, 0.0, 1.0]
+radius_m = 0.10
+thickness_m = 0.03
+
+[[primitives]]
+part_id = "footpad_1"
+category = "footpad"
+[primitives.shape]
+kind = "disc"
+center_body_m = [-0.425, 0.736, -0.95]
+normal_body = [0.0, 0.0, 1.0]
+radius_m = 0.10
+thickness_m = 0.03
+
+[[primitives]]
+part_id = "footpad_2"
+category = "footpad"
+[primitives.shape]
+kind = "disc"
+center_body_m = [-0.425, -0.736, -0.95]
+normal_body = [0.0, 0.0, 1.0]
+radius_m = 0.10
+thickness_m = 0.03

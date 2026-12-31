@@ -1,0 +1,78 @@
+# Compound rigid-body collision primitives for Apollo LM Block 2 (data-only; visual mesh untouched).
+schema_version = 1
+
+[[primitives]]
+part_id = "descent_stage_octagon"
+category = "bus"
+crush_threshold_mps = 2.2
+damage_threshold_mps = 4.0
+[primitives.shape]
+kind = "cylinder"
+center_body_m = [0.0, 0.0, -0.45]
+axis_body = [0.0, 0.0, 1.0]
+radius_m = 2.10
+half_height_m = 0.82
+
+[[primitives]]
+part_id = "ascent_cabin"
+category = "bus"
+crush_threshold_mps = 1.6
+damage_threshold_mps = 3.0
+[primitives.shape]
+kind = "box"
+center_body_m = [0.0, 0.0, 1.45]
+half_extents_m = [1.45, 1.35, 1.05]
+
+[[primitives]]
+part_id = "dps_bell"
+category = "nozzle"
+rig_joint = "tvc"
+pivot_body_m = [0.0, 0.0, -1.17]
+crush_threshold_mps = 1.0
+damage_threshold_mps = 1.8
+[primitives.shape]
+kind = "cone_frustum"
+top_center_body_m = [0.0, 0.0, -1.25]
+bottom_center_body_m = [0.0, 0.0, -2.15]
+top_radius_m = 0.14
+bottom_radius_m = 0.56
+
+[[primitives]]
+part_id = "footpad_0"
+category = "footpad"
+[primitives.shape]
+kind = "disc"
+center_body_m = [4.50, 0.0, -2.85]
+normal_body = [0.0, 0.0, 1.0]
+radius_m = 0.46
+thickness_m = 0.06
+
+[[primitives]]
+part_id = "footpad_1"
+category = "footpad"
+[primitives.shape]
+kind = "disc"
+center_body_m = [0.0, 4.50, -2.85]
+normal_body = [0.0, 0.0, 1.0]
+radius_m = 0.46
+thickness_m = 0.06
+
+[[primitives]]
+part_id = "footpad_2"
+category = "footpad"
+[primitives.shape]
+kind = "disc"
+center_body_m = [-4.50, 0.0, -2.85]
+normal_body = [0.0, 0.0, 1.0]
+radius_m = 0.46
+thickness_m = 0.06
+
+[[primitives]]
+part_id = "footpad_3"
+category = "footpad"
+[primitives.shape]
+kind = "disc"
+center_body_m = [0.0, -4.50, -2.85]
+normal_body = [0.0, 0.0, 1.0]
+radius_m = 0.46
+thickness_m = 0.06
