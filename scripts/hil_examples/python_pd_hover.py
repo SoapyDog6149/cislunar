@@ -51,8 +51,7 @@ def main() -> None:
                 "tvc_yaw_rad": 0.0,
                 "rcs_torque_nm": [0.0, 0.0, 0.0],
             }
-            f.write((json.dumps(req) + "
-").encode("utf-8"))
+            f.write((json.dumps(req) + "\n").encode("utf-8"))
             raw = f.readline()
             if not raw:
                 break

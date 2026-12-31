@@ -625,6 +625,13 @@ pub fn paint_map_overlay(
         }
     }
 
+    // Screen-space badge collision tracker (prevents Pe vs NOVA-C and Ap-on-limb overlaps).
+    let mut placed_badges: Vec<Rect> = Vec::with_capacity(12);
+    let moon_center_2d = basis
+        .project(DVec3::ZERO, viewport)
+        .map(|(mc, _)| mc)
+        .unwrap_or_else(|| viewport.center());
+
     // 5. Annotated Ap & Pe markers (altitude + time-to).
     if let Some(ap_arr) = elems.ap_pos_mci {
         let ap3 = DVec3::from_array(ap_arr);
@@ -635,7 +642,14 @@ pub fn paint_map_overlay(
                 let col = Color32::from_rgba_unmultiplied(92, 206, 244, a);
                 draw_apsis_pin(&p, sp, "Ap", col);
                 let detail = format!("{}  {}", fmt_map_alt(elems.apoapsis_alt_m), fmt_map_eta(elems.time_to_ap_s));
-                draw_map_badge(&p, Pos2::new(sp.x + 12.0, sp.y - 16.0), "Ap", &detail, col, occ);
+                // Push Ap badge radially outward away from Moon center so it stays off the bright limb.
+                let rad = (sp - moon_center_2d).normalized();
+                let pref = if rad.length_sq() > 0.25 {
+                    Vec2::new(rad.x * 26.0, rad.y * 22.0 - 8.0)
+                } else {
+                    Vec2::new(16.0, -20.0)
+                };
+                draw_map_badge_avoid(&p, &mut placed_badges, viewport, sp, pref, "Ap", &detail, col, occ);
             }
         }
     }
@@ -650,7 +664,7 @@ pub fn paint_map_overlay(
                     let col = Color32::from_rgba_unmultiplied(158, 224, 96, a);
                     draw_apsis_pin(&p, sp, "Pe", col);
                     let detail = format!("{}  {}", fmt_map_alt(elems.periapsis_alt_m), fmt_map_eta(elems.time_to_pe_s));
-                    draw_map_badge(&p, Pos2::new(sp.x + 12.0, sp.y + 4.0), "Pe", &detail, col, occ);
+                    draw_map_badge_avoid(&p, &mut placed_badges, viewport, sp, Vec2::new(14.0, 14.0), "Pe", &detail, col, occ);
                 }
             }
         }
@@ -669,7 +683,7 @@ pub fn paint_map_overlay(
                 p.line_segment([Pos2::new(sp.x - s, sp.y + s), Pos2::new(sp.x + s, sp.y - s)], Stroke::new(2.0, col));
                 p.circle_stroke(sp, 9.0, Stroke::new(1.3, col));
                 let detail = format!("SURFACE  {}", fmt_map_eta(elems.time_to_impact_s));
-                draw_map_badge(&p, Pos2::new(sp.x + 13.0, sp.y - 12.0), "IMPACT", &detail, col, occ);
+                draw_map_badge_avoid(&p, &mut placed_badges, viewport, sp, Vec2::new(14.0, -14.0), "IMPACT", &detail, col, occ);
             }
         }
     }
@@ -695,37 +709,41 @@ pub fn paint_map_overlay(
                     }
                 }
             }
-            draw_map_badge(&p, Pos2::new(sp.x + 12.0, sp.y - 18.0), "NOVA-C", &fmt_map_alt(craft3.length() - MOON_RADIUS_M), ring, craft_occ);
+            draw_map_badge_avoid(&p, &mut placed_badges, viewport, sp, Vec2::new(14.0, -26.0), "NOVA-C", &fmt_map_alt(craft3.length() - MOON_RADIUS_M), ring, craft_occ);
         }
     }
 
 
-    // 8. Phase 10: Toggleable Gateway L2 9:2 NRHO / Halo reference arc overlay.
+    // 8. Phase 10/11: High-density smooth Gateway L2 9:2 NRHO / Halo reference arc overlay.
     if map_state.show_nrho_arc {
         let (s0, period_tu) = map_state.nrho_preset.cr3bp_initial_state();
-        let steps = 96usize;
+        let steps = 512usize;
         let dt_tu = period_tu / steps as f64;
         let mut s_cur = s0;
         let mut nrho_pts: Vec<Pos2> = Vec::with_capacity(steps + 1);
         for _ in 0..=steps {
             let (r_mci, _) = cr3bp_to_mci(s_cur, MU_EARTH_MOON);
-            // Scale distant NRHO apocenter cleanly when viewing Moon-focused LLO, or true-scale when zoomed out.
             let p3 = DVec3::from_array(r_mci);
             if let Some((sp, _)) = basis.project(p3, viewport) {
                 nrho_pts.push(sp);
             }
             s_cur = step_cr3bp_rk4(s_cur, dt_tu, MU_EARTH_MOON);
         }
-        let nrho_col = Color32::from_rgba_unmultiplied(178, 152, 244, 185);
+        let nrho_col = Color32::from_rgba_unmultiplied(178, 152, 244, 205);
         for pair in nrho_pts.windows(2) {
-            if viewport.expand(40.0).contains(pair[0]) || viewport.expand(40.0).contains(pair[1]) {
-                p.line_segment([pair[0], pair[1]], Stroke::new(1.5, nrho_col));
+            if (viewport.expand(40.0).contains(pair[0]) || viewport.expand(40.0).contains(pair[1]))
+                && pair[0].distance_sq(pair[1]) < 40_000.0
+            {
+                p.line_segment([pair[0], pair[1]], Stroke::new(1.7, nrho_col));
             }
         }
-        if let Some(lbl_pt) = nrho_pts.iter().find(|pt| viewport.shrink(36.0).contains(**pt)) {
-            draw_map_badge(
+        if let Some(lbl_pt) = nrho_pts.iter().find(|pt| pt.x > viewport.left() + 80.0 && pt.x < viewport.right() - 220.0 && pt.y > viewport.top() + 130.0 && pt.y < viewport.center().y - 40.0).or_else(|| nrho_pts.iter().find(|pt| viewport.shrink(48.0).contains(**pt))) {
+            draw_map_badge_avoid(
                 &p,
-                Pos2::new(lbl_pt.x + 8.0, lbl_pt.y - 10.0),
+                &mut placed_badges,
+                viewport,
+                *lbl_pt,
+                Vec2::new(12.0, -14.0),
                 "NRHO",
                 map_state.nrho_preset.label(),
                 nrho_col,
@@ -734,12 +752,12 @@ pub fn paint_map_overlay(
         }
     }
 
-    // 9. Phase 10: Toggleable Monte Carlo 3-sigma landing ellipse overlay.
+    // 9. Phase 10/11: Toggleable Monte Carlo 3-sigma landing ellipse overlay.
     if map_state.show_3sigma_ellipse {
         let summary = map_state
             .ensure_mc_summary(site_lat_deg, site_lon_deg, site_name, "nova_c_im3")
             .clone();
-        paint_3sigma_ellipse(&p, viewport, basis, &summary);
+        paint_3sigma_ellipse_with_avoid(&p, viewport, basis, &summary, &mut placed_badges);
     }
 
     // 10. Phase 10: Click anywhere on the live trajectory to place a Maneuver Node.
@@ -970,12 +988,80 @@ fn draw_map_badge(
 }
 
 
+fn draw_map_badge_avoid(
+    p: &egui::Painter,
+    placed: &mut Vec<Rect>,
+    viewport: Rect,
+    anchor: Pos2,
+    preferred: Vec2,
+    tag: &str,
+    detail: &str,
+    accent: Color32,
+    occluded: bool,
+) {
+    let text = format!("{tag}  {detail}");
+    let w = (text.len() as f32 * 5.9 + 12.0).max(52.0);
+    let h = 16.0_f32;
+    let candidates = [
+        preferred,
+        Vec2::new(preferred.x, preferred.y - 22.0),
+        Vec2::new(preferred.x, preferred.y + 22.0),
+        Vec2::new(-w - 14.0, preferred.y),
+        Vec2::new(16.0, -34.0),
+        Vec2::new(16.0, 26.0),
+        Vec2::new(-w - 14.0, -24.0),
+        Vec2::new(-w - 14.0, 24.0),
+    ];
+    let safe = viewport.shrink2(Vec2::new(8.0, 44.0));
+    let mut chosen = Rect::from_min_size(
+        Pos2::new(
+            (anchor.x + preferred.x).clamp(safe.left(), (safe.right() - w).max(safe.left())),
+            (anchor.y + preferred.y).clamp(safe.top(), (safe.bottom() - h).max(safe.top())),
+        ),
+        Vec2::new(w, h),
+    );
+    for off in candidates {
+        let pos = Pos2::new(
+            (anchor.x + off.x).clamp(safe.left(), (safe.right() - w).max(safe.left())),
+            (anchor.y + off.y).clamp(safe.top(), (safe.bottom() - h).max(safe.top())),
+        );
+        let cand = Rect::from_min_size(pos, Vec2::new(w, h));
+        if !placed.iter().any(|r| r.expand(3.0).intersects(cand)) {
+            chosen = cand;
+            break;
+        }
+    }
+    if anchor.distance(chosen.center()) > 22.0 {
+        let edge_pt = Pos2::new(
+            anchor.x.clamp(chosen.left(), chosen.right()),
+            anchor.y.clamp(chosen.top(), chosen.bottom()),
+        );
+        p.line_segment(
+            [anchor, edge_pt],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150)),
+        );
+    }
+    draw_map_badge(p, chosen.min, tag, detail, accent, occluded);
+    placed.push(chosen);
+}
+
 /// Paint the Monte Carlo 3-sigma landing dispersion ellipse projected onto the lunar surface sphere.
 pub fn paint_3sigma_ellipse(
     p: &egui::Painter,
     viewport: Rect,
     basis: &MapCameraBasis,
     summary: &MonteCarloSummary,
+) {
+    let mut placed = Vec::new();
+    paint_3sigma_ellipse_with_avoid(p, viewport, basis, summary, &mut placed);
+}
+
+fn paint_3sigma_ellipse_with_avoid(
+    p: &egui::Painter,
+    viewport: Rect,
+    basis: &MapCameraBasis,
+    summary: &MonteCarloSummary,
+    placed: &mut Vec<Rect>,
 ) {
     let center3 = lat_lon_to_mci(summary.center_lat_deg, summary.center_lon_deg, MOON_RADIUS_M);
     let occ = basis.is_occluded_by_moon(center3, MOON_RADIUS_M);
@@ -994,37 +1080,86 @@ pub fn paint_3sigma_ellipse(
     let minor_dir = east * az.cos() - north * az.sin();
 
     // True-scale semi-axes in meters, with a legible minimum angular ring when viewed from high orbit.
-    let min_vis_m = (depth * 0.008).clamp(summary.semi_major_m, 95_000.0);
+    let min_vis_m = (depth * 0.026).clamp(summary.semi_major_m, 175_000.0);
     let scale = if summary.semi_major_m < min_vis_m && summary.semi_major_m > 1.0 {
         min_vis_m / summary.semi_major_m
     } else {
         1.0
     };
     let a_m = summary.semi_major_m * scale;
-    let b_m = (summary.semi_minor_m * scale).max(a_m * 0.25);
+    let b_m = (summary.semi_minor_m * scale).max(a_m * 0.36);
 
-    let segs = 48usize;
-    let mut ring: Vec<Pos2> = Vec::with_capacity(segs + 1);
-    for i in 0..=segs {
-        let th = (i as f64 / segs as f64) * std::f64::consts::TAU;
-        let offset = major_dir * (a_m * th.cos()) + minor_dir * (b_m * th.sin());
-        let pt3 = (center3 + offset).normalize() * (MOON_RADIUS_M + 250.0);
-        if let Some((sp, _)) = basis.project(pt3, viewport) {
-            ring.push(sp);
+    let project_ring = |ra: f64, rb: f64| -> Vec<Pos2> {
+        let segs = 64usize;
+        let mut pts: Vec<Pos2> = Vec::with_capacity(segs + 1);
+        for i in 0..=segs {
+            let th = (i as f64 / segs as f64) * std::f64::consts::TAU;
+            let offset = major_dir * (ra * th.cos()) + minor_dir * (rb * th.sin());
+            let pt3 = (center3 + offset).normalize() * (MOON_RADIUS_M + 350.0);
+            if let Some((sp, _)) = basis.project(pt3, viewport) {
+                pts.push(sp);
+            }
+        }
+        pts
+    };
+
+    let ring_3s = project_ring(a_m, b_m);
+    let ring_1s = project_ring(a_m * 0.38, b_m * 0.38);
+    let alpha = if occ { 125 } else { 242 };
+    let col = Color32::from_rgba_unmultiplied(110, 232, 168, alpha);
+    let fill = Color32::from_rgba_unmultiplied(110, 232, 168, if occ { 32 } else { 68 });
+    let fill_1s = Color32::from_rgba_unmultiplied(110, 232, 168, if occ { 40 } else { 88 });
+    if ring_3s.len() >= 4 {
+        let mut poly = ring_3s[..ring_3s.len() - 1].to_vec();
+        // Ensure positive (CCW/CW) convex area for egui::Shape::convex_polygon.
+        let mut area2 = 0.0_f32;
+        for w in poly.windows(2) {
+            area2 += w[0].x * w[1].y - w[1].x * w[0].y;
+        }
+        if area2 < 0.0 {
+            poly.reverse();
+        }
+        p.add(Shape::convex_polygon(poly, fill, Stroke::NONE));
+        for pair in ring_3s.windows(2) {
+            p.line_segment([pair[0], pair[1]], Stroke::new(2.0, col));
         }
     }
-    let alpha = if occ { 100 } else { 225 };
-    let col = Color32::from_rgba_unmultiplied(120, 224, 168, alpha);
-    let fill = Color32::from_rgba_unmultiplied(120, 224, 168, if occ { 18 } else { 42 });
-    if ring.len() >= 4 {
-        p.add(Shape::convex_polygon(ring[..ring.len() - 1].to_vec(), fill, Stroke::NONE));
-        for pair in ring.windows(2) {
-            p.line_segment([pair[0], pair[1]], Stroke::new(1.6, col));
+    if ring_1s.len() >= 4 {
+        let mut poly1 = ring_1s[..ring_1s.len() - 1].to_vec();
+        let mut area2 = 0.0_f32;
+        for w in poly1.windows(2) {
+            area2 += w[0].x * w[1].y - w[1].x * w[0].y;
+        }
+        if area2 < 0.0 {
+            poly1.reverse();
+        }
+        p.add(Shape::convex_polygon(poly1, fill_1s, Stroke::NONE));
+        for (idx, pair) in ring_1s.windows(2).enumerate() {
+            if idx % 2 == 0 {
+                p.line_segment([pair[0], pair[1]], Stroke::new(1.2, col));
+            }
         }
     }
-    draw_map_badge(
+    // Semi-major & semi-minor crosshair axes through ellipse center
+    if let (Some((ma0, _)), Some((ma1, _))) = (
+        basis.project((center3 - major_dir * a_m).normalize() * (MOON_RADIUS_M + 350.0), viewport),
+        basis.project((center3 + major_dir * a_m).normalize() * (MOON_RADIUS_M + 350.0), viewport),
+    ) {
+        p.line_segment([ma0, ma1], Stroke::new(1.0, Color32::from_rgba_unmultiplied(110, 232, 168, 150)));
+    }
+    if let (Some((mi0, _)), Some((mi1, _))) = (
+        basis.project((center3 - minor_dir * b_m).normalize() * (MOON_RADIUS_M + 350.0), viewport),
+        basis.project((center3 + minor_dir * b_m).normalize() * (MOON_RADIUS_M + 350.0), viewport),
+    ) {
+        p.line_segment([mi0, mi1], Stroke::new(1.0, Color32::from_rgba_unmultiplied(110, 232, 168, 150)));
+    }
+    p.circle_filled(sc, 3.0, col);
+    draw_map_badge_avoid(
         p,
-        Pos2::new(sc.x + 12.0, sc.y + 12.0),
+        placed,
+        viewport,
+        sc,
+        Vec2::new(18.0, 18.0),
         "3σ ELLIPSE",
         &format!(
             "{:.0}×{:.0} m · az {:.0}° ({:.0}% ok)",

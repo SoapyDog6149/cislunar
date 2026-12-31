@@ -564,6 +564,8 @@ pub struct LiveFlightSession {
     pub frame_count: u64,
     /// When `Some`, renders the 1:1 isotropic 3D Moon (`LookdevView::Orbital`) for Map View (`M`).
     pub map_camera_override: Option<LookdevCameraPose>,
+    /// When `true`, hides the craft's own exterior mesh from the IVA cockpit window camera.
+    pub hide_exterior_mesh: bool,
     /// Data-driven craft package loaded from `crafts/<craft_id>/` driving hardpoints, picking, gizmos, & systems.
     pub craft_package: Option<sim::craft::CraftPackage>,
     /// Exact reversed-Z `proj * view` matrix from the most recently rendered flight camera frame.
@@ -1021,6 +1023,7 @@ impl LiveFlightSession {
                 live_sim_pose: Some(live_pose),
             }
         };
+        self.session.set_hide_exterior_mesh(self.hide_exterior_mesh && self.map_camera_override.is_none());
         if let Ok(frame) = self.session.render_frame(req) {
             self.latest_frame = frame;
             self.frame_count += 1;
@@ -1435,6 +1438,7 @@ impl RealScenarioLoader {
                     last_render_ms: timings[4],
                     frame_count: 1,
                     map_camera_override: None,
+            hide_exterior_mesh: false,
                     craft_package,
                     last_view_proj: init_vp,
                     last_eye_mci: init_eye,

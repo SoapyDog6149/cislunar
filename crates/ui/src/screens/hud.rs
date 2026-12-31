@@ -84,6 +84,7 @@ pub struct HudState {
     pub win_comms_sys: bool,
     pub win_sensor_feed: bool,
     pub win_flight_computer: bool,
+    pub win_avionics_schematic: bool,
     pub col_delta_v: bool,
     pub col_autopilot: bool,
     pub col_flight_loops: bool,
@@ -98,6 +99,7 @@ pub struct HudState {
     pub col_comms_sys: bool,
     pub col_sensor_feed: bool,
     pub col_flight_computer: bool,
+    pub col_avionics_schematic: bool,
     pub comms_fault_drawer_open: bool,
     pub dsn_popup_open: bool,
     pub dv_include_cosine: bool,
@@ -111,6 +113,8 @@ pub struct HudState {
     pub map_view: crate::map_view::MapViewState,
     /// Phase 10: Interactive 3D Virtual Cockpit / Switchboard View (C key).
     pub cockpit: crate::cockpit::VirtualCockpitState,
+    /// Phase 11: Interactive Avionics & Bus Schematic + Pin-Level Fault Inspector.
+    pub avionics_schematic: crate::avionics_schematic::AvionicsSchematicState,
     /// Phase 6/7: 3D `Hardpoints & Gizmos` debug overlay (defaults `false` on fresh launch; toggle `F8`).
     pub show_hardpoint_gizmos: bool,
     /// Phase 7: `F6` 3D Force / Torque / CoM vectors overlay.
@@ -155,6 +159,7 @@ impl Default for HudState {
             win_comms_sys: false,
             win_sensor_feed: false,
             win_flight_computer: false,
+            win_avionics_schematic: false,
             col_delta_v: false,
             col_autopilot: false,
             col_flight_loops: false,
@@ -169,6 +174,7 @@ impl Default for HudState {
             col_comms_sys: false,
             col_sensor_feed: false,
             col_flight_computer: false,
+            col_avionics_schematic: false,
             comms_fault_drawer_open: false,
             dsn_popup_open: false,
             dv_include_cosine: true,
@@ -181,6 +187,7 @@ impl Default for HudState {
             last_mmb_click_t: None,
             map_view: crate::map_view::MapViewState::default(),
             cockpit: crate::cockpit::VirtualCockpitState::default(),
+            avionics_schematic: crate::avionics_schematic::AvionicsSchematicState::default(),
             show_hardpoint_gizmos: false,
             show_force_torque_vectors: false,
             show_thermal_overlay: false,
@@ -528,7 +535,10 @@ pub fn show(
             &mut hud.map_view,
         );
     } else if hud.cockpit.active {
+        flight.hide_exterior_mesh = true;
         crate::cockpit::show_virtual_cockpit(ui, rect, &mut hud.cockpit, flight, live_settings);
+    } else {
+        flight.hide_exterior_mesh = false;
     }
 
     // 2. KSP-Style Free Camera / Map View mouse controls + Phase 6 RMB short-click 3D component pick.
@@ -810,6 +820,7 @@ pub fn show(
         (hud.win_comms_sys, hud.col_comms_sys) = load_w("comms_sys");
         (hud.win_sensor_feed, hud.col_sensor_feed) = load_w("sensor_feed");
         (hud.win_flight_computer, hud.col_flight_computer) = load_w("flight_computer");
+        (hud.win_avionics_schematic, hud.col_avionics_schematic) = load_w("avionics_schematic");
     }
 
     if flight.show_hud {
@@ -854,6 +865,44 @@ pub fn show(
             &mut action,
         );
         if !hud.map_view.active {
+            let av_pos = saved_win_pos(
+                live_settings,
+                "avionics_schematic",
+                Pos2::new(rect.left() + 14.0, rect.top() + 106.0),
+                [740.0, 410.0],
+                rect,
+            );
+            let av_rect = crate::avionics_schematic::draw_avionics_schematic_window(
+                ctx,
+                rect,
+                flight,
+                &mut hud.win_avionics_schematic,
+                &mut hud.col_avionics_schematic,
+                av_pos,
+                &mut hud.avionics_schematic,
+                opacity,
+            );
+            let mut av_dirty = false;
+            persist_win(
+                live_settings,
+                "avionics_schematic",
+                hud.win_avionics_schematic,
+                hud.col_avionics_schematic,
+                av_rect,
+                [740.0, 410.0],
+                rect,
+                &mut av_dirty,
+            );
+            if av_dirty {
+                let _ = live_settings.save_to_disk();
+            }
+            crate::avionics_schematic::draw_hardware_pin_inspector(
+                ctx,
+                rect,
+                flight,
+                &mut hud.avionics_schematic,
+                opacity,
+            );
             crate::inspector::draw_component_inspector(
                 ctx,
                 rect,
@@ -1876,7 +1925,7 @@ fn draw_rolling_altimeter(
     let left_x = (pos.x - col_w - 6.0).max(screen.left() + 8.0);
     let right_x = (pos.x + total_w + 6.0).min(screen.right() - col_w - 8.0);
     let callout_opacity = opacity.max(0.90);
-    if left_x > screen.left() + 260.0 {
+    if !hud.cockpit.active && left_x > screen.left() + 260.0 {
         egui::Area::new(egui::Id::new("hud_alt_callout_left"))
             .fixed_pos(Pos2::new(left_x, screen.top() + 8.0))
             .interactable(false)
@@ -1898,7 +1947,7 @@ fn draw_rolling_altimeter(
                     });
             });
     }
-    if right_x + col_w < screen.right() - 84.0 {
+    if !hud.cockpit.active && right_x + col_w < screen.right() - 84.0 {
         egui::Area::new(egui::Id::new("hud_alt_callout_right"))
             .fixed_pos(Pos2::new(right_x, screen.top() + 8.0))
             .interactable(false)
@@ -2088,6 +2137,7 @@ fn draw_top_right_tools(ctx: &egui::Context, screen: Rect, hud: &mut HudState, o
                         ui.checkbox(&mut hud.win_comms_sys, "Comms & Systems");
                         ui.checkbox(&mut hud.win_sensor_feed, "Sensor / Camera Feed");
                         ui.checkbox(&mut hud.win_flight_computer, "Flight Computer");
+                        ui.checkbox(&mut hud.win_avionics_schematic, "Avionics & Bus Schematic");
                         ui.separator();
                         ui.checkbox(&mut hud.show_force_torque_vectors, "Force / Torque (F6)");
                         ui.checkbox(&mut hud.show_thermal_overlay, "Thermal Map (F7)");
@@ -4272,7 +4322,7 @@ fn draw_floating_windows(
         .sim
         .vehicle_systems()
         .is_some_and(|s| s.flight_computer.backend() == sim::flight_computer::FlightComputerBackend::YoctoLinux);
-    let fc_w = if is_yocto_fc { 306.0_f32 } else { 248.0_f32 };
+    let fc_w = if is_yocto_fc { 346.0_f32 } else { 292.0_f32 };
     let fc_pos = saved_win_pos(
         live_settings,
         "flight_computer",
@@ -4307,8 +4357,8 @@ fn draw_floating_windows(
             } else {
                 badge.to_owned()
             };
-            kv_row(ui, "Arch (Locked)", &elide_text(&arch_display, 30), badge_col);
-            kv_row(ui, "Unit", &elide_text(&sys.flight_computer.name, 28), TEXT_HI);
+            kv_row(ui, "Arch (Locked)", &elide_text(&arch_display, 38), badge_col);
+            kv_row(ui, "Unit", &elide_text(&sys.flight_computer.name, 36), TEXT_HI);
             kv_row(ui, "Situation", &elide_text(&sys.flight_computer.current_situation, 24), ACCENT_ICE);
             let bus = &sys.flight_computer.bus;
             let fcc_lbl = if bus.active_fcc == 0 { "FCC-A" } else { "FCC-B" };

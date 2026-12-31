@@ -5,6 +5,7 @@
 //! utilitarian aerospace design system.
 
 pub mod audio;
+pub mod avionics_schematic;
 pub mod contracts;
 pub mod flight;
 pub mod inspector;

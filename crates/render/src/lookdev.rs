@@ -1744,6 +1744,7 @@ pub struct LookdevSession {
     pub aniso_active: u16,
     pub sample_count: u32,
     pub hdr_sample_count: u32,
+    hide_exterior_mesh: bool,
     lander: lander::LanderCpu,
     uniform_buffer: wgpu::Buffer,
     frame_bgl: wgpu::BindGroupLayout,
@@ -2883,6 +2884,7 @@ impl LookdevSession {
             aniso_active: aniso_u16,
             sample_count,
             hdr_sample_count,
+            hide_exterior_mesh: false,
             lander,
             uniform_buffer,
             frame_bgl,
@@ -3019,6 +3021,11 @@ impl LookdevSession {
 
     /// Sample ground elevation (metres relative to MOON_RADIUS_M) at any lunar (lat_deg, lon_east_deg)
     /// using the same global L8 `.pak` -> SLDEM -> LDEM chain used by rendering and physics.
+    /// Hide the craft's own exterior mesh (used in IVA Virtual Cockpit window views).
+    pub fn set_hide_exterior_mesh(&mut self, hide: bool) {
+        self.hide_exterior_mesh = hide;
+    }
+
     pub fn sample_ground_h_m(&self, lat_deg: f64, lon_east_deg: f64) -> f64 {
         let lat = lat_deg.to_radians();
         let lon = lon_east_deg.to_radians();
@@ -6880,7 +6887,12 @@ impl LookdevSession {
         // 3) NAC color + lander, normal reversed-Z, stencil ignored.
         //    Plume is drawn afterwards with its own translucent pipeline.
         pass.set_pipeline(active_main_pl);
-        for draw in draws.iter().filter(|d| d.role != DrawRole::Underlay && d.role != DrawRole::Plume) {
+        let hide_ext = self.hide_exterior_mesh;
+        for draw in draws.iter().filter(|d| {
+            d.role != DrawRole::Underlay
+                && d.role != DrawRole::Plume
+                && !(hide_ext && d.role == DrawRole::Other)
+        }) {
             pass.set_bind_group(1, &draw.bind_group, &[]);
             pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(draw.mesh.index_buffer.slice(..), draw.mesh.index_format);
