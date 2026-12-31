@@ -12,7 +12,8 @@ use crate::vbus_devd::VBusDevd;
 
 use crate::protocol::{
     VBusActuatorCmd, VBusBusStatusFrame, VBusGpioPowerFrame, VBusIioFrame,
-    VBusPeripheralCmd, VBusPeripheralManifest, VBusPwmFrame, VBusSensorFrame, PHASE_APPROACH, PHASE_CRASHED, PHASE_LANDED, PHASE_ORBIT,
+    VBusPeripheralCmd, VBusPeripheralManifest, VBusPwmFrame, VBusSensorFrame, VBusStage4TelemFrame,
+    PHASE_APPROACH, PHASE_CRASHED, PHASE_LANDED, PHASE_ORBIT,
     PHASE_PDI_BRAKING, PHASE_TERMINAL, PHASE_TOUCHDOWN,
 };
 
@@ -186,6 +187,9 @@ pub struct FswDaemon {
     pub ssr_cap_mb: f32,
     pub last_sensor: VBusSensorFrame,
     pub last_cmd: VBusActuatorCmd,
+    /// Latest Stage 4 telem decoded from MsgKind::Stage4TelemFrame (None until first frame).
+    pub last_stage4: Option<VBusStage4TelemFrame>,
+    pub stage4_frames_rx: u32,
     pub dmesg: VecDeque<String>,
     pub fsw_log: VecDeque<String>,
     pub processes: Vec<FswProcess>,
@@ -248,6 +252,8 @@ impl FswDaemon {
             ssr_used_mb: 12.4,
             ssr_cap_mb: 256.0,
             last_sensor: VBusSensorFrame::default(),
+            last_stage4: None,
+            stage4_frames_rx: 0,
             last_cmd: VBusActuatorCmd {
                 watchdog_ok: true,
                 situation: "ORBITAL COAST".to_owned(),
@@ -519,6 +525,38 @@ impl FswDaemon {
         self.devd.update_iio(frame);
     }
 
+    /// Retain the latest Stage 4 telem (chilldown RTD, ullage P, NDL slant, IMU coning).
+    pub fn on_stage4_telem_frame(&mut self, frame: VBusStage4TelemFrame) {
+        self.last_stage4 = Some(frame);
+        self.stage4_frames_rx = self.stage4_frames_rx.saturating_add(1);
+    }
+
+    pub fn format_stage4(&self) -> Vec<String> {
+        match &self.last_stage4 {
+            None => vec!["stage4: no frame received".to_owned()],
+            Some(s) => vec![
+                format!(
+                    "stage4: rx={} feedline_k={:.3} lox_ullage_bar={:.3} lch4_ullage_bar={:.3}",
+                    self.stage4_frames_rx, s.feedline_temp_k, s.lox_ullage_bar, s.lch4_ullage_bar
+                ),
+                format!(
+                    "stage4: ndl_slant_m=[{:.3},{:.3},{:.3}] imu_coning_rad={:.6e}",
+                    s.ndl_slant_m[0], s.ndl_slant_m[1], s.ndl_slant_m[2], s.imu_coning_sculling_rad
+                ),
+                format!(
+                    "stage4: surf_v={:.3} esd={} pol_db={:.3} fec_ber={:.3e} npsh_m={:.3} chug={:.5} dribble_ns={:.3}",
+                    s.surface_potential_v,
+                    if s.esd_clamp { 1 } else { 0 },
+                    s.pol_loss_db,
+                    s.fec_ber,
+                    s.npsh_margin_m,
+                    s.chug_thrust_frac,
+                    s.dribble_impulse_ns
+                ),
+            ],
+        }
+    }
+
     /// Per-rail power gating: losing `rail_12v_act` keeps `rail_3v3_fcc` (Linux) alive while
     /// downstream actuators go offline/timeout; only losing `rail_3v3_fcc` or tripping SEL on
     /// the FCC rail reboots Linux.
@@ -589,6 +627,9 @@ impl FswDaemon {
         }
         if cmd == "fswctl iio" {
             return self.devd.format_iio();
+        }
+        if cmd == "fswctl stage4" {
+            return self.format_stage4();
         }
         if cmd == "whoami" {
             return vec![self.vm_cfg.active_user().to_owned()];

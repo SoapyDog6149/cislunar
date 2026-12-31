@@ -800,3 +800,40 @@ fn phase13_stage2_yocto_vbus_v2_hil_rail_gating_microswitch_and_i2c_recovery() {
     let p95 = step_us[(step_us.len() * 95) / 100];
     assert!(p95 < 1000.0, "non-blocking v2 IPC + host SoA p95={p95:.1}us >= 1000us");
 }
+
+#[test]
+fn stage4_iio_frame_includes_chilldown_ullage_ndl_coning() {
+    let hw = load_hw("nova_c_yocto");
+    let want = [
+        "pt100_feedline_inlet",
+        "sg_lox_ullage",
+        "sg_lch4_ullage",
+        "ndl_beam_a",
+        "ndl_beam_b",
+        "ndl_beam_c",
+        "imu_coning_sculling",
+    ];
+    for id in want {
+        assert!(
+            hw.transducers.ids.iter().any(|x| x == id),
+            "missing transducer {id}; have {:?}",
+            hw.transducers.ids
+        );
+    }
+    let (iio, _, _, _) = pack_v2_frames(&hw);
+    assert_eq!(
+        iio.samples.len(),
+        hw.transducers.ids.len(),
+        "IIO frame must carry every compiled transducer, including Stage 4 mirrors"
+    );
+    assert!(iio.samples.len() <= 64, "IIO wire format caps at 64 samples");
+    for id in want {
+        let idx = hw.transducers.ids.iter().position(|x| x == id).unwrap() as u16;
+        assert!(
+            iio.samples.iter().any(|s| s.node_idx == idx),
+            "IIO frame missing node {id} idx {idx}"
+        );
+    }
+    let decoded = fc_yocto::VBusIioFrame::from_bytes(&iio.to_bytes()).expect("iio roundtrip");
+    assert_eq!(decoded.samples.len(), iio.samples.len());
+}

@@ -1172,17 +1172,6 @@ impl VehicleSystemsState {
                 node.temp_k = (node.temp_k + (self.flight_computer.cpu_heat_w * dt_s) / c_j_k).clamp(50.0, 500.0);
             }
         }
-        // cislunar-vbus-proto v2 IIO/GPIO/PWM + Stage4 telem (live-inertia only; legacy untouched).
-        if self.mass_ledger.live_inertia_active && self.hardware.enabled {
-            let s4 = Some(&self.stage4_telem);
-            self.flight_computer.sync_yocto_v2_hardware(
-                &self.craft_id,
-                None,
-                &mut self.hardware,
-                s4,
-            );
-        }
-
         // Jet-damping torque from VR900 mass ejection (live CG).
         let mut jet_tau = [0.0_f64; 3];
         if self.config.mass_properties_file.include_jet_damping {
@@ -1286,6 +1275,18 @@ impl VehicleSystemsState {
                 ndl_slant_m: ndl,
                 imu_coning_sculling_rad: self.sensors.imu.coning_sculling_accum_rad,
             };
+        }
+
+        // cislunar-vbus-proto v2 IIO/GPIO/PWM + current-step Stage4 telem.
+        // Live-inertia only; legacy systems path never reaches this.
+        if self.mass_ledger.live_inertia_active && self.hardware.enabled {
+            let s4 = Some(&self.stage4_telem);
+            self.flight_computer.sync_yocto_v2_hardware(
+                &self.craft_id,
+                None,
+                &mut self.hardware,
+                s4,
+            );
         }
 
         VehicleSystemsStepOutput {

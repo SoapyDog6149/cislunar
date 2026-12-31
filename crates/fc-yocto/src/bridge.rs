@@ -702,6 +702,9 @@ fn handle_daemon_frame<W: Write>(frame: VBusFrame, stream: &mut W, daemon: &mut 
             let _ = write_frame(stream, &out);
         }
         MsgKind::Stage4TelemFrame => {
+            if let Ok(s4) = VBusStage4TelemFrame::from_bytes(&frame.payload) {
+                daemon.on_stage4_telem_frame(s4);
+            }
             let ack = VBusFrame {
                 kind: MsgKind::Heartbeat,
                 seq: frame.seq,
@@ -944,5 +947,60 @@ fn run_bridge_io(
                 }
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod stage4_telem_tests {
+    use super::*;
+    use crate::fswd::FswDaemon;
+    use crate::protocol::{decode_frame, encode_frame};
+
+    #[test]
+    fn stage4_telem_frame_roundtrip_stored_by_daemon() {
+        let sent = VBusStage4TelemFrame {
+            surface_potential_v: -35.0,
+            esd_clamp: false,
+            pol_loss_db: 0.15,
+            fec_ber: 1e-9,
+            npsh_margin_m: 4.2,
+            chug_thrust_frac: 0.01,
+            dribble_impulse_ns: 12.0,
+            feedline_temp_k: 118.5,
+            lox_ullage_bar: 17.25,
+            lch4_ullage_bar: 16.40,
+            ndl_slant_m: [120.0, 95.5, 88.25],
+            imu_coning_sculling_rad: 1.5e-6,
+        };
+        let wire = VBusFrame {
+            kind: MsgKind::Stage4TelemFrame,
+            seq: 7,
+            timestamp_ms: 0,
+            payload: sent.to_bytes(),
+        };
+        let encoded = encode_frame(&wire).expect("encode");
+        let (decoded_frame, _) = decode_frame(&encoded).expect("decode frame");
+        assert_eq!(decoded_frame.kind, MsgKind::Stage4TelemFrame);
+        let decoded = VBusStage4TelemFrame::from_bytes(&decoded_frame.payload).expect("decode payload");
+        assert_eq!(decoded, sent);
+
+        let mut daemon = FswDaemon::new("cislunar-fcc", false);
+        assert!(daemon.last_stage4.is_none());
+        let mut out = Vec::new();
+        handle_daemon_frame(decoded_frame, &mut out, &mut daemon);
+        let stored = daemon.last_stage4.as_ref().expect("daemon stored stage4");
+        assert_eq!(stored.feedline_temp_k, 118.5);
+        assert_eq!(stored.lox_ullage_bar, 17.25);
+        assert_eq!(stored.lch4_ullage_bar, 16.40);
+        assert_eq!(stored.ndl_slant_m, [120.0, 95.5, 88.25]);
+        assert_eq!(stored.imu_coning_sculling_rad, 1.5e-6);
+        assert_eq!(daemon.stage4_frames_rx, 1);
+
+        let lines = daemon.exec_console_command("fswctl stage4").join("\n");
+        assert!(lines.contains("feedline_k=118.500"), "{lines}");
+        assert!(lines.contains("lox_ullage_bar=17.250"), "{lines}");
+        assert!(lines.contains("lch4_ullage_bar=16.400"), "{lines}");
+        assert!(lines.contains("ndl_slant_m=[120.000,95.500,88.250]"), "{lines}");
     }
 }

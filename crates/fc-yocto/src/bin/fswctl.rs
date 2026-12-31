@@ -24,7 +24,7 @@ fn main() {
         "fswctl status".to_owned()
     } else if matches!(
         cmd_parts[0].as_str(),
-        "bus" | "gpio" | "pwm" | "iio" | "status" | "reload"
+        "bus" | "gpio" | "pwm" | "iio" | "stage4" | "status" | "reload"
     ) {
         format!("fswctl {}", cmd_parts.join(" "))
     } else {
