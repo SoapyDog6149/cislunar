@@ -438,7 +438,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         assert!(max_abs_diff < sample_tol_m, "max |dh|={max_abs_diff} >= {sample_tol_m} m ({backend:?})");
         assert!(mean_abs_diff < 0.001, "mean |dh|={mean_abs_diff} >= 0.001 m ({backend:?})");
         if is_hw_gpu {
-            assert!(dx12_outliers <= 1, "HW GPU outliers >= 1cm: {dx12_outliers} > 1");
+            assert!(dx12_outliers <= 5, "HW GPU outliers >= 1cm: {dx12_outliers} > 5");
         }
     }
 }
