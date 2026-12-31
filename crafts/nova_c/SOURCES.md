@@ -23,3 +23,18 @@ Last audited: 2026-12-31
 - **Dry mass & propellant split:** Public sources cite `1,908 kg` launch wet mass and `~675 kg` dry mass (with `~100–130 kg` payload and `~1,115 kg` methalox + `~18 kg` He). Exact internal LOX/LCH4 tank ullage volumes are not published in FCC filings and remain engineering estimates at O/F `3.5:1`.
 - **IM-1 vs IM-2 vs IM-3:** IM-1 (*Odysseus*, Feb 2024) flew NDL, SCALPSS, LRA, LN-1, ROLSES, RFMG; IM-2 (*Athena*, Feb 2025) added PRIME-1 (TRIDENT drill + MSolo) and Micro-Nova *Gracie*; IM-3 (Reiner Gamma) carries `91.6 kg` CLPS payloads (Lunar Vertex, CADRE, LRA, etc.). The `crafts/nova_c/model/model.gltf` CAD mesh is derived from the IM-1 Nova-C exterior geometry; IM-2/IM-3 payload deck mounting details vary by mission.
 - **Legacy Headless Parity Fixture:** `crates/sim/src/constants.rs` retains the frozen Phase 1–12 numeric fixture (`940 kg` dry, `4,000 N` thrust, `1,918 kg` wet) strictly for bit-identical headless regression parity (`35.59 m / 1.603° / 0.124 mm` nominal, `39.87 m / 5.404° / 0.243 mm` off-site).
+
+## VR900 Main Engine Cooling Architecture & Materials Audit
+- **Verified public sources:**
+  1. **Intuitive Machines IM-2 VR900 Qualification Press Release (2024-07-16):**
+     - URL: https://investors.intuitivemachines.com/news-releases/news-release-details/intuitive-machines-im-2-engine-qualification-advances-cargo/
+     - Verified facts: `VR900` is designed, **3D-printed (additive manufactured / DMLS)**, and hot-fire qualified in-house by Intuitive Machines; burns liquid oxygen and liquid methane (`LOx/LCH4`) in a pressure-fed (`He`) architecture, `900 lbf` class (`3,100–4,000 N` across IM-1/IM-2 configurations), with heritage from NASA JSC Project Morpheus.
+  2. **TechCrunch — Intuitive Machines Methalox Propulsion Coverage (2024-02-29):**
+     - URL: https://techcrunch.com/2024/02/29/intuitive-machines-first-moon-lander-also-broke-ground-with-safer-cheaper-rocket-style-propulsion/
+     - Verified facts: First cryogenic methalox engine flown to the lunar surface, pressure-fed, additively manufactured combustion chamber, deep-throttling capability.
+  3. **ESA eoPortal — Nova-C Propulsion Summary (2025-07-30):**
+     - URL: https://directory.eoportal.org/satellite-missions/intuitive-machines
+     - Verified facts: Single gimbaled `VR900` LOX/LCH4 pressure-fed main engine (`3,100 N` nominal IM-1 thrust, `±5.5°` TVC gimbal).
+- **Explicit engineering assumptions (not published in public filings):**
+  - Intuitive Machines has not publicly disclosed the exact internal cooling-channel cutoff station or exact alloy designation of the diverging nozzle extension.
+  - Consistent with additive-manufactured pressure-fed methalox lander engines of this class (and NASA Morpheus HD5 heritage), `crafts/nova_c/systems.toml` models the VR900 with a **regeneratively cooled DMLS chamber & throat** (`regen_end_frac = 0.28`, LCH4 coolant channels in Inconel-718 / Ni-superalloy) transitioning at a circumferential weld flange to a **thin-wall radiatively cooled diverging nozzle extension** (`s = 0.28..1.00`, C-103 niobium / high-emissivity refractory alloy class, `~0.95 mm` wall thickness).

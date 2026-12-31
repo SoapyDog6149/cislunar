@@ -81,6 +81,9 @@ struct MaterialUniforms {
     _plume_pad: f32,
     // GPU anchor-relative offset (anchor_f64 - eye_f64) for cached globe/collar meshes.
     mesh_origin_cam: vec4<f32>,
+    nozzle_temps: array<vec4<f32>, 6>,
+    nozzle_inner_temps: array<vec4<f32>, 6>,
+    nozzle_peaks: array<vec4<f32>, 6>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -1457,6 +1460,73 @@ fn crinkle_foil_grad(p: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(fx - f0, fy - f0, fz - f0) / eps;
 }
 
+
+// Linearly sample a 24-ring 1D axial nozzle thermal array packed as array<vec4<f32>, 6>.
+fn sample_nozzle_ring_24(arr: array<vec4<f32>, 6>, s_in: f32) -> f32 {
+    let f = clamp(s_in, 0.0, 1.0) * 23.0;
+    let i0 = u32(clamp(floor(f), 0.0, 23.0));
+    let i1 = min(i0 + 1u, 23u);
+    let t = fract(f);
+    let v0 = arr[i0 >> 2u][i0 & 3u];
+    let v1 = arr[i1 >> 2u][i1 & 3u];
+    return mix(v0, v1, t);
+}
+
+// Physically based Planckian blackbody linear-sRGB chromaticity + Stefan-Boltzmann radiance.
+// ~750 K faint cherry -> 1000 K dull red -> 1250 K red-orange -> 1500 K orange -> 1800+ K amber-yellow -> 2200+ K yellow-white.
+fn planck_blackbody_hdr(temp_k: f32, eps: f32) -> vec3<f32> {
+    if (temp_k < 660.0) {
+        return vec3<f32>(0.0);
+    }
+    let onset = smoothstep(660.0, 790.0, temp_k);
+    // Piece-wise Planck chromaticity LUT (linear sRGB, peak-normalized)
+    let c750  = vec3<f32>(1.00, 0.025, 0.001);
+    let c1000 = vec3<f32>(1.00, 0.095, 0.005);
+    let c1250 = vec3<f32>(1.00, 0.220, 0.022);
+    let c1500 = vec3<f32>(1.00, 0.390, 0.068);
+    let c1800 = vec3<f32>(1.00, 0.610, 0.175);
+    let c2200 = vec3<f32>(1.00, 0.840, 0.460);
+    var chroma = c750;
+    if (temp_k < 1000.0) {
+        chroma = mix(c750, c1000, (temp_k - 750.0) / 250.0);
+    } else if (temp_k < 1250.0) {
+        chroma = mix(c1000, c1250, (temp_k - 1000.0) / 250.0);
+    } else if (temp_k < 1500.0) {
+        chroma = mix(c1250, c1500, (temp_k - 1250.0) / 250.0);
+    } else if (temp_k < 1800.0) {
+        chroma = mix(c1500, c1800, (temp_k - 1500.0) / 300.0);
+    } else {
+        chroma = mix(c1800, c2200, clamp((temp_k - 1800.0) / 400.0, 0.0, 1.0));
+    }
+    // Stefan-Boltzmann T^4 weighting scaled for linear HDR + AgX filmic bloom
+    let tr = temp_k / 1450.0;
+    let sb = eps * (tr * tr) * (tr * tr);
+    return chroma * (sb * 1.15 * onset);
+}
+
+// Persistent metallic temper / heat-tint oxidation from peak achieved wall temperature (K).
+// Raw refractory alloy (<480 K) -> straw (~530 K) -> bronze (~610 K) -> violet-blue (~720 K) -> dark oxidized gunmetal (>900 K).
+fn nozzle_heat_tint(base_albedo: vec3<f32>, peak_k: f32) -> vec3<f32> {
+    if (peak_k < 470.0) {
+        return base_albedo;
+    }
+    let straw  = vec3<f32>(0.24, 0.20, 0.12);
+    let bronze = vec3<f32>(0.20, 0.12, 0.08);
+    let violet = vec3<f32>(0.11, 0.12, 0.22);
+    let gunmet = vec3<f32>(0.085, 0.090, 0.105);
+    var tint = base_albedo;
+    if (peak_k < 560.0) {
+        tint = mix(base_albedo, straw, smoothstep(470.0, 560.0, peak_k) * 0.55);
+    } else if (peak_k < 660.0) {
+        tint = mix(straw, bronze, smoothstep(560.0, 660.0, peak_k)) * 0.65 + base_albedo * 0.35;
+    } else if (peak_k < 820.0) {
+        tint = mix(bronze, violet, smoothstep(660.0, 820.0, peak_k)) * 0.65 + base_albedo * 0.35;
+    } else {
+        tint = mix(violet, gunmet, smoothstep(820.0, 1150.0, peak_k)) * 0.72 + base_albedo * 0.28;
+    }
+    return tint;
+}
+
 fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f32>, cam_rel: vec3<f32>, uv: vec2<f32>) -> vec4<f32> {
     let metallic_s = textureSample(metallic_tex, albedo_samp, uv).r;
     var roughness = clamp(textureSample(roughness_tex, albedo_samp, uv).r, 0.06, 1.0);
@@ -1493,10 +1563,54 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
     let is_engine_bell = geo.params0.x > 0.5 && material.plume_length_m > 0.10;
 
     if (is_engine_bell) {
-        // Dark niobium/metallic rocket nozzle alloy (never bright silver footpad bleed).
-        albedo = mix(albedo * 0.32, vec3<f32>(0.10, 0.105, 0.115), 0.78);
-        metallic = 0.82;
-        roughness = 0.42;
+        // High-res procedural manufacturing-grain PBR for VR900 (zero blocky glTF texture):
+        // fine spun/flow-formed/lathed concentric tool marks, DMLS micro-grain on regen throat (s < 0.28),
+        // circumferential weld stiffening bands (s = 0.28, 0.66), and persistent peak-T heat-tint oxidation.
+        let s_ax = clamp(uv.y, 0.0, 1.0);
+        let theta = uv.x * 6.2831853;
+        let bell_up_m = safe_normalize3(-material.plume_axis_cam, body_up);
+        let dp_m = cam_rel - material.plume_origin_cam;
+        let rad_m = dp_m - bell_up_m * dot(dp_m, bell_up_m);
+        let r_hat_m = safe_normalize3(rad_m, vec3<f32>(1.0, 0.0, 0.0));
+        let tang_circ = safe_normalize3(cross(bell_up_m, r_hat_m), vec3<f32>(0.0, 0.0, 1.0));
+        let tang_ax = safe_normalize3(cross(tang_circ, n_mapped), bell_up_m);
+
+        // Concentric spun/lathed tool marks along diverging bell (s >= 0.28)
+        let groove1 = sin(s_ax * 520.0 + 0.18 * sin(theta * 3.0));
+        let groove2 = sin(s_ax * 1180.0 + 1.7);
+        let lathe_h = 0.62 * groove1 + 0.38 * groove2;
+        let lathe_w = smoothstep(0.24, 0.32, s_ax);
+
+        // Fine DMLS additive-manufacturing micro-grain on upper chamber/throat (s < 0.28)
+        let dmls_u = vec2<f32>(theta * 38.0, s_ax * 190.0);
+        let dmls_n = vnoise2(dmls_u) * 0.65 + vnoise2(dmls_u * 2.4 + vec2<f32>(7.1, 3.3)) * 0.35;
+        let dmls_w = 1.0 - lathe_w;
+
+        // Circumferential weld stiffening rings at regen flange (s=0.28) and mid-bell (s=0.66)
+        let weld1 = exp(-pow((s_ax - 0.28) / 0.011, 2.0));
+        let weld2 = exp(-pow((s_ax - 0.66) / 0.009, 2.0));
+        let weld_w = max(weld1, weld2);
+        let haz_w = clamp(exp(-pow((s_ax - 0.28) / 0.032, 2.0)) + exp(-pow((s_ax - 0.66) / 0.024, 2.0)), 0.0, 1.0) * (1.0 - weld_w);
+
+        // Refractory alloy base (C-103 Nb / Inconel-718) + subtle circumferential anisotropic sheen
+        let base_alloy = mix(vec3<f32>(0.112, 0.116, 0.126), vec3<f32>(0.135, 0.138, 0.146), dmls_w);
+        let peak_t = sample_nozzle_ring_24(material.nozzle_peaks, s_ax);
+        var noz_albedo = nozzle_heat_tint(base_alloy, peak_t);
+        noz_albedo = noz_albedo * (1.0 + 0.07 * lathe_h * lathe_w - 0.09 * haz_w + 0.14 * weld_w);
+        // Darken soot/char slightly on inner liner
+        let is_in_m = smoothstep(0.05, -0.35, dot(n_mapped, r_hat_m));
+        noz_albedo = mix(noz_albedo, noz_albedo * 0.62, is_in_m);
+
+        albedo = noz_albedo;
+        metallic = clamp(0.86 - 0.12 * is_in_m + 0.06 * weld_w, 0.55, 0.94);
+        roughness = clamp(
+            0.31 + 0.065 * lathe_h * lathe_w + 0.11 * dmls_w + 0.04 * (dmls_n - 0.5) * dmls_w - 0.08 * weld_w + 0.10 * is_in_m,
+            0.18,
+            0.62
+        );
+        // Perturb normal along axial tangent for crisp spun-groove specular anisotropy
+        let n_pert = tang_ax * (0.042 * lathe_h * lathe_w) + tang_circ * (0.022 * (dmls_n - 0.5) * dmls_w);
+        n_mapped = safe_normalize3(n_mapped + n_pert, n_mapped);
     } else if (is_footpad_zone > 0.02) {
         // Footpads -> anodized titanium/aluminum with solid silhouette contrast against bright lunar regolith.
         let pad_base = select(vec3<f32>(0.68, 0.70, 0.74), vec3<f32>(0.38, 0.40, 0.44), geo.params0.x > 0.5);
@@ -1651,62 +1765,27 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
     }
 
     var bloom_weight = 0.08;
-    // Phase 4F: Real throttle-driven radiative combustion glow inside the engine bell throat & liner.
-    // Strictly inactive on all non-bell lander meshes (where plume_throttle == plume_tan_theta == 0).
-    if (material.plume_throttle > 0.002 || material.plume_tan_theta > 0.002) {
-        let thr = clamp(material.plume_throttle, 0.0, 1.0);
-        let heat = clamp(max(material.plume_tan_theta, thr * 0.90), 0.0, 1.0);
-        let bell_up = safe_normalize3(-material.plume_axis_cam, body_up);
-        let dp = cam_rel - material.plume_origin_cam;
-        let h_bell = dot(dp, bell_up);
-        let rad_v = dp - bell_up * h_bell;
-        let r_bell = length(rad_v);
-        let r_hat = select(vec3<f32>(0.0), rad_v / r_bell, r_bell > 1e-4);
-        let exit_r = max(material.plume_exit_radius_m, 0.15);
-        let bell_len = max(material.plume_length_m, 0.30);
-        let in_cyl = (1.0 - smoothstep(exit_r * 0.96, exit_r * 1.06, r_bell))
-            * smoothstep(-0.025, 0.015, h_bell)
-            * (1.0 - smoothstep(bell_len + 0.04, bell_len + 0.14, h_bell));
-        let h_frac = clamp(h_bell / bell_len, 0.0, 1.0);
-        if (geo.params0.x > 0.5) {
-            // Strictly inward-facing liner only (outer nozzle wall normals point radially outward -> 0.0).
-            let inward_n = smoothstep(-0.10, -0.42, dot(n, r_hat));
-            let inner_w = inward_n * in_cyl;
-            let rib_mod = 0.85 + 0.15 * sin(uv.x * 150.796) * (0.7 + 0.3 * sin(h_frac * 28.0));
-            // Smooth linear HDR thermal gradient designed for AgX filmic roll-off (no flat-white clip):
-            // pale yellow-white throat -> rich golden-amber mid-wall -> glowing cherry-orange exit lip.
-            let throat_w = smoothstep(0.66, 0.98, h_frac);
-            let mid_w = smoothstep(0.20, 0.68, h_frac) * (1.0 - smoothstep(0.78, 1.0, h_frac));
-            let lower_w = 1.0 - smoothstep(0.04, 0.48, h_frac);
-            let throat_rgb = vec3<f32>(2.10, 1.28, 0.36) * pow(thr, 1.15)
-                + vec3<f32>(0.65, 0.20, 0.03) * pow(heat, 1.30);
-            let mid_rgb = vec3<f32>(1.15, 0.34, 0.042) * pow(heat, 1.25)
-                + vec3<f32>(0.45, 0.16, 0.022) * pow(thr, 1.30);
-            let lower_rgb = vec3<f32>(0.52, 0.085, 0.012) * pow(heat, 1.35);
-            let inner_emit = (throat_rgb * throat_w + mid_rgb * mid_w + lower_rgb * lower_w) * rib_mod * inner_w;
-            // Restrained dull cherry-orange radiative lip glow on the very bottom rim exterior only.
-            let ext_lip = (1.0 - inner_w) * in_cyl * (1.0 - smoothstep(0.02, 0.20, h_frac));
-            let ext_emit = vec3<f32>(0.38, 0.055, 0.008) * (0.24 * pow(heat, 1.8) * ext_lip);
-            let emit_tot = inner_emit + ext_emit;
+    // Phase 13 Stage 3d: Physically based 1D 24-ring Planckian blackbody HDR emission.
+    // Strictly inactive on all non-bell meshes (where is_engine_bell == false).
+    if (is_engine_bell) {
+        let s_ax = clamp(uv.y, 0.0, 1.0);
+        let t_out = sample_nozzle_ring_24(material.nozzle_temps, s_ax);
+        let t_in = sample_nozzle_ring_24(material.nozzle_inner_temps, s_ax);
+        if (t_out > 650.0 || t_in > 650.0) {
+            let bell_up = safe_normalize3(-material.plume_axis_cam, body_up);
+            let dp = cam_rel - material.plume_origin_cam;
+            let rad_v = dp - bell_up * dot(dp, bell_up);
+            let r_bell = length(rad_v);
+            let r_hat = select(vec3<f32>(0.0), rad_v / r_bell, r_bell > 1e-4);
+            let inward_n = smoothstep(0.08, -0.32, dot(n, r_hat));
+            let t_eff = mix(t_out, max(t_in, t_out), inward_n);
+            let eps = clamp(0.76 + 0.00010 * (t_eff - 300.0), 0.40, 0.94);
+            // Subtle circumferential/axial thermal micro-variation (spun grooves + cooling channels)
+            let micro_mod = 0.96 + 0.04 * sin(uv.x * 150.796) * (0.6 + 0.4 * sin(s_ax * 42.0));
+            let emit_tot = planck_blackbody_hdr(t_eff, eps) * micro_mod * mix(0.88, 1.18, inward_n);
             lit += emit_tot;
             let emit_l = dot(emit_tot, vec3<f32>(0.2126, 0.7152, 0.0722));
-            bloom_weight = clamp(0.08 + emit_l * 2.8, 0.08, 1.0);
-        } else {
-            let inward_n = smoothstep(0.04, -0.26, dot(n, r_hat));
-            let inner_w = inward_n * in_cyl;
-            let rib_mod = 0.90 + 0.10 * sin(uv.x * 150.796);
-            let throat_w = smoothstep(0.55, 0.96, h_frac);
-            let mid_w = smoothstep(0.16, 0.62, h_frac) * (1.0 - smoothstep(0.75, 1.0, h_frac));
-            let lower_w = 1.0 - smoothstep(0.06, 0.42, h_frac);
-            let throat_rgb = vec3<f32>(2.40, 1.75, 0.82) * pow(thr, 1.15)
-                + vec3<f32>(0.95, 0.36, 0.08) * pow(heat, 1.30);
-            let mid_rgb = vec3<f32>(1.25, 0.42, 0.075) * pow(heat, 1.25)
-                + vec3<f32>(0.65, 0.30, 0.08) * pow(thr, 1.30);
-            let lower_rgb = vec3<f32>(0.52, 0.11, 0.022) * pow(heat, 1.35);
-            let inner_emit = (throat_rgb * throat_w + mid_rgb * mid_w + lower_rgb * lower_w) * rib_mod * inner_w;
-            let ext_band = (1.0 - inner_w) * in_cyl * smoothstep(0.12, 0.45, h_frac) * (1.0 - smoothstep(0.72, 0.98, h_frac));
-            let ext_emit = vec3<f32>(0.55, 0.09, 0.015) * (0.08 * pow(heat, 2.0) * ext_band);
-            lit += inner_emit + ext_emit;
+            bloom_weight = clamp(0.08 + emit_l * 2.4, 0.08, 1.0);
         }
     }
     return vec4<f32>(lit, bloom_weight);

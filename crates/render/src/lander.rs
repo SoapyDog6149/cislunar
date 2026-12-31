@@ -501,6 +501,17 @@ impl LanderCpu {
                 }
                 let bell = if bell_indices.is_empty() {
                     None
+                } else if rule.procedural_collar {
+                    // Replace coarse blocky glTF bell with high-res smooth double-walled VR900 bell
+                    // (inner liner + finite exit lip + clean circumferential/axial UVs).
+                    Some(crate::plume::procedural_vr900_bell_mesh(
+                        rule.axis_xz,
+                        rule.exit_center_model[1],
+                        rule.pivot_model[1].min(0.955),
+                        rule.exit_radius_m,
+                        0.058,
+                        &bell_mat,
+                    ))
                 } else {
                     Some(CpuMesh {
                         vertices: bell_verts,
@@ -614,6 +625,19 @@ impl LanderCpu {
                                 bell_indices.push(mapped);
                             }
                         } else {
+                            // Trim jagged sawtooth skirt triangles hanging into the circular gimbal collar cutout.
+                            let tri_mid_y = (p0[1] + p1[1] + p2[1]) / 3.0;
+                            let tri_mid_r = ((p0[0] + p1[0] + p2[0]) / 3.0 - cx)
+                                .hypot((p0[2] + p1[2] + p2[2]) / 3.0 - cz);
+                            if rule.procedural_collar
+                                && tri_mid_y >= y_min_cut
+                                && tri_mid_y <= 0.845
+                                && tri_mid_r < 0.305
+                                && r_min < 0.275
+                            {
+                                stripped_any = true;
+                                continue;
+                            }
                             for &idx in &[i0, i1, i2] {
                                 let mapped = if body_remap[idx] != u32::MAX {
                                     body_remap[idx]

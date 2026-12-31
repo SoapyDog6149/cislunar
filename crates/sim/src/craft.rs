@@ -859,10 +859,34 @@ pub struct LandingLegDef {
     pub max_stroke_m: f64,
 }
 
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NozzleThermalDef {
+    pub wall_material: String,
+    pub density_kg_m3: f64,
+    pub thickness_m: f64,
+    pub k_base_w_mk: f64,
+    pub k_slope_w_mk2: f64,
+    pub cp_base_j_kgk: f64,
+    pub cp_slope_j_kgk2: f64,
+    pub emissivity_base: f64,
+    pub emissivity_slope: f64,
+    /// Fraction of axial nozzle length (0..1) that is regeneratively cooled (0.0 = fully radiative).
+    pub regen_end_frac: f64,
+    pub regen_htc_w_m2k: f64,
+    pub regen_coolant_k: f64,
+    pub throat_radius_m: f64,
+    pub exit_radius_m: f64,
+    pub bell_length_m: f64,
+    pub t_gas_k: f64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SystemsFile {
     pub schema_version: u32,
     pub engine: EngineDef,
+    #[serde(default)]
+    pub nozzle_thermal: Option<NozzleThermalDef>,
     pub tanks: Vec<TankDef>,
     #[serde(default)]
     pub plumbing: Vec<PlumbingEdgeDef>,

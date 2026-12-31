@@ -500,47 +500,44 @@ pub fn tvc_actuator_struts_mesh(tvc: &TvcState) -> CpuMesh {
     }
 }
 
-/// Overlapping dark-titanium gimbal shroud/collar bridging the baseplate cutout
-/// (`y = 0.86..0.96 m`, `r = 0.095..0.125 m` tapered flange up to `r = 0.212 m` deck seat)
-/// around `BELL_AXIS_XZ` so zero annular daylight gap is ever visible at 0° or ±5.5° TVC.
+/// Recessed 64-segment circular dark-titanium gimbal shroud / heatshield collar
+/// plus internal thermal cavity baffle seated cleanly beneath Nova-C's octagonal lower skirt
+/// (`y = 0.78..0.96 m`) with full clearance for `±5.5°` VR900 TVC swing and zero rear-bracket poke-through.
 pub fn gimbal_collar_mesh() -> CpuMesh {
     let [cx, cz] = BELL_AXIS_XZ;
-    let segs = 32u32;
-    // (y, r): inner throat sleeve -> flanged spherical collar -> baseplate seat lip.
-    let profile: &[(f32, f32)] = &[
-        (0.840, 0.062),
-        (0.848, 0.078),
-        (0.862, 0.098),
-        (0.884, 0.125),
-        (0.908, 0.162),
-        (0.922, 0.214),
-        (0.942, 0.216),
-        (0.958, 0.165),
-        (0.958, 0.062),
-        (0.840, 0.062),
+    let segs = 64u32;
+    // (y, r, ny_hint): smooth outer skirt-seat flange -> recessed rounded circular shroud lip
+    // -> deep internal shadow cavity -> sealed upper thermal baffle plate.
+    let profile: &[(f32, f32, f32)] = &[
+        // Outer flange tucked cleanly into the octagonal lower skirt cutout
+        (0.915, 0.345, 0.15),
+        (0.860, 0.340, 0.00),
+        (0.832, 0.312, -0.55),
+        // Recessed circular gimbal heatshield lip (clears bell at ±5.5° TVC)
+        (0.818, 0.252, -0.92),
+        (0.814, 0.214, -0.98),
+        (0.822, 0.194, -0.60),
+        // Inner vertical shroud bore rising into sealed dark cavity
+        (0.855, 0.184, 0.00),
+        (0.915, 0.172, 0.05),
+        // Sealed top thermal baffle closing the cavity behind the throat
+        (0.945, 0.130, -0.85),
+        (0.955, 0.048, -1.00),
     ];
     let mut vertices = Vec::with_capacity(profile.len() * (segs as usize + 1));
     let mut indices = Vec::with_capacity((profile.len() - 1) * segs as usize * 6);
-    for (ri, &(y, r)) in profile.iter().enumerate() {
-        let ny = if ri <= 1 {
-            -0.9
-        } else if ri <= 5 {
-            -0.55
-        } else if ri == 6 {
-            0.2
-        } else {
-            0.8
-        };
+    for &(y, r, ny) in profile {
+        let nr = (1.0 - ny * ny).max(0.0).sqrt();
         for s in 0..=segs {
             let u = s as f32 / segs as f32;
             let phi = u * std::f32::consts::TAU;
             let c = phi.cos();
             let si = phi.sin();
-            let nl = (c * c + si * si + ny * ny).sqrt().max(1e-6);
             vertices.push(Vertex {
                 position: [cx + r * c, y, cz + r * si],
-                normal: [c / nl, ny / nl, si / nl],
-                uv: [0.12, 0.12],
+                normal: [c * nr, ny, si * nr],
+                // Dark neutral charcoal UV region on M-1_A
+                uv: [0.02, 0.02],
             });
         }
     }
@@ -558,6 +555,111 @@ pub fn gimbal_collar_mesh() -> CpuMesh {
         vertices,
         indices,
         material: "M-1_A".into(),
+    }
+}
+
+/// High-resolution double-walled procedural VR900 engine bell (72 radial x 28 axial segments)
+/// with smooth Rao-parabolic outer contour, circumferential weld stiffening ribs, beveled
+/// finite exit lip (~5 mm wall thickness), and smooth inward-facing inner bell liner.
+/// UVs: `uv.x = phi / TAU` (circumferential), `uv.y = s` (0.0 throat -> 1.0 exit plane).
+pub fn procedural_vr900_bell_mesh(
+    axis_xz: [f32; 2],
+    exit_y: f32,
+    throat_y: f32,
+    exit_radius_m: f32,
+    throat_radius_m: f32,
+    material: &str,
+) -> CpuMesh {
+    let [cx, cz] = axis_xz;
+    let segs = 72u32;
+    let axial_steps = 28u32;
+    let wall_t = 0.0052_f32; // ~5.2 mm visible finite wall thickness at exit lip
+
+    let outer_r = |s: f32| -> f32 {
+        let sc = s.clamp(0.0, 1.0);
+        // Smooth Rao-style parabolic contour matching Nova-C VR900 silhouette
+        let shape = 1.0 - (1.0 - sc).powf(1.58);
+        let base_r = throat_radius_m + (exit_radius_m - throat_radius_m) * shape;
+        // Subtle circumferential weld flange at regen->radiative transition (s=0.28)
+        // and mid-bell stiffening band (s=0.66)
+        let rib1 = (-((sc - 0.28) / 0.014).powi(2)).exp() * 0.0042;
+        let rib2 = (-((sc - 0.66) / 0.012).powi(2)).exp() * 0.0028;
+        let exit_bead = (-((sc - 0.992) / 0.010).powi(2)).exp() * 0.0022;
+        base_r + rib1 + rib2 + exit_bead
+    };
+
+    // Build continuous closed profile: outer wall (throat -> exit) -> rounded exit lip -> inner liner (exit -> throat)
+    // Each entry: (y, r, s_axial, is_inner_or_lip)
+    let mut prof: Vec<(f32, f32, f32)> = Vec::with_capacity((axial_steps as usize) * 2 + 8);
+    // Outer wall: s = 0.0 (throat) -> 1.0 (exit)
+    for ai in 0..=axial_steps {
+        let s = ai as f32 / axial_steps as f32;
+        let y = throat_y + (exit_y - throat_y) * s;
+        prof.push((y, outer_r(s), s));
+    }
+    // Rounded finite exit lip (beveled bottom rim, ~5.2 mm radial thickness)
+    let r_exit_out = outer_r(1.0);
+    let r_exit_in = (r_exit_out - wall_t).max(0.02);
+    prof.push((exit_y - 0.0026, r_exit_out - 0.0012, 1.0));
+    prof.push((exit_y - 0.0036, 0.5 * (r_exit_out + r_exit_in), 1.0));
+    prof.push((exit_y - 0.0024, r_exit_in + 0.0010, 1.0));
+    // Inner bell liner: s = 1.0 (exit) -> 0.06 (deep throat bore)
+    for ai in (1..=axial_steps).rev() {
+        let s = ai as f32 / axial_steps as f32;
+        let y = throat_y + (exit_y - throat_y) * s;
+        let r_in = (outer_r(s) - wall_t * (0.85 + 0.15 * s)).max(0.018);
+        prof.push((y, r_in, s));
+    }
+    // Closed dark throat bore cap inside chamber so zero light leaks through
+    let y_cap = throat_y + (exit_y - throat_y) * 0.06;
+    prof.push((y_cap, 0.004, 0.04));
+
+    let n_prof = prof.len();
+    let mut vertices = Vec::with_capacity(n_prof * (segs as usize + 1));
+    let mut indices = Vec::with_capacity((n_prof - 1) * segs as usize * 6);
+
+    for pi in 0..n_prof {
+        let (y, r, s_ax) = prof[pi];
+        let (y_prev, r_prev, _) = prof[pi.saturating_sub(1)];
+        let (y_next, r_next, _) = prof[(pi + 1).min(n_prof - 1)];
+        let dy = y_next - y_prev;
+        let dr = r_next - r_prev;
+        // Outward normal for outer wall (dy < 0 => -dy > 0 => nr > 0)
+        // and inward normal for inner wall (dy > 0 => -dy < 0 => nr < 0)!
+        let nr_raw = -dy;
+        let ny_raw = dr;
+        let nlen = (nr_raw * nr_raw + ny_raw * ny_raw).sqrt().max(1e-6);
+        let nr = nr_raw / nlen;
+        let ny = ny_raw / nlen;
+
+        for si in 0..=segs {
+            let u = si as f32 / segs as f32;
+            let phi = u * std::f32::consts::TAU;
+            let c = phi.cos();
+            let sn = phi.sin();
+            vertices.push(Vertex {
+                position: [cx + r * c, y, cz + r * sn],
+                normal: [c * nr, ny, sn * nr],
+                uv: [u, s_ax],
+            });
+        }
+    }
+
+    let ring = segs + 1;
+    for pi in 0..(n_prof as u32 - 1) {
+        for si in 0..segs {
+            let a = pi * ring + si;
+            let b = a + 1;
+            let c = a + ring;
+            let d = c + 1;
+            indices.extend_from_slice(&[a, b, c, b, d, c]);
+        }
+    }
+
+    CpuMesh {
+        vertices,
+        indices,
+        material: material.to_owned(),
     }
 }
 

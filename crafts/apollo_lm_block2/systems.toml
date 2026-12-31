@@ -689,3 +689,22 @@ root_hinge_body_m = [0.370, -0.610, -0.780]
 probe_radius_m = 0.16
 yield_force_n = 6500.0
 max_stroke_m = 0.25
+
+[nozzle_thermal]
+# Radiatively cooled Columbium (Nb) alloy diverging extension (ablative chamber + radiative bell).
+wall_material = "Columbium_C-103_radiative"
+density_kg_m3 = 8850.0
+thickness_m = 0.0011
+k_base_w_mk = 37.0
+k_slope_w_mk2 = 0.018
+cp_base_j_kgk = 285.0
+cp_slope_j_kgk2 = 0.055
+emissivity_base = 0.78
+emissivity_slope = 0.00010
+regen_end_frac = 0.0
+regen_htc_w_m2k = 0.0
+regen_coolant_k = 295.0
+throat_radius_m = 0.065
+exit_radius_m = 0.56
+bell_length_m = 1.12
+t_gas_k = 3050.0

@@ -689,3 +689,23 @@ root_hinge_body_m = [0.370, -0.610, -0.780]
 probe_radius_m = 0.16
 yield_force_n = 6500.0
 max_stroke_m = 0.25
+
+[nozzle_thermal]
+# Engineering assumption (see SOURCES.md): DMLS Inconel-718 regen chamber+throat (s <= 0.28)
+# transitioning to thin-wall radiatively cooled C-103 niobium alloy diverging bell (s = 0.28..1.00).
+wall_material = "Inconel-718_regen / C-103_Nb_radiative"
+density_kg_m3 = 8850.0
+thickness_m = 0.00095
+k_base_w_mk = 37.0
+k_slope_w_mk2 = 0.018
+cp_base_j_kgk = 285.0
+cp_slope_j_kgk2 = 0.055
+emissivity_base = 0.76
+emissivity_slope = 0.00010
+regen_end_frac = 0.28
+regen_htc_w_m2k = 2400.0
+regen_coolant_k = 135.0
+throat_radius_m = 0.042
+exit_radius_m = 0.208
+bell_length_m = 0.86
+t_gas_k = 3280.0

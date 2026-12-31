@@ -302,3 +302,21 @@ hardpoint_id = "hga_boom"
 initially_deployed = false
 deploy_time_s = 12.0
 motor_power_w = 18.0
+
+[nozzle_thermal]
+wall_material = "Inconel-718_radiative"
+density_kg_m3 = 8190.0
+thickness_m = 0.0010
+k_base_w_mk = 14.0
+k_slope_w_mk2 = 0.015
+cp_base_j_kgk = 435.0
+cp_slope_j_kgk2 = 0.08
+emissivity_base = 0.72
+emissivity_slope = 0.00010
+regen_end_frac = 0.0
+regen_htc_w_m2k = 0.0
+regen_coolant_k = 295.0
+throat_radius_m = 0.022
+exit_radius_m = 0.11
+bell_length_m = 0.24
+t_gas_k = 1450.0

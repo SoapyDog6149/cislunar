@@ -89,6 +89,12 @@ struct MaterialUniforms {
     plume_axis_cam: [f32; 3],
     _plume_pad: f32,
     mesh_origin_cam: [f32; 4],
+    /// 24-ring 1D axial nozzle outer-wall temperatures (K), packed as 6x vec4. All zero on non-bell draws.
+    nozzle_temps: [[f32; 4]; 6],
+    /// 24-ring 1D axial nozzle inner-liner temperatures (K), packed as 6x vec4.
+    nozzle_inner_temps: [[f32; 4]; 6],
+    /// 24-ring persistent peak achieved wall temperatures (K) for metallic heat-tint oxidation.
+    nozzle_peaks: [[f32; 4]; 6],
 }
 
 impl MaterialUniforms {
@@ -111,6 +117,9 @@ impl MaterialUniforms {
             plume_axis_cam: [0.0, -1.0, 0.0],
             _plume_pad: 0.0,
             mesh_origin_cam: [0.0; 4],
+            nozzle_temps: [[0.0; 4]; 6],
+            nozzle_inner_temps: [[0.0; 4]; 6],
+            nozzle_peaks: [[0.0; 4]; 6],
         }
     }
 
@@ -135,6 +144,9 @@ impl MaterialUniforms {
             plume_axis_cam: [0.0, -1.0, 0.0],
             _plume_pad: 0.0,
             mesh_origin_cam: [0.0; 4],
+            nozzle_temps: [[0.0; 4]; 6],
+            nozzle_inner_temps: [[0.0; 4]; 6],
+            nozzle_peaks: [[0.0; 4]; 6],
         }
     }
 
@@ -158,6 +170,9 @@ impl MaterialUniforms {
             plume_axis_cam: [0.0, -1.0, 0.0],
             _plume_pad: 0.0,
             mesh_origin_cam: [0.0; 4],
+            nozzle_temps: [[0.0; 4]; 6],
+            nozzle_inner_temps: [[0.0; 4]; 6],
+            nozzle_peaks: [[0.0; 4]; 6],
         }
     }
 
@@ -180,6 +195,9 @@ impl MaterialUniforms {
             plume_axis_cam: [0.0, -1.0, 0.0],
             _plume_pad: 0.0,
             mesh_origin_cam: [0.0; 4],
+            nozzle_temps: [[0.0; 4]; 6],
+            nozzle_inner_temps: [[0.0; 4]; 6],
+            nozzle_peaks: [[0.0; 4]; 6],
         }
     }
 
@@ -202,6 +220,9 @@ impl MaterialUniforms {
             plume_axis_cam: [0.0, -1.0, 0.0],
             _plume_pad: 0.0,
             mesh_origin_cam: [0.0; 4],
+            nozzle_temps: [[0.0; 4]; 6],
+            nozzle_inner_temps: [[0.0; 4]; 6],
+            nozzle_peaks: [[0.0; 4]; 6],
         }
     }
 }
@@ -1872,6 +1893,7 @@ pub struct LookdevSession {
     active_craft_id: String,
     rigging_joint_values: Vec<(String, f32)>,
     leg_compression_m: [f32; 6],
+    nozzle_thermal_override: Option<([f32; 24], [f32; 24], [f32; 24])>,
     glow_gpu_mesh: Option<GpuMesh>,
     plume_gpu_mesh: Option<GpuMesh>,
     glow_mat_ubuf: wgpu::Buffer,
@@ -3085,6 +3107,7 @@ impl LookdevSession {
             active_craft_id: init_craft_id,
             rigging_joint_values: Vec::new(),
             leg_compression_m: [0.0; 6],
+            nozzle_thermal_override: None,
             glow_gpu_mesh: None,
             plume_gpu_mesh: None,
             glow_mat_ubuf,
@@ -3111,6 +3134,21 @@ impl LookdevSession {
     pub fn set_rigging_pose(&mut self, joint_values: Vec<(String, f32)>, leg_compression_m: [f32; 6]) {
         self.rigging_joint_values = joint_values;
         self.leg_compression_m = leg_compression_m;
+    }
+
+    /// Supply live 24-ring 1D axial nozzle thermal state (outer wall K, inner liner K, peak wall K).
+    pub fn set_nozzle_thermal(
+        &mut self,
+        temp_k: [f32; 24],
+        inner_temp_k: [f32; 24],
+        peak_temp_k: [f32; 24],
+    ) {
+        self.nozzle_thermal_override = Some((temp_k, inner_temp_k, peak_temp_k));
+    }
+
+    /// Clear explicit 24-ring nozzle thermal override (falls back to `bell_heat` scalar).
+    pub fn clear_nozzle_thermal(&mut self) {
+        self.nozzle_thermal_override = None;
     }
 
     /// Dynamically load and bind a `CraftPackage`'s 3D model, PBR textures/materials, rigging,
@@ -6080,6 +6118,39 @@ impl LookdevSession {
                 bell_mat.plume_exit_radius_m = 0.208;
                 bell_mat.plume_throttle = throttle_frame;
                 bell_mat.plume_tan_theta = bell_heat_frame;
+                let pack24 = |a: &[f32; 24]| -> [[f32; 4]; 6] {
+                    let mut out = [[0.0_f32; 4]; 6];
+                    for g in 0..6 {
+                        out[g] = [a[g * 4], a[g * 4 + 1], a[g * 4 + 2], a[g * 4 + 3]];
+                    }
+                    out
+                };
+                if let Some((tw, ti, tp)) = self.nozzle_thermal_override {
+                    bell_mat.nozzle_temps = pack24(&tw);
+                    bell_mat.nozzle_inner_temps = pack24(&ti);
+                    bell_mat.nozzle_peaks = pack24(&tp);
+                } else if bell_heat_frame > 0.002 || throttle_frame > 0.002 {
+                    let h = bell_heat_frame.max(throttle_frame * 0.85).clamp(0.0, 1.0);
+                    let mut tw = [240.0_f32; 24];
+                    let mut ti = [240.0_f32; 24];
+                    let mut tp = [240.0_f32; 24];
+                    for i in 0..24 {
+                        let s = (i as f32 + 0.5) / 24.0;
+                        let prof = if s < 0.28 {
+                            0.42 + 0.58 * (s / 0.28)
+                        } else {
+                            (1.0 - 0.52 * ((s - 0.28) / 0.72)).max(0.35)
+                        };
+                        let t_out = 260.0 + h * 1480.0 * prof;
+                        let t_in = t_out + throttle_frame * 180.0 * prof;
+                        tw[i] = t_out;
+                        ti[i] = t_in;
+                        tp[i] = t_out.max(300.0);
+                    }
+                    bell_mat.nozzle_temps = pack24(&tw);
+                    bell_mat.nozzle_inner_temps = pack24(&ti);
+                    bell_mat.nozzle_peaks = pack24(&tp);
+                }
                 queue.write_buffer(&self.bell_mat_ubuf, 0, bytemuck::bytes_of(&bell_mat));
                 draws.push(DrawItem {
                     mesh,

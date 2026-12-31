@@ -1319,3 +1319,59 @@ fn phase9_per_craft_fsw_and_custom_vm_config_end_to_end() {
         "_test_probe must load its assembly directly from crafts/_test_probe/fsw/probe_gnc.asm"
     );
 }
+
+#[test]
+fn nozzle_thermal_1d_conduction_propagation_and_post_meco_soakback() {
+    use crate::systems::{NOZZLE_THERMAL_RINGS, NozzleThermalSpec, NozzleThermalState};
+
+    let mut nz = NozzleThermalState::new(NozzleThermalSpec::vr900_default(), 220.0);
+
+    // T+2 s burn: throat/regen-edge heats up first, exit stays cool
+    for _ in 0..40 {
+        nz.step(0.05, 1.0, 45.0, 3.5);
+    }
+    let t2 = nz.temp_k;
+    let t2_max = nz.max_temp_k();
+    assert!(t2.iter().all(|v| v.is_finite()), "no NaN at T+2s");
+    assert!(t2_max > 550.0, "expected hot zone rising at T+2s, got {t2_max}");
+    assert!(
+        nz.inner_temp_k[8] > nz.temp_k[8],
+        "inner liner must be hotter than exterior wall during burn"
+    );
+
+    // T+30 s burn: heat propagates further down diverging bell
+    for _ in 0..560 {
+        nz.step(0.05, 1.0, 45.0, 3.5);
+    }
+    let t30 = nz.temp_k;
+    let t30_max = nz.max_temp_k();
+    assert!(t30.iter().all(|v| v.is_finite()), "no NaN at T+30s");
+    assert!(t30_max > t2_max + 400.0, "expected strong heating by T+30s: {t2_max} -> {t30_max}");
+    assert!(t30[16] > t2[16] + 250.0, "heat must propagate axially toward exit");
+
+    // T+180 s burn: near steady-state radiative equilibrium, exit visibly warm
+    for _ in 0..3000 {
+        nz.step(0.05, 1.0, 45.0, 3.5);
+    }
+    let t180 = nz.temp_k;
+    let t180_max = nz.max_temp_k();
+    assert!(t180.iter().all(|v| v.is_finite()), "no NaN at T+180s");
+    assert!(t180_max >= 1450.0 && t180_max <= 2200.0, "expected realistic blackbody peak at T+180s, got {t180_max}");
+    assert!(t180[NOZZLE_THERMAL_RINGS - 1] > 800.0, "exit plane should warm by T+180s, got {}", t180[NOZZLE_THERMAL_RINGS - 1]);
+    // Regen-cooled upper chamber/throat stays cooler than uncooled diverging peak
+    assert!(t180[2] < t180_max - 200.0, "regen zone should stay cooler than radiative peak");
+
+    // MECO + 20 s cooldown soakback: peak cools radiatively, inner/outer equalize, peak_temp_k persists
+    let peak_snapshot = nz.peak_temp_k;
+    for _ in 0..400 {
+        nz.step(0.05, 0.0, 1.0, 3.5);
+    }
+    let tmeco = nz.temp_k;
+    let tmeco_max = nz.max_temp_k();
+    assert!(tmeco.iter().all(|v| v.is_finite()), "no NaN at MECO+20s");
+    assert!(tmeco_max < t180_max - 250.0, "peak must cool radiatively post-MECO: {t180_max} -> {tmeco_max}");
+    assert!(tmeco_max > 750.0, "nozzle should still be glowing at MECO+20s, got {tmeco_max}");
+    for i in 0..NOZZLE_THERMAL_RINGS {
+        assert!(nz.peak_temp_k[i] >= peak_snapshot[i] - 1e-4, "peak_temp_k must persist");
+    }
+}

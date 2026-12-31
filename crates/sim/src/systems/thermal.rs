@@ -646,3 +646,334 @@ fn quat_rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
         v[2] + q[0] * t[2] + (q[1] * t[1] - q[2] * t[0]),
     ]
 }
+
+/// Number of 1D axial rings in the transient engine-nozzle thermal model
+/// (chamber -> throat -> diverging bell -> exit plane).
+pub const NOZZLE_THERMAL_RINGS: usize = 24;
+
+/// Data-driven 1D axial nozzle thermal specification (loaded from `systems.toml` `[nozzle_thermal]`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NozzleThermalSpec {
+    pub wall_material: String,
+    pub density_kg_m3: f64,
+    pub thickness_m: f64,
+    pub k_base_w_mk: f64,
+    pub k_slope_w_mk2: f64,
+    pub cp_base_j_kgk: f64,
+    pub cp_slope_j_kgk2: f64,
+    pub emissivity_base: f64,
+    pub emissivity_slope: f64,
+    /// Axial fraction [0..1] cooled regeneratively (0.0 = uncooled/radiative full bell).
+    pub regen_end_frac: f64,
+    pub regen_htc_w_m2k: f64,
+    pub regen_coolant_k: f64,
+    pub throat_radius_m: f64,
+    pub exit_radius_m: f64,
+    pub bell_length_m: f64,
+    pub t_gas_k: f64,
+}
+
+impl Default for NozzleThermalSpec {
+    fn default() -> Self {
+        Self::vr900_default()
+    }
+}
+
+impl NozzleThermalSpec {
+    pub fn vr900_default() -> Self {
+        Self {
+            wall_material: "Inconel-718_regen / C-103_Nb_radiative".to_owned(),
+            density_kg_m3: 8850.0,
+            thickness_m: 0.00095,
+            k_base_w_mk: 37.0,
+            k_slope_w_mk2: 0.018,
+            cp_base_j_kgk: 285.0,
+            cp_slope_j_kgk2: 0.055,
+            emissivity_base: 0.76,
+            emissivity_slope: 0.00010,
+            regen_end_frac: 0.28,
+            regen_htc_w_m2k: 2400.0,
+            regen_coolant_k: 135.0,
+            throat_radius_m: 0.042,
+            exit_radius_m: 0.208,
+            bell_length_m: 0.86,
+            t_gas_k: 3280.0,
+        }
+    }
+
+    pub fn from_def(d: &crate::craft::NozzleThermalDef) -> Self {
+        Self {
+            wall_material: d.wall_material.clone(),
+            density_kg_m3: d.density_kg_m3.max(1000.0),
+            thickness_m: d.thickness_m.clamp(0.0003, 0.025),
+            k_base_w_mk: d.k_base_w_mk.max(1.0),
+            k_slope_w_mk2: d.k_slope_w_mk2,
+            cp_base_j_kgk: d.cp_base_j_kgk.max(100.0),
+            cp_slope_j_kgk2: d.cp_slope_j_kgk2,
+            emissivity_base: d.emissivity_base.clamp(0.1, 0.98),
+            emissivity_slope: d.emissivity_slope,
+            regen_end_frac: d.regen_end_frac.clamp(0.0, 0.95),
+            regen_htc_w_m2k: d.regen_htc_w_m2k.max(0.0),
+            regen_coolant_k: d.regen_coolant_k.clamp(80.0, 600.0),
+            throat_radius_m: d.throat_radius_m.max(0.01),
+            exit_radius_m: d.exit_radius_m.max(d.throat_radius_m * 1.2),
+            bell_length_m: d.bell_length_m.max(0.10),
+            t_gas_k: d.t_gas_k.clamp(800.0, 4000.0),
+        }
+    }
+
+    #[inline]
+    pub fn k_w_mk(&self, t_k: f64) -> f64 {
+        (self.k_base_w_mk + self.k_slope_w_mk2 * (t_k - 300.0)).clamp(5.0, 250.0)
+    }
+
+    #[inline]
+    pub fn cp_j_kgk(&self, t_k: f64) -> f64 {
+        (self.cp_base_j_kgk + self.cp_slope_j_kgk2 * (t_k - 300.0)).clamp(150.0, 1500.0)
+    }
+
+    #[inline]
+    pub fn emissivity(&self, t_k: f64) -> f64 {
+        (self.emissivity_base + self.emissivity_slope * (t_k - 300.0)).clamp(0.20, 0.95)
+    }
+
+    /// Smooth parabolic bell radius profile r(s) for normalized axial coord s in [0, 1]
+    /// (s = 0: chamber/throat inlet, s = 0.14: throat minimum, s = 1.0: exit plane).
+    #[inline]
+    pub fn radius_at(&self, s: f64) -> f64 {
+        let rt = self.throat_radius_m;
+        let re = self.exit_radius_m;
+        if s < 0.14 {
+            let u = (0.14 - s) / 0.14;
+            rt * (1.0 + 0.55 * u * u)
+        } else {
+            let u = ((s - 0.14) / 0.86).clamp(0.0, 1.0);
+            // Rao-style parabolic bell: rapid initial expansion, gentler near exit
+            let shape = 1.0 - (1.0 - u).powf(1.65);
+            rt + (re - rt) * shape
+        }
+    }
+}
+
+/// Allocation-free 1D axial transient nozzle thermal state (`NOZZLE_THERMAL_RINGS = 24`).
+///
+/// Steps `m_i * cp(T_i) * dT_i/dt = q_gas(P_c, O/F, throttle, A/A*) + q_cond - eps*sigma*A_rad*(T^4 - T_space^4) - q_regen`
+/// with zero heap allocations and tracks `peak_temp_k` for persistent heat-tint oxidation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NozzleThermalState {
+    pub spec: NozzleThermalSpec,
+    /// Exterior / bulk wall temperature per axial ring (K), s = 0 (chamber/throat) .. s = 1 (exit).
+    pub temp_k: [f32; NOZZLE_THERMAL_RINGS],
+    /// Hot inner-liner surface temperature per axial ring (K), slightly above `temp_k` during active burn.
+    pub inner_temp_k: [f32; NOZZLE_THERMAL_RINGS],
+    /// Persistent maximum achieved wall temperature per ring (K) for metallic heat-tint oxidation.
+    pub peak_temp_k: [f32; NOZZLE_THERMAL_RINGS],
+    /// Cumulative active firing duration (s).
+    pub burn_time_s: f64,
+    /// Time elapsed since last MECO (s).
+    pub time_since_meco_s: f64,
+}
+
+impl Default for NozzleThermalState {
+    fn default() -> Self {
+        Self::new(NozzleThermalSpec::vr900_default(), 220.0)
+    }
+}
+
+impl NozzleThermalState {
+    pub fn new(spec: NozzleThermalSpec, initial_temp_k: f32) -> Self {
+        let t0 = initial_temp_k.clamp(80.0, 600.0);
+        Self {
+            spec,
+            temp_k: [t0; NOZZLE_THERMAL_RINGS],
+            inner_temp_k: [t0; NOZZLE_THERMAL_RINGS],
+            peak_temp_k: [t0; NOZZLE_THERMAL_RINGS],
+            burn_time_s: 0.0,
+            time_since_meco_s: 0.0,
+        }
+    }
+
+    pub fn from_craft(pkg: &crate::craft::CraftPackage) -> Self {
+        let spec = pkg
+            .systems
+            .nozzle_thermal
+            .as_ref()
+            .map(NozzleThermalSpec::from_def)
+            .unwrap_or_else(NozzleThermalSpec::vr900_default);
+        Self::new(spec, 220.0)
+    }
+
+    /// Peak current wall temperature across all 24 rings (K).
+    #[inline]
+    pub fn max_temp_k(&self) -> f32 {
+        let mut m = 0.0_f32;
+        for &t in &self.temp_k {
+            if t > m {
+                m = t;
+            }
+        }
+        m
+    }
+
+    /// Normalized 0..1 legacy `bell_heat` scalar derived from the hottest radiating ring.
+    #[inline]
+    pub fn normalized_bell_heat(&self) -> f32 {
+        let tmax = self.max_temp_k();
+        ((tmax - 650.0) / 1350.0).clamp(0.0, 1.0)
+    }
+
+    /// Zero-allocation semi-implicit 1D axial transient step.
+    ///
+    /// - `dt_s`: timestep (s), internally sub-stepped to `<= 0.025 s` for stability.
+    /// - `throttle`: active main-engine throttle in `[0, 1]`.
+    /// - `chamber_pressure_bar`: instantaneous chamber pressure (bar, nominal ~45 bar).
+    /// - `of_ratio`: instantaneous oxidizer/fuel mass ratio (nominal ~3.5 for LOX/LCH4).
+    pub fn step(
+        &mut self,
+        dt_s: f64,
+        throttle: f64,
+        chamber_pressure_bar: f64,
+        of_ratio: f64,
+    ) {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return;
+        }
+        let thr = throttle.clamp(0.0, 1.0);
+        let firing = thr > 0.01;
+        if firing {
+            self.burn_time_s += dt_s;
+            self.time_since_meco_s = 0.0;
+        } else if self.burn_time_s > 0.0 {
+            self.time_since_meco_s += dt_s;
+        }
+
+        let n = NOZZLE_THERMAL_RINGS;
+        let dx = self.spec.bell_length_m / (n as f64);
+        let pc_ratio = (chamber_pressure_bar.max(1.0) / 45.0).clamp(0.15, 2.5);
+        // O/F mixture modifier: stoichiometric peak near ~3.6 for LOX/LCH4, cooler rich/lean
+        let of_delta = (of_ratio - 3.55).abs();
+        let of_factor = (1.0 - 0.045 * of_delta * of_delta).clamp(0.75, 1.05);
+        let rt = self.spec.throat_radius_m;
+        let thick = self.spec.thickness_m;
+
+        // Precompute geometric ring areas and masses on the stack (0 heap allocs)
+        let mut r_ring = [0.0_f64; NOZZLE_THERMAL_RINGS];
+        let mut a_surf = [0.0_f64; NOZZLE_THERMAL_RINGS];
+        let mut a_cross = [0.0_f64; NOZZLE_THERMAL_RINGS];
+        let mut mass = [0.0_f64; NOZZLE_THERMAL_RINGS];
+        let mut s_ring = [0.0_f64; NOZZLE_THERMAL_RINGS];
+        for i in 0..n {
+            let s = (i as f64 + 0.5) / (n as f64);
+            s_ring[i] = s;
+            let r = self.spec.radius_at(s);
+            r_ring[i] = r;
+            let circ = std::f64::consts::TAU * r;
+            a_surf[i] = circ * dx;
+            a_cross[i] = circ * thick;
+            // Chamber/throat flange is slightly thicker (~2.2x) than the thin spun diverging bell
+            let local_thick = if s < self.spec.regen_end_frac {
+                thick * 2.2
+            } else {
+                thick * (1.0 + 0.35 * (1.0 - s))
+            };
+            mass[i] = (self.spec.density_kg_m3 * circ * local_thick * dx).max(1e-4);
+        }
+
+        let substeps = (dt_s / 0.025).ceil().clamp(1.0, 2000.0) as usize;
+        let h = dt_s / (substeps as f64);
+        let mut t_cur = [0.0_f64; NOZZLE_THERMAL_RINGS];
+        for i in 0..n {
+            t_cur[i] = (self.temp_k[i] as f64).clamp(60.0, 3200.0);
+        }
+        let mut t_next = t_cur;
+        let mut q_gas_last = [0.0_f64; NOZZLE_THERMAL_RINGS];
+
+        for _ in 0..substeps {
+            for i in 0..n {
+                let t_i = t_cur[i];
+                let s = s_ring[i];
+                let cp = self.spec.cp_j_kgk(t_i);
+                let eps = self.spec.emissivity(t_i);
+                let area_ratio = (r_ring[i] / rt).powi(2).max(1.0);
+
+                // 1) Bartz-like convective gas heat flux q_gas (W/m^2)
+                let (q_gas_w, h_gas_lin) = if firing {
+                    let t_aw = (self.spec.t_gas_k * of_factor
+                        * (1.0 - 0.36 * s.powf(0.85)))
+                        .clamp(1200.0, 3500.0);
+                    // Peak convective HTC near throat, decaying with (A*/A)^0.78 along diverging bell
+                    let h_base = 1150.0 * pc_ratio.powf(0.8) * thr.powf(0.82);
+                    let h_gas = h_base / area_ratio.powf(0.76);
+                    let q_flux = (h_gas * (t_aw - t_i)).max(0.0);
+                    q_gas_last[i] = q_flux;
+                    (q_flux * a_surf[i], h_gas * a_surf[i])
+                } else {
+                    q_gas_last[i] = 0.0;
+                    (0.0, 0.0)
+                };
+
+                // 2) Regenerative cooling on upstream chamber/throat zone (active during firing)
+                let (q_regen_w, h_regen_lin) =
+                    if firing && self.spec.regen_end_frac > 0.0 && s < self.spec.regen_end_frac {
+                        // Smooth taper over the last 4% of the regen manifold
+                        let edge = ((self.spec.regen_end_frac - s) / 0.04).clamp(0.0, 1.0);
+                        let h_r = self.spec.regen_htc_w_m2k * thr.powf(0.75) * edge;
+                        let q_r = h_r * (t_i - self.spec.regen_coolant_k).max(0.0) * a_surf[i];
+                        (q_r, h_r * a_surf[i])
+                    } else {
+                        (0.0, 0.0)
+                    };
+
+                // 3) 1D axial conduction between adjacent rings
+                let mut q_cond_w = 0.0;
+                let mut j_cond = 0.0;
+                if i > 0 {
+                    let k_m = 0.5 * (self.spec.k_w_mk(t_i) + self.spec.k_w_mk(t_cur[i - 1]));
+                    let a_m = 0.5 * (a_cross[i] + a_cross[i - 1]);
+                    let g = k_m * a_m / dx;
+                    q_cond_w += g * (t_cur[i - 1] - t_i);
+                    j_cond += g;
+                }
+                if i + 1 < n {
+                    let k_p = 0.5 * (self.spec.k_w_mk(t_i) + self.spec.k_w_mk(t_cur[i + 1]));
+                    let a_p = 0.5 * (a_cross[i] + a_cross[i + 1]);
+                    let g = k_p * a_p / dx;
+                    q_cond_w += g * (t_cur[i + 1] - t_i);
+                    j_cond += g;
+                }
+
+                // 4) Radiative cooling to deep space (outer wall; inner cavity sees view factor ~0.22 near exit)
+                let inner_vf = if firing { 0.0 } else { 0.12 + 0.35 * s * s };
+                let rad_factor = eps * SIGMA_SB * a_surf[i] * (1.0 + inner_vf);
+                let q_rad_w = rad_factor * (t_i.powi(4) - T_SPACE_K.powi(4));
+                let j_rad = 4.0 * rad_factor * t_i.powi(3);
+
+                let q_net = q_gas_w + q_cond_w - q_rad_w - q_regen_w;
+                let j_tot = h_gas_lin + h_regen_lin + j_cond + j_rad;
+                let cap = mass[i] * cp;
+                let dt_k = (h * q_net) / (cap + h * j_tot.max(0.0));
+                let t_u = (t_i + dt_k).clamp(60.0, 2900.0);
+                t_next[i] = if t_u.is_finite() { t_u } else { t_i };
+            }
+            t_cur = t_next;
+        }
+
+        for i in 0..n {
+            let tw = t_cur[i] as f32;
+            self.temp_k[i] = tw;
+            // Through-wall temperature gradient: inner liner is hotter during active burn
+            // dT = q_gas * thickness / k(T)
+            let k_w = self.spec.k_w_mk(t_cur[i]);
+            let dt_inner = if firing {
+                ((q_gas_last[i] * thick / k_w) * 1.45).clamp(0.0, 260.0) as f32
+            } else {
+                // Post-MECO: inner liner equilibrates rapidly toward bulk wall temp
+                ((self.inner_temp_k[i] - tw).max(0.0) * (-dt_s / 1.5).exp() as f32).clamp(0.0, 120.0)
+            };
+            self.inner_temp_k[i] = (tw + dt_inner).clamp(60.0, 3100.0);
+            if tw > self.peak_temp_k[i] {
+                self.peak_temp_k[i] = tw;
+            }
+        }
+    }
+}

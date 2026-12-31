@@ -56,7 +56,7 @@ pub use sensors::{
     AltimeterTrnState, ImuState, OpticalCameraUnit, RangefinderUnit, SensorKind, SensorsState,
     StarTrackerState, StarTrackerUnit,
 };
-pub use thermal::{ThermalAttitudeExt, ThermalFaceState, ThermalNode, ThermalNodeId, ThermalState, ThermalStepInput};
+pub use thermal::{NOZZLE_THERMAL_RINGS, NozzleThermalSpec, NozzleThermalState, ThermalAttitudeExt, ThermalFaceState, ThermalNode, ThermalNodeId, ThermalState, ThermalStepInput};
 
 use crate::craft::CraftPackage;
 use crate::dynamics::{InertiaDiag, MassProperties};
@@ -232,6 +232,8 @@ pub struct VehicleSystemsState {
     pub propulsion: PropulsionSystem,
     pub eps: EpsState,
     pub thermal: ThermalState,
+    #[serde(default)]
+    pub nozzle_thermal: NozzleThermalState,
     pub comms: CommsState,
     pub sensors: SensorsState,
     pub health: HealthState,
@@ -280,6 +282,7 @@ impl VehicleSystemsState {
             propulsion,
             eps,
             thermal,
+            nozzle_thermal: NozzleThermalState::default(),
             comms: CommsState::default(),
             sensors: SensorsState::default(),
             health: HealthState::default(),
@@ -335,6 +338,7 @@ impl VehicleSystemsState {
         let propulsion = PropulsionSystem::from_craft(pkg, start_chilled, start_settled);
         let eps = EpsState::from_craft(pkg);
         let thermal = ThermalState::from_craft(pkg);
+        let nozzle_thermal = NozzleThermalState::from_craft(pkg);
         let comms = CommsState::from_craft(pkg);
         let sensors = SensorsState::from_craft(pkg);
         let plumbing = PlumbingGraph::from_defs(&pkg.systems.plumbing);
@@ -356,6 +360,7 @@ impl VehicleSystemsState {
             propulsion,
             eps,
             thermal,
+            nozzle_thermal,
             comms,
             sensors,
             health,
@@ -632,6 +637,10 @@ impl VehicleSystemsState {
                 landed_contacts: ext.landed_contacts,
             },
         );
+        // 4b. 1D axial transient nozzle thermal model (0 heap allocs)
+        let pc_bar = (self.propulsion.chamber_pressure_bar).max(1.0);
+        let of_ratio = self.config.spec.nominal_of_ratio.max(1.0);
+        self.nozzle_thermal.step(dt_s, inp.main_throttle, pc_bar, of_ratio);
 
         // 5. Pressurization regulation, Cryo stratification / boiloff / PRV, aux tanks, and slosh
         let cg = self.mass_ledger.cg_body_m;

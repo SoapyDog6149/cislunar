@@ -213,6 +213,8 @@ pub struct ReplayVehicleSnapshot {
     pub landed: bool,
     pub impact_speed_mps: f64,
     pub rng_state: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nozzle_temps_k: Option<[f32; crate::systems::NOZZLE_THERMAL_RINGS]>,
 }
 
 impl ReplayVehicleSnapshot {
@@ -241,6 +243,7 @@ impl ReplayVehicleSnapshot {
             landed: false,
             impact_speed_mps: 0.0,
             rng_state: rng_seed ^ 0x9E37_79B9_7F4A_7C15,
+            nozzle_temps_k: None,
         }
     }
 
