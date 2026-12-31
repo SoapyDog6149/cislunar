@@ -153,8 +153,7 @@ fn main() {
     for s in PACKED_SITES {
         // Point LookdevSession site env var so lookdev_site_deg() picks up this curated site!
         unsafe {
-            std::env::set_var("NOVA_LOOKDEV_SITE_LAT", format!("{:.4}", s.lat_deg));
-            std::env::set_var("NOVA_LOOKDEV_SITE_LON", format!("{:.4}", s.lon_deg));
+            std::env::set_var("NOVA_LOOKDEV_SITE", format!("{:.4},{:.4}", s.lat_deg, s.lon_deg));
         }
 
         let (up, east, north) = site_frame(s.lat_deg, s.lon_deg);

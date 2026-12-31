@@ -3293,6 +3293,12 @@ impl LookdevSession {
                 let lat = (p[1] / r).clamp(-1.0, 1.0).asin().to_degrees();
                 let lon = p[2].atan2(p[0]).to_degrees();
                 (lat, lon)
+            } else if let Some(cam) = req.camera_override {
+                let p = if cam.target.length() > 100_000.0 { cam.target } else { cam.eye };
+                let r = p.length().max(1.0);
+                let lat = (p.y / r).clamp(-1.0, 1.0).asin().to_degrees();
+                let lon = p.z.atan2(p.x).to_degrees();
+                (lat, lon)
             } else {
                 lookdev_site_deg()
             };
