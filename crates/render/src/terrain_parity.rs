@@ -31,7 +31,7 @@ mod tests {
     use super::*;
     use bytemuck::{Pod, Zeroable};
     use sim::terrain_eval::{
-        dir_to_global_face_en_wrapped_f32, face_of_f32, face_uv_f32, TerrainEval, DEFAULT_L8_LEVEL,
+        dir_to_global_face_en_wrapped_f32, TerrainEval, DEFAULT_L8_LEVEL,
         DEFAULT_LRU_CAPACITY, HEIGHT_TILE_RAW_BYTES, TILE_DIM, TILE_STORED_DIM,
     };
     use std::path::Path;
@@ -102,12 +102,14 @@ fn eval_bowl_octave_s6(en_m: vec2<f32>, cell_m: f32, seed_off: vec2<f32>, occupa
     let p = en_m / cell_m + seed_off;
     let ip = floor(p);
     let fp = p - ip;
-    let period = max(round(4032.0 / cell_m), 1.0);
+    let per_i = max(i32(round(4032.0 / cell_m)), 1);
+    let ip_i = vec2<i32>(i32(ip.x), i32(ip.y));
     var h_sum = 0.0;
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
-            let cell = ip + vec2<f32>(f32(dx), f32(dy));
-            let wcell = cell - floor(cell / period) * period;
+            let ci = ip_i + vec2<i32>(dx, dy);
+            let wi = ((ci % per_i) + vec2<i32>(per_i)) % per_i;
+            let wcell = vec2<f32>(wi);
             let rnd = hash23_bowl_s6(wcell);
             if (rnd.x > occupancy) { continue; }
             let rnd2 = hash23_bowl_s6(wcell + vec2<f32>(41.3, -27.9));

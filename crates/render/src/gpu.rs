@@ -31,6 +31,50 @@ pub struct GpuContext {
     pub settings: RenderSettings,
     pub backend_used: GraphicsBackend,
     pub bc_supported: bool,
+    pub pipeline_cache: Option<wgpu::PipelineCache>,
+    pub pipeline_cache_path: Option<std::path::PathBuf>,
+    pub pipeline_cache_loaded_bytes: usize,
+}
+
+fn fnv1a64_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+fn resolve_pso_cache_path(info: &wgpu::AdapterInfo) -> Option<std::path::PathBuf> {
+    if std::env::var("CISLUNAR_DISABLE_PSO_CACHE")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return None;
+    }
+    let dir = if let Ok(custom) = std::env::var("CISLUNAR_PSO_CACHE_DIR") {
+        let p = std::path::PathBuf::from(custom);
+        if p.as_os_str().is_empty() { return None; }
+        p
+    } else if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        std::path::PathBuf::from(local).join("cislunar").join("pso_cache")
+    } else if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        std::path::PathBuf::from(xdg).join("cislunar").join("pso_cache")
+    } else if let Ok(home) = std::env::var("HOME") {
+        std::path::PathBuf::from(home).join(".cache").join("cislunar").join("pso_cache")
+    } else {
+        std::env::temp_dir().join("cislunar_pso_cache")
+    };
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    h = fnv1a64_bytes(h, format!("{:?}", info.backend).as_bytes());
+    h = fnv1a64_bytes(h, info.name.as_bytes());
+    h = fnv1a64_bytes(h, info.driver.as_bytes());
+    h = fnv1a64_bytes(h, info.driver_info.as_bytes());
+    h = fnv1a64_bytes(h, &info.vendor.to_le_bytes());
+    h = fnv1a64_bytes(h, &info.device.to_le_bytes());
+    h = fnv1a64_bytes(h, include_str!("shader.wgsl").as_bytes());
+    h = fnv1a64_bytes(h, include_str!("earth.wgsl").as_bytes());
+    h = fnv1a64_bytes(h, env!("CARGO_PKG_VERSION").as_bytes());
+    Some(dir.join(format!("pso_{:?}_{h:016x}.bin", info.backend).to_ascii_lowercase()))
 }
 
 #[cfg(target_os = "windows")]
@@ -196,14 +240,16 @@ impl GpuContext {
         let mut limits = wgpu::Limits::default();
         // Allow up to 16384px 2D atlases (e.g. ring=8 dual-face live toroidal cache) when adapter supports it.
         limits.max_texture_dimension_2d = adapter.limits().max_texture_dimension_2d.min(16384).max(limits.max_texture_dimension_2d);
-        let bc_supported = adapter
-            .features()
-            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
-        let required_features = if bc_supported {
-            wgpu::Features::TEXTURE_COMPRESSION_BC
-        } else {
-            wgpu::Features::empty()
-        };
+        let adapter_features = adapter.features();
+        let bc_supported = adapter_features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let pso_cache_supported = adapter_features.contains(wgpu::Features::PIPELINE_CACHE);
+        let mut required_features = wgpu::Features::empty();
+        if bc_supported {
+            required_features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
+        }
+        if pso_cache_supported {
+            required_features |= wgpu::Features::PIPELINE_CACHE;
+        }
         let desc = wgpu::DeviceDescriptor {
             label: Some("nova-c-im3"),
             required_features,
@@ -227,6 +273,31 @@ impl GpuContext {
             _ => GraphicsBackend::VulkanDebugOnly,
         };
 
+        let pipeline_cache_path = if pso_cache_supported {
+            resolve_pso_cache_path(&info)
+        } else {
+            None
+        };
+        let loaded_bytes = pipeline_cache_path
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .filter(|b| !b.is_empty());
+        let pipeline_cache_loaded_bytes = loaded_bytes.as_ref().map_or(0, |b| b.len());
+        let pipeline_cache = if pso_cache_supported && pipeline_cache_path.is_some() {
+            // SAFETY: Data is validated by the driver/wgpu header; fallback=true ensures
+            // mismatched or corrupt cache blobs safely fall back to fresh compilation.
+            let cache = unsafe {
+                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                    label: Some("cislunar-pso-cache"),
+                    data: loaded_bytes.as_deref(),
+                    fallback: true,
+                })
+            };
+            Some(cache)
+        } else {
+            None
+        };
+
         Ok(Self {
             instance,
             adapter,
@@ -236,7 +307,33 @@ impl GpuContext {
             settings,
             backend_used,
             bc_supported,
+            pipeline_cache,
+            pipeline_cache_path,
+            pipeline_cache_loaded_bytes,
         })
+    }
+
+    /// Persist the wgpu pipeline cache to disk so subsequent DX12/Vulkan launches skip DXC shader compilation.
+    pub fn save_pipeline_cache(&self) {
+        let (Some(cache), Some(path)) = (&self.pipeline_cache, &self.pipeline_cache_path) else {
+            return;
+        };
+        let Some(data) = cache.get_data() else {
+            return;
+        };
+        if data.is_empty() || data.len() == self.pipeline_cache_loaded_bytes {
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, &data).is_ok() {
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::write(path, &data);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
     }
 }
 

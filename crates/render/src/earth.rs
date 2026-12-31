@@ -991,6 +991,24 @@ pub fn build_earth_pass_msaa_hdr(
     sample_count: u32,
     hdr_sample_count: u32,
 ) -> Result<EarthPass, String> {
+    build_earth_pass_msaa_hdr_cached(
+        device, queue, assets_root, color_format, depth_format,
+        uniforms, sample_count, hdr_sample_count, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_earth_pass_msaa_hdr_cached(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    assets_root: &Path,
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+    uniforms: &EarthUniforms,
+    sample_count: u32,
+    hdr_sample_count: u32,
+    pipeline_cache: Option<&wgpu::PipelineCache>,
+) -> Result<EarthPass, String> {
     let bc_ok = device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
     let mut vram_bytes = 0usize;
     let using_dropin_albedo;
@@ -1378,7 +1396,7 @@ pub fn build_earth_pass_msaa_hdr(
             alpha_to_coverage_enabled: false,
         },
         multiview: None,
-        cache: None,
+        cache: pipeline_cache,
     });
 
     // Separate alpha blend for HDR: RGB uses premultiplied alpha anti-aliasing over stars/space,
@@ -1433,7 +1451,7 @@ pub fn build_earth_pass_msaa_hdr(
             alpha_to_coverage_enabled: false,
         },
         multiview: None,
-        cache: None,
+        cache: pipeline_cache,
     });
     let (verts, idx) = billboard_quad();
     let mesh = GpuMesh::upload(device, &verts, &idx);

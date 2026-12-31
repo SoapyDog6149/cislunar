@@ -35,3 +35,7 @@ settings.toml
 # Local benchmark and test run logs (mirrored to Google Drive, never committed)
 /logs/
 phase11_rtx3060_bench/
+
+# Phase 12 deterministic replays & large regional NAC terrain packs
+/replays/
+*.nacpak

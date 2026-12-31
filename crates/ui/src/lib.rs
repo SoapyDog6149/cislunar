@@ -13,6 +13,7 @@ pub mod live_settings;
 pub mod cockpit;
 pub mod map_view;
 pub mod mock;
+pub mod replay_ui;
 pub mod screens;
 pub mod sensor_feed;
 pub mod theme;

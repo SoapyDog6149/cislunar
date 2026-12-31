@@ -113,6 +113,8 @@ pub struct HudState {
     pub map_view: crate::map_view::MapViewState,
     /// Phase 10: Interactive 3D Virtual Cockpit / Switchboard View (C key).
     pub cockpit: crate::cockpit::VirtualCockpitState,
+    /// Phase 12: Deterministic flight replay bar & T-10 s Incident Forensics.
+    pub replay: crate::replay_ui::ReplayUiState,
     /// Phase 11: Interactive Avionics & Bus Schematic + Pin-Level Fault Inspector.
     pub avionics_schematic: crate::avionics_schematic::AvionicsSchematicState,
     /// Phase 6/7: 3D `Hardpoints & Gizmos` debug overlay (defaults `false` on fresh launch; toggle `F8`).
@@ -187,6 +189,7 @@ impl Default for HudState {
             last_mmb_click_t: None,
             map_view: crate::map_view::MapViewState::default(),
             cockpit: crate::cockpit::VirtualCockpitState::default(),
+            replay: crate::replay_ui::ReplayUiState::default(),
             avionics_schematic: crate::avionics_schematic::AvionicsSchematicState::default(),
             show_hardpoint_gizmos: false,
             show_force_torque_vectors: false,
@@ -917,9 +920,16 @@ pub fn show(
         }
     }
 
+    // Phase 12: Replay Bar & T-10 s Incident Forensics strip (when active).
+    if hud.replay.active {
+        let dt_real = ctx.input(|i| i.unstable_dt.clamp(1.0 / 240.0, 0.1)) as f64;
+        hud.replay.tick(dt_real);
+        crate::replay_ui::show_replay_bar(ctx, rect, &mut hud.replay, opacity);
+    }
+
     // Post-crash matte zTheme VEHICLE DESTROYED overlay (when pause modal is closed).
     if !hud.pause_modal_open && flight.sim.phase == sim::pdi_sim::PdiPhase::Crashed {
-        draw_vehicle_destroyed_modal(ctx, rect, flight, opacity, &mut action);
+        draw_vehicle_destroyed_modal(ctx, rect, flight, hud, opacity, &mut action);
     }
 
     if hud.pause_modal_open {
@@ -1006,6 +1016,7 @@ fn draw_vehicle_destroyed_modal(
     ctx: &egui::Context,
     screen: Rect,
     flight: &LiveFlightSession,
+    hud: &mut HudState,
     opacity: f32,
     action: &mut HudAction,
 ) {
@@ -1096,6 +1107,15 @@ fn draw_vehicle_destroyed_modal(
                             *action = HudAction::ReturnToSiteSelect;
                         }
                     });
+                    ui.add_space(3.0);
+                    if ztheme_btn(ui, "Incident Forensics (T-10s)", false, 282.0, 22.0, opacity).clicked() {
+                        let cid = flight
+                            .craft_package
+                            .as_ref()
+                            .map(|p| p.manifest.id.as_str())
+                            .unwrap_or("nova_c_im3");
+                        hud.replay.jump_to_incident_forensics(cid);
+                    }
                 });
         });
 }

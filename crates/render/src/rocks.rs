@@ -1212,6 +1212,27 @@ impl RockRenderer {
         sample_count: u32,
         hdr_sample_count: u32,
     ) -> Self {
+        Self::new_msaa_hdr_cached(
+            device, shader, frame_bgl, tex_bgl, geo_bgl,
+            color_format, depth_format, shadow_format,
+            sample_count, hdr_sample_count, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_msaa_hdr_cached(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        frame_bgl: &wgpu::BindGroupLayout,
+        tex_bgl: &wgpu::BindGroupLayout,
+        geo_bgl: &wgpu::BindGroupLayout,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        shadow_format: wgpu::TextureFormat,
+        sample_count: u32,
+        hdr_sample_count: u32,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let mut cpu_variants = build_basalt_variants();
         cpu_variants.push(build_faceted_rock(4, 0x51A7_0005, [1.05, 0.58, 0.88]));
         cpu_variants.push(build_faceted_rock(5, 0x51A7_0006, [0.92, 0.65, 1.12]));
@@ -1269,7 +1290,7 @@ impl RockRenderer {
                     alpha_to_coverage_enabled: false,
                 },
                 multiview: None,
-                cache: None,
+                cache: pipeline_cache,
             })
         };
 
@@ -1310,7 +1331,7 @@ impl RockRenderer {
             }),
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
-            cache: None,
+            cache: pipeline_cache,
         });
 
         Self {

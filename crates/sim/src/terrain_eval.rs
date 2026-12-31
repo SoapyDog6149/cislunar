@@ -177,14 +177,14 @@ fn eval_bowl_octave_f32(
     let fpx = px - ipx;
     let fpy = py - ipy;
 
-    let period = ((GLOBAL_DETAIL_WRAP_M as f32) / cell_m).round().max(1.0);
+    let period_i = ((GLOBAL_DETAIL_WRAP_M as f32) / cell_m).round().max(1.0) as i32;
+    let ipx_i = ipx as i32;
+    let ipy_i = ipy as i32;
     let mut h_sum = 0.0_f32;
     for dy in -1..=1 {
         for dx in -1..=1 {
-            let cx = ipx + (dx as f32);
-            let cy = ipy + (dy as f32);
-            let wx = cx - (cx / period).floor() * period;
-            let wy = cy - (cy / period).floor() * period;
+            let wx = (ipx_i + dx).rem_euclid(period_i) as f32;
+            let wy = (ipy_i + dy).rem_euclid(period_i) as f32;
             let rnd = hash23_bowl_f32([wx, wy]);
             if rnd[0] > occupancy {
                 continue;

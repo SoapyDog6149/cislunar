@@ -82,6 +82,12 @@ pub struct LiveSimSettings {
     pub selected_craft_id: String,
     #[serde(default)]
     pub show_hardpoint_gizmos: bool,
+    /// Phase 12: Record deterministic .cslrep flight replay.
+    #[serde(default)]
+    pub record_flight: bool,
+    /// Phase 12: Auto-save .cslrep to replays/ on touchdown or crash.
+    #[serde(default = "default_true")]
+    pub auto_save_replay: bool,
     pub windows: BTreeMap<String, FloatingWindowState>,
 }
 
@@ -126,6 +132,8 @@ impl Default for LiveSimSettings {
             realism_preset: sim::systems::RealismPreset::Realistic,
             selected_craft_id: default_selected_craft_id(),
             show_hardpoint_gizmos: false,
+            record_flight: false,
+            auto_save_replay: true,
             windows: BTreeMap::new(),
         }
     }

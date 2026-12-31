@@ -17,3 +17,7 @@ flight-os-ipc = []
 
 [dev-dependencies]
 serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[[bin]]
+name = "cislunar-replay"
+path = "src/bin/cislunar_replay.rs"

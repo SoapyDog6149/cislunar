@@ -184,6 +184,18 @@ impl PostHdrRenderer {
         sample_count: u32,
         out_format: wgpu::TextureFormat,
     ) -> Self {
+        Self::new_cached(device, queue, width, height, sample_count, out_format, None)
+    }
+
+    pub fn new_cached(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        sample_count: u32,
+        out_format: wgpu::TextureFormat,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let (
             hdr_tex,
             hdr_view,
@@ -322,7 +334,7 @@ impl PostHdrRenderer {
             module: &shader,
             entry_point: Some("cs_auto_ev"),
             compilation_options: Default::default(),
-            cache: None,
+            cache: pipeline_cache,
         });
 
         let bloom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -407,7 +419,7 @@ impl PostHdrRenderer {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview: None,
-                cache: None,
+                cache: pipeline_cache,
             })
         };
         let bloom_prefilter_pl = make_bloom_pl("hdr-bloom-prefilter", "fs_bloom_prefilter", false);
@@ -517,7 +529,7 @@ impl PostHdrRenderer {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
-            cache: None,
+            cache: pipeline_cache,
         });
         let comp_bgl_msaa = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("hdr-comp-bgl-msaa"),
@@ -616,7 +628,7 @@ impl PostHdrRenderer {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
-            cache: None,
+            cache: pipeline_cache,
         });
         let comp_u_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("hdr-comp-uniform"),

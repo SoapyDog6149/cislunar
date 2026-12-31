@@ -155,12 +155,14 @@ fn eval_bowl_octave_s6(
     let p = en_m / cell_m + seed_off;
     let ip = floor(p);
     let fp = p - ip;
-    let period = max(round(4032.0 / cell_m), 1.0);
+    let per_i = max(i32(round(4032.0 / cell_m)), 1);
+    let ip_i = vec2<i32>(i32(ip.x), i32(ip.y));
     var h_sum = 0.0;
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
-            let cell = ip + vec2<f32>(f32(dx), f32(dy));
-            let wcell = cell - floor(cell / period) * period;
+            let ci = ip_i + vec2<i32>(dx, dy);
+            let wi = ((ci % per_i) + vec2<i32>(per_i)) % per_i;
+            let wcell = vec2<f32>(wi);
             let rnd = hash23_bowl_s6(wcell);
             if (rnd.x > occupancy) {
                 continue;
@@ -359,12 +361,14 @@ fn eval_bowl_octave_s6_smooth(
     let p = en_m / cell_m + seed_off;
     let ip = floor(p);
     let fp = p - ip;
-    let period = max(round(4032.0 / cell_m), 1.0);
+    let per_i = max(i32(round(4032.0 / cell_m)), 1);
+    let ip_i = vec2<i32>(i32(ip.x), i32(ip.y));
     var h_sum = 0.0;
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
-            let cell = ip + vec2<f32>(f32(dx), f32(dy));
-            let wcell = cell - floor(cell / period) * period;
+            let ci = ip_i + vec2<i32>(dx, dy);
+            let wi = ((ci % per_i) + vec2<i32>(per_i)) % per_i;
+            let wcell = vec2<f32>(wi);
             let rnd = hash23_bowl_s6(wcell);
             if (rnd.x > occupancy) { continue; }
             let rnd2 = hash23_bowl_s6(wcell + vec2<f32>(41.3, -27.9));
@@ -2177,9 +2181,11 @@ fn tor_albedo_aniso(
     let dv = tor_dv_world(face, uv, step);
     let texels_per_m = n_face / (3.14159265 * 0.5 * MOON_RADIUS_M);
     // Clamp derivatives to <= 0.45 texels in atlas UV so hardware aniso never crosses tile apron borders.
+    // geo.params0.w is 0.0 in LLO parity (exp2(0.0) == 1.0, bit-exact) and negative in IVA cockpit for sharper mip selection.
+    let mip_scale = exp2(geo.params0.w);
     let max_grad_px = 0.45;
-    let dx_px = clamp_finite_vec2(vec2<f32>(dot(ddx_cam_rel, du), -dot(ddx_cam_rel, dv)) * texels_per_m, max_grad_px);
-    let dy_px = clamp_finite_vec2(vec2<f32>(dot(ddy_cam_rel, du), -dot(ddy_cam_rel, dv)) * texels_per_m, max_grad_px);
+    let dx_px = clamp_finite_vec2(vec2<f32>(dot(ddx_cam_rel, du), -dot(ddx_cam_rel, dv)) * texels_per_m, max_grad_px) * mip_scale;
+    let dy_px = clamp_finite_vec2(vec2<f32>(dot(ddy_cam_rel, du), -dot(ddy_cam_rel, dv)) * texels_per_m, max_grad_px) * mip_scale;
     return textureSampleGrad(albedo_tex, albedo_samp, atlas_uv, dx_px / dims, dy_px / dims).rgb;
 }
 
@@ -2540,12 +2546,13 @@ fn sample_hex_regolith_layer(
     let r1 = hex_cell_uv_rot(uv, hx.c1);
     let r2 = hex_cell_uv_rot(uv, hx.c2);
 
-    let g0x = vec2<f32>(gx.x * r0.z - gx.y * r0.w, gx.x * r0.w + gx.y * r0.z);
-    let g0y = vec2<f32>(gy.x * r0.z - gy.y * r0.w, gy.x * r0.w + gy.y * r0.z);
-    let g1x = vec2<f32>(gx.x * r1.z - gx.y * r1.w, gx.x * r1.w + gx.y * r1.z);
-    let g1y = vec2<f32>(gy.x * r1.z - gy.y * r1.w, gy.x * r1.w + gy.y * r1.z);
-    let g2x = vec2<f32>(gx.x * r2.z - gx.y * r2.w, gx.x * r2.w + gx.y * r2.z);
-    let g2y = vec2<f32>(gy.x * r2.z - gy.y * r2.w, gy.x * r2.w + gy.y * r2.z);
+    let mip_s = exp2(geo.params0.w);
+    let g0x = vec2<f32>(gx.x * r0.z - gx.y * r0.w, gx.x * r0.w + gx.y * r0.z) * mip_s;
+    let g0y = vec2<f32>(gy.x * r0.z - gy.y * r0.w, gy.x * r0.w + gy.y * r0.z) * mip_s;
+    let g1x = vec2<f32>(gx.x * r1.z - gx.y * r1.w, gx.x * r1.w + gx.y * r1.z) * mip_s;
+    let g1y = vec2<f32>(gy.x * r1.z - gy.y * r1.w, gy.x * r1.w + gy.y * r1.z) * mip_s;
+    let g2x = vec2<f32>(gx.x * r2.z - gx.y * r2.w, gx.x * r2.w + gx.y * r2.z) * mip_s;
+    let g2y = vec2<f32>(gy.x * r2.z - gy.y * r2.w, gy.x * r2.w + gy.y * r2.z) * mip_s;
 
     let p0 = textureSampleGrad(metallic_tex, albedo_samp, r0.xy, g0x, g0y);
     let p1 = textureSampleGrad(metallic_tex, albedo_samp, r1.xy, g1x, g1y);
@@ -2652,12 +2659,13 @@ fn sample_geo_layer_hex(
     let r1 = hex_cell_uv_rot(uv, hx.c1);
     let r2 = hex_cell_uv_rot(uv, hx.c2);
 
-    let g0x = vec2<f32>(gx.x * r0.z - gx.y * r0.w, gx.x * r0.w + gx.y * r0.z);
-    let g0y = vec2<f32>(gy.x * r0.z - gy.y * r0.w, gy.x * r0.w + gy.y * r0.z);
-    let g1x = vec2<f32>(gx.x * r1.z - gx.y * r1.w, gx.x * r1.w + gx.y * r1.z);
-    let g1y = vec2<f32>(gy.x * r1.z - gy.y * r1.w, gy.x * r1.w + gy.y * r1.z);
-    let g2x = vec2<f32>(gx.x * r2.z - gx.y * r2.w, gx.x * r2.w + gx.y * r2.z);
-    let g2y = vec2<f32>(gy.x * r2.z - gy.y * r2.w, gy.x * r2.w + gy.y * r2.z);
+    let mip_s = exp2(geo.params0.w);
+    let g0x = vec2<f32>(gx.x * r0.z - gx.y * r0.w, gx.x * r0.w + gx.y * r0.z) * mip_s;
+    let g0y = vec2<f32>(gy.x * r0.z - gy.y * r0.w, gy.x * r0.w + gy.y * r0.z) * mip_s;
+    let g1x = vec2<f32>(gx.x * r1.z - gx.y * r1.w, gx.x * r1.w + gx.y * r1.z) * mip_s;
+    let g1y = vec2<f32>(gy.x * r1.z - gy.y * r1.w, gy.x * r1.w + gy.y * r1.z) * mip_s;
+    let g2x = vec2<f32>(gx.x * r2.z - gx.y * r2.w, gx.x * r2.w + gx.y * r2.z) * mip_s;
+    let g2y = vec2<f32>(gy.x * r2.z - gy.y * r2.w, gy.x * r2.w + gy.y * r2.z) * mip_s;
 
     let n0_r = textureSampleGrad(geo_normal_arr, geo_detail_samp, r0.xy, layer, g0x, g0y).rg * 2.0 - 1.0;
     let n1_r = textureSampleGrad(geo_normal_arr, geo_detail_samp, r1.xy, layer, g1x, g1y).rg * 2.0 - 1.0;
