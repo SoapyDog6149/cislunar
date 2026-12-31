@@ -1336,29 +1336,30 @@ pub fn procedural_rolses_mesh(deploy_frac: f32) -> crate::mesh::CpuMesh {
         }
     }
 
-    // Housing box (model space) — below HGA, clear of PRV/NDL
-    let housing_c = [0.28_f32, 2.63, 0.62];
-    add_box(&mut verts, &mut indices, housing_c, 0.16, 0.12, 0.18);
-    // Small electronics shelf under housing
-    add_box(&mut verts, &mut indices, [0.28, 2.48, 0.62], 0.18, 0.04, 0.12);
-    // Hold-down collar (visible stowed cue below HGA)
-    add_box(&mut verts, &mut indices, [0.28, 2.74, 0.62], 0.08, 0.04, 0.08);
-
-    // 4 boom roots on housing corners; deploy along directions clearing legs/HGA
+    // Housing box (model space) — below fixed HGA c462, port/aft bay (clear of PRV/NDL)
+    // Slightly proud of the bus so stowed silhouette reads under the HGA.
+    let housing_c = [0.55_f32, 2.55, 0.85];
+    add_box(&mut verts, &mut indices, housing_c, 0.28, 0.18, 0.26);
+    add_box(&mut verts, &mut indices, [0.55, 2.34, 0.85], 0.30, 0.06, 0.18);
+    add_box(&mut verts, &mut indices, [0.55, 2.72, 0.85], 0.14, 0.06, 0.14);
+    // Four roots on housing face toward +X/+Z (camera-facing side of bay)
     let roots: [[f32; 3]; 4] = [
-        [0.34, 2.63, 0.70],
-        [0.34, 2.63, 0.54],
-        [0.22, 2.63, 0.70],
-        [0.22, 2.55, 0.62],
+        [0.75, 2.55, 1.00],
+        [0.75, 2.55, 0.70],
+        [0.40, 2.55, 1.00],
+        [0.40, 2.55, 0.70],
     ];
+    // 4-way fan in the camera-facing half-plane (model +X / +Z) with distinct elevation
+    // so tips do not project on top of each other in three-quarter view.
     let dirs: [[f32; 3]; 4] = [
-        [0.55, -0.15, 0.82],   // out +X/+Z
-        [0.75, -0.20, -0.10],  // out +X
-        [-0.35, -0.15, 0.85],  // out -X/+Z
-        [0.10, -0.95, 0.05],   // down-ish clear of legs laterally
+        [ 0.92,  0.20,  0.35],  // out +X, slight up
+        [ 0.85, -0.15, -0.50],  // out +X/-Z, slight down
+        [ 0.35,  0.25,  0.90],  // out +Z, up
+        [ 0.55, -0.35,  0.75],  // out +Z/+X, down
     ];
-    let boom_len = 0.12 + 2.38 * d; // stowed stub 12 cm → 2.5 m
-    let boom_r = 0.008 + 0.004 * (1.0 - d); // thicker when stowed tape reel look
+    let boom_len = 0.22 + 2.28 * d; // stowed stub 22 cm → 2.5 m
+    // Deployed radius thick enough to read as monopoles (not hairlines) on 1080p
+    let boom_r = 0.022 + 0.014 * (1.0 - d);
     for i in 0..4 {
         let mut dir = dirs[i];
         let dl = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt().max(1e-5);

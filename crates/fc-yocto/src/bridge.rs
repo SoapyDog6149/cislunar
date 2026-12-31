@@ -20,7 +20,7 @@ use crate::fswd::{FswDaemon, YoctoVmConfig};
 use crate::protocol::{
     decode_frame, encode_frame, inject_bitflip, read_frame, write_frame, MsgKind, VBusActuatorCmd,
     VBusBusStatusFrame, VBusFrame, VBusGpioPowerFrame, VBusIioFrame, VBusPeripheralCmd,
-    VBusPeripheralManifest, VBusPowerRail, VBusPwmFrame, VBusSensorFrame,
+    VBusPeripheralManifest, VBusPowerRail, VBusPwmFrame, VBusSensorFrame, VBusStage4TelemFrame,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +135,7 @@ enum BridgeRequest {
         pwm: VBusPwmFrame,
         buses: VBusBusStatusFrame,
     },
+    Stage4Telem(VBusStage4TelemFrame),
     Shutdown,
 }
 
@@ -419,6 +420,23 @@ impl YoctoQemuBridge {
     }
 
     /// Drain autonomous hardware recovery/control commands emitted by `cislunar-fswd` over v2.
+    /// Non-blocking Stage 4 env/RF/NPSH telem (live-inertia path). Never blocks sim step.
+    pub fn try_send_stage4_telem(&self, frame: VBusStage4TelemFrame) -> bool {
+        if let Ok(mut g) = self.shared.lock() {
+            g.pending_frames = g.pending_frames.saturating_add(1);
+        }
+        match self.tx.try_send(BridgeRequest::Stage4Telem(frame)) {
+            Ok(()) => true,
+            Err(_) => {
+                if let Ok(mut g) = self.shared.lock() {
+                    g.pending_frames = g.pending_frames.saturating_sub(1);
+                    g.snap.tx_overruns = g.snap.tx_overruns.saturating_add(1);
+                }
+                false
+            }
+        }
+    }
+
     pub fn drain_peripheral_cmds(&self) -> Vec<VBusPeripheralCmd> {
         if let Ok(mut g) = self.shared.lock() {
             g.outbound_cmds.drain(..).collect()
@@ -683,6 +701,15 @@ fn handle_daemon_frame<W: Write>(frame: VBusFrame, stream: &mut W, daemon: &mut 
             };
             let _ = write_frame(stream, &out);
         }
+        MsgKind::Stage4TelemFrame => {
+            let ack = VBusFrame {
+                kind: MsgKind::Heartbeat,
+                seq: frame.seq,
+                timestamp_ms: frame.timestamp_ms,
+                payload: b"S4".to_vec(),
+            };
+            let _ = write_frame(stream, &ack);
+        }
         _ => {}
     }
 }
@@ -891,6 +918,25 @@ fn run_bridge_io(
                             }
                             continue;
                         }
+                    }
+                }
+                if let Ok(mut g) = shared.lock() {
+                    g.pending_frames = g.pending_frames.saturating_sub(1);
+                }
+            }
+
+            BridgeRequest::Stage4Telem(frame) => {
+                seq = seq.wrapping_add(1);
+                let vf = VBusFrame {
+                    kind: MsgKind::Stage4TelemFrame,
+                    seq,
+                    timestamp_ms: 0,
+                    payload: frame.to_bytes(),
+                };
+                if write_frame(&mut stream, &vf).is_ok() {
+                    let _ = read_frame(&mut stream);
+                    if let Ok(mut g) = shared.lock() {
+                        g.snap.v2_frames_tx = g.snap.v2_frames_tx.saturating_add(1);
                     }
                 }
                 if let Ok(mut g) = shared.lock() {

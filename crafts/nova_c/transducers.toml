@@ -85,3 +85,80 @@ cjc_temp_k = 293.15
 adc_id = "adc_cryo"
 bus_id = "spi_adc"
 rail_id = "rail_3v3_fcc"
+
+
+# Phase 13 Stage 4 — vbus-proto v2 mirrors (chilldown RTD, ullage P, NDL beams, IMU coning)
+[[transducers]]
+id = "pt100_feedline_inlet"
+kind = "pt100"
+source = "feedline_temp_k"
+excitation_a = 0.0025
+dissipation_mw_k = 1.2
+range_min = 60.0
+range_max = 320.0
+adc_id = "adc_cryo"
+bus_id = "spi_adc"
+rail_id = "rail_3v3_fcc"
+
+[[transducers]]
+id = "sg_lox_ullage"
+kind = "strain_gauge_p"
+source = "lox_pressure_bar"
+range_min = 0.0
+range_max = 40.0
+adc_id = "adc_prop"
+bus_id = "spi_adc"
+rail_id = "rail_3v3_fcc"
+
+[[transducers]]
+id = "sg_lch4_ullage"
+kind = "strain_gauge_p"
+source = "lch4_pressure_bar"
+range_min = 0.0
+range_max = 40.0
+adc_id = "adc_prop"
+bus_id = "spi_adc"
+rail_id = "rail_3v3_fcc"
+
+[[transducers]]
+id = "ndl_beam_a"
+kind = "flowmeter"
+source = "ndl_slant_m"
+source_index = 0
+range_min = 0.0
+range_max = 5000.0
+adc_id = "adc_prop"
+bus_id = "can_a"
+rail_id = "rail_5v_avn"
+
+[[transducers]]
+id = "ndl_beam_b"
+kind = "flowmeter"
+source = "ndl_slant_m"
+source_index = 1
+range_min = 0.0
+range_max = 5000.0
+adc_id = "adc_prop"
+bus_id = "can_a"
+rail_id = "rail_5v_avn"
+
+[[transducers]]
+id = "ndl_beam_c"
+kind = "flowmeter"
+source = "ndl_slant_m"
+source_index = 2
+range_min = 0.0
+range_max = 5000.0
+adc_id = "adc_prop"
+bus_id = "can_a"
+rail_id = "rail_5v_avn"
+
+[[transducers]]
+id = "imu_coning_sculling"
+kind = "flowmeter"
+source = "imu_coning_sculling_rad"
+range_min = 0.0
+range_max = 0.01
+adc_id = "adc_prop"
+bus_id = "i2c_housekeeping"
+rail_id = "rail_3v3_fcc"

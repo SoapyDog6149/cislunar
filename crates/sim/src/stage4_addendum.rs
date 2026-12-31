@@ -399,3 +399,39 @@ mod tests {
         assert!(npsh_margin_m(2.0e5, 1.5e5, 1100.0, 1.0e4) > 0.0);
     }
 }
+
+/// Host-side Stage 4 telemetry snapshot (live-inertia path). Serialized onto vbus Stage4TelemFrame.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Stage4TelemState {
+    pub surface_potential_v: f64,
+    pub esd_clamp: bool,
+    pub pol_loss_db: f64,
+    pub fec_ber: f64,
+    pub npsh_margin_m: f64,
+    pub chug_thrust_frac: f64,
+    pub dribble_impulse_ns: f64,
+    pub feedline_temp_k: f64,
+    pub lox_ullage_bar: f64,
+    pub lch4_ullage_bar: f64,
+    pub ndl_slant_m: [f64; 3],
+    pub imu_coning_sculling_rad: f64,
+}
+
+impl Stage4TelemState {
+    pub fn to_vbus_frame(&self) -> fc_yocto::VBusStage4TelemFrame {
+        fc_yocto::VBusStage4TelemFrame {
+            surface_potential_v: self.surface_potential_v,
+            esd_clamp: self.esd_clamp,
+            pol_loss_db: self.pol_loss_db,
+            fec_ber: self.fec_ber,
+            npsh_margin_m: self.npsh_margin_m,
+            chug_thrust_frac: self.chug_thrust_frac,
+            dribble_impulse_ns: self.dribble_impulse_ns,
+            feedline_temp_k: self.feedline_temp_k,
+            lox_ullage_bar: self.lox_ullage_bar,
+            lch4_ullage_bar: self.lch4_ullage_bar,
+            ndl_slant_m: self.ndl_slant_m,
+            imu_coning_sculling_rad: self.imu_coning_sculling_rad,
+        }
+    }
+}

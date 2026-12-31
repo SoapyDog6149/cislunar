@@ -42,6 +42,8 @@ pub enum MsgKind {
     PwmActuatorFrame = 11,
     BusStatusFrame = 12,
     PeripheralCommand = 13,
+    /// Stage 4 env / RF / charging / NPSH telemetry (live-inertia path only).
+    Stage4TelemFrame = 14,
 }
 
 impl MsgKind {
@@ -60,6 +62,7 @@ impl MsgKind {
             11 => Some(Self::PwmActuatorFrame),
             12 => Some(Self::BusStatusFrame),
             13 => Some(Self::PeripheralCommand),
+            14 => Some(Self::Stage4TelemFrame),
             _ => None,
         }
     }
@@ -934,3 +937,73 @@ pub const PHASE_TERMINAL: u8 = 3;
 pub const PHASE_TOUCHDOWN: u8 = 4;
 pub const PHASE_LANDED: u8 = 5;
 pub const PHASE_CRASHED: u8 = 6;
+
+
+/// Stage 4 end-to-end telemetry (surface charging, RF helpers, NPSH/chug/dribble).
+/// Gated on host live-inertia path; legacy \`systems=None\` never emits this frame.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VBusStage4TelemFrame {
+    pub surface_potential_v: f64,
+    pub esd_clamp: bool,
+    pub pol_loss_db: f64,
+    pub fec_ber: f64,
+    pub npsh_margin_m: f64,
+    pub chug_thrust_frac: f64,
+    pub dribble_impulse_ns: f64,
+    pub feedline_temp_k: f64,
+    pub lox_ullage_bar: f64,
+    pub lch4_ullage_bar: f64,
+    pub ndl_slant_m: [f64; 3],
+    pub imu_coning_sculling_rad: f64,
+}
+
+impl VBusStage4TelemFrame {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(120);
+        for v in [
+            self.surface_potential_v,
+            self.pol_loss_db,
+            self.fec_ber,
+            self.npsh_margin_m,
+            self.chug_thrust_frac,
+            self.dribble_impulse_ns,
+            self.feedline_temp_k,
+            self.lox_ullage_bar,
+            self.lch4_ullage_bar,
+            self.ndl_slant_m[0],
+            self.ndl_slant_m[1],
+            self.ndl_slant_m[2],
+            self.imu_coning_sculling_rad,
+        ] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.push(if self.esd_clamp { 1 } else { 0 });
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, FrameError> {
+        if b.len() < 13 * 8 + 1 {
+            return Err(FrameError::DecodePayload("stage4 telem too short".into()));
+        }
+        let mut vals = [0.0_f64; 13];
+        for i in 0..13 {
+            let o = i * 8;
+            vals[i] = f64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        }
+        Ok(Self {
+            surface_potential_v: vals[0],
+            pol_loss_db: vals[1],
+            fec_ber: vals[2],
+            npsh_margin_m: vals[3],
+            chug_thrust_frac: vals[4],
+            dribble_impulse_ns: vals[5],
+            feedline_temp_k: vals[6],
+            lox_ullage_bar: vals[7],
+            lch4_ullage_bar: vals[8],
+            ndl_slant_m: [vals[9], vals[10], vals[11]],
+            imu_coning_sculling_rad: vals[12],
+            esd_clamp: b[13 * 8] != 0,
+        })
+    }
+}
+

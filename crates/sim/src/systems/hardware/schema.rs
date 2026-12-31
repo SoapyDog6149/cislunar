@@ -992,6 +992,12 @@ pub enum PhysicalSignalSource {
     Lch4LiquidFrac,
     BusVoltageV,
     ActuatorAngleRad,
+    /// Chilldown inlet RTD (feedline temperature).
+    FeedlineTempK,
+    /// NDL 3-beam slant range (m); \`source_index\` selects beam 0..2.
+    NdlSlantM,
+    /// IMU coning/sculling accumulator (rad).
+    ImuConingScullingRad,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

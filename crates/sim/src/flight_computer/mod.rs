@@ -393,6 +393,7 @@ impl FlightComputerState {
         craft_id: &str,
         hw_files: Option<&crate::systems::hardware::CraftHardwareFiles>,
         hw: &mut crate::systems::hardware::HardwareGraphState,
+        stage4: Option<&crate::stage4_addendum::Stage4TelemState>,
     ) {
         if self.backend != FlightComputerBackend::YoctoLinux || !hw.enabled {
             return;
@@ -409,6 +410,9 @@ impl FlightComputerState {
             }
             let (iio, gpio, pwm, buses) = crate::systems::hardware::pack_v2_frames(hw);
             let _ = bridge.try_send_v2_peripherals(iio, gpio, pwm, buses);
+            if let Some(s4) = stage4 {
+                let _ = bridge.try_send_stage4_telem(s4.to_vbus_frame());
+            }
             for cmd in bridge.drain_peripheral_cmds() {
                 crate::systems::hardware::apply_v2_command(hw, cmd);
             }

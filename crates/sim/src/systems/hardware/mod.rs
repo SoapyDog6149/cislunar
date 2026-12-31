@@ -78,6 +78,10 @@ pub struct HardwareStepInput {
     pub hat_m: f64,
     pub lateral_accel_m_s2: f64,
     pub vibration_g: f64,
+    pub feedline_temp_k: f64,
+    pub ndl_slant_m: [f64; 3],
+    pub ndl_slant_valid: [bool; 3],
+    pub imu_coning_sculling_rad: f64,
 }
 
 impl Default for HardwareStepInput {
@@ -109,6 +113,10 @@ impl Default for HardwareStepInput {
             hat_m: 15_000.0,
             lateral_accel_m_s2: 0.0,
             vibration_g: 0.05,
+            feedline_temp_k: 225.0,
+            ndl_slant_m: [0.0; 3],
+            ndl_slant_valid: [false; 3],
+            imu_coning_sculling_rad: 0.0,
         }
     }
 }
@@ -358,6 +366,10 @@ impl HardwareGraphState {
                 inp.lch4_liquid_frac,
                 inp.main_bus_v,
                 inp.settled,
+                inp.feedline_temp_k,
+                inp.ndl_slant_m,
+                inp.ndl_slant_valid,
+                inp.imu_coning_sculling_rad,
                 &self.actuators,
                 &self.power,
                 &self.buses,

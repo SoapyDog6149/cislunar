@@ -18,7 +18,7 @@ pub use fswd::{FswDaemon, FswSituationRule};
 pub use protocol::{
     decode_frame, encode_frame, ieee_crc32, inject_bitflip, FrameError, MsgKind, VBusActuatorCmd,
     VBusBusDesc, VBusBusStatus, VBusBusStatusFrame, VBusFrame, VBusGpioPowerFrame, VBusIioDesc,
-    VBusIioFrame, VBusIioSample, VBusPeripheralCmd, VBusPeripheralManifest, VBusPowerRail,
+    VBusIioFrame, VBusIioSample, VBusStage4TelemFrame, VBusPeripheralCmd, VBusPeripheralManifest, VBusPowerRail,
     VBusPwmDesc, VBusPwmFrame, VBusPwmState, VBusPyroDesc, VBusRailDesc, VBusSensorFrame,
     VBusSspcDesc, VBusValveDesc, BUS_PROTO_1553B, BUS_PROTO_CAN, BUS_PROTO_CAN_FD,
     BUS_PROTO_ETH_TSN, BUS_PROTO_I2C, BUS_PROTO_RS422, BUS_PROTO_SPACEWIRE, BUS_PROTO_SPI,

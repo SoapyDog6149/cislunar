@@ -24,6 +24,16 @@ pub struct BusRoutedTelemetry {
     pub lch4_temp_k: f64,
     pub lox_level_wet: bool,
     pub lch4_level_wet: bool,
+    pub has_feedline_temp: bool,
+    pub feedline_temp_k: f64,
+    pub has_lox_ullage_p: bool,
+    pub lox_ullage_bar: f64,
+    pub has_lch4_ullage_p: bool,
+    pub lch4_ullage_bar: f64,
+    pub ndl_slant_m: [f64; 3],
+    pub ndl_slant_valid: [bool; 3],
+    pub has_imu_coning: bool,
+    pub imu_coning_sculling_rad: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -126,6 +136,10 @@ impl TransducersSoa {
         lch4_liquid_frac: f64,
         main_bus_v: f64,
         settled: bool,
+        feedline_temp_k: f64,
+        ndl_slant_m: [f64; 3],
+        ndl_slant_valid: [bool; 3],
+        imu_coning_sculling_rad: f64,
         actuators: &ActuatorsSoa,
         power: &PowerTimingSoa,
         buses: &BusesSoa,
@@ -161,6 +175,16 @@ impl TransducersSoa {
                     let aidx = self.source_index[i] as usize;
                     actuators.encoder_pos_rad.get(aidx).copied().unwrap_or(0.0)
                 }
+                PhysicalSignalSource::FeedlineTempK => feedline_temp_k,
+                PhysicalSignalSource::NdlSlantM => {
+                    let b = self.source_index[i] as usize;
+                    if b < 3 && ndl_slant_valid[b] {
+                        ndl_slant_m[b]
+                    } else {
+                        0.0
+                    }
+                }
+                PhysicalSignalSource::ImuConingScullingRad => imu_coning_sculling_rad,
             };
             self.true_val[i] = phys;
 
@@ -267,6 +291,29 @@ impl TransducersSoa {
                 }
                 PhysicalSignalSource::Lch4LiquidFrac => {
                     telem.lch4_level_wet = self.diode_wet[i];
+                }
+                PhysicalSignalSource::FeedlineTempK => {
+                    telem.has_feedline_temp = true;
+                    telem.feedline_temp_k = routed;
+                }
+                PhysicalSignalSource::LoxPressureBar => {
+                    telem.has_lox_ullage_p = true;
+                    telem.lox_ullage_bar = routed;
+                }
+                PhysicalSignalSource::Lch4PressureBar => {
+                    telem.has_lch4_ullage_p = true;
+                    telem.lch4_ullage_bar = routed;
+                }
+                PhysicalSignalSource::NdlSlantM => {
+                    let b = self.source_index[i] as usize;
+                    if b < 3 {
+                        telem.ndl_slant_m[b] = routed;
+                        telem.ndl_slant_valid[b] = ndl_slant_valid[b] && !self.stale[i];
+                    }
+                }
+                PhysicalSignalSource::ImuConingScullingRad => {
+                    telem.has_imu_coning = true;
+                    telem.imu_coning_sculling_rad = routed;
                 }
                 _ => {}
             }

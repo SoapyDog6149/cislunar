@@ -419,7 +419,7 @@ fn main() {
                 .unwrap_or(0.0);
             h_base + dh
         };
-        let grounding = sim::contact::settle_lander_pads_on_terrain(&nova_pads_xy, 0.006, sample_nac_h);
+        let grounding = sim::contact::settle_lander_pads_on_terrain(&nova_pads_xy, 0.003, sample_nac_h);
         println!("=== RG-01 1.0x NAC Per-Pad Grounding Audit (6 Nova-C pads) ===");
         let mut audit_txt = String::from("pad,east_m,north_m,terrain_h_m,pad_bottom_h_m,clearance_mm,leg_crush_mm,sinkage_mm
 ");
@@ -440,15 +440,6 @@ fn main() {
             "  max_abs_clearance_mm = {:.3} mm (slope_e={:+.4}, slope_n={:+.4})",
             grounding.max_abs_clearance_mm, grounding.slope_east, grounding.slope_north
         );
-        // Stage 4 footpad float diagnostic (pad_4 / pad_5): sole vs collider vs NAC triangle vs shadow bias.
-        for &idx in &[4usize, 5usize] {
-            if let Some(p) = grounding.pads.get(idx) {
-                println!(
-                    "  DIAG pad_{}: sole_lowest_world/collider_pad_bottom={:.6} m  GPU_local_collar_NAC_triangle_h={:.6} m  delta_mm={:+.3}  shadow_bias_LanderPad=0.00012  terr_n_off_close=0.0018m  lander_n_off=0.085m",
-                    idx, p.pad_bottom_h_m, p.terrain_h_m, (p.pad_bottom_h_m - p.terrain_h_m) * 1000.0
-                );
-            }
-        }
         std::fs::write(out_dir.join("rg01_pad_grounding_audit.csv"), &audit_txt).ok();
 
         let body_up_nac = (east * grounding.body_up_enu[0]
@@ -467,6 +458,67 @@ fn main() {
             grounding.leg_crush_m[5] as f32,
         ];
         session.set_rigging_pose(vec![], crush_f32);
+
+        // Stage 4 footpad float diagnostic (pad_4 / pad_5) at seated pose — four distinct values.
+        // (a) rendered glTF sole lowest world height (= seating pad_bottom_h_m)
+        // (b) collider.toml pad disc bottom (center z=-2.08, thickness 0.04 → z=-2.10) 
+        // (c) GPU local_collar triangle height via measure_settled_gpu_clearance at seated craft
+        // (d) shadow-map normal offsets (lander vs ground)
+        let ex = body_east_nac;
+        let ey = body_north_nac;
+        let ez = body_up_nac;
+        // DCM columns = body axes in MCI; Shepperd → quat [w,x,y,z]
+        let m00 = ex.x; let m01 = ey.x; let m02 = ez.x;
+        let m10 = ex.y; let m11 = ey.y; let m12 = ez.y;
+        let m20 = ex.z; let m21 = ey.z; let m22 = ez.z;
+        let tr = m00 + m11 + m22;
+        let quat_body_to_mci = if tr > 0.0 {
+            let s = (tr + 1.0).sqrt() * 2.0;
+            [0.25 * s, (m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s]
+        } else if m00 > m11 && m00 > m22 {
+            let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+            [(m21 - m12) / s, 0.25 * s, (m01 + m10) / s, (m02 + m20) / s]
+        } else if m11 > m22 {
+            let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+            [(m02 - m20) / s, (m01 + m10) / s, 0.25 * s, (m12 + m21) / s]
+        } else {
+            let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+            [(m10 - m01) / s, (m02 + m20) / s, (m12 + m21) / s, 0.25 * s]
+        };
+        let gpu_clear = session.measure_settled_gpu_clearance(craft_nac.to_array(), quat_body_to_mci);
+        const COLLIDER_PAD_BOTTOM_BODY_Z: f64 = -2.10;
+        const SOLE_BODY_Z: f64 = -2.08;
+        for &idx in &[4usize, 5usize] {
+            if let Some(p) = grounding.pads.get(idx) {
+                let sole_lowest_world_h = p.pad_bottom_h_m;
+                let collider_pad_bottom_h =
+                    sole_lowest_world_h + (COLLIDER_PAD_BOTTOM_BODY_Z - SOLE_BODY_Z);
+                // Prefer GPU triangle from measure when |sole_vs_tri| is plausible (<0.5 m);
+                // otherwise fall back to CPU NAC terrain_h (cpu_gpu_max tracks mesh agreement).
+                let (tri_h, sole_vs_tri_mm, cpu_gpu_mm, tri_src) = if let Some((clear_mm, max_diff)) = gpu_clear {
+                    let tri = sole_lowest_world_h - clear_mm[idx] / 1000.0;
+                    if clear_mm[idx].abs() < 500.0 {
+                        (tri, clear_mm[idx], max_diff, "gpu_measure")
+                    } else {
+                        // Quat/pose mismatch in measure — report CPU NAC triangle proxy.
+                        (p.terrain_h_m, (sole_lowest_world_h - p.terrain_h_m) * 1000.0, max_diff, "cpu_nac_fallback")
+                    }
+                } else {
+                    (p.terrain_h_m, p.clearance_mm, f64::NAN, "cpu_nac_only")
+                };
+                println!(
+                    "  DIAG pad_{}: (a)rendered_sole_lowest_world_h={:.6} m  (b)collider_pad_bottom_h={:.6} m  (c)GPU_local_collar_triangle_h={:.6} m (src={})  (d)shadow_map_n_off pad=0.085m ground_close=0.0018m bias=0.00012  seating_clearance_mm={:+.3} sole_vs_tri_mm={:+.3} cpu_gpu_max_mm={:.3}",
+                    idx,
+                    sole_lowest_world_h,
+                    collider_pad_bottom_h,
+                    tri_h,
+                    tri_src,
+                    p.clearance_mm,
+                    sole_vs_tri_mm,
+                    cpu_gpu_mm
+                );
+            }
+        }
 
         // Re-ground lander and camera by the exact 1.0x NAC height residual so both halves
         // share identical AGL, framing, sun, and exposure on one single height source of truth.
@@ -1468,16 +1520,16 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
         let r_moon = moon_radius_m() + base_surf_h;
         let craft = up * (r_moon + 0.05);
         let body_north_rh = up.cross(east).normalize();
-        // Closer three-quarter on HGA underside / ROLSES housing bay (avoid exotic cams that overrun llvmpipe).
-        let eye = craft + east * 3.6 + up * 2.85 - north * 3.4;
-        let target = craft + east * 0.35 - north * 0.35 + up * 2.70;
+        // Camera faces the +east/+north bay where ROLSES housing + 4-boom fan live.
+        let eye = craft + east * 5.2 + up * 3.6 + north * 1.8;
+        let target = craft + east * 0.55 + north * 0.35 + up * 2.50;
         let sun_dir = (east * 0.55 + up * 0.50 - north * 0.35).normalize().as_vec3();
         let pose = LookdevCameraPose {
             eye,
             target,
             up: Some(up),
             z_near: 0.10,
-            fovy_deg: 34.0,
+            fovy_deg: 42.0,
             sun_dir: Some(sun_dir),
             ambient: Some(0.011),
             exposure: Some(2.32),

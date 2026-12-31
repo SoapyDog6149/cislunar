@@ -291,6 +291,9 @@ pub struct VehicleSystemsState {
     pub flight_computer: crate::flight_computer::FlightComputerState,
     #[serde(default)]
     pub hardware: HardwareGraphState,
+    /// Stage 4 env/RF/NPSH telem (live-inertia only; never touched on legacy path).
+    #[serde(default)]
+    pub stage4_telem: crate::stage4_addendum::Stage4TelemState,
 }
 
 fn default_craft_id() -> String {
@@ -353,6 +356,7 @@ impl VehicleSystemsState {
             avionics: AvionicsState::default(),
             flight_computer: crate::flight_computer::FlightComputerState::default(),
             hardware: HardwareGraphState::default(),
+            stage4_telem: crate::stage4_addendum::Stage4TelemState::default(),
         };
         s.recompute_mass_ledger();
         s
@@ -439,6 +443,7 @@ impl VehicleSystemsState {
             avionics,
             flight_computer,
             hardware,
+            stage4_telem: crate::stage4_addendum::Stage4TelemState::default(),
         };
         s.recompute_mass_ledger();
         s
@@ -1078,6 +1083,22 @@ impl VehicleSystemsState {
                 hat_m: inp.alt_agl_m,
                 lateral_accel_m_s2: 0.0,
                 vibration_g: if inp.main_throttle > 0.05 { 1.5 + 2.0 * inp.main_throttle } else { 0.05 },
+                feedline_temp_k: self.propulsion.feedline_temp_k,
+                ndl_slant_m: {
+                    let mut s = [0.0_f64; 3];
+                    for (i, rf) in self.sensors.rangefinders.iter().take(3).enumerate() {
+                        if let Some(r) = rf.slant_range_m { s[i] = r; }
+                    }
+                    s
+                },
+                ndl_slant_valid: {
+                    let mut v = [false; 3];
+                    for (i, rf) in self.sensors.rangefinders.iter().take(3).enumerate() {
+                        v[i] = rf.has_return && rf.slant_range_m.is_some();
+                    }
+                    v
+                },
+                imu_coning_sculling_rad: self.sensors.imu.coning_sculling_accum_rad,
             };
             let hw_out = self.hardware.step(dt_s, &hw_inp);
             if dt_s > 0.0 {
@@ -1151,6 +1172,16 @@ impl VehicleSystemsState {
                 node.temp_k = (node.temp_k + (self.flight_computer.cpu_heat_w * dt_s) / c_j_k).clamp(50.0, 500.0);
             }
         }
+        // cislunar-vbus-proto v2 IIO/GPIO/PWM + Stage4 telem (live-inertia only; legacy untouched).
+        if self.mass_ledger.live_inertia_active && self.hardware.enabled {
+            let s4 = Some(&self.stage4_telem);
+            self.flight_computer.sync_yocto_v2_hardware(
+                &self.craft_id,
+                None,
+                &mut self.hardware,
+                s4,
+            );
+        }
 
         // Jet-damping torque from VR900 mass ejection (live CG).
         let mut jet_tau = [0.0_f64; 3];
@@ -1216,6 +1247,45 @@ impl VehicleSystemsState {
             );
             srp_f = f;
             srp_tau = tau;
+            // Stage 4 env/RF/NPSH/chug/dribble telem — gated off legacy (live_inertia only).
+            let sun_elev = sun_dir_body[2].asin().to_degrees();
+            let (surf_v, esd) = crate::stage4_addendum::surface_charging_rolses(
+                sun_elev,
+                false,
+                sun_elev.abs() < 5.0,
+            );
+            let pol = crate::stage4_addendum::polarization_mismatch_loss_db(
+                false, false, inp.omega_body[2] * 0.1,
+            );
+            let fec = crate::stage4_addendum::ccsds_fec_ber(self.comms.snr_db, 4.5);
+            let ullage_pa = self.propulsion.lox.pressure_bar.max(0.0) * 1.0e5;
+            let npsh = crate::stage4_addendum::npsh_margin_m(ullage_pa, 1.0e5, 1140.0, 1.5e4);
+            let chug = crate::stage4_addendum::chugging_thrust_fraction(
+                inp.main_throttle, self.met_s, true,
+            );
+            let dribble = if inp.main_throttle < 0.02 && self.propulsion.engine_was_lit {
+                crate::stage4_addendum::meco_dribble_impulse_ns(0.35, 1100.0, 3100.0)
+            } else {
+                0.0
+            };
+            let mut ndl = [0.0_f64; 3];
+            for (i, rf) in self.sensors.rangefinders.iter().take(3).enumerate() {
+                if let Some(r) = rf.slant_range_m { ndl[i] = r; }
+            }
+            self.stage4_telem = crate::stage4_addendum::Stage4TelemState {
+                surface_potential_v: surf_v,
+                esd_clamp: esd,
+                pol_loss_db: pol,
+                fec_ber: fec,
+                npsh_margin_m: npsh,
+                chug_thrust_frac: chug,
+                dribble_impulse_ns: dribble,
+                feedline_temp_k: self.propulsion.feedline_temp_k,
+                lox_ullage_bar: self.propulsion.lox.pressure_bar,
+                lch4_ullage_bar: self.propulsion.lch4.pressure_bar,
+                ndl_slant_m: ndl,
+                imu_coning_sculling_rad: self.sensors.imu.coning_sculling_accum_rad,
+            };
         }
 
         VehicleSystemsStepOutput {
