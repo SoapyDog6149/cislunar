@@ -4,7 +4,7 @@
 .DESCRIPTION
     Runs:
       1. Builds release assets-tooling, render, and ui binaries (incl. inspect_craft.exe, import_cea.exe & phase7_captures.exe)
-      2. Audits `crafts/nova_c_im3` hardpoints, 12-deg RCS exhaust self-impingement (0 hits, full 6-DOF), and PV panel inventory
+      2. Audits `crafts/nova_c` hardpoints, 12-deg RCS exhaust self-impingement (0 hits, full 6-DOF), and PV panel inventory
       3. DX12 LLO bit-exact pixel parity (0 / 921,600, max_abs=0) vs d1110a5 / 2c4b2b6 / 7c57642 / 6d8294b baseline
       4. Phase 7 1920x1080 (125% DPI) captures (VR900 0 deg & +5.5 deg TVC bell close-ups, clean F8-off launch,
          F8 outward-only RCS gizmos, Mission Config UTC + Artemis II preset, Artemis II Earth disc + DSN Popup +
@@ -42,7 +42,7 @@ cargo build --release -p render --bin lookdev_frame --bin lookdev_descent_live
 cargo build --release -p ui --bin cislunar-ui-preview --bin phase7_captures
 
 Write-Host "=== [2/5] Validating hardpoints, outward-only RCS self-impingement & PV inventory ===" -ForegroundColor Cyan
-& .\target\release\inspect_craft.exe --model assets\lander\model.gltf --hardpoints crafts\nova_c_im3\hardpoints.toml --validate --audit-rcs-pv 2>&1 | Tee-Object -FilePath (Join-Path $OutDir "rcs_pv_audit.log")
+& .\target\release\inspect_craft.exe --model crafts\nova_c\model\model.gltf --hardpoints crafts\nova_c\hardpoints.toml --validate --audit-rcs-pv 2>&1 | Tee-Object -FilePath (Join-Path $OutDir "rcs_pv_audit.log")
 
 Write-Host "=== [3/5] DX12 LLO bit-exact parity (vs d1110a5 / 2c4b2b6 / 7c57642 / 6d8294b baseline) ===" -ForegroundColor Cyan
 $lloOut = Join-Path $OutDir "rtx3060_dx12_llo.png"

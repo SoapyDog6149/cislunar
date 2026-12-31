@@ -1,0 +1,91 @@
+# Kinematic tree & live actuator-to-joint rigging for Apollo LM Block II.
+
+[[joints]]
+id = "dps_gimbal_p"
+label = "DPS Engine Pitch Gimbal"
+kind = "revolute"
+gltf_nodes = ["dps_bell"]
+pivot_model = [0.0, 0.95, 0.0]
+axis = [1.0, 0.0, 0.0]
+min_limit = -0.105
+max_limit = 0.105
+home_value = 0.0
+actuator_id = "dps_gimbal_p"
+detach_debris_group = "dps_bell"
+
+[[joints]]
+id = "hga_az"
+label = "S-Band HGA Azimuth"
+kind = "revolute"
+gltf_nodes = ["hga_dish"]
+pivot_model = [0.75, 3.25, 0.55]
+axis = [0.0, 1.0, 0.0]
+min_limit = -2.80
+max_limit = 2.80
+home_value = 0.0
+detach_debris_group = "hga_dish"
+
+[[joints]]
+id = "hga_el"
+label = "S-Band HGA Elevation"
+kind = "revolute"
+parent_joint = "hga_az"
+gltf_nodes = ["hga_dish"]
+pivot_model = [0.75, 3.25, 0.55]
+axis = [1.0, 0.0, 0.0]
+min_limit = -0.52
+max_limit = 1.45
+home_value = 0.0
+detach_debris_group = "hga_dish"
+
+[[joints]]
+id = "leg_0_strut"
+label = "LM Gear 0 Honeycomb Crush Strut"
+kind = "telescoping_leg"
+gltf_nodes = ["leg_0_strut"]
+pivot_model = [2.10, 0.0, 0.0]
+axis = [0.0, 1.0, 0.0]
+min_limit = 0.0
+max_limit = 0.32
+home_value = 0.0
+leg_index = 0
+detach_debris_group = "leg_0"
+
+[[joints]]
+id = "leg_1_strut"
+label = "LM Gear 1 Honeycomb Crush Strut"
+kind = "telescoping_leg"
+gltf_nodes = ["leg_1_strut"]
+pivot_model = [0.0, 0.0, 2.10]
+axis = [0.0, 1.0, 0.0]
+min_limit = 0.0
+max_limit = 0.32
+home_value = 0.0
+leg_index = 1
+detach_debris_group = "leg_1"
+
+[[joints]]
+id = "leg_2_strut"
+label = "LM Gear 2 Honeycomb Crush Strut"
+kind = "telescoping_leg"
+gltf_nodes = ["leg_2_strut"]
+pivot_model = [-2.10, 0.0, 0.0]
+axis = [0.0, 1.0, 0.0]
+min_limit = 0.0
+max_limit = 0.32
+home_value = 0.0
+leg_index = 2
+detach_debris_group = "leg_2"
+
+[[joints]]
+id = "leg_3_strut"
+label = "LM Gear 3 Honeycomb Crush Strut"
+kind = "telescoping_leg"
+gltf_nodes = ["leg_3_strut"]
+pivot_model = [0.0, 0.0, -2.10]
+axis = [0.0, 1.0, 0.0]
+min_limit = 0.0
+max_limit = 0.32
+home_value = 0.0
+leg_index = 3
+detach_debris_group = "leg_3"

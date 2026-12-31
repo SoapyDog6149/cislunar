@@ -365,12 +365,12 @@ fn main() {
     let mut live_settings = LiveSimSettings::default();
     live_settings.quality_tier = QualityTier::High;
     live_settings.realism_preset = RealismPreset::Realistic;
-    live_settings.selected_craft_id = "nova_c_im3".to_owned();
+    live_settings.selected_craft_id = "nova_c".to_owned();
 
     let mut loader = RealScenarioLoader::default();
     loader.start_with_craft_and_realism(
         &scenario,
-        "nova_c_im3",
+        "nova_c",
         QualityTier::High,
         RealismPreset::Realistic,
         phys_w,
@@ -707,7 +707,7 @@ fn main() {
     live_settings.windows.remove("craft_info");
     live_settings.windows.remove("flight_computer");
 
-    // Restore nova_c_im3
+    // Restore nova_c
     if let (Some(dst), Some(src)) = (flight.sim.vehicle_systems_mut(), saved_sys) {
         *dst = src;
     }

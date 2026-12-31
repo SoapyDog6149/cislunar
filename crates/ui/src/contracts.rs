@@ -110,7 +110,7 @@ impl Default for InputSettings {
     }
 }
 
-/// Manifest-driven vehicle definition (e.g., Nova-C IM-3 as vehicle #1).
+/// Manifest-driven vehicle definition (e.g., Nova-C as vehicle #1).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VehicleManifest {
     pub id: String,

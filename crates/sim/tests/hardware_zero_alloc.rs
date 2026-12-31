@@ -46,7 +46,7 @@ fn hardware_step_is_strictly_zero_alloc_and_under_budget_all_crafts() {
         .unwrap()
         .join("crafts");
 
-    let crafts = ["nova_c_im3", "nova_c_im3_yocto", "apollo_lm_block2", "_test_probe"];
+    let crafts = ["nova_c", "nova_c_yocto", "apollo_lm_block2", "_test_probe"];
     let inp = HardwareStepInput::default();
 
     for cid in crafts {

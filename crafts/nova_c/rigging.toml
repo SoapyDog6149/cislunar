@@ -1,0 +1,128 @@
+# Kinematic tree & live actuator-to-joint rigging for Nova-C.
+# Coordinates are in glTF model space (+Y up, footpad soles at Y = 0.0).
+# Note: Per FCC SAT-LOA-20210423-00055 Table 1, Nova-C's S-band HGA (c462) and 4x hemispheric LGAs
+# are fixed body-mounted (non-steerable), so no HGA gimbal joint is rigged here.
+
+[[joints]]
+id = "vr900_tvc_pitch"
+label = "VR900 Main Engine TVC Pitch"
+kind = "revolute"
+gltf_nodes = ["__engine_bell__"]
+pivot_model = [0.0, 1.055, 0.031]
+axis = [1.0, 0.0, 0.0]
+min_limit = -0.096
+max_limit = 0.096
+home_value = 0.0
+actuator_id = "tvc_pitch"
+detach_debris_group = "vr900_bell"
+
+[[joints]]
+id = "vr900_tvc_yaw"
+label = "VR900 Main Engine TVC Yaw"
+kind = "revolute"
+parent_joint = "vr900_tvc_pitch"
+gltf_nodes = ["__engine_bell__"]
+pivot_model = [0.0, 1.055, 0.031]
+axis = [0.0, 0.0, 1.0]
+min_limit = -0.096
+max_limit = 0.096
+home_value = 0.0
+actuator_id = "tvc_yaw"
+detach_debris_group = "vr900_bell"
+
+[[joints]]
+id = "louver_rad"
+label = "Avionics Bay Radiator Louver"
+kind = "revolute"
+gltf_nodes = ["M-1_A_M-1_A_0"]
+region_bounds = [0.42, 2.35, -0.45, 0.92, 2.95, 0.45]
+pivot_model = [0.68, 2.65, 0.0]
+axis = [0.0, 0.0, 1.0]
+min_limit = 0.0
+max_limit = 1.5708
+home_value = 0.0
+actuator_id = "louver_rad"
+
+[[joints]]
+id = "leg_0_strut"
+label = "Landing Leg 0 Crush-Core Strut"
+kind = "telescoping_leg"
+gltf_nodes = ["M-1_A_M-1_A_0"]
+region_bounds = [0.42, -0.05, -0.68, 2.30, 1.55, 0.62]
+pivot_model = [1.45, 0.0, -0.03]
+axis = [0.0, 1.0, 0.0]
+min_limit = 0.0
+max_limit = 0.25
+home_value = 0.0
+leg_index = 0
+detach_debris_group = "leg_0"
+
+[[joints]]
+id = "leg_1_strut"
+label = "Landing Leg 1 Crush-Core Strut"
+kind = "telescoping_leg"
+gltf_nodes = ["M-1_A_M-1_A_0"]
+region_bounds = [0.15, -0.05, -2.20, 1.90, 1.55, -0.40]
+pivot_model = [0.74, 0.0, -1.28]
+axis = [0.0, 1.0, 0.0]
+min_limit = 0.0
+max_limit = 0.25
+home_value = 0.0
+leg_index = 1
+detach_debris_group = "leg_1"
+
+[[joints]]
+id = "leg_2_strut"
+label = "Landing Leg 2 Crush-Core Strut"
+kind = "telescoping_leg"
+gltf_nodes = ["M-1_A_M-1_A_0"]
+region_bounds = [-1.90, -0.05, -2.20, -0.15, 1.55, -0.40]
+pivot_model = [-0.74, 0.0, -1.28]
+axis = [0.0, 1.0, 0.0]
+min_limit = 0.0
+max_limit = 0.25
+home_value = 0.0
+leg_index = 2
+detach_debris_group = "leg_2"
+
+[[joints]]
+id = "leg_3_strut"
+label = "Landing Leg 3 Crush-Core Strut"
+kind = "telescoping_leg"
+gltf_nodes = ["M-1_A_M-1_A_0"]
+region_bounds = [-2.30, -0.05, -0.68, -0.42, 1.55, 0.62]
+pivot_model = [-1.45, 0.0, -0.03]
+axis = [0.0, 1.0, 0.0]
+min_limit = 0.0
+max_limit = 0.25
+home_value = 0.0
+leg_index = 3
+detach_debris_group = "leg_3"
+
+[[joints]]
+id = "leg_4_strut"
+label = "Landing Leg 4 Crush-Core Strut"
+kind = "telescoping_leg"
+gltf_nodes = ["M-1_A_M-1_A_0"]
+region_bounds = [-1.90, -0.05, 0.40, -0.15, 1.55, 2.20]
+pivot_model = [-0.74, 0.0, 1.24]
+axis = [0.0, 1.0, 0.0]
+min_limit = 0.0
+max_limit = 0.25
+home_value = 0.0
+leg_index = 4
+detach_debris_group = "leg_4"
+
+[[joints]]
+id = "leg_5_strut"
+label = "Landing Leg 5 Crush-Core Strut"
+kind = "telescoping_leg"
+gltf_nodes = ["M-1_A_M-1_A_0"]
+region_bounds = [0.15, -0.05, 0.40, 1.90, 1.55, 2.20]
+pivot_model = [0.74, 0.0, 1.24]
+axis = [0.0, 1.0, 0.0]
+min_limit = 0.0
+max_limit = 0.25
+home_value = 0.0
+leg_index = 5
+detach_debris_group = "leg_5"

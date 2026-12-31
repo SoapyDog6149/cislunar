@@ -96,7 +96,7 @@ fn default_true() -> bool {
 }
 
 fn default_selected_craft_id() -> String {
-    "nova_c_im3".to_owned()
+    "nova_c".to_owned()
 }
 
 impl Default for LiveSimSettings {
@@ -227,6 +227,11 @@ impl LiveSimSettings {
             d if d < 20 => 8,
             _ => 20,
         };
+        if s.selected_craft_id.trim().is_empty() {
+            s.selected_craft_id = "nova_c".to_owned();
+        } else {
+            s.selected_craft_id = sim::craft::migrate_craft_id(&s.selected_craft_id).to_owned();
+        }
         s
     }
 }
@@ -243,7 +248,7 @@ mod tests {
         s.clock_default_utc = true;
         s.invert_y = true;
         s.realism_preset = sim::systems::RealismPreset::Standard;
-        s.selected_craft_id = "nova_c_im3".to_owned();
+        s.selected_craft_id = "nova_c".to_owned();
         s.show_hardpoint_gizmos = true;
         s.windows.insert(
             "delta_v".into(),
@@ -282,5 +287,23 @@ mod tests {
         assert_eq!(s, decoded);
         let path_str = LiveSimSettings::config_path().to_string_lossy().to_lowercase();
         assert!(path_str.contains("cislunar") && path_str.ends_with("config.toml"));
+    }
+}
+
+#[cfg(test)]
+mod stage1_craft_migration_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_craft_ids_migrate_cleanly_on_load() {
+        let tmp = std::env::temp_dir().join(format!("cislunar_cfg_mig_{}.toml", std::process::id()));
+        std::fs::write(&tmp, "selected_craft_id = \"nova_c_im3\"\n").unwrap();
+        let loaded = LiveSimSettings::load_from_path(&tmp);
+        assert_eq!(loaded.selected_craft_id, "nova_c");
+
+        std::fs::write(&tmp, "selected_craft_id = \"nova_c_im3_yocto\"\n").unwrap();
+        let loaded_y = LiveSimSettings::load_from_path(&tmp);
+        assert_eq!(loaded_y.selected_craft_id, "nova_c_yocto");
+        let _ = std::fs::remove_file(&tmp);
     }
 }

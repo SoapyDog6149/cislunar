@@ -2418,8 +2418,8 @@ mod phase9_occlusion_tests {
     #[test]
     fn phase9_occluded_picking_blocks_engine_from_zenith_and_picks_from_nadir() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let im3_dir = manifest_dir.join("../../crafts/nova_c_im3");
-        let pkg = CraftPackage::load_from_dir(&im3_dir).expect("load nova_c_im3");
+        let im3_dir = manifest_dir.join("../../crafts/nova_c");
+        let pkg = CraftPackage::load_from_dir(&im3_dir).expect("load nova_c");
 
         // 1. Ray from +Z zenith aiming straight through the solid bus toward vr900_engine [0, 0.031, -1.435]
         let pick_zenith = pick_hardpoint([0.0, 0.031, 6.0], [0.0, 0.0, -1.0], &pkg.hardpoints, false);

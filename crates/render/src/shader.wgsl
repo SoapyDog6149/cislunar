@@ -1,4 +1,4 @@
-// Nova-C IM-3 look-dev shader (Phase 3 lighting / shading / plume pass).
+// Nova-C look-dev shader (Phase 3 lighting / shading / plume pass).
 // Camera-relative f32 positions; reversed-Z depth (clear 0, GreaterEqual).
 // Linear HDR lighting, then restrained filmic tonemap into an sRGB target.
 // Lander PBR: foil-safe dark met gate + white diffuse + cell toe; no dielectric expand.

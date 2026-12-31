@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 
 use assets_tooling::{format_diff_table, GltfMeshAnalysis};
-use sim::craft::HardpointsFile;
+use sim::craft::{CraftPackage, CraftRegistry, HardpointsFile};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let mut craft_id: Option<String> = None;
     let mut gltf_path: Option<PathBuf> = None;
     let mut hp_path: Option<PathBuf> = None;
     let mut sys_path: Option<PathBuf> = None;
@@ -18,7 +19,13 @@ fn main() {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--gltf" => {
+            "--craft" => {
+                i += 1;
+                if let Some(c) = args.get(i) {
+                    craft_id = Some(c.clone());
+                }
+            }
+            "--gltf" | "--model" => {
                 i += 1;
                 if let Some(p) = args.get(i) {
                     gltf_path = Some(PathBuf::from(p));
@@ -54,15 +61,47 @@ fn main() {
             }
             other => {
                 eprintln!("Unknown argument: {other}");
-                eprintln!("Usage: inspect_craft --gltf <path> [--hardpoints <path>] [--systems <path>] [--dump-components] [--validate] [--diff-table] [--audit-rcs-pv]");
+                eprintln!("Usage: inspect_craft (--craft <id> | --gltf <path>) [--hardpoints <path>] [--systems <path>] [--dump-components] [--validate] [--diff-table] [--audit-rcs-pv]");
                 std::process::exit(2);
             }
         }
         i += 1;
     }
 
+    let mut craft_pkg: Option<CraftPackage> = None;
+    if let Some(ref cid) = craft_id {
+        let reg = CraftRegistry::discover_default().unwrap_or_else(|e| {
+            eprintln!("ERROR discovering crafts/: {e}");
+            std::process::exit(1);
+        });
+        let pkg = reg.get(cid).unwrap_or_else(|| {
+            eprintln!("ERROR: unknown craft '{cid}'");
+            std::process::exit(1);
+        });
+        println!(
+            "Craft '{}' ({}) | model_dir={} | model={} | materials={} | rigging_joints={} | debris_groups={}",
+            pkg.manifest.id,
+            pkg.manifest.display_name,
+            pkg.model_dir_abs.display(),
+            pkg.model_abs.display(),
+            pkg.model_config.materials.len(),
+            pkg.rigging.joints.len(),
+            pkg.manifest.debris_groups.len(),
+        );
+        if gltf_path.is_none() {
+            gltf_path = Some(pkg.model_abs.clone());
+        }
+        if hp_path.is_none() {
+            let local = pkg.dir.join("hardpoints.toml");
+            if local.is_file() {
+                hp_path = Some(local);
+            }
+        }
+        craft_pkg = Some(pkg.clone());
+    }
+
     let gltf_path = gltf_path.unwrap_or_else(|| {
-        eprintln!("Missing --gltf <path>");
+        eprintln!("Missing --craft <id> or --gltf <path>");
         std::process::exit(2);
     });
 
@@ -116,24 +155,24 @@ fn main() {
         }
     }
 
-    if let Some(ref hp_path) = hp_path {
-        let raw = match std::fs::read_to_string(hp_path) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("ERROR reading {}: {e}", hp_path.display());
-                std::process::exit(1);
-            }
-        };
-        let hp: HardpointsFile = match toml::from_str(&raw) {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("ERROR parsing {}: {e}", hp_path.display());
-                std::process::exit(1);
-            }
-        };
+    let hp_opt: Option<HardpointsFile> = if let Some(ref pkg) = craft_pkg {
+        Some(pkg.hardpoints.clone())
+    } else if let Some(ref hp_path) = hp_path {
+        let raw = std::fs::read_to_string(hp_path).unwrap_or_else(|e| {
+            eprintln!("ERROR reading {}: {e}", hp_path.display());
+            std::process::exit(1);
+        });
+        Some(toml::from_str(&raw).unwrap_or_else(|e| {
+            eprintln!("ERROR parsing {}: {e}", hp_path.display());
+            std::process::exit(1);
+        }))
+    } else {
+        None
+    };
 
+    if let Some(ref hp) = hp_opt {
         if validate {
-            let report = analysis.validate_hardpoints(&hp);
+            let report = analysis.validate_hardpoints(hp);
             println!(
                 "\nValidation: checked={} max_ext_dist={:.3}m errors={} warnings={}",
                 report.checked_count,
@@ -147,29 +186,72 @@ fn main() {
             for e in &report.errors {
                 println!("  ERR:  {e}");
             }
+            if let Some(ref pkg) = craft_pkg {
+                // Validate model.toml textures and rigging.toml joint nodes against glTF
+                let mut pkg_errs = 0usize;
+                for mat in &pkg.model_config.materials {
+                    for (label, tex) in [
+                        ("albedo", mat.albedo_texture.as_deref()),
+                        ("metallic", mat.metallic_texture.as_deref()),
+                        ("roughness", mat.roughness_texture.as_deref()),
+                        ("normal", mat.normal_texture.as_deref()),
+                    ] {
+                        if let Some(rel) = tex {
+                            let resolved = pkg.resolve_model_asset(rel);
+                            if !resolved.is_file() {
+                                println!("  ERR:  model.toml material '{}' missing {} texture: {}", mat.name, label, resolved.display());
+                                pkg_errs += 1;
+                            }
+                        }
+                    }
+                }
+                for j in &pkg.rigging.joints {
+                    for gn in &j.gltf_nodes {
+                        if gn != "__engine_bell__" && !analysis.node_names.iter().any(|n| n == gn) {
+                            println!("  ERR:  rigging.toml joint '{}' references unknown glTF node '{}'", j.id, gn);
+                            pkg_errs += 1;
+                        }
+                    }
+                }
+                println!(
+                    "Package Audit: craft={} materials={} rigging_joints={} pkg_errors={}",
+                    pkg.manifest.id,
+                    pkg.model_config.materials.len(),
+                    pkg.rigging.joints.len(),
+                    pkg_errs,
+                );
+                if pkg_errs > 0 {
+                    std::process::exit(1);
+                }
+            }
             if !report.is_ok() {
                 std::process::exit(1);
             }
         }
 
         if diff_table {
-            println!("\n{}", format_diff_table(&hp));
+            println!("\n{}", format_diff_table(hp));
         }
 
         if audit_rcs_pv {
-            let sp = sys_path
-                .clone()
-                .or_else(|| hp_path.parent().map(|d| d.join("systems.toml")))
-                .unwrap_or_else(|| PathBuf::from("systems.toml"));
-            let sraw = std::fs::read_to_string(&sp).unwrap_or_else(|e| {
-                eprintln!("ERROR reading {}: {e}", sp.display());
-                std::process::exit(1);
-            });
-            let sys_file: sim::craft::SystemsFile = toml::from_str(&sraw).unwrap_or_else(|e| {
-                eprintln!("ERROR parsing {}: {e}", sp.display());
-                std::process::exit(1);
-            });
-            let rpt = analysis.audit_rcs_impingement_and_pv(&sys_file, &hp, 2.08, [0.0, 0.0, 0.65]);
+            let sys_file: sim::craft::SystemsFile = if let Some(ref pkg) = craft_pkg {
+                pkg.systems.clone()
+            } else {
+                let sp = sys_path
+                    .clone()
+                    .or_else(|| hp_path.as_ref().and_then(|p| p.parent().map(|d| d.join("systems.toml"))))
+                    .unwrap_or_else(|| PathBuf::from("systems.toml"));
+                let sraw = std::fs::read_to_string(&sp).unwrap_or_else(|e| {
+                    eprintln!("ERROR reading {}: {e}", sp.display());
+                    std::process::exit(1);
+                });
+                toml::from_str(&sraw).unwrap_or_else(|e| {
+                    eprintln!("ERROR parsing {}: {e}", sp.display());
+                    std::process::exit(1);
+                })
+            };
+            let body_origin_y = craft_pkg.as_ref().map(|p| p.manifest.body_origin_y_m).unwrap_or(2.08);
+            let rpt = analysis.audit_rcs_impingement_and_pv(&sys_file, hp, body_origin_y, [0.0, 0.0, 0.65]);
             println!(
                 "\nRCS 12° Cone Self-Impingement Audit: nozzles={} hits={} full_6dof={}",
                 rpt.nozzle_count,

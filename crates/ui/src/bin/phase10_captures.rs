@@ -473,12 +473,12 @@ fn main() {
     live_settings.hud_scale = 1.0;
     live_settings.glass_opacity = 0.90;
     live_settings.realism_preset = RealismPreset::Realistic;
-    live_settings.selected_craft_id = "nova_c_im3".to_owned();
+    live_settings.selected_craft_id = "nova_c".to_owned();
 
     let mut loader = RealScenarioLoader::default();
     loader.start_with_craft_and_realism(
         &scenario,
-        "nova_c_im3",
+        "nova_c",
         QualityTier::High,
         RealismPreset::Realistic,
         phys_w,
@@ -634,7 +634,7 @@ fn main() {
 
     // ── Shot 3b: Yocto Serial Console (<user>@<host>, EKF, EDAC, fswctl reload) ────────
     {
-        let yocto_pkg = reg.get("nova_c_im3_yocto").expect("nova_c_im3_yocto").clone();
+        let yocto_pkg = reg.get("nova_c_yocto").expect("nova_c_yocto").clone();
         flight.craft_package = Some(yocto_pkg.clone());
         flight.sim.enable_craft_package(&yocto_pkg, RealismPreset::Realistic, true, true);
         if let Some(sys) = flight.sim.vehicle_systems_mut() {
@@ -664,7 +664,7 @@ fn main() {
 
     // ── Shot 4: Light-Time Cmd Queue + Bus A/B 2-RC Sag + Stratified Cryo + PAUSED / 4x ──
     {
-        let nova_pkg = reg.get("nova_c_im3").expect("nova_c_im3").clone();
+        let nova_pkg = reg.get("nova_c").expect("nova_c").clone();
         flight.craft_package = Some(nova_pkg.clone());
         flight.sim.enable_craft_package(&nova_pkg, RealismPreset::Realistic, true, true);
         let t_now = flight.current_telem().t_s;

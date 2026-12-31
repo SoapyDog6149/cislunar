@@ -1,6 +1,6 @@
 //! Headless multi-threaded Monte Carlo landing-ellipse dispersal CLI (`mc_dispersal`).
 //! Usage:
-//!   cargo run --release -p ui --bin mc_dispersal -- -n 1000 --seed 20261001 --craft nova_c_im3 --site "Reiner Gamma" --out-dir /tmp/mc_out
+//!   cargo run --release -p ui --bin mc_dispersal -- -n 1000 --seed 20261001 --craft nova_c --site "Reiner Gamma" --out-dir /tmp/mc_out
 
 use sim::monte_carlo::{records_to_csv, run_monte_carlo, MonteCarloConfig};
 use std::path::PathBuf;

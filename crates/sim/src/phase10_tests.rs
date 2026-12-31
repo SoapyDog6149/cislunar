@@ -230,14 +230,14 @@ fn phase10_two_zone_cryo_2rc_battery_and_bekker_wong() {
     v.set_commanded_open(false);
     v.step_actuation(0.05, 95.0); // cryogenic cold sluggishness
     assert!(v.position > 0.0 && v.position < 1.0, "expected partial travel, pos={}", v.position);
-    let press = PressurizationSystem::from_spec(&VehicleSpec::nova_c_im3());
+    let press = PressurizationSystem::from_spec(&VehicleSpec::nova_c());
     assert!(press.copv_safety_factor() >= 2.0);
     let mut plumb = PlumbingGraph::nova_c_default();
     let cd_cav = plumb.segments[1].update_cavitation(1.15, 1.12, 1140.0);
     assert!(cd_cav < 0.95, "low NPSH should attenuate Cd, got {cd_cav}");
 
     // 2. 2-RC Thevenin battery sag & recovery + Bus A/B tie + one-shot fuse
-    let mut eps = EpsState::from_spec(&VehicleSpec::nova_c_im3());
+    let mut eps = EpsState::from_spec(&VehicleSpec::nova_c());
     let base_inp = EpsStepInput {
         sun_dir_body: [0.0, 1.0, 0.0],
         eclipse_vis: 0.0, // in eclipse so battery carries full load
@@ -382,7 +382,7 @@ fn phase10_ekf_edac_light_time_yocto_prompt_reload_hil_and_yaagc() {
 
     // 4. Yocto prompt echo fix + fswctl reload + SSR ring buffer
     let mut vm_cfg = YoctoVmConfig::default();
-    vm_cfg.hostname = "im3-fcc".to_owned();
+    vm_cfg.hostname = "nova-c-fcc".to_owned();
     vm_cfg.app_user = "fsw".to_owned();
     vm_cfg.default_login_user = "fsw".to_owned();
     let bridge = YoctoQemuBridge::start_with_config(vm_cfg, None).expect("yocto bridge");
@@ -392,8 +392,8 @@ fn phase10_ekf_edac_light_time_yocto_prompt_reload_hil_and_yaagc() {
     bridge.flush_wait(Duration::from_millis(500));
     let snap = bridge.snapshot();
     assert!(
-        snap.console_lines.iter().any(|l| l.contains("fsw@im3-fcc:~$ whoami")),
-        "expected configured fsw@im3-fcc prompt, got: {:?}",
+        snap.console_lines.iter().any(|l| l.contains("fsw@nova-c-fcc:~$ whoami")),
+        "expected configured fsw@nova-c-fcc prompt, got: {:?}",
         snap.console_lines
     );
     assert!(

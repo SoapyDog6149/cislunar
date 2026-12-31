@@ -5,7 +5,7 @@
 //! 2. `02a_crash_kinetic_flash_ejecta_1080p.png` — sub-150 ms kinetic flash + 35-45 deg ballistic ejecta cone
 //! 3. `02b_crash_midflight_model_debris_1080p.png` — mid-flight tumbling real model.gltf debris + grounded shadows
 //! 4. `02c_crash_settled_crater_wreckage_1080p.png` — settled wreckage inside real impact crater + ejecta/soot rays + VEHICLE DESTROYED modal
-//! 5. `03_yocto_linux_inflight_serial_console_1080p.png` — `nova_c_im3_yocto` with live ttyAMA0 serial console (`ps`, `ls /dev/cislunar`, `fswctl status`)
+//! 5. `03_yocto_linux_inflight_serial_console_1080p.png` — `nova_c_yocto` with live ttyAMA0 serial console (`ps`, `ls /dev/cislunar`, `fswctl status`)
 //! 6. `04_map_view_dsn_occulted_consistent_1080p.png` — Map View (M) far-side occultation with 0 bars, 0.0 kbps, OCCULTED consistent across bar & popup
 //! 7. `05_mission_config_locked_fcc_cards_1080p.png` — Mission Config showing pre-launch locked FCC cards (`Nova-C` + `Nova-C (Yocto)`)
 //! 8. `06_clean_sunlit_horizon_12b_equiv_1080p.png` — `12b`-equiv 100 km sunlit horizon limb check (crisp limb, zero bloom beads)
@@ -357,7 +357,7 @@ fn export_phase8_eos_plumbing_csv_and_bench(out_dir: &Path) {
     }
 
     let reg = CraftRegistry::discover_default().expect("discover crafts");
-    let im3 = reg.get("nova_c_im3").expect("nova_c_im3");
+    let im3 = reg.get("nova_c").expect("nova_c");
     let mut sys = VehicleSystemsState::from_craft_package(im3, RealismPreset::Realistic, true, true);
     let mut f2b = std::fs::File::create(out_dir.join("plumbing_forward_dp_p8.csv")).expect("create plumbing csv");
     writeln!(f2b, "t_s,phase,ox_valve,mdot_ox_kg_s,mdot_lch4_kg_s,of_ratio,pc_bar,tc_k,isp_s,thrust_n,eta_c_star").unwrap();
@@ -397,7 +397,7 @@ fn export_phase8_eos_plumbing_csv_and_bench(out_dir: &Path) {
     }
 
     // 3. CPU step cost benchmark (Native vs Yocto non-blocking @ 200 Hz descent & 1000x warp)
-    let im3_yocto = reg.get("nova_c_im3_yocto").expect("nova_c_im3_yocto");
+    let im3_yocto = reg.get("nova_c_yocto").expect("nova_c_yocto");
     let jd = julian_day_utc(2026, 4, 6, 18, 0, 0.0);
     let sky = lunar_sky(jd);
     let (e, n, u) = enu_basis(7.5, -58.9);
@@ -419,9 +419,9 @@ fn export_phase8_eos_plumbing_csv_and_bench(out_dir: &Path) {
     };
 
     for (label, pkg, dt_s) in [
-        ("nova_c_im3_200hz", im3, 0.005),
-        ("nova_c_im3_1000x", im3, 5.0),
-        ("nova_c_im3_yocto_200hz", im3_yocto, 0.005),
+        ("nova_c_200hz", im3, 0.005),
+        ("nova_c_1000x", im3, 5.0),
+        ("nova_c_yocto_200hz", im3_yocto, 0.005),
     ] {
         let mut s = VehicleSystemsState::from_craft_package(pkg, RealismPreset::Realistic, true, true);
         // Warmup (including lazy Yocto bridge startup).
@@ -462,8 +462,8 @@ fn main() {
     {
         let mut cfg = MissionConfigState::new();
         cfg.preload_blocking();
-        cfg.select_craft_by_id("nova_c_im3_yocto");
-        assert_eq!(cfg.selected_craft_id(), "nova_c_im3_yocto");
+        cfg.select_craft_by_id("nova_c_yocto");
+        assert_eq!(cfg.selected_craft_id(), "nova_c_yocto");
         run_egui_capture(
             &ctx,
             &mut textures,
@@ -477,10 +477,10 @@ fn main() {
         );
     }
 
-    // Boot live flight session on Reiner Gamma (`nova_c_im3` first).
+    // Boot live flight session on Reiner Gamma (`nova_c` first).
     let reg = CraftRegistry::discover_default().expect("discover crafts");
-    let pkg_im3 = reg.get("nova_c_im3").expect("nova_c_im3").clone();
-    let pkg_yocto = reg.get("nova_c_im3_yocto").expect("nova_c_im3_yocto").clone();
+    let pkg_im3 = reg.get("nova_c").expect("nova_c").clone();
+    let pkg_yocto = reg.get("nova_c_yocto").expect("nova_c_yocto").clone();
 
     let vehicle = default_vehicle();
     let mut scenario = default_scenario();
@@ -490,7 +490,7 @@ fn main() {
     let mut live_settings = LiveSimSettings::default();
     live_settings.quality_tier = QualityTier::High;
     live_settings.realism_preset = RealismPreset::Realistic;
-    live_settings.selected_craft_id = "nova_c_im3".to_owned();
+    live_settings.selected_craft_id = "nova_c".to_owned();
     let jd_sunlit = sim::ephemeris::find_epoch_for_site_sun_elev_deg(
         julian_day_utc(2026, 3, 1, 0, 0, 0.0),
         scenario.latitude_deg,
@@ -502,7 +502,7 @@ fn main() {
     let mut loader = RealScenarioLoader::default();
     loader.start_with_craft_and_realism(
         &scenario,
-        "nova_c_im3",
+        "nova_c",
         QualityTier::High,
         RealismPreset::Realistic,
         phys_w,
@@ -590,7 +590,7 @@ fn main() {
         assert_eq!(mint_orb_px, 0, "sp_top glowing mint-cyan orb regressed ({mint_orb_px} px)!");
     }
 
-    // ── Shot 3: Yocto Linux craft (`nova_c_im3_yocto`) in flight with live ttyAMA0 serial console ──
+    // ── Shot 3: Yocto Linux craft (`nova_c_yocto`) in flight with live ttyAMA0 serial console ──
     {
         let pos_500 = (up_site * (MOON_RADIUS_M + g_h + 500.0)).to_array();
         set_craft_state(&mut flight, pos_500, (-up_site * 12.0 + east_site * 18.0).to_array(), q_upright, 500.0);
@@ -646,7 +646,7 @@ fn main() {
                 let _ = hud::show(ctx, ui, &vehicle, &scenario, &mut flight, &mut hud_state, &mut live_settings, &mut viewport_tex);
             },
         );
-        // Restore nova_c_im3
+        // Restore nova_c
         flight.craft_package = Some(pkg_im3.clone());
         if let Some(sys) = flight.sim.vehicle_systems_mut() {
             *sys = VehicleSystemsState::from_craft_package(&pkg_im3, RealismPreset::Realistic, true, true);

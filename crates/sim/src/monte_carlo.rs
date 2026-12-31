@@ -38,7 +38,7 @@ impl Default for MonteCarloConfig {
         Self {
             num_runs: 1000,
             seed: 2026_1001,
-            craft_id: "nova_c_im3".to_owned(),
+            craft_id: "nova_c".to_owned(),
             site_name: "Reiner Gamma".to_owned(),
             target_lat_deg: 7.4,
             target_lon_deg: -59.0,

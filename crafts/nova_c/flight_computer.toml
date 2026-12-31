@@ -1,6 +1,6 @@
 schema_version = 1
 backend = "native_autopilot"
-name = "Nova-C Dual FCC (IM-3)"
+name = "Nova-C Dual FCC"
 vm_labels = ["P00 IDLE", "P63 BRAKING", "P64 APPROACH", "P66 LANDING", "P68 LANDED"]
 
 [virtual_bus]

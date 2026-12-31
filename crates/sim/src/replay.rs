@@ -926,7 +926,7 @@ mod tests {
 
     #[test]
     fn replay_determinism_scrubbing_and_craft_hash_warning() {
-        let rf = record_sample_incident_replay("nova_c_im3", "deadbeef01234567");
+        let rf = record_sample_incident_replay("nova_c", "deadbeef01234567");
         assert!(rf.total_steps > 140, "expected full descent to impact");
         assert!(rf.checkpoints.len() >= 5, "expected periodic checkpoints");
         assert!(

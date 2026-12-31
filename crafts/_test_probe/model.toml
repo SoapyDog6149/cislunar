@@ -1,0 +1,102 @@
+# Self-contained model, PBR material, nozzle split, and breakup config for _test_probe.
+model_file = "model.gltf"
+scale = [1.0, 1.0, 1.0]
+offset_m = [0.0, 0.0, 0.0]
+rotation_euler_deg = [0.0, 0.0, 0.0]
+handedness_flip_x = false
+
+discard_nodes = []
+discard_materials = []
+iva_hide_nodes = []
+lod_cull_distance_m = 4000.0
+
+[[materials]]
+name = "probe_bus_alu"
+base_color_rgba = [173, 184, 194, 255]
+metallic_factor = 0.65
+roughness_factor = 0.42
+
+[[materials]]
+name = "probe_nozzle"
+base_color_rgba = [56, 56, 64, 255]
+metallic_factor = 0.78
+roughness_factor = 0.38
+
+[[materials]]
+name = "probe_solar"
+base_color_rgba = [26, 46, 108, 255]
+metallic_factor = 0.25
+roughness_factor = 0.28
+
+[[materials]]
+name = "probe_antenna"
+base_color_rgba = [224, 224, 230, 255]
+metallic_factor = 0.40
+roughness_factor = 0.50
+
+[engine_bell_split]
+mode = "node_name"
+node_names = ["main_nozzle"]
+material = "probe_nozzle"
+axis_xz = [0.0, 0.0]
+pivot_model = [0.0, 0.32, 0.0]
+exit_center_model = [0.0, 0.02, 0.0]
+exit_radius_m = 0.16
+plume_length_m = 0.30
+y_min = 0.00
+y_max_bell = 0.32
+r_bell = 0.18
+y_max_throat = 0.34
+r_throat = 0.07
+procedural_collar = false
+procedural_tvc_struts = false
+
+[[debris_groups]]
+id = "probe_bus"
+label = "Probe Hexagonal Bus"
+kind = "bus_panel"
+gltf_node = "probe_bus"
+center_body_m = [0.0, 0.0, 0.80]
+half_extents_m = [0.52, 0.52, 0.52]
+mass_kg = 140.0
+model_bounds = [-0.55, 0.28, -0.55, 0.55, 1.32, 0.55]
+
+[[debris_groups]]
+id = "main_nozzle"
+label = "Monopropellant Nozzle"
+kind = "engine_bell"
+gltf_node = "main_nozzle"
+center_body_m = [0.0, 0.0, 0.17]
+half_extents_m = [0.18, 0.18, 0.16]
+mass_kg = 18.0
+model_bounds = [-0.20, 0.00, -0.20, 0.20, 0.34, 0.20]
+
+[[debris_groups]]
+id = "sada_wing_port"
+label = "Port Solar Array Wing"
+kind = "solar_panel"
+gltf_node = "sada_wing_port"
+center_body_m = [-1.30, 0.0, 0.80]
+half_extents_m = [0.76, 0.34, 0.04]
+mass_kg = 24.0
+model_bounds = [-2.10, 0.72, -0.38, -0.52, 0.88, 0.38]
+
+[[debris_groups]]
+id = "sada_wing_stbd"
+label = "Starboard Solar Array Wing"
+kind = "solar_panel"
+gltf_node = "sada_wing_stbd"
+center_body_m = [1.30, 0.0, 0.80]
+half_extents_m = [0.76, 0.34, 0.04]
+mass_kg = 24.0
+model_bounds = [0.52, 0.72, -0.38, 2.10, 0.88, 0.38]
+
+[[debris_groups]]
+id = "hga_dish"
+label = "Deployable HGA Dish"
+kind = "hga_dish"
+gltf_node = "hga_dish"
+center_body_m = [0.0, 0.0, 1.42]
+half_extents_m = [0.30, 0.30, 0.12]
+mass_kg = 12.0
+model_bounds = [-0.32, 1.30, -0.32, 0.32, 1.56, 0.32]

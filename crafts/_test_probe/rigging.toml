@@ -1,0 +1,38 @@
+# Kinematic tree & live actuator-to-joint rigging for _test_probe.
+
+[[joints]]
+id = "sada_wing_p"
+label = "Solar Array Drive Assembly (Port & Stbd Wings)"
+kind = "revolute"
+gltf_nodes = ["sada_wing_port", "sada_wing_stbd"]
+pivot_model = [0.0, 0.80, 0.0]
+axis = [1.0, 0.0, 0.0]
+min_limit = -3.14159
+max_limit = 3.14159
+home_value = 0.0
+actuator_id = "sada_wing_p"
+detach_debris_group = "sada_wing_port"
+
+[[joints]]
+id = "probe_nozzle_gimbal"
+label = "Monoprop Nozzle Gimbal"
+kind = "revolute"
+gltf_nodes = ["main_nozzle"]
+pivot_model = [0.0, 0.32, 0.0]
+axis = [1.0, 0.0, 0.0]
+min_limit = -0.08
+max_limit = 0.08
+home_value = 0.0
+detach_debris_group = "main_nozzle"
+
+[[joints]]
+id = "probe_hga"
+label = "Deployable HGA Gimbal"
+kind = "revolute"
+gltf_nodes = ["hga_dish"]
+pivot_model = [0.0, 1.32, 0.0]
+axis = [0.0, 1.0, 0.0]
+min_limit = -2.5
+max_limit = 2.5
+home_value = 0.0
+detach_debris_group = "hga_dish"

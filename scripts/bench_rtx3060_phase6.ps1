@@ -4,7 +4,7 @@
 .DESCRIPTION
     Runs:
       1. Builds release assets-tooling, render, and ui binaries (incl. inspect_craft.exe & phase6_captures.exe)
-      2. Validates `crafts/nova_c_im3/hardpoints.toml` against `assets/lander/model.gltf` (0 errors/warnings)
+      2. Validates `crafts/nova_c/hardpoints.toml` against `crafts/nova_c/model/model.gltf` (0 errors/warnings)
       3. DX12 LLO bit-exact pixel parity (0 / 921,600, max_abs=0) vs d1110a5 / 2c4b2b6 / 7c57642 baseline
       4. Phase 6 1920x1080 (125% DPI) captures (Hardpoints & Gizmos front/aft, Component Inspector on RCS/LOX/HGA/LiDAR,
          0 deg vs 180 deg attitude sensitivity, Mission Config dynamic Craft Selector) + 200 Hz & 1000x CPU p50/p95 ms
@@ -39,8 +39,8 @@ cargo build --release -p assets-tooling --bin inspect_craft
 cargo build --release -p render --bin lookdev_frame --bin lookdev_descent_live
 cargo build --release -p ui --bin cislunar-ui-preview --bin phase6_captures
 
-Write-Host "=== [2/5] Validating crafts/nova_c_im3/hardpoints.toml vs assets/lander/model.gltf ===" -ForegroundColor Cyan
-& .\target\release\inspect_craft.exe --model assets\lander\model.gltf --hardpoints crafts\nova_c_im3\hardpoints.toml --validate --diff-table 2>&1 | Tee-Object -FilePath (Join-Path $OutDir "hardpoint_audit.log")
+Write-Host "=== [2/5] Validating crafts/nova_c/hardpoints.toml vs crafts/nova_c/model/model.gltf ===" -ForegroundColor Cyan
+& .\target\release\inspect_craft.exe --model crafts\nova_c\model\model.gltf --hardpoints crafts\nova_c\hardpoints.toml --validate --diff-table 2>&1 | Tee-Object -FilePath (Join-Path $OutDir "hardpoint_audit.log")
 
 Write-Host "=== [3/5] DX12 LLO bit-exact parity (vs d1110a5 / 2c4b2b6 / 7c57642 baseline) ===" -ForegroundColor Cyan
 $lloOut = Join-Path $OutDir "rtx3060_dx12_llo.png"

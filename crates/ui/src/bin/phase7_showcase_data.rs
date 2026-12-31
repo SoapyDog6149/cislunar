@@ -267,7 +267,7 @@ fn export_rcs_and_pv(out: &PathBuf, pkg: &sim::craft::CraftPackage) {
         "nozzle_id,status,reason,quad,pos_x,pos_y,pos_z,fdir_x,fdir_y,fdir_z,plume_x,plume_y,plume_z,thrust_n,tx_nm,ty_nm,tz_nm,hit_x,hit_y,hit_z\n",
     );
 
-    // 16 retained outward nozzles from live crafts/nova_c_im3/systems.toml
+    // 16 retained outward nozzles from live crafts/nova_c/systems.toml
     for r in &pkg.systems.rcs_thrusters {
         let hp = pkg.hardpoints.find(&r.hardpoint_id);
         let p = hp.map(|h| h.pos_body_m).unwrap_or(r.pos_body_m);
@@ -288,7 +288,7 @@ fn export_rcs_and_pv(out: &PathBuf, pkg: &sim::craft::CraftPackage) {
         ));
     }
 
-    // 8 removed pre-cull inward / sibling-impinging nozzles (exact 6d8294b crafts/nova_c_im3/systems.toml geometry)
+    // 8 removed pre-cull inward / sibling-impinging nozzles (exact 6d8294b crafts/nova_c/systems.toml geometry)
     let pod_centers = [
         (0u8, [1.120_f64, 0.417_f64, 1.666_f64]),
         (1u8, [1.113_f64, -0.380_f64, 1.666_f64]),
@@ -682,7 +682,7 @@ fn export_sensors_and_optics(out: &PathBuf, pkg: &sim::craft::CraftPackage) {
     }
     write_csv(&out.join("sensors_descent_trace.csv"), &csv);
 
-    // Camera optical/noise curves from crafts/nova_c_im3/sensors.toml
+    // Camera optical/noise curves from crafts/nova_c/sensors.toml
     let mut opt_csv = String::from(
         "camera_id,spectral_mode,curve_kind,x_val,y_val,extra\n",
     );
@@ -846,7 +846,7 @@ fn export_crash_debris(out: &PathBuf) {
 }
 
 fn export_timing_and_registry(out: &PathBuf, reg: &CraftRegistry) {
-    let pkg = reg.get("nova_c_im3").expect("nova_c_im3");
+    let pkg = reg.get("nova_c").expect("nova_c");
     let sky = lunar_sky(DEFAULT_EPOCH_JD_UTC);
     let inp_200 = VehicleSystemsInput {
         jd_utc: DEFAULT_EPOCH_JD_UTC,
@@ -1049,7 +1049,7 @@ fn export_timing_and_registry(out: &PathBuf, reg: &CraftRegistry) {
     let mut reg_csv = String::from(
         "id,display_name,backing_type,dry_mass_kg,prop_mass_kg,wet_mass_kg,main_prop,engine_thrust_n,engine_isp_s,rcs_species,rcs_count,pv_area_m2,battery_wh,hga_gain_dbi,rw_count,fcc_backend\n",
     );
-    for id in ["nova_c_im3", "_test_probe"] {
+    for id in ["nova_c", "_test_probe"] {
         if let Some(p) = reg.get(id) {
             let prop_kg: f64 = p.systems.tanks.iter().map(|t| t.initial_mass_kg + t.initial_vapor_kg).sum();
             let pv_m2: f64 = p.systems.solar_panels.iter().map(|sp| sp.area_m2).sum();
@@ -1074,7 +1074,7 @@ fn export_timing_and_registry(out: &PathBuf, reg: &CraftRegistry) {
         }
     }
     for entry in ui::mock::catalog_vehicles() {
-        if entry.craft_id.as_deref() == Some("nova_c_im3") {
+        if entry.craft_id.as_deref() == Some("nova_c") {
             continue;
         }
         reg_csv.push_str(&format!(
@@ -1109,7 +1109,7 @@ fn main() {
     fs::create_dir_all(&out_dir).expect("create out dir");
 
     let reg = CraftRegistry::discover_default().expect("discover crafts");
-    let pkg = reg.get("nova_c_im3").expect("nova_c_im3");
+    let pkg = reg.get("nova_c").expect("nova_c");
 
     export_cea_sweeps(&out_dir);
     export_plumbing_and_ghe_blowdown(&out_dir, pkg);

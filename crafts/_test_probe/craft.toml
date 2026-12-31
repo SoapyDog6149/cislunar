@@ -13,11 +13,13 @@ payload_mass_kg = 35.0
 inertia_wet_kg_m2 = [180.0, 180.0, 110.0]
 inertia_dry_kg_m2 = [130.0, 130.0, 85.0]
 
-body_origin_y_m = 0.0
+body_origin_y_m = 0.80
 hull_center_xy_body_m = [0.0, 0.0]
 hull_cylinder_radius_m = 0.55
 hull_z_min_m = -0.60
 hull_z_max_m = 0.65
 
 default_realism = "Realistic"
-model_path = "../../assets/lander/model.gltf"
+model_path = "model/model.gltf"
+model_config_path = "model.toml"
+rigging_path = "rigging.toml"

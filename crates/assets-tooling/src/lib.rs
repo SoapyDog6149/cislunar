@@ -1,8 +1,8 @@
-//! Nova-C IM-3 offline asset tooling: glTF geometry analysis, hardpoint extraction,
+//! Nova-C offline asset tooling: glTF geometry analysis, hardpoint extraction,
 //! geometric sanity validation, and coordinate diff auditing.
 //!
 //! Asset policy:
-//! - Lander mesh/textures live under `assets/lander/`.
+//! - Per-craft models/textures live under `crafts/<craft_id>/model/`.
 //! - Zip lunar ground (`Moon_Moon_0`, `Moon_Surface_*`, `Ground_opacity.jpg`) is
 //!   **not** the lunar-surface source; loose copies are archived under
 //!   `assets/discarded-zip-lunar-ground/` only.
@@ -766,10 +766,10 @@ mod tests {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..");
-        let gltf_path = root.join("assets/lander/model.gltf");
-        let hp_path = root.join("crafts/nova_c_im3/hardpoints.toml");
+        let gltf_path = root.join("crafts/nova_c/model/model.gltf");
+        let hp_path = root.join("crafts/nova_c/hardpoints.toml");
         if !hp_path.is_file() {
-            // Checked in full once crafts/nova_c_im3/hardpoints.toml is written in Step 3.
+            // Checked in full once crafts/nova_c/hardpoints.toml is written in Step 3.
             return;
         }
         let analysis = GltfMeshAnalysis::from_gltf(&gltf_path).expect("parse model.gltf");

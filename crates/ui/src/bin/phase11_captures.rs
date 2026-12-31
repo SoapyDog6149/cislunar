@@ -608,12 +608,12 @@ fn main() {
     live_settings.hud_scale = 1.0;
     live_settings.glass_opacity = 0.90;
     live_settings.realism_preset = RealismPreset::Realistic;
-    live_settings.selected_craft_id = "nova_c_im3".to_owned();
+    live_settings.selected_craft_id = "nova_c".to_owned();
 
     let mut loader = RealScenarioLoader::default();
     loader.start_with_craft_and_realism(
         &scenario,
-        "nova_c_im3",
+        "nova_c",
         QualityTier::High,
         RealismPreset::Realistic,
         phys_w,
@@ -791,7 +791,7 @@ fn main() {
 
     // ── Shot 2: Avionics & Bus Schematic + Pin-Level Fault Injection + Component Inspector ──
     {
-        let nova_pkg = reg.get("nova_c_im3").expect("nova_c_im3").clone();
+        let nova_pkg = reg.get("nova_c").expect("nova_c").clone();
         flight.craft_package = Some(nova_pkg.clone());
         flight.sim.enable_craft_package(&nova_pkg, RealismPreset::Realistic, true, true);
         let (east, north, up) = enu_basis(7.5, -58.9);
@@ -850,7 +850,7 @@ fn main() {
 
     // ── Shot 3a: Stepped Yocto Serial Console (t >= 4 s, real VBus tx/rx, ps, fswctl reload, PDI / DESCENT) ──
     {
-        let yocto_pkg = reg.get("nova_c_im3_yocto").expect("nova_c_im3_yocto").clone();
+        let yocto_pkg = reg.get("nova_c_yocto").expect("nova_c_yocto").clone();
         flight.craft_package = Some(yocto_pkg.clone());
         flight.sim.enable_craft_package(&yocto_pkg, RealismPreset::Realistic, true, true);
         let (east, north, up) = enu_basis(7.5, -58.9);
@@ -896,7 +896,7 @@ fn main() {
 
     // ── Shot 3b: Stepped EPS / DSN / Cryo (t >= 4 s, real solar/load W, DSN elev/range/kbps, PDI / DESCENT) ──
     {
-        let nova_pkg = reg.get("nova_c_im3").expect("nova_c_im3").clone();
+        let nova_pkg = reg.get("nova_c").expect("nova_c").clone();
         flight.craft_package = Some(nova_pkg.clone());
         flight.sim.enable_craft_package(&nova_pkg, RealismPreset::Realistic, true, true);
         let (east, north, up) = enu_basis(7.5, -58.9);
@@ -1077,7 +1077,7 @@ fn main() {
 
     // ── Shot 5: Multi-Rate Hardware SoA CPU Timing Breakdown Chart (All 4 Crafts) ─────
     let mut cpu_rows: Vec<(String, f64, f64, f64, f64)> = Vec::new();
-    for cid in ["nova_c_im3", "nova_c_im3_yocto", "apollo_lm_block2", "_test_probe"] {
+    for cid in ["nova_c", "nova_c_yocto", "apollo_lm_block2", "_test_probe"] {
         let pkg = reg.get(cid).expect("craft package");
         let mut hw = HardwareGraphState::compile(&pkg.hardware);
         let inp = HardwareStepInput {

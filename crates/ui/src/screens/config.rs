@@ -618,11 +618,11 @@ impl MissionConfigState {
         // Discover data-driven craft packages from `crafts/*/` first (visible crafts only).
         if let Ok(reg) = sim::craft::CraftRegistry::discover_default() {
             let mut discovered: Vec<&sim::craft::CraftPackage> = reg.visible_crafts();
-            // Guarantee `nova_c_im3` stays at index 0 and `nova_c_im3_yocto` right beside it at index 1.
+            // Guarantee `nova_c` stays at index 0 and `nova_c_yocto` right beside it at index 1.
             discovered.sort_by_key(|p| {
                 let prio = match p.manifest.id.as_str() {
-                    "nova_c_im3" => 0u8,
-                    "nova_c_im3_yocto" => 1u8,
+                    "nova_c" => 0u8,
+                    "nova_c_yocto" => 1u8,
                     _ => 2u8,
                 };
                 (prio, p.manifest.id.clone())
@@ -781,7 +781,7 @@ impl MissionConfigState {
         }
     }
 
-    /// Active craft folder ID for `CraftRegistry` lookup (defaults to `"nova_c_im3"`).
+    /// Active craft folder ID for `CraftRegistry` lookup (defaults to `"nova_c"`).
     pub fn selected_craft_id(&self) -> String {
         let idx = self
             .selected_vehicle_idx
@@ -789,7 +789,7 @@ impl MissionConfigState {
         self.vehicles
             .get(idx)
             .and_then(|v| v.craft_id.clone())
-            .unwrap_or_else(|| "nova_c_im3".to_owned())
+            .unwrap_or_else(|| "nova_c".to_owned())
     }
 
     pub fn select_site(&mut self, idx: usize) {

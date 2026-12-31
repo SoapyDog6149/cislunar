@@ -1,0 +1,25 @@
+# Nova-C Public-Source Hardware Audit & Citations
+
+Last audited: 2026-12-31
+
+## Verified Public Sources
+1. **FCC IBFS Application `SAT-LOA-20210423-00055` (Call Sign `S3084`, Granted 2023-10-05):**
+   - Filing overview: https://fcc.report/IBFS/SAT-LOA-20210423-00055
+   - Technical narrative & Beam Table 1: https://apps.fcc.gov/els/GetAtt.html?id=266519
+   - Verified facts: 3-axis stabilized bus, `1,908 kg` wet launch mass, `2.19 m × 2.385 m × 3.938 m`, 3 fixed body-mounted solar panels (`788 W` peak normal incidence), Li-ion battery `1,554 Wh` on unregulated `28 VDC` bus, S-band `2025–2110 MHz` uplink / `2200–2290 MHz` downlink, 2× `7 W` transceivers + 2× `25 W` transmitters, 4× fixed hemispheric omni LGAs (`5 dBiC` RHCP) + 1× fixed body-mounted HGA (`16 dBiC` RHCP, `Beam Type: Fixed`), dual redundant cold-gas He RCS, IMUs, star trackers, LRA (8 retroreflectors), NDL (3-beam optical head + electronics/photonics box), SCALPSS, LN-1, ROLSES.
+2. **ESA eoPortal — Intuitive Machines Nova-C (Updated 2025-07-30):**
+   - URL: https://directory.eoportal.org/satellite-missions/intuitive-machines
+   - Verified facts: `1,908 kg` launch mass, `100 kg` nominal payload capacity (IM-3: `91.6 kg` CLPS), gimbaled `VR900` liquid methane / liquid oxygen pressure-fed main engine producing `3,100 N` (`~700 lbf`) thrust, `4.45 N` helium cold-gas RCS thrusters, 3 solar panels producing up to `200 W` combined on the lunar surface, `25 Ah` battery on `28 VDC` bus (`~700 Wh`), S-band downlink to IM Lunar Telemetry and Tracking Network (LTN).
+3. **NASA NTRS — Navigation Doppler Lidar Performance Assessment and Trajectory Reconstruction of the Intuitive Machines IM-1 Lunar Landing (2025):**
+   - URL: https://ntrs.nasa.gov/citations/20250010290 (citation verified via search; direct page fetch timed out on box).
+   - Verified facts: NASA NDL 3-beam optical head used for precision velocity and range sensing during IM-1 descent and landing.
+4. **Intuitive Machines Nova-C Reference Summary (Wikipedia / IM Press Kit citations):**
+   - URL: https://en.wikipedia.org/wiki/Intuitive_Machines_Nova-C
+   - Verified facts: `~1,900 kg` launch mass, `100–130 kg` payload capacity, `4.3 m` height, `1.6 m` bus diameter, `200 W` surface power, Project Morpheus heritage.
+
+## Primary-Source Discrepancies & Mission Differences (IM-1 vs IM-2 vs IM-3)
+- **Battery capacity:** FCC `SAT-LOA-20210423-00055` narrative states `1,554 Wh` total Li-ion energy capacity on an unregulated `28 VDC` bus, whereas eoPortal cites `25 Ah @ 28 VDC` (`~700 Wh`). `crafts/nova_c/systems.toml` uses the primary FCC filing value (`1,554 Wh`) and documents both here.
+- **Solar array power:** FCC filing cites `788 W` peak (normal incidence across 3 fixed panels), whereas eoPortal cites `200 W` lunar surface combined maximum (reflecting low solar elevation angles at polar landing sites). The sim's 3-panel geometry (`sp_top`, `sp_stbd`, `sp_port`) naturally produces ~750–800 W normal-incidence and ~180–220 W at low lunar sun elevation.
+- **Dry mass & propellant split:** Public sources cite `1,908 kg` launch wet mass and `~675 kg` dry mass (with `~100–130 kg` payload and `~1,115 kg` methalox + `~18 kg` He). Exact internal LOX/LCH4 tank ullage volumes are not published in FCC filings and remain engineering estimates at O/F `3.5:1`.
+- **IM-1 vs IM-2 vs IM-3:** IM-1 (*Odysseus*, Feb 2024) flew NDL, SCALPSS, LRA, LN-1, ROLSES, RFMG; IM-2 (*Athena*, Feb 2025) added PRIME-1 (TRIDENT drill + MSolo) and Micro-Nova *Gracie*; IM-3 (Reiner Gamma) carries `91.6 kg` CLPS payloads (Lunar Vertex, CADRE, LRA, etc.). The `crafts/nova_c/model/model.gltf` CAD mesh is derived from the IM-1 Nova-C exterior geometry; IM-2/IM-3 payload deck mounting details vary by mission.
+- **Legacy Headless Parity Fixture:** `crates/sim/src/constants.rs` retains the frozen Phase 1–12 numeric fixture (`940 kg` dry, `4,000 N` thrust, `1,918 kg` wet) strictly for bit-identical headless regression parity (`35.59 m / 1.603° / 0.124 mm` nominal, `39.87 m / 5.404° / 0.243 mm` off-site).

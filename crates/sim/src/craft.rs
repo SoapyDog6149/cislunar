@@ -123,6 +123,10 @@ pub struct CraftManifest {
     pub default_realism: String,
     pub model_path: String,
     #[serde(default)]
+    pub model_config_path: Option<String>,
+    #[serde(default)]
+    pub rigging_path: Option<String>,
+    #[serde(default)]
     pub thumbnail_path: Option<String>,
     /// Optional relative directory (e.g. `"../nova_c_im3"`) to inherit shared assets and
     /// un-overridden TOML files from without duplicating `model.gltf` or `thumbnail.png`.
@@ -152,6 +156,243 @@ pub struct DebrisGroupDef {
     /// (in meters, glTF `+Y` up) used to assign real `model.gltf` triangles to this group.
     #[serde(default)]
     pub model_bounds: Option<[f64; 6]>,
+}
+
+
+/// Migrate legacy craft IDs (`"nova_c_im3"`, `"nova_c_im3_yocto"`) to current IDs (`"nova_c"`, `"nova_c_yocto"`).
+pub fn migrate_craft_id(id: &str) -> &str {
+    match id.trim() {
+        "nova_c_im3" => "nova_c",
+        "nova_c_im3_yocto" => "nova_c_yocto",
+        other => other,
+    }
+}
+
+fn default_model_file() -> String {
+    "model.gltf".to_owned()
+}
+fn default_scale_one() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+fn default_lod_cull_m() -> f32 {
+    5000.0
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DecalUvFlipDef {
+    pub material: String,
+    #[serde(default)]
+    pub flip_u: bool,
+    #[serde(default)]
+    pub flip_v: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MaterialOverrideDef {
+    pub name: String,
+    #[serde(default)]
+    pub albedo_texture: Option<String>,
+    #[serde(default)]
+    pub metallic_texture: Option<String>,
+    #[serde(default)]
+    pub roughness_texture: Option<String>,
+    #[serde(default)]
+    pub normal_texture: Option<String>,
+    #[serde(default)]
+    pub base_color_rgba: Option<[u8; 4]>,
+    #[serde(default)]
+    pub metallic_factor: Option<f32>,
+    #[serde(default)]
+    pub roughness_factor: Option<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EngineBellSplitRule {
+    /// `"radial_region"`, `"node_name"`, or `"none"`.
+    #[serde(default = "default_bell_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub node_names: Vec<String>,
+    #[serde(default)]
+    pub material: String,
+    #[serde(default)]
+    pub axis_xz: [f32; 2],
+    #[serde(default)]
+    pub pivot_model: [f32; 3],
+    #[serde(default)]
+    pub exit_center_model: [f32; 3],
+    #[serde(default = "default_exit_radius")]
+    pub exit_radius_m: f32,
+    #[serde(default = "default_plume_len")]
+    pub plume_length_m: f32,
+    #[serde(default)]
+    pub y_min: f32,
+    #[serde(default)]
+    pub y_max_bell: f32,
+    #[serde(default)]
+    pub r_bell: f32,
+    #[serde(default)]
+    pub y_max_throat: f32,
+    #[serde(default)]
+    pub r_throat: f32,
+    #[serde(default)]
+    pub procedural_collar: bool,
+    #[serde(default)]
+    pub procedural_tvc_struts: bool,
+}
+
+fn default_bell_mode() -> String {
+    "none".to_owned()
+}
+fn default_exit_radius() -> f32 {
+    0.20
+}
+fn default_plume_len() -> f32 {
+    0.50
+}
+
+/// Self-contained per-craft `model.toml` asset, material, and breakup configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CraftModelConfig {
+    /// Optional relative path (e.g. `"../nova_c/model"`) for lean variant inheritance.
+    #[serde(default)]
+    pub base_model_dir: Option<String>,
+    #[serde(default = "default_model_file")]
+    pub model_file: String,
+    #[serde(default = "default_scale_one")]
+    pub scale: [f32; 3],
+    #[serde(default)]
+    pub offset_m: [f32; 3],
+    #[serde(default)]
+    pub rotation_euler_deg: [f32; 3],
+    #[serde(default)]
+    pub handedness_flip_x: bool,
+    #[serde(default)]
+    pub discard_nodes: Vec<String>,
+    #[serde(default)]
+    pub discard_materials: Vec<String>,
+    #[serde(default)]
+    pub iva_hide_nodes: Vec<String>,
+    #[serde(default = "default_lod_cull_m")]
+    pub lod_cull_distance_m: f32,
+    #[serde(default)]
+    pub decal_uv_flips: Vec<DecalUvFlipDef>,
+    #[serde(default)]
+    pub materials: Vec<MaterialOverrideDef>,
+    #[serde(default)]
+    pub engine_bell_split: Option<EngineBellSplitRule>,
+    #[serde(default)]
+    pub debris_groups: Vec<DebrisGroupDef>,
+}
+
+impl CraftModelConfig {
+    pub fn load_from_file(path: &Path) -> Result<Self, CraftLoadError> {
+        read_toml(path)
+    }
+}
+
+impl Default for CraftModelConfig {
+    fn default() -> Self {
+        Self {
+            base_model_dir: None,
+            model_file: default_model_file(),
+            scale: default_scale_one(),
+            offset_m: [0.0; 3],
+            rotation_euler_deg: [0.0; 3],
+            handedness_flip_x: false,
+            discard_nodes: Vec::new(),
+            discard_materials: Vec::new(),
+            iva_hide_nodes: Vec::new(),
+            lod_cull_distance_m: default_lod_cull_m(),
+            decal_uv_flips: Vec::new(),
+            materials: Vec::new(),
+            engine_bell_split: None,
+            debris_groups: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RigJointKind {
+    Revolute,
+    Prismatic,
+    Gimbal2Axis,
+    TelescopingLeg,
+    DebrisDetach,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RigJointDef {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    pub kind: RigJointKind,
+    #[serde(default)]
+    pub parent_joint: Option<String>,
+    #[serde(default)]
+    pub gltf_nodes: Vec<String>,
+    /// Optional `[min_x, min_y, min_z, max_x, max_y, max_z]` model-space selector for merged CAD meshes.
+    #[serde(default)]
+    pub region_bounds: Option<[f32; 6]>,
+    pub pivot_model: [f32; 3],
+    pub axis: [f32; 3],
+    #[serde(default)]
+    pub secondary_axis: Option<[f32; 3]>,
+    #[serde(default)]
+    pub min_limit: f32,
+    #[serde(default)]
+    pub max_limit: f32,
+    #[serde(default)]
+    pub home_value: f32,
+    #[serde(default)]
+    pub actuator_id: Option<String>,
+    #[serde(default)]
+    pub secondary_actuator_id: Option<String>,
+    #[serde(default)]
+    pub leg_index: Option<usize>,
+    #[serde(default)]
+    pub detach_debris_group: Option<String>,
+}
+
+/// Self-contained per-craft `rigging.toml` kinematic tree and live actuator bindings.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CraftRiggingFile {
+    #[serde(default)]
+    pub joints: Vec<RigJointDef>,
+}
+
+impl CraftRiggingFile {
+    pub fn find_joint(&self, id: &str) -> Option<&RigJointDef> {
+        self.joints.iter().find(|j| j.id == id)
+    }
+
+    /// Evaluate live joint values from hardware `ActuatorsSoa` physical shaft angles and per-leg
+    /// crush-core compression strokes. Unbound joints hold `home_value`.
+    pub fn evaluate_live_joint_values(
+        &self,
+        actuators: &crate::systems::hardware::ActuatorsSoa,
+        leg_compression_m: &[f32; 6],
+    ) -> Vec<(String, f32)> {
+        let mut out = Vec::with_capacity(self.joints.len());
+        for j in &self.joints {
+            let val = if let Some(ref aid) = j.actuator_id {
+                actuators
+                    .ids
+                    .iter()
+                    .position(|id| id == aid)
+                    .map(|idx| actuators.pos_rad[idx] as f32)
+                    .unwrap_or(j.home_value)
+            } else if let Some(li) = j.leg_index {
+                leg_compression_m.get(li).copied().unwrap_or(j.home_value)
+            } else {
+                j.home_value
+            };
+            let clamped = val.clamp(j.min_limit.min(j.max_limit), j.min_limit.max(j.max_limit));
+            out.push((j.id.clone(), clamped));
+        }
+        out
+    }
 }
 
 fn default_realism_str() -> String {
@@ -849,6 +1090,12 @@ pub struct CraftPackage {
     pub flight_computer: crate::flight_computer::FlightComputerFile,
     pub sensors_profile: SensorsProfileFile,
     pub hardware: crate::systems::hardware::CraftHardwareFiles,
+    pub model_config: CraftModelConfig,
+    pub rigging: CraftRiggingFile,
+    /// Resolved base directory containing `model.gltf` / `model.bin` (honors `base_model_dir`).
+    pub model_dir_abs: PathBuf,
+    /// This craft's own `model/` directory (checked first for per-variant texture/decal overrides).
+    pub local_model_dir_abs: PathBuf,
     pub model_abs: PathBuf,
     pub thumbnail_abs: Option<PathBuf>,
 }
@@ -961,18 +1208,67 @@ impl CraftPackage {
             transducers,
         };
 
-        let model_candidate = dir.join(&manifest.model_path);
-        let model_abs = if model_candidate.is_file() {
-            model_candidate
-        } else if let Some(ref bdir) = base_dir {
-            let b_cand = bdir.join(&manifest.model_path);
-            if b_cand.is_file() {
-                b_cand
-            } else {
-                PathBuf::from(&manifest.model_path)
-            }
+        let model_cfg_name = manifest
+            .model_config_path
+            .as_deref()
+            .unwrap_or("model.toml");
+        let model_cfg_path = resolve_file(model_cfg_name);
+        let model_config: CraftModelConfig = if model_cfg_path.is_file() {
+            read_toml(&model_cfg_path)?
         } else {
-            PathBuf::from(&manifest.model_path)
+            CraftModelConfig::default()
+        };
+        if !model_config.debris_groups.is_empty() {
+            manifest.debris_groups = model_config.debris_groups.clone();
+        }
+
+        let rigging_name = manifest.rigging_path.as_deref().unwrap_or("rigging.toml");
+        let rigging_path = resolve_file(rigging_name);
+        let rigging: CraftRiggingFile = if rigging_path.is_file() {
+            read_toml(&rigging_path)?
+        } else {
+            CraftRiggingFile::default()
+        };
+
+        let local_model_dir_abs = dir.join("model");
+        let model_dir_abs = if let Some(ref bmd) = model_config.base_model_dir {
+            let c = dir.join(bmd);
+            if c.is_dir() {
+                c
+            } else if let Some(ref bdir) = base_dir {
+                bdir.join("model")
+            } else {
+                c
+            }
+        } else if local_model_dir_abs.is_dir() {
+            local_model_dir_abs.clone()
+        } else if let Some(ref bdir) = base_dir {
+            let bm = bdir.join("model");
+            if bm.is_dir() { bm } else { dir.to_path_buf() }
+        } else {
+            dir.to_path_buf()
+        };
+
+        let model_abs = {
+            let by_cfg_local = local_model_dir_abs.join(&model_config.model_file);
+            let by_cfg_base = model_dir_abs.join(&model_config.model_file);
+            let model_candidate = dir.join(&manifest.model_path);
+            if by_cfg_local.is_file() {
+                by_cfg_local
+            } else if by_cfg_base.is_file() {
+                by_cfg_base
+            } else if model_candidate.is_file() {
+                model_candidate
+            } else if let Some(ref bdir) = base_dir {
+                let b_cand = bdir.join(&manifest.model_path);
+                if b_cand.is_file() {
+                    b_cand
+                } else {
+                    by_cfg_base
+                }
+            } else {
+                by_cfg_base
+            }
         };
         let thumbnail_abs = manifest
             .thumbnail_path
@@ -1007,6 +1303,10 @@ impl CraftPackage {
             flight_computer,
             sensors_profile,
             hardware,
+            model_config,
+            rigging,
+            model_dir_abs,
+            local_model_dir_abs,
             model_abs,
             thumbnail_abs,
         };
@@ -1338,6 +1638,16 @@ impl CraftPackage {
         probes
     }
 
+    /// Resolve a relative texture or asset path inside this craft's model folder,
+    /// preferring `crafts/<id>/model/<rel>` (variant override) before `base_model_dir/<rel>`.
+    pub fn resolve_model_asset(&self, rel: &str) -> PathBuf {
+        let local = self.local_model_dir_abs.join(rel);
+        if local.is_file() {
+            return local;
+        }
+        self.model_dir_abs.join(rel)
+    }
+
     pub fn total_initial_propellant_kg(&self) -> f64 {
         self.systems
             .tanks
@@ -1432,8 +1742,8 @@ impl CraftRegistry {
             }
         }
         crafts.sort_by(|a, b| {
-            let a_def = a.manifest.id == "nova_c_im3";
-            let b_def = b.manifest.id == "nova_c_im3";
+            let a_def = a.manifest.id == "nova_c";
+            let b_def = b.manifest.id == "nova_c";
             b_def.cmp(&a_def).then_with(|| a.manifest.id.cmp(&b.manifest.id))
         });
         Ok(Self {
@@ -1454,12 +1764,70 @@ impl CraftRegistry {
     }
 
     pub fn get(&self, id: &str) -> Option<&CraftPackage> {
-        self.crafts.iter().find(|c| c.manifest.id == id)
+        let canon = migrate_craft_id(id);
+        self.crafts.iter().find(|c| c.manifest.id == canon)
     }
 
     pub fn default_craft(&self) -> Option<&CraftPackage> {
-        self.get("nova_c_im3")
+        self.get("nova_c")
             .or_else(|| self.crafts.iter().find(|c| !c.manifest.hidden_dev_only))
             .or_else(|| self.crafts.first())
+    }
+}
+
+#[cfg(test)]
+mod stage1_amendment_tests {
+    use super::*;
+
+    #[test]
+    fn craft_id_migration_and_nova_c_display_name() {
+        assert_eq!(migrate_craft_id("nova_c_im3"), "nova_c");
+        assert_eq!(migrate_craft_id("nova_c_im3_yocto"), "nova_c_yocto");
+        assert_eq!(migrate_craft_id("apollo_lm_block2"), "apollo_lm_block2");
+
+        let reg = CraftRegistry::discover_default().expect("discover crafts");
+        let nova = reg.get("nova_c_im3").expect("legacy alias resolves to nova_c");
+        assert_eq!(nova.manifest.id, "nova_c");
+        assert!(nova.manifest.display_name.contains("Nova-C"));
+        assert!(!nova.manifest.display_name.contains("IM-3"));
+
+        let yocto = reg.get("nova_c_im3_yocto").expect("legacy alias resolves to nova_c_yocto");
+        assert_eq!(yocto.manifest.id, "nova_c_yocto");
+        assert!(yocto.manifest.display_name.contains("Nova-C"));
+        assert!(!yocto.manifest.display_name.contains("IM-3"));
+    }
+
+    #[test]
+    fn nova_c_prv_vents_and_optical_sensors_have_zero_overlap() {
+        let reg = CraftRegistry::discover_default().expect("discover crafts");
+        let nova = reg.get("nova_c").expect("nova_c");
+        let vents: Vec<_> = nova
+            .hardpoints
+            .components
+            .iter()
+            .filter(|c| c.category == ComponentCategory::VentPort)
+            .collect();
+        let sensors: Vec<_> = nova
+            .hardpoints
+            .components
+            .iter()
+            .filter(|c| c.category == ComponentCategory::Sensor && !c.internal)
+            .collect();
+        assert!(vents.len() >= 2, "expected stbd & port PRV vents");
+        assert!(sensors.len() >= 5, "expected NDL, NavPods, SCALPSS, Hazard, Star Trackers");
+        let ndl = nova.hardpoints.find("lidar_trn").expect("lidar_trn");
+        assert_eq!(ndl.gltf_node, "M-1_A_M-1_A_0:c337", "NDL 3-beam optical head must map to c337");
+        for v in &vents {
+            assert_ne!(v.gltf_node, "M-1_A_M-1_A_0:c337", "PRV vent must never emit from NDL optical head c337");
+            assert_ne!(v.gltf_node, "M-1_B_M-1_B_0:c007", "PRV vent must never map to bus panel c007");
+            for s in &sensors {
+                assert_ne!(v.gltf_node, s.gltf_node, "vent '{}' shares node with sensor '{}'", v.id, s.id);
+                let dx = v.pos_body_m[0] - s.pos_body_m[0];
+                let dy = v.pos_body_m[1] - s.pos_body_m[1];
+                let dz = v.pos_body_m[2] - s.pos_body_m[2];
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                assert!(dist >= 0.50, "vent '{}' too close to sensor '{}': {dist:.3} m", v.id, s.id);
+            }
+        }
     }
 }

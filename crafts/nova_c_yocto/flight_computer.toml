@@ -1,11 +1,11 @@
 schema_version = 1
 backend = "yocto_linux"
 name = "Yocto Linux ARM64 FCC (cislunar-fswd)"
-yocto_hostname = "im3-fcc"
+yocto_hostname = "nova-c-fcc"
 fsw_entry_file = "fswd.toml"
 
 [vm]
-hostname = "im3-fcc"
+hostname = "nova-c-fcc"
 root_user = "root"
 app_user = "fsw"
 default_login_user = "fsw"
@@ -14,10 +14,10 @@ auto_login = true
 allow_sudo = true
 rootfs_path = "yocto/build/cislunar-fsw-image-qemuarm64.ext4"
 kernel_path = "yocto/build/Image-qemuarm64.bin"
-dev_dir = "/dev/im3_bus"
-fsw_bin_dir = "/opt/im3/bin"
-fsw_cfg_dir = "/etc/im3_fsw"
-log_dir = "/var/log/im3_fsw"
+dev_dir = "/dev/novac_bus"
+fsw_bin_dir = "/opt/novac/bin"
+fsw_cfg_dir = "/etc/novac_fsw"
+log_dir = "/var/log/novac_fsw"
 ssr_mount = "/mnt/ssr0"
 init_system = "systemd"
 arch = "aarch64"

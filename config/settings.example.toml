@@ -1,4 +1,4 @@
-# Nova-C IM-3 settings schema (DRAFT, Phase 0). Not read by any code yet.
+# Nova-C settings schema (DRAFT, Phase 0). Not read by any code yet.
 # Schema notes: docs/settings-quality-tiers.md
 #
 # Rule: quality_tier affects rendering only. Physics, guidance, coordinate

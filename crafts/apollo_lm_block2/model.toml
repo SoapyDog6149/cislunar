@@ -1,0 +1,138 @@
+# Self-contained model, PBR material, DPS engine bell split, and breakup config for Apollo LM Block II.
+model_file = "model.gltf"
+scale = [1.0, 1.0, 1.0]
+offset_m = [0.0, 0.0, 0.0]
+rotation_euler_deg = [0.0, 0.0, 0.0]
+handedness_flip_x = false
+
+discard_nodes = []
+discard_materials = []
+iva_hide_nodes = ["ascent_cabin"]
+lod_cull_distance_m = 5000.0
+
+[[materials]]
+name = "lm_gold_foil"
+base_color_rgba = [217, 168, 52, 255]
+metallic_factor = 0.82
+roughness_factor = 0.34
+
+[[materials]]
+name = "lm_ascent_hull"
+base_color_rgba = [184, 186, 192, 255]
+metallic_factor = 0.35
+roughness_factor = 0.58
+
+[[materials]]
+name = "dps_nozzle"
+base_color_rgba = [62, 62, 70, 255]
+metallic_factor = 0.72
+roughness_factor = 0.44
+
+[[materials]]
+name = "lm_antenna"
+base_color_rgba = [220, 220, 225, 255]
+metallic_factor = 0.45
+roughness_factor = 0.48
+
+[[materials]]
+name = "lm_leg_strut"
+base_color_rgba = [194, 163, 82, 255]
+metallic_factor = 0.70
+roughness_factor = 0.42
+
+[engine_bell_split]
+mode = "node_name"
+node_names = ["dps_bell"]
+material = "dps_nozzle"
+axis_xz = [0.0, 0.0]
+pivot_model = [0.0, 0.95, 0.0]
+exit_center_model = [0.0, 0.22, 0.0]
+exit_radius_m = 0.44
+plume_length_m = 0.73
+y_min = 0.20
+y_max_bell = 0.95
+r_bell = 0.46
+y_max_throat = 0.98
+r_throat = 0.16
+procedural_collar = false
+procedural_tvc_struts = false
+
+[[debris_groups]]
+id = "descent_stage"
+label = "LM Descent Stage Octagon"
+kind = "bus_panel"
+gltf_node = "descent_stage"
+center_body_m = [0.0, 0.0, -0.53]
+half_extents_m = [1.45, 1.45, 0.60]
+mass_kg = 920.0
+model_bounds = [-1.50, 0.92, -1.50, 1.50, 2.18, 1.50]
+
+[[debris_groups]]
+id = "ascent_cabin"
+label = "LM Ascent Stage Cabin"
+kind = "bus_panel"
+gltf_node = "ascent_cabin"
+center_body_m = [0.0, 0.0, 0.85]
+half_extents_m = [1.05, 0.95, 0.85]
+mass_kg = 860.0
+model_bounds = [-1.15, 2.14, -1.05, 1.15, 3.85, 1.05]
+
+[[debris_groups]]
+id = "dps_bell"
+label = "DPS Engine Bell"
+kind = "engine_bell"
+gltf_node = "dps_bell"
+center_body_m = [0.0, 0.0, -1.50]
+half_extents_m = [0.45, 0.45, 0.38]
+mass_kg = 110.0
+model_bounds = [-0.50, 0.18, -0.50, 0.50, 0.98, 0.50]
+
+[[debris_groups]]
+id = "hga_dish"
+label = "Steerable S-Band HGA Dish"
+kind = "hga_dish"
+gltf_node = "hga_dish"
+center_body_m = [0.75, -0.55, 1.25]
+half_extents_m = [0.38, 0.38, 0.25]
+mass_kg = 18.0
+model_bounds = [0.35, 3.15, 0.15, 1.15, 3.55, 0.95]
+
+[[debris_groups]]
+id = "leg_0"
+label = "LM Landing Gear +X"
+kind = "leg"
+gltf_node = "leg_0_strut"
+center_body_m = [2.00, 0.0, -1.40]
+half_extents_m = [0.55, 0.40, 0.70]
+mass_kg = 65.0
+model_bounds = [1.20, -0.05, -0.45, 2.55, 1.45, 0.45]
+
+[[debris_groups]]
+id = "leg_1"
+label = "LM Landing Gear +Z"
+kind = "leg"
+gltf_node = "leg_1_strut"
+center_body_m = [0.0, -2.00, -1.40]
+half_extents_m = [0.40, 0.55, 0.70]
+mass_kg = 65.0
+model_bounds = [-0.45, -0.05, 1.20, 0.45, 1.45, 2.55]
+
+[[debris_groups]]
+id = "leg_2"
+label = "LM Landing Gear -X"
+kind = "leg"
+gltf_node = "leg_2_strut"
+center_body_m = [-2.00, 0.0, -1.40]
+half_extents_m = [0.55, 0.40, 0.70]
+mass_kg = 65.0
+model_bounds = [-2.55, -0.05, -0.45, -1.20, 1.45, 0.45]
+
+[[debris_groups]]
+id = "leg_3"
+label = "LM Landing Gear -Z"
+kind = "leg"
+gltf_node = "leg_3_strut"
+center_body_m = [0.0, 2.00, -1.40]
+half_extents_m = [0.40, 0.55, 0.70]
+mass_kg = 65.0
+model_bounds = [-0.45, -0.05, -2.55, 0.45, 1.45, -1.20]

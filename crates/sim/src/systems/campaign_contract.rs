@@ -276,15 +276,15 @@ pub struct VehicleSpec {
 }
 
 impl VehicleSpec {
-    /// Nova-C IM-3 specification reconciled exactly to `crates/sim/src/constants.rs`:
+    /// Nova-C specification reconciled exactly to `crates/sim/src/constants.rs`:
     /// - Dry mass: 940.0 kg (`z_dry = -0.32 m`)
     /// - Main methalox: 960.0 kg split O/F = 3.5:1 -> 746.6667 kg LOX / 213.3333 kg LCH4
     /// - Helium budget: 18.0 kg split -> 4.0 kg pressurant (COPV + initial ullage) / 14.0 kg RCS He
     /// - Total wet mass at t=0: 1918.0 kg, `z_cg(0) = +0.120000 m` (exact match to `CG_Z_WET_DRY_M.0`).
-    pub fn nova_c_im3() -> Self {
+    pub fn nova_c() -> Self {
         Self {
             id: "nova-c-im3".to_owned(),
-            display_name: "Nova-C IM-3".to_owned(),
+            display_name: "Nova-C".to_owned(),
             dry_mass_kg: DRY_MASS_KG,
             z_dry_m: CG_Z_WET_DRY_M.1,
             inertia_wet: [IXX_WET_DRY.0, IYY_WET_DRY.0, IZZ_WET_DRY.0],

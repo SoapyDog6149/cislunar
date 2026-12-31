@@ -21,4 +21,6 @@ hull_z_min_m = -1.10
 hull_z_max_m = 2.05
 
 default_realism = "Realistic"
-model_path = "../../assets/lander/model.gltf"
+model_path = "model/model.gltf"
+model_config_path = "model.toml"
+rigging_path = "rigging.toml"

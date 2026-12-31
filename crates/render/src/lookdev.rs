@@ -1843,10 +1843,15 @@ pub struct LookdevSession {
     bell_gpu_mesh: Option<GpuMesh>,
     gimbal_collar_gpu_mesh: Option<GpuMesh>,
     tvc_struts_gpu_mesh: Option<GpuMesh>,
-    cached_lander_split: Option<(Vec<crate::mesh::CpuMesh>, Option<crate::mesh::CpuMesh>)>,
+    cached_lander_split: Option<(Vec<crate::mesh::CpuMesh>, Vec<String>, Option<crate::mesh::CpuMesh>)>,
     cached_debris_meshes: Option<Vec<crate::lander::DebrisMeshGroup>>,
     craft_debris_groups: Vec<sim::craft::DebrisGroupDef>,
     craft_body_origin_y_m: f64,
+    craft_model_config: sim::craft::CraftModelConfig,
+    craft_rigging: sim::craft::CraftRiggingFile,
+    active_craft_id: String,
+    rigging_joint_values: Vec<(String, f32)>,
+    leg_compression_m: [f32; 6],
     glow_gpu_mesh: Option<GpuMesh>,
     plume_gpu_mesh: Option<GpuMesh>,
     glow_mat_ubuf: wgpu::Buffer,
@@ -2192,7 +2197,40 @@ impl LookdevSession {
         let queue = &gpu.queue;
         let settings = gpu.settings.clone();
 
-        let lander = lander::load_lander(&assets_root.join("lander")).map_err(LookdevError::Lander)?;
+        let default_craft_dir = assets_root
+            .parent()
+            .unwrap_or(assets_root)
+            .join("crafts/nova_c");
+        let default_craft_pkg = sim::craft::CraftPackage::load_from_dir(&default_craft_dir)
+            .ok()
+            .or_else(|| {
+                sim::craft::CraftRegistry::discover_default()
+                    .ok()
+                    .and_then(|r| r.default_craft().cloned())
+            });
+        let (lander, init_model_cfg, init_rigging, init_craft_id, init_debris_groups, init_body_y) =
+            if let Some(ref pkg) = default_craft_pkg {
+                let l = lander::load_craft_model(pkg).map_err(LookdevError::Lander)?;
+                (
+                    l,
+                    pkg.model_config.clone(),
+                    pkg.rigging.clone(),
+                    pkg.manifest.id.clone(),
+                    pkg.manifest.debris_groups.clone(),
+                    pkg.manifest.body_origin_y_m,
+                )
+            } else {
+                let l = lander::load_lander(&default_craft_dir.join("model"))
+                    .map_err(LookdevError::Lander)?;
+                (
+                    l,
+                    sim::craft::CraftModelConfig::default(),
+                    sim::craft::CraftRiggingFile::default(),
+                    "nova_c".to_owned(),
+                    Vec::new(),
+                    2.08,
+                )
+            };
 
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame-uniforms"),
@@ -2464,34 +2502,40 @@ impl LookdevSession {
 
         let mut base_material_bgs: std::collections::HashMap<String, wgpu::BindGroup> =
             std::collections::HashMap::new();
+        let bell_mat_name = init_model_cfg
+            .engine_bell_split
+            .as_ref()
+            .map(|r| r.material.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(lander.primary_material.as_str());
         let mut bell_tex_views: Option<(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, wgpu::TextureView)> = None;
-        let lander_tex_dir = assets_root.join("lander/textures");
-        for (mat, path) in &lander.albedo_paths {
-            let stem = mat.as_str();
-            let metallic_path = lander_tex_dir.join(format!("{stem}_Metallic.png"));
-            let roughness_path = lander_tex_dir.join(format!("{stem}_Roughness.png"));
-            let normal_path = lander_tex_dir.join(format!("{stem}_Normal_OpenGL.png"));
-            let metallic_view = if metallic_path.is_file() {
-                let (w, h, px) = load_rgba8(&metallic_path)?;
+        for mspec in &lander.materials {
+            let stem = mspec.name.as_str();
+            let metallic_view = if let Some(ref mp) = mspec.metallic_path {
+                let (w, h, px) = load_rgba8(mp)?;
                 upload_rgba_texture_linear(device, queue, w, h, &px, &format!("{stem}_metallic"))?
             } else {
-                make_solid_rgba_view(device, queue, [0, 0, 0, 255], &format!("{stem}_metallic_missing"))?
+                let mv = (mspec.metallic_factor.clamp(0.0, 1.0) * 255.0).round() as u8;
+                make_solid_rgba_view(device, queue, [mv, mv, mv, 255], &format!("{stem}_metallic_solid"))?
             };
-            let roughness_view = if roughness_path.is_file() {
-                let (w, h, px) = load_rgba8(&roughness_path)?;
+            let roughness_view = if let Some(ref rp) = mspec.roughness_path {
+                let (w, h, px) = load_rgba8(rp)?;
                 upload_rgba_texture_linear(device, queue, w, h, &px, &format!("{stem}_roughness"))?
             } else {
-                make_solid_rgba_view(device, queue, [140, 140, 140, 255], &format!("{stem}_rough_missing"))?
+                let rv = (mspec.roughness_factor.clamp(0.0, 1.0) * 255.0).round() as u8;
+                make_solid_rgba_view(device, queue, [rv, rv, rv, 255], &format!("{stem}_rough_solid"))?
             };
-            let normal_view = if normal_path.is_file() {
-                let (w, h, px) = load_rgba8(&normal_path)?;
+            let normal_view = if let Some(ref np) = mspec.normal_path {
+                let (w, h, px) = load_rgba8(np)?;
                 upload_rgba_texture_linear(device, queue, w, h, &px, &format!("{stem}_normal"))?
             } else {
-                make_solid_rgba_view(device, queue, [128, 128, 255, 255], &format!("{stem}_normal_missing"))?
+                make_solid_rgba_view(device, queue, [128, 128, 255, 255], &format!("{stem}_normal_flat"))?
             };
-            let albedo_view = {
-                let (w, h, px) = load_rgba8(path)?;
-                upload_rgba_texture(device, queue, w, h, &px, mat)?
+            let albedo_view = if let Some(ref ap) = mspec.albedo_path {
+                let (w, h, px) = load_rgba8(ap)?;
+                upload_rgba_texture(device, queue, w, h, &px, stem)?
+            } else {
+                upload_rgba_texture(device, queue, 1, 1, &mspec.base_color_rgba, stem)?
             };
             let bg = make_material_bind_group(
                 device,
@@ -2504,9 +2548,9 @@ impl LookdevSession {
                 &roughness_view,
                 &normal_view,
                 MaterialUniforms::lander(),
-                mat,
+                stem,
             );
-            if mat == "M-1_A" || bell_tex_views.is_none() {
+            if stem == bell_mat_name || bell_tex_views.is_none() {
                 bell_tex_views = Some((
                     albedo_view.clone(),
                     metallic_view.clone(),
@@ -2514,7 +2558,7 @@ impl LookdevSession {
                     normal_view.clone(),
                 ));
             }
-            base_material_bgs.insert(mat.clone(), bg);
+            base_material_bgs.insert(mspec.name.clone(), bg);
         }
         if !base_material_bgs.contains_key("fallback") {
             let bg = make_albedo_bind_group_rgba(
@@ -3013,8 +3057,13 @@ impl LookdevSession {
             tvc_struts_gpu_mesh: None,
             cached_lander_split: None,
             cached_debris_meshes: None,
-            craft_debris_groups: Vec::new(),
-            craft_body_origin_y_m: 2.08,
+            craft_debris_groups: init_debris_groups,
+            craft_body_origin_y_m: init_body_y,
+            craft_model_config: init_model_cfg,
+            craft_rigging: init_rigging,
+            active_craft_id: init_craft_id,
+            rigging_joint_values: Vec::new(),
+            leg_compression_m: [0.0; 6],
             glow_gpu_mesh: None,
             plume_gpu_mesh: None,
             glow_mat_ubuf,
@@ -3032,13 +3081,130 @@ impl LookdevSession {
         })
     }
 
-    /// Override RCS jet, PRV vent emitters, and real-mesh debris groups from a validated `CraftPackage`.
+    /// Return the currently loaded craft package ID.
+    pub fn active_craft_id(&self) -> &str {
+        &self.active_craft_id
+    }
+
+    /// Update live `rigging.toml` joint values and per-leg telescoping crush-core compression (m).
+    pub fn set_rigging_pose(&mut self, joint_values: Vec<(String, f32)>, leg_compression_m: [f32; 6]) {
+        self.rigging_joint_values = joint_values;
+        self.leg_compression_m = leg_compression_m;
+    }
+
+    /// Dynamically load and bind a `CraftPackage`'s 3D model, PBR textures/materials, rigging,
+    /// RCS/PRV mounts, and breakup debris groups with zero leftover state from previous crafts.
     pub fn set_craft_hardpoint_mounts(&mut self, pkg: &sim::craft::CraftPackage) {
         self.craft_rcs_mounts = plume::rcs_mounts_from_craft(pkg);
         self.craft_prv_vents = plume::vent_mounts_from_craft(pkg);
         self.craft_debris_groups = pkg.manifest.debris_groups.clone();
         self.craft_body_origin_y_m = pkg.manifest.body_origin_y_m;
+        self.craft_model_config = pkg.model_config.clone();
+        self.craft_rigging = pkg.rigging.clone();
+        self.rigging_joint_values.clear();
+        self.leg_compression_m = [0.0; 6];
         self.cached_debris_meshes = None;
+
+        if self.active_craft_id != pkg.manifest.id {
+            if let Ok(new_lander) = lander::load_craft_model(pkg) {
+                let device = &self.gpu.device;
+                let queue = &self.gpu.queue;
+                // Keep non-craft persistent bind groups ("fallback", "vacuum_plume") and replace craft materials cleanly.
+                let fallback_bg = self.base_material_bgs.get("fallback").cloned();
+                let plume_bg = self.base_material_bgs.get("vacuum_plume").cloned();
+                self.base_material_bgs.clear();
+                if let Some(bg) = fallback_bg {
+                    self.base_material_bgs.insert("fallback".into(), bg);
+                }
+                if let Some(bg) = plume_bg {
+                    self.base_material_bgs.insert("vacuum_plume".into(), bg);
+                }
+                let bell_mat_name = pkg
+                    .model_config
+                    .engine_bell_split
+                    .as_ref()
+                    .map(|r| r.material.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(new_lander.primary_material.as_str());
+                let mut bell_views: Option<(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, wgpu::TextureView)> = None;
+                for mspec in &new_lander.materials {
+                    let stem = mspec.name.as_str();
+                    let metallic_view = mspec
+                        .metallic_path
+                        .as_ref()
+                        .and_then(|p| load_rgba8(p).ok())
+                        .and_then(|(w, h, px)| upload_rgba_texture_linear(device, queue, w, h, &px, &format!("{stem}_m")).ok())
+                        .unwrap_or_else(|| {
+                            let mv = (mspec.metallic_factor.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            make_solid_rgba_view(device, queue, [mv, mv, mv, 255], &format!("{stem}_ms")).unwrap()
+                        });
+                    let roughness_view = mspec
+                        .roughness_path
+                        .as_ref()
+                        .and_then(|p| load_rgba8(p).ok())
+                        .and_then(|(w, h, px)| upload_rgba_texture_linear(device, queue, w, h, &px, &format!("{stem}_r")).ok())
+                        .unwrap_or_else(|| {
+                            let rv = (mspec.roughness_factor.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            make_solid_rgba_view(device, queue, [rv, rv, rv, 255], &format!("{stem}_rs")).unwrap()
+                        });
+                    let normal_view = mspec
+                        .normal_path
+                        .as_ref()
+                        .and_then(|p| load_rgba8(p).ok())
+                        .and_then(|(w, h, px)| upload_rgba_texture_linear(device, queue, w, h, &px, &format!("{stem}_n")).ok())
+                        .unwrap_or_else(|| {
+                            make_solid_rgba_view(device, queue, [128, 128, 255, 255], &format!("{stem}_nf")).unwrap()
+                        });
+                    let albedo_view = mspec
+                        .albedo_path
+                        .as_ref()
+                        .and_then(|p| load_rgba8(p).ok())
+                        .and_then(|(w, h, px)| upload_rgba_texture(device, queue, w, h, &px, stem).ok())
+                        .unwrap_or_else(|| {
+                            upload_rgba_texture(device, queue, 1, 1, &mspec.base_color_rgba, stem).unwrap()
+                        });
+                    let bg = make_material_bind_group(
+                        device,
+                        queue,
+                        &self.tex_bgl,
+                        &self.sampler,
+                        &albedo_view,
+                        &self.detail_neutral,
+                        &metallic_view,
+                        &roughness_view,
+                        &normal_view,
+                        MaterialUniforms::lander(),
+                        stem,
+                    );
+                    if stem == bell_mat_name || bell_views.is_none() {
+                        bell_views = Some((albedo_view, metallic_view, roughness_view, normal_view));
+                    }
+                    self.base_material_bgs.insert(mspec.name.clone(), bg);
+                }
+                if let Some((ba, bm, br, bn)) = bell_views {
+                    self.bell_mat_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("engine_bell_persistent"),
+                        layout: &self.tex_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&ba) },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                            wgpu::BindGroupEntry { binding: 2, resource: self.bell_mat_ubuf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.detail_neutral) },
+                            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&bm) },
+                            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&br) },
+                            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&bn) },
+                        ],
+                    });
+                }
+                self.lander = new_lander;
+                self.cached_lander_split = None;
+                self.lander_gpu_meshes.clear();
+                self.bell_gpu_mesh = None;
+                self.gimbal_collar_gpu_mesh = None;
+                self.tvc_struts_gpu_mesh = None;
+                self.active_craft_id = pkg.manifest.id.clone();
+            }
+        }
     }
 
     /// Set optional post-crash debris & vacuum deflagration render state (`None` for normal flight).
@@ -5659,9 +5825,10 @@ impl LookdevSession {
                 // Partition real model.gltf triangles once into structural debris groups preserving
                 // exact PBR textures, Kapton foil, solar arrays, and decals (ZERO primitive cubes).
                 if self.cached_debris_meshes.is_none() {
-                    self.cached_debris_meshes = Some(lander.partition_debris_meshes(
+                    self.cached_debris_meshes = Some(lander.partition_debris_meshes_with_rule(
                         &self.craft_debris_groups,
                         self.craft_body_origin_y_m,
+                        self.craft_model_config.engine_bell_split.as_ref(),
                     ));
                 }
                 let debris_groups = self.cached_debris_meshes.as_ref().unwrap();
@@ -5730,7 +5897,7 @@ impl LookdevSession {
                     let mesh = GpuMesh::upload(device, &dv, &di);
                     let bg = material_bgs
                         .get(&mat_name)
-                        .or_else(|| material_bgs.get("M-1_A"))
+                        .or_else(|| material_bgs.get(&lander.primary_material))
                         .or_else(|| material_bgs.get("fallback"))
                         .expect("fallback")
                         .clone();
@@ -5752,9 +5919,43 @@ impl LookdevSession {
                 timings.lander_ms = 0.0;
             } else {
             if self.cached_lander_split.is_none() {
-                self.cached_lander_split = Some(lander.split_main_engine_bell());
+                self.cached_lander_split = Some(
+                    lander.split_engine_bell_with_rule(self.craft_model_config.engine_bell_split.as_ref()),
+                );
             }
-            let (body_meshes, bell_mesh_opt) = self.cached_lander_split.as_ref().unwrap();
+            let (split_body_meshes, split_body_nodes, split_bell_opt) = self.cached_lander_split.as_ref().unwrap();
+            let has_live_rigging = !self.craft_rigging.joints.is_empty()
+                && (self.rigging_joint_values.iter().any(|(_, v)| v.abs() > 1e-6)
+                    || self.leg_compression_m.iter().any(|&c| c.abs() > 1e-6));
+            let rigged_storage;
+            let (body_meshes, bell_mesh_opt, bell_rigged_by_joints): (
+                &[crate::mesh::CpuMesh],
+                Option<&crate::mesh::CpuMesh>,
+                bool,
+            ) = if has_live_rigging {
+                let bell_nodes: Vec<String> = self
+                    .craft_model_config
+                    .engine_bell_split
+                    .as_ref()
+                    .map(|r| r.node_names.clone())
+                    .unwrap_or_default();
+                rigged_storage = lander::apply_rigging_pose(
+                    split_body_meshes,
+                    split_body_nodes,
+                    split_bell_opt.as_ref(),
+                    &bell_nodes,
+                    &self.craft_rigging,
+                    &self.rigging_joint_values,
+                    &self.leg_compression_m,
+                );
+                let bell_has_joint = self.craft_rigging.joints.iter().any(|j| {
+                    j.gltf_nodes.iter().any(|n| n == "__engine_bell__" || bell_nodes.iter().any(|bn| bn == n))
+                        && self.rigging_joint_values.iter().any(|(id, v)| id == &j.id && v.abs() > 1e-6)
+                });
+                (&rigged_storage.0, rigged_storage.1.as_ref(), bell_has_joint)
+            } else {
+                (split_body_meshes.as_slice(), split_bell_opt.as_ref(), false)
+            };
             if self.lander_gpu_meshes.len() < body_meshes.len() {
                 self.lander_gpu_meshes.resize(body_meshes.len(), None);
             }
@@ -5813,8 +6014,14 @@ impl LookdevSession {
                 let bell_rot = tvc_cur.rotation_mat3();
                 let mut verts = Vec::with_capacity(bell_cpu.vertices.len());
                 for v in &bell_cpu.vertices {
-                    let gp = plume::TvcState::transform_point_with_rot(bell_rot, v.position);
-                    let gn = plume::TvcState::transform_normal_with_rot(bell_rot, v.normal);
+                    let (gp, gn) = if bell_rigged_by_joints {
+                        (v.position, v.normal)
+                    } else {
+                        (
+                            plume::TvcState::transform_point_with_rot(bell_rot, v.position),
+                            plume::TvcState::transform_normal_with_rot(bell_rot, v.normal),
+                        )
+                    };
                     verts.push(Vertex {
                         position: model_to_camera_relative_pad(gp, east, north, up, lander_origin, eye_out),
                         normal: model_normal_to_world(gn, east, north, up),
@@ -5855,7 +6062,7 @@ impl LookdevSession {
                     role: DrawRole::Other,
                 });
             }
-            {
+            if self.craft_model_config.engine_bell_split.as_ref().map(|r| r.procedural_collar).unwrap_or(false) {
                 let collar_cpu = plume::gimbal_collar_mesh();
                 let mut verts = Vec::with_capacity(collar_cpu.vertices.len());
                 for v in &collar_cpu.vertices {
@@ -5882,10 +6089,10 @@ impl LookdevSession {
                         }
                     }
                 };
-                let bg = material_bgs.get("M-1_A").or_else(|| material_bgs.get("fallback")).expect("fallback").clone();
+                let bg = material_bgs.get(&lander.primary_material).or_else(|| material_bgs.get("fallback")).expect("fallback").clone();
                 draws.push(DrawItem { mesh, bind_group: bg, role: DrawRole::Other });
             }
-            {
+            if self.craft_model_config.engine_bell_split.as_ref().map(|r| r.procedural_tvc_struts).unwrap_or(false) {
                 let struts_cpu = plume::tvc_actuator_struts_mesh(&tvc_cur);
                 let mut verts = Vec::with_capacity(struts_cpu.vertices.len());
                 for v in &struts_cpu.vertices {
@@ -5912,7 +6119,7 @@ impl LookdevSession {
                         }
                     }
                 };
-                let bg = material_bgs.get("M-1_A").or_else(|| material_bgs.get("fallback")).expect("fallback").clone();
+                let bg = material_bgs.get(&lander.primary_material).or_else(|| material_bgs.get("fallback")).expect("fallback").clone();
                 draws.push(DrawItem { mesh, bind_group: bg, role: DrawRole::Other });
             }
             timings.lander_ms = t_lander.elapsed().as_secs_f64() * 1000.0;

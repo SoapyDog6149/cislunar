@@ -1,4 +1,4 @@
-# Craft-owned Native FCC guidance & RCAH parameters for nova_c_im3
+# Craft-owned Native FCC guidance & RCAH parameters for nova_c
 [rcah]
 rate_kp = 2.4
 deadband_rad_s = 0.008

@@ -17,29 +17,29 @@ note = "Bell centroid from M-1_A_M-1_A_0:c463; gimbal pivot z=-1.285 m, exit z=-
 
 [[components]]
 id = "vent_prv_stbd"
-name = "PRV Boiloff Vent (Stbd)"
+name = "LOX/LCH4 PRV/TVS Boiloff Vent (Stbd)"
 category = "vent_port"
-gltf_node = "M-1_A_M-1_A_0:c337"
-pos_body_m = [0.788, 0.030, 0.198]
-dir_body = [1.000, 0.000, 0.000]
+gltf_node = "M-1_A_M-1_A_0:c362"
+pos_body_m = [0.679, 0.416, -0.709]
+dir_body = [0.884, 0.462, 0.080]
 pick_radius_m = 0.16
-box_half_extents_m = [0.09, 0.11, 0.06]
+box_half_extents_m = [0.13, 0.12, 0.09]
 mass_kg = 1.8
 legacy_hardcoded_pos_body_m = [0.720, 0.000, 0.360]
-note = "LOX/LCH4 relief vent manifold boss."
+note = "Lower-bus starboard cryogenic TVS/PRV relief manifold boss (c362); strictly separated (>0.9 m below) from NDL optical head c337."
 
 [[components]]
 id = "vent_prv_port"
-name = "PRV Boiloff Vent (Port)"
+name = "LOX/LCH4 PRV/TVS Boiloff Vent (Port)"
 category = "vent_port"
-gltf_node = "M-1_B_M-1_B_0:c007"
-pos_body_m = [-0.641, 0.031, 0.224]
-dir_body = [-1.000, 0.000, 0.000]
+gltf_node = "M-1_A_M-1_A_0:c415"
+pos_body_m = [-0.690, 0.417, -0.698]
+dir_body = [-0.866, 0.498, -0.050]
 pick_radius_m = 0.16
-box_half_extents_m = [0.08, 0.10, 0.08]
-mass_kg = 1.5
+box_half_extents_m = [0.13, 0.12, 0.09]
+mass_kg = 1.8
 legacy_hardcoded_pos_body_m = [-0.720, 0.000, 1.140]
-note = "Port relief port on hex bus facet."
+note = "Lower-bus port cryogenic TVS/PRV relief manifold boss (c415); replaces mis-mapped bus panel M-1_B:c007."
 
 # --- 4 Outboard RCS Quad Pods (4 nozzles each = 16 cold-gas He thrusters) ---
 [[components]]
@@ -316,7 +316,7 @@ mass_kg = 3.2
 # --- Antennas ---
 [[components]]
 id = "hga_dish"
-name = "X-Band HGA Parabolic Dish"
+name = "S-Band Fixed HGA Parabolic Dish (16 dBiC)"
 category = "antenna"
 gltf_node = "M-1_A_M-1_A_0:c462"
 pos_body_m = [0.303, -0.754, 1.335]
@@ -325,37 +325,38 @@ pick_radius_m = 0.26
 box_half_extents_m = [0.18, 0.16, 0.18]
 mass_kg = 6.5
 legacy_hardcoded_pos_body_m = [0.850, 0.000, 1.200]
-note = "0.35 m parabolic dish extracted from M-1_A_M-1_A_0:c462."
+note = "Fixed body-mounted 0.35 m S-Band RHCP HGA (16 dBiC, 2200-2290 MHz) per FCC SAT-LOA-20210423-00055 Table 1."
 
 [[components]]
 id = "lga_omni"
-name = "LGA Omni Patch Antenna"
+name = "S-Band Hemispheric LGA Omni Array (4x, 5 dBiC)"
 category = "antenna"
-gltf_node = "M-1_A_M-1_A_0:c467"
-pos_body_m = [0.036, -0.149, 1.737]
+gltf_node = "M-1_A_M-1_A_0:c658"
+pos_body_m = [0.390, -0.403, 1.697]
 dir_body = [0.000, 0.000, 1.000]
-pick_radius_m = 0.22
-box_half_extents_m = [0.22, 0.12, 0.14]
+pick_radius_m = 0.18
+box_half_extents_m = [0.06, 0.06, 0.06]
 mass_kg = 2.0
 legacy_hardcoded_pos_body_m = [0.000, 0.000, 1.750]
+note = "One of four top-deck hemispheric S-Band RHCP omni LGAs (c658, c652, c654, c656; 5 dBiC) per FCC SAT-LOA-20210423-00055."
 
 # --- GNC Sensors & Optical Cameras ---
 [[components]]
 id = "lidar_trn"
-name = "NDL / TRN LiDAR"
+name = "NASA NDL 3-Beam Navigation Doppler Lidar"
 category = "sensor"
-gltf_node = "M-1_A_M-1_A_0:c372"
-pos_body_m = [1.015, -0.125, 1.576]
-dir_body = [0.000, 0.000, -1.000]
+gltf_node = "M-1_A_M-1_A_0:c337"
+pos_body_m = [0.788, 0.030, 0.198]
+dir_body = [0.250, 0.000, -0.968]
 pick_radius_m = 0.18
-box_half_extents_m = [0.10, 0.10, 0.06]
+box_half_extents_m = [0.10, 0.11, 0.08]
 mass_kg = 6.2
 legacy_hardcoded_pos_body_m = [0.000, 0.000, -0.850]
-note = "Outboard downward optical cone on starboard shoulder."
+note = "NASA NDL 3-beam optical head housing (c337) + three angled circular lenses (c641, c642, c643) on starboard mid-bus."
 
 [[components]]
 id = "radar_alt"
-name = "Radar Altimeter"
+name = "NavPod TRN/HRN Optical Assembly (Port)"
 category = "sensor"
 gltf_node = "M-1_A_M-1_A_0:c411"
 pos_body_m = [-1.015, -0.121, 1.576]
@@ -364,11 +365,23 @@ pick_radius_m = 0.18
 box_half_extents_m = [0.10, 0.10, 0.06]
 mass_kg = 4.8
 legacy_hardcoded_pos_body_m = [0.000, 0.000, -0.850]
-note = "Outboard downward radar aperture on port shoulder."
+note = "Port shoulder downward dual-aperture NavPod TRN/HRN optical camera pod (c411 + c403)."
+
+[[components]]
+id = "navpod_stbd"
+name = "NavPod TRN/HRN Optical Assembly (Stbd)"
+category = "sensor"
+gltf_node = "M-1_A_M-1_A_0:c372"
+pos_body_m = [1.015, -0.125, 1.576]
+dir_body = [0.000, 0.000, -1.000]
+pick_radius_m = 0.18
+box_half_extents_m = [0.10, 0.10, 0.06]
+mass_kg = 4.8
+note = "Starboard shoulder downward dual-aperture NavPod TRN/HRN optical camera pod (c372 + c380)."
 
 [[components]]
 id = "cam_hazard"
-name = "Hazard Avoidance Camera"
+name = "Hazard / SCALPSS Stereo Camera (Stbd)"
 category = "sensor"
 gltf_node = "M-1_A_M-1_A_0:c391"
 pos_body_m = [0.140, 0.879, 1.458]
@@ -376,17 +389,31 @@ dir_body = [0.000, 0.340, -0.940]
 pick_radius_m = 0.16
 box_half_extents_m = [0.09, 0.09, 0.08]
 mass_kg = 2.4
+note = "Dorsal upper overhang downward stereo camera bezel (c391)."
 
 [[components]]
 id = "cam_scalpss"
-name = "SCALPSS Landing Camera"
+name = "SCALPSS Plume Stereo Camera (Port)"
 category = "sensor"
-gltf_node = "M-1_A_M-1_A_0:c169"
-pos_body_m = [0.662, -0.170, 1.338]
-dir_body = [0.350, -0.200, -0.915]
-pick_radius_m = 0.14
-box_half_extents_m = [0.06, 0.06, 0.06]
+gltf_node = "M-1_A_M-1_A_0:c393"
+pos_body_m = [-0.146, 0.867, 1.492]
+dir_body = [0.000, 0.340, -0.940]
+pick_radius_m = 0.16
+box_half_extents_m = [0.09, 0.09, 0.06]
 mass_kg = 1.9
+note = "Paired dorsal upper overhang downward SCALPSS stereo camera bezel (c393)."
+
+[[components]]
+id = "lra_top"
+name = "NASA LRA (8-Retroreflector Array)"
+category = "payload"
+gltf_node = "M-1_A_M-1_A_0:c070"
+pos_body_m = [0.157, 0.551, 1.691]
+dir_body = [0.000, 0.000, 1.000]
+pick_radius_m = 0.14
+box_half_extents_m = [0.10, 0.08, 0.04]
+mass_kg = 0.02
+note = "Top-deck 8-retroreflector LRA optical target (c070/c069) per FCC SAT-LOA-20210423-00055."
 
 [[components]]
 id = "st_a"

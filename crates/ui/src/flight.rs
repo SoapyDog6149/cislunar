@@ -1024,6 +1024,23 @@ impl LiveFlightSession {
             }
         };
         self.session.set_hide_exterior_mesh(self.hide_exterior_mesh && self.map_camera_override.is_none());
+        if let Some(ref pkg) = self.craft_package {
+            if let Some(sys) = self.sim.vehicle_systems() {
+                let cc = &sys.health.crush_core;
+                let leg_comp = [
+                    (cc.stroke_frac[0] * cc.max_stroke_m) as f32,
+                    (cc.stroke_frac[1] * cc.max_stroke_m) as f32,
+                    (cc.stroke_frac[2] * cc.max_stroke_m) as f32,
+                    (cc.stroke_frac[3] * cc.max_stroke_m) as f32,
+                    (cc.stroke_frac[4] * cc.max_stroke_m) as f32,
+                    (cc.stroke_frac[5] * cc.max_stroke_m) as f32,
+                ];
+                let jvals = pkg
+                    .rigging
+                    .evaluate_live_joint_values(&sys.hardware.actuators, &leg_comp);
+                self.session.set_rigging_pose(jvals, leg_comp);
+            }
+        }
         if let Ok(frame) = self.session.render_frame(req) {
             self.latest_frame = frame;
             self.frame_count += 1;
@@ -1173,7 +1190,7 @@ impl RealScenarioLoader {
     ) {
         self.start_with_craft_and_realism(
             scenario,
-            "nova_c_im3",
+            "nova_c",
             quality_tier,
             realism_preset,
             width,
@@ -1294,7 +1311,7 @@ impl RealScenarioLoader {
                     .ok()
                     .and_then(|reg| {
                         reg.get(&craft_id)
-                            .or_else(|| reg.get("nova_c_im3"))
+                            .or_else(|| reg.get("nova_c"))
                             .cloned()
                     });
                 if let Some(ref pkg) = craft_package {

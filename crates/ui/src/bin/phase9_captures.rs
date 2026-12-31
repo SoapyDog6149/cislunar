@@ -6,7 +6,7 @@
 //! 3. `03_occluded_picking_pair_1080p.png` — Depth-occluded picking pair (+Z zenith blocked vs -Z nadir vr900_engine picked) + live CG pivot
 //! 4. `04_ignition_ullage_failure_1080p.png` — Propellant & Cryo + Component Inspector showing IGNITION_DELAY / ULLAGE VAPOR / decremented igniters_remaining
 //! 5. `05_settled_debris_modal_contrast_1080p.png` — Bright legible VEHICLE DESTROYED modal + collided model.gltf debris resting around crater rim
-//! 6. `06_custom_yocto_serial_console_1080p.png` — Custom craft-configured Yocto serial console (fsw@im3-fcc, /dev/im3_bus, /etc/im3_fsw, free -m, df -h, boot/watchdog)
+//! 6. `06_custom_yocto_serial_console_1080p.png` — Custom craft-configured Yocto serial console (fsw@nova-c-fcc, /dev/im3_bus, /etc/im3_fsw, free -m, df -h, boot/watchdog)
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -311,7 +311,7 @@ fn main() {
     let mut loader = RealScenarioLoader::default();
     loader.start_with_craft_and_realism(
         &scenario,
-        "nova_c_im3",
+        "nova_c",
         QualityTier::High,
         RealismPreset::Realistic,
         phys_w,
@@ -661,12 +661,12 @@ fn main() {
         timing_log.push('\n');
     }
 
-    // ── Shot 6: Custom-configured Yocto serial console (fsw@im3-fcc, /dev/im3_bus, /etc/im3_fsw, free -m, df -h) ──
+    // ── Shot 6: Custom-configured Yocto serial console (fsw@nova-c-fcc, /dev/im3_bus, /etc/im3_fsw, free -m, df -h) ──
     {
         flight.sim.crash_field = None;
         flight.sim.phase = PdiPhase::PdiBraking;
         let reg = CraftRegistry::discover_default().expect("discover crafts");
-        let yocto_pkg = reg.get("nova_c_im3_yocto").expect("load nova_c_im3_yocto").clone();
+        let yocto_pkg = reg.get("nova_c_yocto").expect("load nova_c_yocto").clone();
         let mut yocto_sys = VehicleSystemsState::from_craft_package(&yocto_pkg, RealismPreset::Realistic, true, true);
         yocto_sys.flight_computer.ensure_yocto_bridge();
         // Run craft-configured custom commands

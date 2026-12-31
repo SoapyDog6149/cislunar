@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Assemble and verify Nova-C IM-3 lunar .pak tile pyramids (Linux / macOS / WSL).
+# Assemble and verify Nova-C lunar .pak tile pyramids (Linux / macOS / WSL).
 # Supports Google Drive folder ID (via rclone or gdown) OR --local-dir containing
 # direct .pak files or split chunks (*.pak.part00, *.pak.part01, ...).
 
@@ -133,7 +133,7 @@ stage_one() {
 }
 
 mkdir -p "${TARGET_DIR}"
-echo "=== Nova-C IM-3 Asset Setup ==="
+echo "=== Nova-C Asset Setup ==="
 echo "Target directory: ${TARGET_DIR}"
 
 ALREADY_OK=0

@@ -26,7 +26,7 @@ fn load_hw(craft_id: &str) -> HardwareGraphState {
 
 #[test]
 fn stage2_actuator_motor_driver_stall_i2t_heating_backlash_and_faults() {
-    let mut hw = load_hw("nova_c_im3");
+    let mut hw = load_hw("nova_c");
     let inp = HardwareStepInput::default();
 
     // 1. Verify R_w(T) copper temp coefficient (+0.39%/K)
@@ -112,7 +112,7 @@ fn stage2_actuator_motor_driver_stall_i2t_heating_backlash_and_faults() {
 fn stage2_virtual_buses_can_1553b_i2c_harness_and_emi() {
     // 1. CAN priority arbitration + missing 120 Ohm termination -> BusOff -> auto-recovery
     assert_eq!(BusesSoa::arbitrate_can(&[0x240, 0x101, 0x120]), 0x101);
-    let mut hw = load_hw("nova_c_im3");
+    let mut hw = load_hw("nova_c");
     let inp = HardwareStepInput::default();
     let can_a_idx = hw.buses.ids.iter().position(|x| x == "can_a").unwrap();
 
@@ -196,7 +196,7 @@ fn stage2_virtual_buses_can_1553b_i2c_harness_and_emi() {
 
 #[test]
 fn stage2_power_electronics_valves_transducers_and_rf_pyro() {
-    let mut hw = load_hw("nova_c_im3");
+    let mut hw = load_hw("nova_c");
     let mut inp = HardwareStepInput::default();
 
     // 1. LDO dropout under severe 2-RC sag triggering PGOOD reset
@@ -323,7 +323,7 @@ fn stage2_power_electronics_valves_transducers_and_rf_pyro() {
 
 #[test]
 fn stage2_multicraft_serde_and_cpu_budget_p95() {
-    let crafts = ["nova_c_im3", "nova_c_im3_yocto", "apollo_lm_block2", "_test_probe"];
+    let crafts = ["nova_c", "nova_c_yocto", "apollo_lm_block2", "_test_probe"];
     let inp = HardwareStepInput::default();
 
     for cid in crafts {

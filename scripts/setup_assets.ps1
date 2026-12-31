@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Assemble and verify Nova-C IM-3 lunar .pak tile pyramids for Windows (RTX 3060 Step 10).
+    Assemble and verify Nova-C lunar .pak tile pyramids for Windows (RTX 3060 Step 10).
 
 .DESCRIPTION
     Supports either:
@@ -97,7 +97,7 @@ function Invoke-AssembleFromChunks {
 
 New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
 $TargetDir = (Resolve-Path -LiteralPath $TargetDir).Path
-Write-Host "=== Nova-C IM-3 Asset Setup ===" -ForegroundColor Cyan
+Write-Host "=== Nova-C Asset Setup ===" -ForegroundColor Cyan
 Write-Host "Target directory: $TargetDir"
 
 $AllAlreadyOk = $true

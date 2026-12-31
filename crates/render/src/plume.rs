@@ -7,7 +7,7 @@
 use crate::mesh::{CpuMesh, Vertex};
 use glam::{Mat3, Vec3};
 
-/// Exact CAD main-engine bell axis center in model space (from assets/lander/model.gltf node[1]).
+/// Exact CAD main-engine bell axis center in model space (from crafts/nova_c/model/model.gltf node[1]).
 pub const BELL_AXIS_XZ: [f32; 2] = [0.0, -0.02472];
 /// Gimbal pivot plane in model space (matches `pivot_body_m = [0.000, 0.025, -1.170]` via 0.910 - 2.08).
 pub const BELL_PIVOT_MODEL: [f32; 3] = [0.0, 0.910, -0.02472];
@@ -287,7 +287,7 @@ pub fn vent_mounts_from_craft(pkg: &sim::craft::CraftPackage) -> Vec<DynamicMoun
 
 /// 16-thruster 4-quad Nova-C RCS layout in model space anchored to extracted `model.gltf` wing pods.
 pub fn nova_c_rcs_mounts() -> [RcsThrusterMount; 16] {
-    // Extracted from assets/lander/model.gltf M-1_A_M-1_A_0:c364,c365,c396,c395:
+    // Extracted from crafts/nova_c/model/model.gltf M-1_A_M-1_A_0:c364,c365,c396,c395:
     //   Q0: (+1.120, 3.746, -0.417)  Q1: (+1.113, 3.746, +0.380)
     //   Q2: (-1.113, 3.746, -0.443)  Q3: (-1.120, 3.746, +0.354)
     let y = 3.746_f32;
@@ -811,7 +811,7 @@ mod tests {
 
     #[test]
     fn engine_glow_mesh_stays_strictly_inside_cad_outer_bell() {
-        let asset_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/lander");
+        let asset_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../crafts/nova_c/model");
         let lander = crate::lander::load_lander(&asset_dir).expect("lander assets");
         let (_, bell_opt) = lander.split_main_engine_bell();
         let bell = bell_opt.expect("bell mesh");

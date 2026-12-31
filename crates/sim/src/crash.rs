@@ -347,30 +347,30 @@ fn lcg(seed: &mut u64) -> f64 {
     ((*seed >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
 }
 
-/// Fallback 20 structural part descriptors matching `crafts/nova_c_im3/craft.toml`
+/// Fallback 20 structural part descriptors matching `crafts/nova_c/model.toml`
 /// when `spawn_from_impact` is invoked directly without a `CraftPackage`.
 pub fn default_nova_c_debris_groups() -> Vec<DebrisGroupDef> {
     let raw: &[(&str, &str, &str, [f64; 3], [f64; 3], f64)] = &[
-        ("leg_0", "leg", "M-1_A_M-1_A_0:leg0", [1.45, 0.03, -1.35], [0.58, 0.24, 0.72], 14.5),
-        ("leg_1", "leg", "M-1_A_M-1_A_0:leg1", [0.74, 1.28, -1.35], [0.45, 0.52, 0.72], 14.5),
-        ("leg_2", "leg", "M-1_A_M-1_A_0:leg2", [-0.74, 1.28, -1.35], [0.45, 0.52, 0.72], 14.5),
-        ("leg_3", "leg", "M-1_A_M-1_A_0:leg3", [-1.45, 0.03, -1.35], [0.58, 0.24, 0.72], 14.5),
-        ("leg_4", "leg", "M-1_A_M-1_A_0:leg4", [-0.74, -1.24, -1.35], [0.45, 0.52, 0.72], 14.5),
-        ("leg_5", "leg", "M-1_A_M-1_A_0:leg5", [0.74, -1.24, -1.35], [0.45, 0.52, 0.72], 14.5),
-        ("vr900_bell", "engine_bell", "M-1_A_M-1_A_0:c463", [0.00, 0.03, -1.44], [0.26, 0.26, 0.45], 42.0),
-        ("sp_top", "solar_panel", "M-1_B_M-1_B_0:sp_top", [0.00, 0.03, 1.98], [0.76, 0.68, 0.14], 16.0),
-        ("sp_stbd", "solar_panel", "M-1_B_M-1_B_0:sp_stbd", [0.68, -0.25, 0.52], [0.22, 0.42, 0.85], 9.5),
-        ("sp_port", "solar_panel", "M-1_B_M-1_B_0:sp_port", [-0.68, -0.25, 0.52], [0.22, 0.42, 0.85], 9.5),
-        ("hga_dish", "hga_dish", "M-1_A_M-1_A_0:hga", [0.18, -0.82, 1.18], [0.30, 0.24, 0.30], 7.2),
-        ("rcs_pod_0", "rcs_pod", "M-1_A_M-1_A_0:c364", [1.12, 0.42, 1.67], [0.22, 0.22, 0.20], 3.6),
-        ("rcs_pod_1", "rcs_pod", "M-1_A_M-1_A_0:c365", [1.11, -0.38, 1.67], [0.22, 0.22, 0.20], 3.6),
-        ("rcs_pod_2", "rcs_pod", "M-1_A_M-1_A_0:c396", [-1.11, 0.44, 1.67], [0.22, 0.22, 0.20], 3.6),
-        ("rcs_pod_3", "rcs_pod", "M-1_A_M-1_A_0:c395", [-1.12, -0.35, 1.67], [0.22, 0.22, 0.20], 3.6),
-        ("bus_decal_a", "bus_panel", "M-1_A_M-1_A_0:bus_upper_a", [0.00, 0.45, 1.05], [0.58, 0.34, 0.62], 72.0),
-        ("bus_decal_b", "bus_panel", "M-1_A_M-1_A_0:bus_upper_b", [0.00, -0.35, 1.05], [0.58, 0.34, 0.62], 72.0),
-        ("tank_lox_shell", "tank_shell", "M-1_A_M-1_A_0:core_stbd", [0.32, 0.03, -0.15], [0.38, 0.48, 0.56], 54.0),
-        ("tank_lch4_shell", "tank_shell", "M-1_A_M-1_A_0:core_port", [-0.32, 0.03, -0.15], [0.38, 0.48, 0.56], 54.0),
-        ("mli_gold_a", "mli_shred", "M-1_B_M-1_B_0:mli_lower", [0.00, -0.38, -0.25], [0.56, 0.34, 0.52], 32.0),
+        ("leg_0", "leg", "craft_mesh:leg0", [1.45, 0.03, -1.35], [0.58, 0.24, 0.72], 14.5),
+        ("leg_1", "leg", "craft_mesh:leg1", [0.74, 1.28, -1.35], [0.45, 0.52, 0.72], 14.5),
+        ("leg_2", "leg", "craft_mesh:leg2", [-0.74, 1.28, -1.35], [0.45, 0.52, 0.72], 14.5),
+        ("leg_3", "leg", "craft_mesh:leg3", [-1.45, 0.03, -1.35], [0.58, 0.24, 0.72], 14.5),
+        ("leg_4", "leg", "craft_mesh:leg4", [-0.74, -1.24, -1.35], [0.45, 0.52, 0.72], 14.5),
+        ("leg_5", "leg", "craft_mesh:leg5", [0.74, -1.24, -1.35], [0.45, 0.52, 0.72], 14.5),
+        ("vr900_bell", "engine_bell", "craft_mesh:c463", [0.00, 0.03, -1.44], [0.26, 0.26, 0.45], 42.0),
+        ("sp_top", "solar_panel", "craft_foil:sp_top", [0.00, 0.03, 1.98], [0.76, 0.68, 0.14], 16.0),
+        ("sp_stbd", "solar_panel", "craft_foil:sp_stbd", [0.68, -0.25, 0.52], [0.22, 0.42, 0.85], 9.5),
+        ("sp_port", "solar_panel", "craft_foil:sp_port", [-0.68, -0.25, 0.52], [0.22, 0.42, 0.85], 9.5),
+        ("hga_dish", "hga_dish", "craft_mesh:hga", [0.18, -0.82, 1.18], [0.30, 0.24, 0.30], 7.2),
+        ("rcs_pod_0", "rcs_pod", "craft_mesh:c364", [1.12, 0.42, 1.67], [0.22, 0.22, 0.20], 3.6),
+        ("rcs_pod_1", "rcs_pod", "craft_mesh:c365", [1.11, -0.38, 1.67], [0.22, 0.22, 0.20], 3.6),
+        ("rcs_pod_2", "rcs_pod", "craft_mesh:c396", [-1.11, 0.44, 1.67], [0.22, 0.22, 0.20], 3.6),
+        ("rcs_pod_3", "rcs_pod", "craft_mesh:c395", [-1.12, -0.35, 1.67], [0.22, 0.22, 0.20], 3.6),
+        ("bus_decal_a", "bus_panel", "craft_mesh:bus_upper_a", [0.00, 0.45, 1.05], [0.58, 0.34, 0.62], 72.0),
+        ("bus_decal_b", "bus_panel", "craft_mesh:bus_upper_b", [0.00, -0.35, 1.05], [0.58, 0.34, 0.62], 72.0),
+        ("tank_lox_shell", "tank_shell", "craft_mesh:core_stbd", [0.32, 0.03, -0.15], [0.38, 0.48, 0.56], 54.0),
+        ("tank_lch4_shell", "tank_shell", "craft_mesh:core_port", [-0.32, 0.03, -0.15], [0.38, 0.48, 0.56], 54.0),
+        ("mli_gold_a", "mli_shred", "craft_foil:mli_lower", [0.00, -0.38, -0.25], [0.56, 0.34, 0.52], 32.0),
     ];
     raw.iter()
         .map(|(id, kind, node, c, h, m)| DebrisGroupDef {

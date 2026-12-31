@@ -114,7 +114,7 @@ impl Default for VehicleSystemsConfig {
     fn default() -> Self {
         Self {
             preset: RealismPreset::Realistic,
-            spec: VehicleSpec::nova_c_im3(),
+            spec: VehicleSpec::nova_c(),
             start_chilled: true,
             start_settled: true,
         }
@@ -126,7 +126,7 @@ impl VehicleSystemsConfig {
         let is_orbit = matches!(situation, SimStartSituation::Orbit { .. });
         Self {
             preset,
-            spec: VehicleSpec::nova_c_im3(),
+            spec: VehicleSpec::nova_c(),
             start_chilled: !is_orbit || !matches!(preset, RealismPreset::Realistic),
             start_settled: !is_orbit || !matches!(preset, RealismPreset::Realistic),
         }
@@ -261,7 +261,7 @@ pub struct VehicleSystemsState {
 }
 
 fn default_craft_id() -> String {
-    "nova_c_im3".to_owned()
+    "nova_c".to_owned()
 }
 
 impl VehicleSystemsState {

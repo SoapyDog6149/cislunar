@@ -1,0 +1,42 @@
+# Lean variant model config inheriting Nova-C geometry & textures without duplicating binaries.
+base_model_dir = "../nova_c/model"
+model_file = "model.gltf"
+scale = [1.0, 1.0, 1.0]
+offset_m = [0.0, 0.0, 0.0]
+rotation_euler_deg = [0.0, 0.0, 0.0]
+handedness_flip_x = false
+
+discard_nodes = ["Moon_Moon_0"]
+discard_materials = ["Moon"]
+iva_hide_nodes = ["M-1_A_M-1_A_0", "M-1_B_M-1_B_0"]
+lod_cull_distance_m = 5000.0
+
+[[materials]]
+name = "M-1_A"
+albedo_texture = "textures/M-1_A_Base_color.png"
+metallic_texture = "textures/M-1_A_Metallic.png"
+roughness_texture = "textures/M-1_A_Roughness.png"
+normal_texture = "textures/M-1_A_Normal_OpenGL.png"
+
+[[materials]]
+name = "M-1_B"
+albedo_texture = "textures/M-1_B_Base_color.png"
+metallic_texture = "textures/M-1_B_Metallic.png"
+roughness_texture = "textures/M-1_B_Roughness.png"
+normal_texture = "textures/M-1_B_Normal_OpenGL.png"
+
+[engine_bell_split]
+mode = "radial_region"
+material = "M-1_A"
+axis_xz = [0.0, 0.031]
+pivot_model = [0.0, 1.055, 0.031]
+exit_center_model = [0.0, 0.195, 0.031]
+exit_radius_m = 0.208
+plume_length_m = 0.54
+y_min = 0.185
+y_max_bell = 0.805
+r_bell = 0.268
+y_max_throat = 1.090
+r_throat = 0.088
+procedural_collar = true
+procedural_tvc_struts = true

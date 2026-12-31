@@ -205,7 +205,7 @@ fn main() {
     let mut loader = RealScenarioLoader::default();
     loader.start_with_craft_and_realism(
         &scenario,
-        "nova_c_im3",
+        "nova_c",
         QualityTier::High,
         RealismPreset::Realistic,
         1920,
@@ -242,7 +242,7 @@ fn main() {
         flight.render_current_frame_now();
         let mut hud_state = HudState::default();
         hud_state.windows_initialized = true;
-        hud_state.replay.jump_to_incident_forensics("nova_c_im3");
+        hud_state.replay.jump_to_incident_forensics("nova_c");
         // Scrub slightly forward to T-3s after valve/EDAC fault so pintle vs microswitch mismatch is clearly visible
         if let Some(ref rf) = hud_state.replay.replay {
             let t_fault = (rf.duration_s - 3.0).max(0.0);

@@ -322,9 +322,9 @@ impl VehicleCatalogEntry {
         } else {
             VehicleSilhouette::Slim
         };
-        let card_title = if m.id == "nova_c_im3" {
+        let card_title = if m.id == "nova_c" {
             "Nova-C".to_owned()
-        } else if m.id == "nova_c_im3_yocto" {
+        } else if m.id == "nova_c_yocto" {
             "Nova-C (Yocto)".to_owned()
         } else {
             m.display_name.clone()
@@ -387,12 +387,12 @@ pub fn catalog_vehicles() -> Vec<VehicleCatalogEntry> {
     vec![
         VehicleCatalogEntry {
             manifest: default_vehicle(),
-            craft_id: Some("nova_c_im3".to_owned()),
+            craft_id: Some("nova_c".to_owned()),
             card_title: "Nova-C".to_owned(),
             vehicle_class: "Commercial Lander".to_owned(),
             propulsion: "CH4/LOX".to_owned(),
             program: "CLPS".to_owned(),
-            thumbnail_path: "crafts/nova_c_im3/thumbnail.png".to_owned(),
+            thumbnail_path: "crafts/nova_c/thumbnail.png".to_owned(),
             silhouette: VehicleSilhouette::NovaC,
             rcs_count: 16,
             power_comms_summary: "2.0m² Solar · 4200Wh · HGA 29dBi".to_owned(),
@@ -817,7 +817,7 @@ impl StartPhase {
 pub fn default_vehicle() -> VehicleManifest {
     VehicleManifest {
         id: "nova-c-im3".to_owned(),
-        display_name: "Nova-C IM-3".to_owned(),
+        display_name: "Nova-C".to_owned(),
         agency_or_operator: "Intuitive Machines".to_owned(),
         dry_mass_kg: 940.0,
         propellant_mass_kg: 860.0,

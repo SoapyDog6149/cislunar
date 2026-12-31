@@ -24,7 +24,7 @@ fn base_input(jd_utc: f64, pos_mci: [f64; 3], sun_dir_mci: [f64; 3]) -> VehicleS
 
 #[test]
 fn mass_conservation_and_com_shift_across_burn_boiloff_prv_and_he_blowdown() {
-    let spec = VehicleSpec::nova_c_im3();
+    let spec = VehicleSpec::nova_c();
     let cfg = VehicleSystemsConfig {
         preset: RealismPreset::Realistic,
         spec,
@@ -486,12 +486,12 @@ fn quat_axis_angle(axis: [f64; 3], rad: f64) -> [f64; 4] {
 }
 
 #[test]
-fn attitude_sensitivity_suite_nova_c_im3() {
+fn attitude_sensitivity_suite_nova_c() {
     use crate::craft::CraftRegistry;
     use crate::rcs_layout::couples;
 
     let reg = CraftRegistry::discover_default().expect("discover crafts/");
-    let pkg = reg.get("nova_c_im3").expect("nova_c_im3 package");
+    let pkg = reg.get("nova_c").expect("nova_c package");
     let jd = DEFAULT_EPOCH_JD_UTC;
     let sky = lunar_sky(jd);
     let ed = sky.earth_dir;
@@ -605,7 +605,7 @@ fn attitude_sensitivity_suite_nova_c_im3() {
         Some("SUN BLIND")
     );
 
-    // 4. Extracted nova_c_im3 RCS layout produces all 6 exact torque signs
+    // 4. Extracted nova_c RCS layout produces all 6 exact torque signs
     let layout = pkg.to_rcs_layout();
     let cg = crate::frames::Position(crate::frames::Vec3::new(0.0, 0.031, 0.12));
     let tx_p = crate::actuators::rcs_torque_body(&layout, &couples::plus_tau_x(&layout), cg).0;
@@ -625,7 +625,7 @@ fn multi_craft_isolation_test_probe() {
     use crate::systems::VehicleSystemsExtInput;
 
     let reg = CraftRegistry::discover_default().expect("discover crafts/");
-    assert!(reg.get("nova_c_im3").is_some());
+    assert!(reg.get("nova_c").is_some());
     let probe = reg.get("_test_probe").expect("_test_probe fixture");
     assert!(
         reg.visible_crafts().iter().all(|c| c.manifest.id != "_test_probe"),
@@ -693,7 +693,7 @@ fn plumbing_conservation_leak_isolation_slosh_dust_imu_voltage_and_soak() {
     use crate::systems::VehicleSystemsExtInput;
 
     let reg = CraftRegistry::discover_default().expect("discover crafts/");
-    let pkg = reg.get("nova_c_im3").expect("nova_c_im3");
+    let pkg = reg.get("nova_c").expect("nova_c");
     let mut sys = VehicleSystemsState::from_craft_package(pkg, RealismPreset::Realistic, true, true);
     let r = MOON_RADIUS_M + 100_000.0;
     let jd = DEFAULT_EPOCH_JD_UTC;
@@ -801,12 +801,12 @@ fn plumbing_conservation_leak_isolation_slosh_dust_imu_voltage_and_soak() {
 }
 
 #[test]
-fn nova_c_im3_rcs_zero_self_impingement_and_full_6dof_authority() {
+fn nova_c_rcs_zero_self_impingement_and_full_6dof_authority() {
     use crate::craft::CraftRegistry;
     use crate::systems::RcsPropellantKind;
 
     let reg = CraftRegistry::discover_default().expect("discover crafts/");
-    let im3 = reg.get("nova_c_im3").expect("nova_c_im3");
+    let im3 = reg.get("nova_c").expect("nova_c");
     let probe = reg.get("_test_probe").expect("_test_probe");
 
     // Species separation: IM-3 uses cold-gas GHe, _test_probe uses monoprop N2H4.
@@ -896,7 +896,7 @@ fn combustion_db_anchor_accuracy_and_plumbing_of_coupling() {
 
     // Coupling check: throttling ox_valve_throttle shifts O/F, Tc, Isp, F, and mdot smoothly.
     let reg = CraftRegistry::discover_default().expect("discover crafts/");
-    let im3 = reg.get("nova_c_im3").expect("nova_c_im3");
+    let im3 = reg.get("nova_c").expect("nova_c");
     let mut sys = VehicleSystemsState::from_craft_package(im3, RealismPreset::Realistic, true, true);
     for _ in 0..80 {
         sys.propulsion.consume_main_engine(1.0, 0.02, RealismPreset::Realistic, 1200.0, false);
@@ -1016,7 +1016,7 @@ fn flight_computer_all_three_backends_and_virtual_bus() {
     use crate::systems::eps::FuseState;
 
     let reg = CraftRegistry::discover_default().expect("discover crafts/");
-    let im3 = reg.get("nova_c_im3").expect("nova_c_im3");
+    let im3 = reg.get("nova_c").expect("nova_c");
     let probe = reg.get("_test_probe").expect("_test_probe");
 
     // VintageAsmVm on _test_probe emits custom craft situations.
@@ -1054,8 +1054,8 @@ fn flight_computer_all_three_backends_and_virtual_bus() {
     assert_eq!(fc_vm.vintage_vm.dsky_prog, 66);
     assert_eq!(fc_vm.current_situation, "PROBE DESCENT");
 
-    // Locked YoctoLinux craft (`nova_c_im3_yocto`) ticks tasks, populates /dev/*, and speaks cislunar-vbus-proto.
-    let im3_yocto = reg.get("nova_c_im3_yocto").expect("nova_c_im3_yocto");
+    // Locked YoctoLinux craft (`nova_c_yocto`) ticks tasks, populates /dev/*, and speaks cislunar-vbus-proto.
+    let im3_yocto = reg.get("nova_c_yocto").expect("nova_c_yocto");
     assert_eq!(im3_yocto.flight_computer.backend, FlightComputerBackend::YoctoLinux);
     let mut fc_os = FlightComputerState::from_config(&im3_yocto.flight_computer);
     assert_eq!(fc_os.backend(), FlightComputerBackend::YoctoLinux);
@@ -1085,7 +1085,7 @@ fn crash_physics_breakup_and_strict_non_penetration() {
     use crate::terrain_eval::{AnalyticHeightProvider, TerrainEval};
 
     let reg = CraftRegistry::discover_default().expect("discover crafts/");
-    let im3 = reg.get("nova_c_im3").expect("nova_c_im3");
+    let im3 = reg.get("nova_c").expect("nova_c");
 
     // 1. Hard landing compresses crush-cores permanently without destroying craft.
     let hard = classify_impact(&ImpactLimits::default(), 1100.0, -5.5, 1.2, false, 120.0, 35.0, 6.0);
@@ -1140,7 +1140,7 @@ fn crash_physics_breakup_and_strict_non_penetration() {
 fn phase8_occultation_consistency_zero_kbps_and_zero_bars() {
     use crate::craft::CraftRegistry;
     let reg = CraftRegistry::discover_default().expect("discover crafts");
-    let im3 = reg.get("nova_c_im3").expect("nova_c_im3");
+    let im3 = reg.get("nova_c").expect("nova_c");
     let mut sys = VehicleSystemsState::from_craft_package(im3, RealismPreset::Realistic, true, true);
 
     // Place craft directly on the lunar far side (-Earth direction) at 100 km LLO.
@@ -1214,7 +1214,7 @@ fn phase8_peng_robinson_eos_dynamic_eta_and_forward_dp_orifice() {
     // 3. Forward delta-P orifice solver: throttling LOX latch to 58% drops mdot_ox and Pc
     //    WITHOUT artificially boosting mdot_fuel above nominal!
     let reg = CraftRegistry::discover_default().expect("discover crafts");
-    let im3 = reg.get("nova_c_im3").expect("nova_c_im3");
+    let im3 = reg.get("nova_c").expect("nova_c");
     let mut sys_nom = VehicleSystemsState::from_craft_package(im3, RealismPreset::Realistic, true, true);
     let mut sys_choked = sys_nom.clone();
     sys_choked.propulsion.ox_valve_throttle = 0.58;

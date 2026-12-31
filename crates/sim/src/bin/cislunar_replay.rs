@@ -1,8 +1,8 @@
 //! Headless `.cslrep` replay verifier CLI (`cislunar-replay`).
 //!
 //! Usage:
-//!   cislunar-replay --verify <path.cslrep> [--craft-dir crafts/nova_c_im3] [--json]
-//!   cislunar-replay --generate-sample <out.cslrep> [--craft-dir crafts/nova_c_im3]
+//!   cislunar-replay --verify <path.cslrep> [--craft-dir crafts/nova_c] [--json]
+//!   cislunar-replay --generate-sample <out.cslrep> [--craft-dir crafts/nova_c]
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -63,7 +63,7 @@ fn main() -> ExitCode {
             .as_deref()
             .and_then(|d| compute_craft_fsw_hash(d).ok())
             .unwrap_or_else(|| "sample_craft_hash".to_owned());
-        let rf = record_sample_incident_replay("nova_c_im3", &hash);
+        let rf = record_sample_incident_replay("nova_c", &hash);
         match rf.save_to_path(&out) {
             Ok(()) => {
                 println!(

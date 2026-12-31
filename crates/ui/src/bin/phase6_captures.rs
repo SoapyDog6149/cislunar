@@ -283,7 +283,7 @@ fn percentile_ms(samples: &mut [f64], p: f64) -> f64 {
 
 fn run_phase6_cpu_benchmark() {
     let reg = CraftRegistry::discover_default().expect("discover crafts");
-    let pkg = reg.get("nova_c_im3").expect("nova_c_im3");
+    let pkg = reg.get("nova_c").expect("nova_c");
     let jd = DEFAULT_EPOCH_JD_UTC;
     let sky = lunar_sky(jd);
     let r_orb = MOON_RADIUS_M + 100_000.0;
@@ -452,11 +452,11 @@ fn main() {
     theme::apply_theme(&ctx);
     let mut textures: HashMap<TextureId, TexImage> = HashMap::new();
 
-    // ── Capture 4: Mission Config Craft Selector showing dynamic `crafts/nova_c_im3/thumbnail.png` ──
+    // ── Capture 4: Mission Config Craft Selector showing dynamic `crafts/nova_c/thumbnail.png` ──
     {
         let mut cfg = MissionConfigState::new();
         cfg.preload_blocking();
-        assert_eq!(cfg.selected_craft_id(), "nova_c_im3");
+        assert_eq!(cfg.selected_craft_id(), "nova_c");
         run_egui_capture(
             &ctx,
             &mut textures,
@@ -470,7 +470,7 @@ fn main() {
         );
     }
 
-    // ── Launch real Nova-C IM-3 craft package at Reiner Gamma 500 m AGL ──
+    // ── Launch real Nova-C craft package at Reiner Gamma 500 m AGL ──
     let mut scenario = default_scenario();
     scenario.start_phase_id = "lg".to_owned();
     scenario.latitude_deg = 7.5;
@@ -483,7 +483,7 @@ fn main() {
     let mut loader = RealScenarioLoader::default();
     loader.start_with_craft_and_realism(
         &scenario,
-        "nova_c_im3",
+        "nova_c",
         QualityTier::Medium,
         RealismPreset::Realistic,
         phys_w as u32,

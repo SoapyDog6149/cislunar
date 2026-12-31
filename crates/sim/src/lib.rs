@@ -1,4 +1,4 @@
-//! Nova-C IM-3 simulation crate — Phase 2 GNC on the Phase 1 6-DOF plant.
+//! Nova-C simulation crate — Phase 2 GNC on the Phase 1 6-DOF plant.
 //!
 //! - Fixed-step RK4 at 200 Hz (`constants::PHYSICS_DT_S`).
 //! - Body-mounted RCS (approximate 4-quad layout) + TVC + optional actuator lag.

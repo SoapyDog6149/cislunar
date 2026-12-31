@@ -2,7 +2,7 @@
 //!
 //! Each craft supplies `crafts/<id>/flight_computer.toml` locking its single architecture at spawn
 //! (NEVER switchable in flight):
-//! - `NativeAutopilot` (`NATIVE-FCC`): Rust guidance/RCAH stack (exact parity default for `nova_c_im3`)
+//! - `NativeAutopilot` (`NATIVE-FCC`): Rust guidance/RCAH stack (exact parity default for `nova_c`)
 //! - `YoctoLinux`      (`YOCTO-QEMU` / `YOCTO-COMPAT`): Real Yocto Linux ARM64 guest or host-loopback
 //!   `cislunar-fswd` daemon speaking `cislunar-vbus-proto` (CRC-32 framed) over non-blocking async IPC
 //! - `VintageAsmVm`    (`AGC-VM`): AGC-inspired 16-bit register/word VM + DSKY + program alarms

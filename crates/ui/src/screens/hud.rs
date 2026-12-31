@@ -1113,7 +1113,7 @@ fn draw_vehicle_destroyed_modal(
                             .craft_package
                             .as_ref()
                             .map(|p| p.manifest.id.as_str())
-                            .unwrap_or("nova_c_im3");
+                            .unwrap_or("nova_c");
                         hud.replay.jump_to_incident_forensics(cid);
                     }
                 });
@@ -5412,9 +5412,9 @@ mod tests {
             "Short RMB click must NOT orbit camera"
         );
 
-        // Verify 3D raycast against real nova_c_im3 hardpoints picks a valid component from body-centered ray.
+        // Verify 3D raycast against real nova_c hardpoints picks a valid component from body-centered ray.
         let reg = sim::craft::CraftRegistry::discover_default().expect("discover crafts");
-        let pkg = reg.get("nova_c_im3").expect("nova_c_im3");
+        let pkg = reg.get("nova_c").expect("nova_c");
         let picked = crate::inspector::pick_hardpoint(
             [4.0, 0.417, 1.666],
             [-1.0, 0.0, 0.0],

@@ -710,7 +710,7 @@ pub fn paint_map_overlay(
     // 9. Phase 10/11: Toggleable Monte Carlo 3-sigma landing ellipse overlay.
     if map_state.show_3sigma_ellipse {
         let summary = map_state
-            .ensure_mc_summary(site_lat_deg, site_lon_deg, site_name, "nova_c_im3")
+            .ensure_mc_summary(site_lat_deg, site_lon_deg, site_name, "nova_c")
             .clone();
         paint_3sigma_ellipse_with_avoid(&p, viewport, basis, &summary, &mut placed_badges);
     }

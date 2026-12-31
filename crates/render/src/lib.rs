@@ -1,4 +1,4 @@
-//! Nova-C IM-3 render crate.
+//! Nova-C render crate.
 //!
 //! Phase 3: wgpu look-dev (DX12 on Windows, Vulkan elsewhere), camera-relative
 //! f32 transforms, reversed-Z Depth32Float, Nova-C lander without the zip ground
@@ -35,7 +35,7 @@ mod toroidal;
 
 pub use camera::{look_at_camera_relative, perspective_reversed_z};
 pub use gpu::{GpuContext, GpuInitError};
-pub use lander::{load_lander, DISCARDED_GROUND_NODE};
+pub use lander::{apply_rigging_pose, load_craft_model, load_lander, DISCARDED_GROUND_NODE};
 pub use lookdev::{
     compute_camera_view_proj, CompletedReadback, CrashRenderState, FrameStageTimings,
     LiveFrameResult, LiveSimLanderPose, lookdev_includes_nac_for_band, render_lookdev_frame,

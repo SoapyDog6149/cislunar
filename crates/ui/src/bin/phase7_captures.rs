@@ -410,7 +410,7 @@ fn bench_phase7_systems_and_cea() {
     }
 
     let reg = CraftRegistry::discover_default().expect("discover crafts");
-    let pkg = reg.get("nova_c_im3").expect("nova_c_im3");
+    let pkg = reg.get("nova_c").expect("nova_c");
     let mut sys = VehicleSystemsState::from_craft_package(pkg, RealismPreset::Realistic, true, true);
     let sky = lunar_sky(DEFAULT_EPOCH_JD_UTC);
     let inp = VehicleSystemsInput {
@@ -528,7 +528,7 @@ fn main() {
     {
         let mut cfg_state = MissionConfigState::new();
         cfg_state.preload_blocking();
-        cfg_state.select_craft_by_id("nova_c_im3");
+        cfg_state.select_craft_by_id("nova_c");
         cfg_state.apply_epoch_artemis_ii();
         let mut pass_idx = 0usize;
         run_egui_capture_passes(
@@ -549,13 +549,13 @@ fn main() {
         );
     }
 
-    // Boot live Vulkan flight session with Nova-C IM-3 at Reiner Gamma
+    // Boot live Vulkan flight session with Nova-C at Reiner Gamma
     let scenario = default_scenario();
     let vehicle = default_vehicle();
     let mut loader = RealScenarioLoader::default();
     loader.start_with_craft_and_realism(
         &scenario,
-        "nova_c_im3",
+        "nova_c",
         QualityTier::High,
         RealismPreset::Realistic,
         phys_w,

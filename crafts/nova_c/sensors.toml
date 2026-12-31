@@ -1,4 +1,4 @@
-# Nova-C IM-3 onboard optical camera, IMU, and LiDAR/Radar sensor profiles.
+# Nova-C onboard optical camera, IMU, and LiDAR/Radar sensor profiles.
 
 [imu]
 gyro_bias_deg_hr = 0.08
