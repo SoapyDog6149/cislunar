@@ -1704,9 +1704,14 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
         let pad_base = select(vec3<f32>(0.68, 0.70, 0.74), vec3<f32>(0.38, 0.40, 0.44), geo.params0.x > 0.5);
         let pad_met = select(0.78, 0.56, geo.params0.x > 0.5);
         let pad_rough = select(0.32, 0.38, geo.params0.x > 0.5);
-        albedo = mix(albedo, pad_base, is_footpad_zone);
-        metallic = mix(metallic, pad_met, is_footpad_zone);
-        roughness = mix(roughness, pad_rough, is_footpad_zone);
+        // Bevel/darken the lower pad rim underside so the sole lip doesn't bleed white into pale regolith
+        // (closes the visual 5–9 px bright band above the cast-shadow core in ground-level close-ups).
+        let sole_crease = (1.0 - smoothstep(-0.12, -0.02, rel_h_m)) * smoothstep(-0.35, -0.18, rel_h_m);
+        let pad_shaded = pad_base * mix(1.0, 0.42, sole_crease);
+        let pad_rough_sole = mix(pad_rough, 0.62, sole_crease);
+        albedo = mix(albedo, pad_shaded, is_footpad_zone);
+        metallic = mix(metallic, pad_met * mix(1.0, 0.55, sole_crease), is_footpad_zone);
+        roughness = mix(roughness, pad_rough_sole, is_footpad_zone);
     } else if (is_yellow_gold > 0.01) {
         // Crinkled metallic Kapton gold foil on spherical tanks & upper gold brackets.
         let gold_foil_albedo = vec3<f32>(0.72, 0.46, 0.10);

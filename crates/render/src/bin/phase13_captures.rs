@@ -415,7 +415,7 @@ fn main() {
                 .unwrap_or(0.0);
             h_base + dh
         };
-        let grounding = sim::contact::settle_lander_pads_on_terrain(&nova_pads_xy, 0.003, sample_nac_h);
+        let grounding = sim::contact::settle_lander_pads_on_terrain(&nova_pads_xy, 0.005, sample_nac_h);
         println!("=== RG-01 1.0x NAC Per-Pad Grounding Audit (6 Nova-C pads) ===");
         let mut audit_txt = String::from("pad,east_m,north_m,terrain_h_m,pad_bottom_h_m,clearance_mm,leg_crush_mm,sinkage_mm
 ");
@@ -436,6 +436,15 @@ fn main() {
             "  max_abs_clearance_mm = {:.3} mm (slope_e={:+.4}, slope_n={:+.4})",
             grounding.max_abs_clearance_mm, grounding.slope_east, grounding.slope_north
         );
+        // Stage 4 footpad float diagnostic (pad_4 / pad_5): sole vs collider vs NAC triangle vs shadow bias.
+        for &idx in &[4usize, 5usize] {
+            if let Some(p) = grounding.pads.get(idx) {
+                println!(
+                    "  DIAG pad_{}: glTF/collider pad_bottom={:.6} m  NAC_triangle_h={:.6} m  delta_mm={:+.3}  (shadow_bias_LanderPad=0.00028)",
+                    idx, p.pad_bottom_h_m, p.terrain_h_m, (p.pad_bottom_h_m - p.terrain_h_m) * 1000.0
+                );
+            }
+        }
         std::fs::write(out_dir.join("rg01_pad_grounding_audit.csv"), &audit_txt).ok();
 
         let body_up_nac = (east * grounding.body_up_enu[0]

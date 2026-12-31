@@ -635,6 +635,17 @@ initially_deployed = true
 deploy_time_s = 2.0
 motor_power_w = 16.0
 
+# ROLSES (IM-1): Radiowave Observations at the Lunar Surface of the photoElectron Sheath.
+# 4× 2.5 m stacer/spring-tape monopoles; frangibolt deploy post-landing (arXiv:2603.22600).
+# Toggle via mission profile / mass_properties.rolses_enabled_default — bus stays pure when off.
+[[deployables]]
+id = "dep_rolses"
+name = "ROLSES Monopole Array"
+hardpoint_id = "rolses_housing"
+initially_deployed = false
+deploy_time_s = 18.0
+motor_power_w = 6.5
+
 # --- 6 Hexagonal Landing Gear Legs (matched to sim::constants::FOOTPADS_BODY_M) ---
 [[landing_legs]]
 id = "leg_0"

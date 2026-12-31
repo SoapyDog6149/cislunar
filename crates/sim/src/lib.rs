@@ -25,6 +25,7 @@ pub mod nbody;
 pub mod guidance;
 pub mod log;
 pub mod lunar_regions;
+pub mod mass_properties;
 pub mod mekf;
 pub mod mission;
 pub mod orbit;

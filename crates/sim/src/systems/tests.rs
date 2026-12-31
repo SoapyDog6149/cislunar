@@ -30,6 +30,8 @@ fn mass_conservation_and_com_shift_across_burn_boiloff_prv_and_he_blowdown() {
         spec,
         start_chilled: true,
         start_settled: true,
+            mass_properties_file: Default::default(),
+            rolses_enabled: false,
     };
     let mut sys = VehicleSystemsState::new(cfg);
 
@@ -1419,4 +1421,123 @@ fn nozzle_thermal_1d_transient_progression_and_cooldown() {
     );
     assert!(nz.temp_k.iter().all(|t| t.is_finite() && *t > 60.0));
     assert!(nz.inner_temp_k.iter().all(|t| t.is_finite() && *t > 60.0));
+}
+
+
+// ----- Phase 13 Stage 4 addendum / live inertia tests -----
+
+#[test]
+fn stage4_slosh_pendulum_oscillates_and_damps() {
+    use crate::systems::propulsion_sys::PropellantSloshState;
+    let mut s = PropellantSloshState::default();
+    s.disp_m = [0.05, 0.0];
+    let mut amps = Vec::new();
+    for _ in 0..400 {
+        s.step_housner(
+            0.005, 0.55, 400.0, [0.0, 0.0, 1.62], [0.0; 3], [0.0; 3],
+            0.4, 0.285, 0.12, 0.05, 0.22,
+        );
+        amps.push(s.disp_m[0].hypot(s.disp_m[1]));
+    }
+    assert!(s.omega_1_rad_s > 0.5);
+    assert!(s.m1_kg > 10.0);
+    assert!(amps[10] > 0.01);
+    assert!(amps[amps.len() - 1] < amps[10] * 0.85);
+}
+
+#[test]
+fn stage4_slosh_splash_requests_ullage_collapse() {
+    let mut s = crate::systems::propulsion_sys::PropellantSloshState::default();
+    s.vel_m_s = [0.6, 0.0];
+    s.disp_m = [0.12, 0.0];
+    s.step_housner(
+        0.005, 0.55, 400.0, [0.0, 0.0, 1.62], [0.0; 3], [0.0; 3],
+        0.4, 0.285, 0.12, 0.05, 0.22,
+    );
+    assert!(
+        s.ullage_collapse_dp_bar > 0.05,
+        "expected splash ΔP, got {}",
+        s.ullage_collapse_dp_bar
+    );
+}
+
+#[test]
+fn stage4_live_inertia_from_toml_shifts_offdiag() {
+    let raw = include_str!("../../../../crafts/nova_c/mass_properties.toml");
+    let f: crate::mass_properties::MassPropertiesFile = toml::from_str(raw).unwrap();
+    let mut cfg = VehicleSystemsConfig::default();
+    cfg.mass_properties_file = f;
+    cfg.rolses_enabled = true;
+    let mut sys = VehicleSystemsState::new(cfg);
+    sys.recompute_mass_ledger();
+    assert!(sys.mass_ledger.live_inertia_active);
+    // Drain LOX heavily
+    sys.propulsion.lox.liquid_kg = 80.0;
+    sys.recompute_mass_ledger();
+    let off = sys.mass_ledger.inertia_offdiag[0].abs()
+        + sys.mass_ledger.inertia_offdiag[1].abs()
+        + sys.mass_ledger.inertia_offdiag[2].abs();
+    assert!(
+        off > 1e-3 || sys.mass_ledger.cg_body_m[1].abs() > 0.01,
+        "expected CG Y or offdiag from asymmetric tanks: cg={:?} off={:?}",
+        sys.mass_ledger.cg_body_m,
+        sys.mass_ledger.inertia_offdiag
+    );
+}
+
+#[test]
+fn stage4_rolses_toggle_clears_mass() {
+    let raw = include_str!("../../../../crafts/nova_c/mass_properties.toml");
+    let f: crate::mass_properties::MassPropertiesFile = toml::from_str(raw).unwrap();
+    let on = crate::mass_properties::evaluate_live_mass(crate::mass_properties::LiveMassInput {
+        file: &f,
+        lox_liquid_kg: 0.0,
+        lox_vapor_kg: 0.0,
+        lox_ullage_he_kg: 0.0,
+        lch4_liquid_kg: 0.0,
+        lch4_vapor_kg: 0.0,
+        lch4_ullage_he_kg: 0.0,
+        copv_he_kg: 0.0,
+        rcs_prop_kg: 0.0,
+        a_eff_body: [0.0, 0.0, 1.62],
+        slosh_disp_lox: [0.0, 0.0],
+        slosh_disp_lch4: [0.0, 0.0],
+        rolses_enabled: true,
+        rolses_deploy_frac: 1.0,
+    });
+    let off = crate::mass_properties::evaluate_live_mass(crate::mass_properties::LiveMassInput {
+        file: &f,
+        lox_liquid_kg: 0.0,
+        lox_vapor_kg: 0.0,
+        lox_ullage_he_kg: 0.0,
+        lch4_liquid_kg: 0.0,
+        lch4_vapor_kg: 0.0,
+        lch4_ullage_he_kg: 0.0,
+        copv_he_kg: 0.0,
+        rcs_prop_kg: 0.0,
+        a_eff_body: [0.0, 0.0, 1.62],
+        slosh_disp_lox: [0.0, 0.0],
+        slosh_disp_lch4: [0.0, 0.0],
+        rolses_enabled: false,
+        rolses_deploy_frac: 0.0,
+    });
+    assert!((on.dry_kg - off.dry_kg - 8.0).abs() < 1e-6);
+    assert!(on.inertia.ixx > off.inertia.ixx);
+}
+
+#[test]
+fn stage4_helium_jt_warms_at_280k() {
+    use crate::systems::propulsion_sys::RcsPropellantKind;
+    assert!(RcsPropellantKind::ColdGasHe.joule_thomson_k_per_bar() < 0.0);
+}
+
+#[test]
+fn stage4_cold_charge_lockout_below_0c() {
+    let mut sys = VehicleSystemsState::new(VehicleSystemsConfig {
+        preset: RealismPreset::Realistic,
+        ..VehicleSystemsConfig::default()
+    });
+    sys.eps.battery.temp_k = 260.0;
+    sys.eps.battery.update_electrical_model_dt(50.0, 0.005);
+    assert!(sys.eps.battery.cold_charge_lockout);
 }

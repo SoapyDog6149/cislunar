@@ -1,0 +1,14 @@
+# Dev test probe — minimal live inertia.
+schema_version = 1
+use_live_inertia = true
+include_jet_damping = false
+include_housner_slosh = false
+rolses_enabled_default = false
+
+[[components]]
+id = "bus"
+label = "Test probe bus"
+mass_kg = 50.0
+centroid_body_m = [0.0, 0.0, 0.0]
+i_local = [5.0, 5.0, 5.0]
+source = "assumed"

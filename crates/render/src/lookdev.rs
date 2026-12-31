@@ -7157,7 +7157,7 @@ impl LookdevSession {
         uniforms.shadow_enabled = 1.0;
         // Constant bias kept modest; slope-scale lives in sample_shadow (WGSL).
         uniforms.shadow_bias = match (req.view, settings.tier) {
-            (LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup | LookdevView::CloseField, _) => 0.00044,
+            (LookdevView::LanderPad | LookdevView::LanderPadCrosslit | LookdevView::BoulderField | LookdevView::DescentVfx | LookdevView::DescentPri10m | LookdevView::DescentPri2m | LookdevView::DescentPriCutoff | LookdevView::FootpadCloseup | LookdevView::CloseField, _) => 0.00028,
             (_, crate::QualityTier::Low) => 0.0025,
             _ if use_high_alt_macro_shadow => 0.00095,
             _ => 0.0015,

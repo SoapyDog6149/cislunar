@@ -108,6 +108,13 @@ pub struct VehicleSystemsConfig {
     pub spec: VehicleSpec,
     pub start_chilled: bool,
     pub start_settled: bool,
+    /// Live 3×3 / Housner mass model (from crafts/*/mass_properties.toml).
+    /// When `use_live_inertia` is false, MassLedger keeps the legacy diagonal lerp.
+    #[serde(default)]
+    pub mass_properties_file: crate::mass_properties::MassPropertiesFile,
+    /// Mission payload toggles (ROLSES etc.).
+    #[serde(default)]
+    pub rolses_enabled: bool,
 }
 
 impl Default for VehicleSystemsConfig {
@@ -117,6 +124,8 @@ impl Default for VehicleSystemsConfig {
             spec: VehicleSpec::nova_c(),
             start_chilled: true,
             start_settled: true,
+            mass_properties_file: crate::mass_properties::MassPropertiesFile::default(),
+            rolses_enabled: false,
         }
     }
 }
@@ -129,11 +138,15 @@ impl VehicleSystemsConfig {
             spec: VehicleSpec::nova_c(),
             start_chilled: !is_orbit || !matches!(preset, RealismPreset::Realistic),
             start_settled: !is_orbit || !matches!(preset, RealismPreset::Realistic),
+            mass_properties_file: crate::mass_properties::MassPropertiesFile::default(),
+            rolses_enabled: false,
         }
     }
 }
 
-/// Auditable instantaneous mass, CoM, and diagonal inertia ledger feeding 6-DOF dynamics.
+/// Auditable instantaneous mass, CoM, and inertia ledger feeding 6-DOF dynamics.
+/// When `use_live_inertia` is active, `inertia_offdiag` holds I_xy/I_xz/I_yz from the
+/// Huygens–Steiner 3×3 tensor; otherwise off-diagonals stay zero (legacy diagonal lerp).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MassLedger {
     pub dry_kg: f64,
@@ -149,6 +162,21 @@ pub struct MassLedger {
     pub total_wet_kg: f64,
     pub cg_body_m: [f64; 3],
     pub inertia_diag: [f64; 3],
+    /// [I_xy, I_xz, I_yz] products of inertia (kg·m²). Zero on the legacy path.
+    #[serde(default)]
+    pub inertia_offdiag: [f64; 3],
+    /// Live Housner first-mode slosh amplitude (m) and frequency (rad/s) for HUD.
+    #[serde(default)]
+    pub slosh_amp_m: f64,
+    #[serde(default)]
+    pub slosh_omega_rad_s: f64,
+    /// TVC trim angles tracking live CG offset (rad).
+    #[serde(default)]
+    pub tvc_trim_pitch_rad: f64,
+    #[serde(default)]
+    pub tvc_trim_yaw_rad: f64,
+    #[serde(default)]
+    pub live_inertia_active: bool,
 }
 
 impl MassLedger {
@@ -184,6 +212,9 @@ impl MassLedger {
                 ixx: self.inertia_diag[0].max(1.0),
                 iyy: self.inertia_diag[1].max(1.0),
                 izz: self.inertia_diag[2].max(1.0),
+                ixy: self.inertia_offdiag[0],
+                ixz: self.inertia_offdiag[1],
+                iyz: self.inertia_offdiag[2],
             },
         }
     }
@@ -302,6 +333,12 @@ impl VehicleSystemsState {
                 total_wet_kg: 0.0,
                 cg_body_m: [0.0; 3],
                 inertia_diag: [2200.0, 2200.0, 800.0],
+                inertia_offdiag: [0.0; 3],
+                slosh_amp_m: 0.0,
+                slosh_omega_rad_s: 0.0,
+                tvc_trim_pitch_rad: 0.0,
+                tvc_trim_yaw_rad: 0.0,
+                live_inertia_active: false,
             },
             met_s: 0.0,
             last_jd_utc: crate::ephemeris::DEFAULT_EPOCH_JD_UTC,
@@ -334,6 +371,8 @@ impl VehicleSystemsState {
             spec: spec.clone(),
             start_chilled,
             start_settled,
+            mass_properties_file: pkg.mass_properties.clone(),
+            rolses_enabled: pkg.mass_properties.rolses_enabled_default,
         };
         let propulsion = PropulsionSystem::from_craft(pkg, start_chilled, start_settled);
         let eps = EpsState::from_craft(pkg);
@@ -380,6 +419,12 @@ impl VehicleSystemsState {
                 total_wet_kg: 0.0,
                 cg_body_m: [0.0; 3],
                 inertia_diag: pkg.manifest.inertia_wet_kg_m2,
+                inertia_offdiag: [0.0; 3],
+                slosh_amp_m: 0.0,
+                slosh_omega_rad_s: 0.0,
+                tvc_trim_pitch_rad: 0.0,
+                tvc_trim_yaw_rad: 0.0,
+                live_inertia_active: false,
             },
             met_s: 0.0,
             last_jd_utc: crate::ephemeris::DEFAULT_EPOCH_JD_UTC,
@@ -399,10 +444,14 @@ impl VehicleSystemsState {
         s
     }
 
-    /// Recompute exact auditable mass ledger, dynamic CoM `r_com`, and principal inertia tensor.
+    /// Recompute exact auditable mass ledger, dynamic CoM `r_com`, and inertia tensor.
+    ///
+    /// When `config.mass_properties_file.use_live_inertia` is true, uses the Huygens–Steiner
+    /// 3×3 path (incl. off-diagonals + Housner fill geometry). Otherwise preserves the legacy
+    /// wet↔dry diagonal lerp used by headless parity (systems-on path still differs from
+    /// `PdiDescentSim::systems == None`, which calls `dynamics::mass_properties` directly).
     pub fn recompute_mass_ledger(&mut self) -> MassLedger {
         let spec = &self.config.spec;
-        let dry = spec.dry_mass_kg;
         let lox_l = self.propulsion.lox.liquid_kg.max(0.0);
         let lox_v = self.propulsion.lox.vapor_kg.max(0.0);
         let lch4_l = self.propulsion.lch4.liquid_kg.max(0.0);
@@ -421,51 +470,135 @@ impl VehicleSystemsState {
             extra_my += tm * t.pos_body_m[1];
             extra_mz += tm * t.pos_body_m[2];
         }
-        let wet = dry + lox_l + lox_v + lch4_l + lch4_v + copv_he + ullage_he + rcs_p + extra_p;
 
-        let lox_tot = lox_l + lox_v;
-        let lch4_tot = lch4_l + lch4_v;
-        let p_lox = spec.lox_tank_pos_body_m;
-        let p_lch4 = spec.lch4_tank_pos_body_m;
-        let p_copv = spec.copv_pos_body_m;
-        let p_rcs = spec.rcs_pos_body_m;
+        let live = self.config.mass_properties_file.use_live_inertia
+            && !self.config.mass_properties_file.components.is_empty();
 
-        let inv_m = 1.0 / wet.max(1.0);
-        let cg_x = (lox_tot * p_lox[0]
-            + lch4_tot * p_lch4[0]
-            + self.propulsion.lox.ullage_he_kg * p_lox[0]
-            + self.propulsion.lch4.ullage_he_kg * p_lch4[0]
-            + copv_he * p_copv[0]
-            + rcs_p * p_rcs[0]
-            + extra_mx)
-            * inv_m;
-        let cg_y = (lox_tot * p_lox[1]
-            + lch4_tot * p_lch4[1]
-            + self.propulsion.lox.ullage_he_kg * p_lox[1]
-            + self.propulsion.lch4.ullage_he_kg * p_lch4[1]
-            + copv_he * p_copv[1]
-            + rcs_p * p_rcs[1]
-            + extra_my)
-            * inv_m;
-        let cg_z = (dry * spec.z_dry_m
-            + lox_tot * p_lox[2]
-            + lch4_tot * p_lch4[2]
-            + self.propulsion.lox.ullage_he_kg * p_lox[2]
-            + self.propulsion.lch4.ullage_he_kg * p_lch4[2]
-            + copv_he * p_copv[2]
-            + rcs_p * p_rcs[2]
-            + extra_mz)
-            * inv_m;
-
-        let main_frac =
-            ((lox_tot + lch4_tot + extra_p) / spec.main_prop_initial_kg.max(1.0)).clamp(0.0, 1.0);
-        let t_dry = 1.0 - main_frac;
-        let lerp = |a: f64, b: f64| a + (b - a) * t_dry;
-        let inertia_diag = [
-            lerp(spec.inertia_wet[0], spec.inertia_dry[0]),
-            lerp(spec.inertia_wet[1], spec.inertia_dry[1]),
-            lerp(spec.inertia_wet[2], spec.inertia_dry[2]),
-        ];
+        let (dry, wet, cg, inertia_diag, inertia_offdiag, slosh_amp, slosh_w, trim_p, trim_y) =
+            if live {
+                let mp = &self.config.mass_properties_file;
+                let deploy = self
+                    .avionics
+                    .deployables
+                    .iter()
+                    .find(|d| d.id == "dep_rolses" || d.id.contains("rolses"))
+                    .map(|d| d.deploy_progress)
+                    .unwrap_or(0.0);
+                let slosh_lox = [
+                    self.propulsion.slosh.disp_m[0],
+                    self.propulsion.slosh.disp_m[1],
+                ];
+                // Second tank shares the single oscillator for now (phase-13); amplitudes scale by fill.
+                let slosh_lch4 = slosh_lox;
+                let out = crate::mass_properties::evaluate_live_mass(
+                    crate::mass_properties::LiveMassInput {
+                        file: mp,
+                        lox_liquid_kg: lox_l,
+                        lox_vapor_kg: lox_v,
+                        lox_ullage_he_kg: self.propulsion.lox.ullage_he_kg.max(0.0),
+                        lch4_liquid_kg: lch4_l,
+                        lch4_vapor_kg: lch4_v,
+                        lch4_ullage_he_kg: self.propulsion.lch4.ullage_he_kg.max(0.0),
+                        copv_he_kg: copv_he,
+                        rcs_prop_kg: rcs_p,
+                        a_eff_body: [0.0, 0.0, 1.62],
+                        slosh_disp_lox: slosh_lox,
+                        slosh_disp_lch4: slosh_lch4,
+                        rolses_enabled: self.config.rolses_enabled,
+                        rolses_deploy_frac: deploy,
+                    },
+                );
+                // Fold generic extra tanks as point masses into CG (inertia approx via parallel axis)
+                let m = out.mass_kg + extra_p;
+                let mut cg = out.cg_body_m;
+                if extra_p > 0.0 {
+                    let inv = 1.0 / m.max(1.0);
+                    cg = [
+                        (out.cg_body_m[0] * out.mass_kg + extra_mx) * inv,
+                        (out.cg_body_m[1] * out.mass_kg + extra_my) * inv,
+                        (out.cg_body_m[2] * out.mass_kg + extra_mz) * inv,
+                    ];
+                }
+                let amp = self.propulsion.slosh.disp_m[0]
+                    .hypot(self.propulsion.slosh.disp_m[1]);
+                let w = out.housner_lox.omega_1_rad_s
+                    .max(out.housner_lch4.omega_1_rad_s);
+                (
+                    out.dry_kg,
+                    m,
+                    cg,
+                    out.inertia.diag_array(),
+                    out.inertia.offdiag_array(),
+                    amp,
+                    w,
+                    out.tvc_trim_pitch_rad,
+                    out.tvc_trim_yaw_rad,
+                )
+            } else {
+                let dry = spec.dry_mass_kg;
+                let wet = dry
+                    + lox_l
+                    + lox_v
+                    + lch4_l
+                    + lch4_v
+                    + copv_he
+                    + ullage_he
+                    + rcs_p
+                    + extra_p;
+                let lox_tot = lox_l + lox_v;
+                let lch4_tot = lch4_l + lch4_v;
+                let p_lox = spec.lox_tank_pos_body_m;
+                let p_lch4 = spec.lch4_tank_pos_body_m;
+                let p_copv = spec.copv_pos_body_m;
+                let p_rcs = spec.rcs_pos_body_m;
+                let inv_m = 1.0 / wet.max(1.0);
+                let cg_x = (lox_tot * p_lox[0]
+                    + lch4_tot * p_lch4[0]
+                    + self.propulsion.lox.ullage_he_kg * p_lox[0]
+                    + self.propulsion.lch4.ullage_he_kg * p_lch4[0]
+                    + copv_he * p_copv[0]
+                    + rcs_p * p_rcs[0]
+                    + extra_mx)
+                    * inv_m;
+                let cg_y = (lox_tot * p_lox[1]
+                    + lch4_tot * p_lch4[1]
+                    + self.propulsion.lox.ullage_he_kg * p_lox[1]
+                    + self.propulsion.lch4.ullage_he_kg * p_lch4[1]
+                    + copv_he * p_copv[1]
+                    + rcs_p * p_rcs[1]
+                    + extra_my)
+                    * inv_m;
+                let cg_z = (dry * spec.z_dry_m
+                    + lox_tot * p_lox[2]
+                    + lch4_tot * p_lch4[2]
+                    + self.propulsion.lox.ullage_he_kg * p_lox[2]
+                    + self.propulsion.lch4.ullage_he_kg * p_lch4[2]
+                    + copv_he * p_copv[2]
+                    + rcs_p * p_rcs[2]
+                    + extra_mz)
+                    * inv_m;
+                let main_frac = ((lox_tot + lch4_tot + extra_p)
+                    / spec.main_prop_initial_kg.max(1.0))
+                    .clamp(0.0, 1.0);
+                let t_dry = 1.0 - main_frac;
+                let lerp = |a: f64, b: f64| a + (b - a) * t_dry;
+                let inertia_diag = [
+                    lerp(spec.inertia_wet[0], spec.inertia_dry[0]),
+                    lerp(spec.inertia_wet[1], spec.inertia_dry[1]),
+                    lerp(spec.inertia_wet[2], spec.inertia_dry[2]),
+                ];
+                (
+                    dry,
+                    wet,
+                    [cg_x, cg_y, cg_z],
+                    inertia_diag,
+                    [0.0, 0.0, 0.0],
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                )
+            };
 
         let ledger = MassLedger {
             dry_kg: dry,
@@ -478,8 +611,14 @@ impl VehicleSystemsState {
             rcs_prop_kg: rcs_p,
             extra_prop_kg: extra_p,
             total_wet_kg: wet,
-            cg_body_m: [cg_x, cg_y, cg_z],
+            cg_body_m: cg,
             inertia_diag,
+            inertia_offdiag,
+            slosh_amp_m: slosh_amp,
+            slosh_omega_rad_s: slosh_w,
+            tvc_trim_pitch_rad: trim_p,
+            tvc_trim_yaw_rad: trim_y,
+            live_inertia_active: live,
         };
         self.mass_ledger = ledger;
         ledger
@@ -688,15 +827,52 @@ impl VehicleSystemsState {
             }
         }
         let tank_z_rel = self.propulsion.lox.pos_body_m[2] - cg[2];
-        self.propulsion.slosh.step(
-            dt_s,
-            self.propulsion.lox.fill_fraction(),
-            self.propulsion.lox.liquid_kg,
-            inp.axial_accel_m_s2,
-            inp.omega_body,
-            ext.alpha_body,
-            tank_z_rel,
-        );
+        let mp = &self.config.mass_properties_file;
+        if mp.include_housner_slosh {
+            let tank_r = mp
+                .tanks
+                .iter()
+                .find(|t| t.resource == "lox")
+                .map(|t| t.cylinder_radius_m)
+                .unwrap_or(0.285);
+            let zeta = mp
+                .tanks
+                .iter()
+                .find(|t| t.resource == "lox")
+                .map(|t| t.zeta_baffle)
+                .unwrap_or(0.12);
+            self.propulsion.slosh.step_housner(
+                dt_s,
+                self.propulsion.lox.fill_fraction(),
+                self.propulsion.lox.liquid_kg,
+                [0.0, 0.0, inp.axial_accel_m_s2],
+                inp.omega_body,
+                ext.alpha_body,
+                tank_z_rel,
+                tank_r,
+                zeta,
+                mp.slosh.a_bond_crit_m_s2,
+                mp.slosh.x_max_m,
+            );
+        } else {
+            self.propulsion.slosh.step(
+                dt_s,
+                self.propulsion.lox.fill_fraction(),
+                self.propulsion.lox.liquid_kg,
+                inp.axial_accel_m_s2,
+                inp.omega_body,
+                ext.alpha_body,
+                tank_z_rel,
+            );
+        }
+        // Couple slosh splash → ullage condensation pressure collapse (NPSH threat).
+        let dp_collapse = self.propulsion.slosh.ullage_collapse_dp_bar;
+        if dp_collapse > 0.0 {
+            self.propulsion.lox.pressure_bar =
+                (self.propulsion.lox.pressure_bar - dp_collapse * 0.55).max(0.3);
+            self.propulsion.lch4.pressure_bar =
+                (self.propulsion.lch4.pressure_bar - dp_collapse * 0.35).max(0.3);
+        }
 
         if v_lox.prv_opened_edge || v_lch4.prv_opened_edge {
             self.health.wear.prv_vents += 1;
@@ -956,25 +1132,90 @@ impl VehicleSystemsState {
             }
         }
 
+        // Jet-damping torque from VR900 mass ejection (live CG).
+        let mut jet_tau = [0.0_f64; 3];
+        if self.config.mass_properties_file.include_jet_damping {
+            if let Some(jd) = self.config.mass_properties_file.jet_damping.as_ref() {
+                if jd.enabled && inp.main_throttle > 0.02 {
+                    let mdot = self.propulsion.last_main_mdot_kg_s.max(0.0);
+                    let ve = (self.config.spec.main_isp_s * 9.80665).max(1.0);
+                    jet_tau = crate::mass_properties::jet_damping_torque_nm(
+                        mdot,
+                        ve,
+                        self.mass_ledger.cg_body_m,
+                        jd.exit_body_m,
+                    );
+                }
+            }
+        }
+        // Gravity-gradient torque from live 3×3 inertia (nadir = −r̂ expressed in body).
+        let mut gg_tau = [0.0_f64; 3];
+        if self.mass_ledger.live_inertia_active {
+            let rnorm = (inp.pos_mci[0].powi(2) + inp.pos_mci[1].powi(2) + inp.pos_mci[2].powi(2))
+                .sqrt()
+                .max(1.0e5);
+            let q = inp.quat_body_to_mci; // body → mci
+            let rx = -inp.pos_mci[0] / rnorm;
+            let ry = -inp.pos_mci[1] / rnorm;
+            let rz = -inp.pos_mci[2] / rnorm;
+            // Rotate MCI vector into body: v_b = Rᵀ v = q̄ ⊗ v ⊗ q
+            let qw = q[0];
+            let qx = q[1];
+            let qy = q[2];
+            let qz = q[3];
+            let tx = 2.0 * (qy * rz - qz * ry);
+            let ty = 2.0 * (qz * rx - qx * rz);
+            let tz = 2.0 * (qx * ry - qy * rx);
+            let nx = rx - qw * tx + (qy * tz - qz * ty);
+            let ny = ry - qw * ty + (qz * tx - qx * tz);
+            let nz = rz - qw * tz + (qx * ty - qy * tx);
+            let inertia = crate::mass_properties::InertiaTensor3 {
+                ixx: self.mass_ledger.inertia_diag[0],
+                iyy: self.mass_ledger.inertia_diag[1],
+                izz: self.mass_ledger.inertia_diag[2],
+                ixy: self.mass_ledger.inertia_offdiag[0],
+                ixz: self.mass_ledger.inertia_offdiag[1],
+                iyz: self.mass_ledger.inertia_offdiag[2],
+            };
+            gg_tau = crate::mass_properties::gravity_gradient_torque_nm(
+                4.904_869_5e12,
+                rnorm,
+                [nx, ny, nz],
+                inertia,
+            );
+        }
+
         VehicleSystemsStepOutput {
             parasitic_force_body_n: [
-                v_lox.force_body_n[0] + v_lch4.force_body_n[0],
-                v_lox.force_body_n[1] + v_lch4.force_body_n[1],
-                v_lox.force_body_n[2] + v_lch4.force_body_n[2],
+                v_lox.force_body_n[0]
+                    + v_lch4.force_body_n[0]
+                    + self.propulsion.slosh.force_body_n[0],
+                v_lox.force_body_n[1]
+                    + v_lch4.force_body_n[1]
+                    + self.propulsion.slosh.force_body_n[1],
+                v_lox.force_body_n[2]
+                    + v_lch4.force_body_n[2]
+                    + self.propulsion.slosh.force_body_n[2],
             ],
             parasitic_torque_body_nm: [
                 v_lox.torque_body_nm[0]
                     + v_lch4.torque_body_nm[0]
                     + self.propulsion.slosh.torque_body_nm[0]
-                    + rw_tau_body[0],
+                    + rw_tau_body[0]
+                    + jet_tau[0]
+                    + gg_tau[0],
                 v_lox.torque_body_nm[1]
                     + v_lch4.torque_body_nm[1]
                     + self.propulsion.slosh.torque_body_nm[1]
-                    + rw_tau_body[1],
+                    + rw_tau_body[1]
+                    + jet_tau[1]
+                    + gg_tau[1],
                 v_lox.torque_body_nm[2]
                     + v_lch4.torque_body_nm[2]
                     + self.propulsion.slosh.torque_body_nm[2]
-                    + rw_tau_body[2],
+                    + rw_tau_body[2]
+                    + jet_tau[2]
+                    + gg_tau[2],
             ],
             prv_vent_intensity: self.propulsion.prv_vent_intensity(),
             bus_power_level: self.eps.bus_power_level(),

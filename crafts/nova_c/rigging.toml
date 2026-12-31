@@ -126,3 +126,53 @@ max_limit = 0.25
 home_value = 0.0
 leg_index = 5
 detach_debris_group = "leg_5"
+
+
+# --- ROLSES 4× stacer monopole booms (IM-1 payload; telescoping deploy 0→2.5 m) ---
+[[joints]]
+id = "rolses_boom_0"
+label = "ROLSES Monopole 0"
+kind = "telescoping_leg"
+gltf_nodes = []
+pivot_model = [0.28, 2.63, -0.62]
+axis = [0.707, 0.0, -0.707]
+min_limit = 0.0
+max_limit = 2.5
+home_value = 0.0
+actuator_id = "rolses_deploy"
+
+[[joints]]
+id = "rolses_boom_1"
+label = "ROLSES Monopole 1"
+kind = "telescoping_leg"
+gltf_nodes = []
+pivot_model = [0.38, 2.63, -0.52]
+axis = [0.0, 0.0, -1.0]
+min_limit = 0.0
+max_limit = 2.5
+home_value = 0.0
+actuator_id = "rolses_deploy"
+
+[[joints]]
+id = "rolses_boom_2"
+label = "ROLSES Monopole 2"
+kind = "telescoping_leg"
+gltf_nodes = []
+pivot_model = [0.18, 2.63, -0.52]
+axis = [-0.707, 0.0, -0.707]
+min_limit = 0.0
+max_limit = 2.5
+home_value = 0.0
+actuator_id = "rolses_deploy"
+
+[[joints]]
+id = "rolses_boom_3"
+label = "ROLSES Monopole 3"
+kind = "telescoping_leg"
+gltf_nodes = []
+pivot_model = [0.28, 2.53, -0.72]
+axis = [0.0, -0.707, -0.707]
+min_limit = 0.0
+max_limit = 2.5
+home_value = 0.0
+actuator_id = "rolses_deploy"

@@ -1,0 +1,15 @@
+# nova_c_yocto inherits nova_c/mass_properties.toml via resolve_file.
+# This stub exists so explicit loads succeed; identical to parent defaults.
+schema_version = 1
+use_live_inertia = true
+include_jet_damping = true
+include_housner_slosh = true
+rolses_enabled_default = true
+
+[[components]]
+id = "bus"
+label = "Inherited — see ../nova_c/mass_properties.toml"
+mass_kg = 285.0
+centroid_body_m = [0.0, 0.031, 0.35]
+i_local = [95.0, 95.0, 55.0]
+source = "inherited_nova_c"

@@ -19,21 +19,50 @@ use crate::frames::{
 use crate::gravity::GravityModel;
 use crate::rcs_layout::approximate_nova_c_rcs_layout;
 
-/// Diagonal inertia in body principal axes (kg·m²).
+/// Body-frame inertia (kg·m²). Off-diagonals default to 0 for the legacy
+/// wet↔dry diagonal lerp path; live MassLedger fills I_xy/I_xz/I_yz.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InertiaDiag {
     pub ixx: f64,
     pub iyy: f64,
     pub izz: f64,
+    pub ixy: f64,
+    pub ixz: f64,
+    pub iyz: f64,
 }
 
 impl InertiaDiag {
+    pub fn diagonal(ixx: f64, iyy: f64, izz: f64) -> Self {
+        Self { ixx, iyy, izz, ixy: 0.0, ixz: 0.0, iyz: 0.0 }
+    }
+
+    pub fn from_tensor(t: crate::mass_properties::InertiaTensor3) -> Self {
+        Self {
+            ixx: t.ixx,
+            iyy: t.iyy,
+            izz: t.izz,
+            ixy: t.ixy,
+            ixz: t.ixz,
+            iyz: t.iyz,
+        }
+    }
+
     pub fn apply(&self, w: Vec3<Body>) -> Vec3<Body> {
-        Vec3::new(self.ixx * w.x, self.iyy * w.y, self.izz * w.z)
+        let h = crate::mass_properties::InertiaTensor3 {
+            ixx: self.ixx, iyy: self.iyy, izz: self.izz,
+            ixy: self.ixy, ixz: self.ixz, iyz: self.iyz,
+        }
+        .apply(w.x, w.y, w.z);
+        Vec3::new(h[0], h[1], h[2])
     }
 
     pub fn inverse_apply(&self, h: Vec3<Body>) -> Vec3<Body> {
-        Vec3::new(h.x / self.ixx, h.y / self.iyy, h.z / self.izz)
+        let a = crate::mass_properties::InertiaTensor3 {
+            ixx: self.ixx, iyy: self.iyy, izz: self.izz,
+            ixy: self.ixy, ixz: self.ixz, iyz: self.iyz,
+        }
+        .inverse_apply(h.x, h.y, h.z);
+        Vec3::new(a[0], a[1], a[2])
     }
 }
 
@@ -58,11 +87,11 @@ pub fn mass_properties(main_prop_kg: f64, he_kg: f64) -> MassProperties {
     MassProperties {
         mass_kg: mass,
         cg_body: Position(Vec3::new(0.0, 0.0, cg_z)),
-        inertia: InertiaDiag {
-            ixx: lerp(IXX_WET_DRY.0, IXX_WET_DRY.1, t_dry),
-            iyy: lerp(IYY_WET_DRY.0, IYY_WET_DRY.1, t_dry),
-            izz: lerp(IZZ_WET_DRY.0, IZZ_WET_DRY.1, t_dry),
-        },
+        inertia: InertiaDiag::diagonal(
+            lerp(IXX_WET_DRY.0, IXX_WET_DRY.1, t_dry),
+            lerp(IYY_WET_DRY.0, IYY_WET_DRY.1, t_dry),
+            lerp(IZZ_WET_DRY.0, IZZ_WET_DRY.1, t_dry),
+        ),
     }
 }
 

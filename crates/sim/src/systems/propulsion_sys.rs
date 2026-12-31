@@ -730,13 +730,28 @@ impl PressurizationSystem {
     }
 }
 
-/// Semi-implicit lateral spring-damper propellant slosh oscillator.
+/// Housner/Dodge spring-mass-pendulum propellant slosh oscillator (Phase 13 Stage 4).
+///
+/// Integrates lateral slosh displacement `x_s, y_s` and emits reactive forces/torques
+/// plus an ullage-splash condensation pressure-drop request for NPSH coupling.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PropellantSloshState {
     pub disp_m: [f64; 2],
     pub vel_m_s: [f64; 2],
     pub torque_body_nm: [f64; 3],
+    #[serde(default)]
+    pub force_body_n: [f64; 3],
     pub energy_frac: f64,
+    /// Last Housner ω₁ (rad/s) and ζ₁ used this step (HUD / tests).
+    #[serde(default)]
+    pub omega_1_rad_s: f64,
+    #[serde(default)]
+    pub zeta_1: f64,
+    #[serde(default)]
+    pub m1_kg: f64,
+    /// Requested ullage ΔP collapse (bar) from cold-liquid splash into warm vapor.
+    #[serde(default)]
+    pub ullage_collapse_dp_bar: f64,
 }
 
 impl PropellantSloshState {
@@ -751,14 +766,49 @@ impl PropellantSloshState {
         alpha_body: [f64; 3],
         tank_z_rel_m: f64,
     ) {
+        // Legacy signature retained; Housner params derived internally from fill + a_eff.
+        self.step_housner(
+            dt_s,
+            fill_frac,
+            liq_mass_kg,
+            [0.0, 0.0, axial_accel_m_s2],
+            omega_body,
+            alpha_body,
+            tank_z_rel_m,
+            0.285, // default tank radius (m) — overridden when mass_properties supplies one
+            0.12,  // default baffle ζ
+            0.05,  // Bond critical a
+            0.22,  // x_max
+        );
+    }
+
+    /// Full Housner/Dodge step with explicit tank radius / baffle damping / Bond transition.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_housner(
+        &mut self,
+        dt_s: f64,
+        fill_frac: f64,
+        liq_mass_kg: f64,
+        a_eff_body: [f64; 3],
+        omega_body: [f64; 3],
+        alpha_body: [f64; 3],
+        tank_z_rel_m: f64,
+        tank_radius_m: f64,
+        zeta_baffle: f64,
+        a_bond_crit: f64,
+        x_max_m: f64,
+    ) {
+        self.ullage_collapse_dp_bar = 0.0;
         if dt_s <= 0.0 || liq_mass_kg < 1.0 {
             self.disp_m = [0.0; 2];
             self.vel_m_s = [0.0; 2];
             self.torque_body_nm = [0.0; 3];
+            self.force_body_n = [0.0; 3];
             self.energy_frac = 0.0;
+            self.omega_1_rad_s = 0.0;
+            self.m1_kg = 0.0;
             return;
         }
-        // Warp/soak stability: damp smoothly and emit zero disturbance torque for coarse dt.
         if dt_s > 0.5 {
             let damp = (-dt_s / 6.0).exp();
             self.disp_m[0] *= damp;
@@ -766,21 +816,43 @@ impl PropellantSloshState {
             self.vel_m_s[0] *= damp;
             self.vel_m_s[1] *= damp;
             self.torque_body_nm = [0.0; 3];
+            self.force_body_n = [0.0; 3];
             self.energy_frac =
-                ((self.disp_m[0].hypot(self.disp_m[1])) / 0.18).clamp(0.0, 1.0);
+                ((self.disp_m[0].hypot(self.disp_m[1])) / x_max_m.max(0.05)).clamp(0.0, 1.0);
             return;
         }
         let f = fill_frac.clamp(0.0, 1.0);
-        let m_slosh = 0.22 * liq_mass_kg * (4.0 * f * (1.0 - f)).clamp(0.0, 1.0);
-        let omega_n = ((axial_accel_m_s2.max(0.05) + 0.04) / 0.42).sqrt();
-        let zeta = 0.14_f64;
+        let r = tank_radius_m.max(1e-3);
+        let h_r = (2.0 * f).clamp(0.05, 8.0); // proxy h/R from fill fraction
+        let m1_frac = (0.46 * (1.84 * h_r).tanh() / h_r.max(0.2)).clamp(0.02, 0.55);
+        let m_slosh = liq_mass_kg * m1_frac * (4.0 * f * (1.0 - f)).clamp(0.15, 1.0);
+        let a_eff = (a_eff_body[0].powi(2) + a_eff_body[1].powi(2) + a_eff_body[2].powi(2))
+            .sqrt()
+            .max(1e-4);
+        let low_g = a_eff < a_bond_crit;
+        let omega_n = if low_g {
+            (0.08 / r).sqrt()
+        } else {
+            ((1.84 * a_eff / r) * (1.84 * h_r).tanh()).sqrt()
+        };
+        let zeta = if low_g {
+            (zeta_baffle * 0.35 + 0.25).clamp(0.05, 0.6)
+        } else {
+            zeta_baffle.clamp(0.02, 0.4)
+        };
+        self.omega_1_rad_s = omega_n;
+        self.zeta_1 = zeta;
+        self.m1_kg = m_slosh;
         let k_s = omega_n * omega_n;
         let c_s = 2.0 * zeta * omega_n;
 
-        // Lateral forcing from body angular acceleration & cross-coupling slew around tank z lever arm.
-        let force_x = (-alpha_body[1] * tank_z_rel_m + omega_body[0] * omega_body[2] * tank_z_rel_m * 0.25)
+        let force_x = (-alpha_body[1] * tank_z_rel_m
+            + omega_body[0] * omega_body[2] * tank_z_rel_m * 0.25
+            - a_eff_body[0])
             .clamp(-4.0, 4.0);
-        let force_y = (alpha_body[0] * tank_z_rel_m + omega_body[1] * omega_body[2] * tank_z_rel_m * 0.25)
+        let force_y = (alpha_body[0] * tank_z_rel_m
+            + omega_body[1] * omega_body[2] * tank_z_rel_m * 0.25
+            - a_eff_body[1])
             .clamp(-4.0, 4.0);
 
         let a_x = force_x - k_s * self.disp_m[0] - c_s * self.vel_m_s[0];
@@ -788,13 +860,24 @@ impl PropellantSloshState {
 
         self.vel_m_s[0] = (self.vel_m_s[0] + a_x * dt_s).clamp(-1.5, 1.5);
         self.vel_m_s[1] = (self.vel_m_s[1] + a_y * dt_s).clamp(-1.5, 1.5);
-        self.disp_m[0] = (self.disp_m[0] + self.vel_m_s[0] * dt_s).clamp(-0.18, 0.18);
-        self.disp_m[1] = (self.disp_m[1] + self.vel_m_s[1] * dt_s).clamp(-0.18, 0.18);
+        let xm = x_max_m.max(0.05);
+        self.disp_m[0] = (self.disp_m[0] + self.vel_m_s[0] * dt_s).clamp(-xm, xm);
+        self.disp_m[1] = (self.disp_m[1] + self.vel_m_s[1] * dt_s).clamp(-xm, xm);
 
-        let tau_x = (m_slosh * k_s * self.disp_m[1] * tank_z_rel_m).clamp(-12.0, 12.0);
-        let tau_y = (-m_slosh * k_s * self.disp_m[0] * tank_z_rel_m).clamp(-12.0, 12.0);
+        // Reactive force on bus: F = −m1 (k x + c v)  (spring-damper restoring)
+        let fx = -m_slosh * (k_s * self.disp_m[0] + c_s * self.vel_m_s[0]);
+        let fy = -m_slosh * (k_s * self.disp_m[1] + c_s * self.vel_m_s[1]);
+        self.force_body_n = [fx.clamp(-800.0, 800.0), fy.clamp(-800.0, 800.0), 0.0];
+        let tau_x = (fy * tank_z_rel_m).clamp(-40.0, 40.0);
+        let tau_y = (-fx * tank_z_rel_m).clamp(-40.0, 40.0);
         self.torque_body_nm = [tau_x, tau_y, 0.0];
-        self.energy_frac = (self.disp_m[0].hypot(self.disp_m[1]) / 0.18).clamp(0.0, 1.0);
+        self.energy_frac = (self.disp_m[0].hypot(self.disp_m[1]) / xm).clamp(0.0, 1.0);
+
+        // Cold-liquid splash → warm ullage condensation collapse ΔP (bar), scales with |v_s| · m1
+        let splash = self.vel_m_s[0].hypot(self.vel_m_s[1]) * (m_slosh / liq_mass_kg.max(1.0));
+        if splash > 0.08 && f > 0.15 && f < 0.92 {
+            self.ullage_collapse_dp_bar = (splash * 0.35).clamp(0.0, 1.2);
+        }
     }
 }
 

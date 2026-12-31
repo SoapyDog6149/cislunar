@@ -1,0 +1,51 @@
+# Apollo LM Block 2 mass properties (engineering placeholder).
+# Visual mesh / BR rigging panel intentionally untouched — data only.
+schema_version = 1
+use_live_inertia = true
+include_jet_damping = false
+include_housner_slosh = true
+rolses_enabled_default = false
+
+[[components]]
+id = "ascent_stage"
+label = "Ascent stage structure + cabin"
+mass_kg = 2180.0
+centroid_body_m = [0.0, 0.0, 1.2]
+i_local = [1200.0, 1100.0, 900.0]
+source = "assumed_lm_block2"
+
+[[components]]
+id = "descent_stage"
+label = "Descent stage + tanks dry + legs"
+mass_kg = 2030.0
+centroid_body_m = [0.0, 0.0, -0.8]
+i_local = [1800.0, 1800.0, 2200.0]
+source = "assumed_lm_block2"
+
+[[tanks]]
+id = "descent_prop_a"
+resource = "lox"
+cylinder_axis_body = [0.0, 0.0, 1.0]
+cylinder_center_body_m = [0.8, 0.0, -0.5]
+cylinder_radius_m = 0.55
+cylinder_half_height_m = 0.40
+dome_height_m = 0.40
+density_liquid_kg_m3 = 1141.0
+zeta_baffle = 0.10
+pmd_retention = 0.80
+
+[[tanks]]
+id = "descent_prop_b"
+resource = "lch4"
+cylinder_axis_body = [0.0, 0.0, 1.0]
+cylinder_center_body_m = [-0.8, 0.0, -0.5]
+cylinder_radius_m = 0.55
+cylinder_half_height_m = 0.40
+dome_height_m = 0.40
+density_liquid_kg_m3 = 900.0
+zeta_baffle = 0.10
+pmd_retention = 0.80
+
+[slosh]
+a_bond_crit_m_s2 = 0.05
+x_max_m = 0.30

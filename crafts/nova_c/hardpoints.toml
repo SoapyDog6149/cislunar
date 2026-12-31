@@ -328,6 +328,18 @@ legacy_hardcoded_pos_body_m = [0.850, 0.000, 1.200]
 note = "Fixed body-mounted 0.35 m S-Band RHCP HGA (16 dBiC, 2200-2290 MHz) per FCC SAT-LOA-20210423-00055 Table 1."
 
 [[components]]
+id = "rolses_housing"
+name = "ROLSES LF Radio / Photoelectron Sheath Instrument (IM-1)"
+category = "payload"
+gltf_node = ""
+pos_body_m = [0.28, -0.62, 0.55]
+dir_body = [0.0, -1.0, 0.0]
+pick_radius_m = 0.22
+box_half_extents_m = [0.12, 0.10, 0.18]
+mass_kg = 8.0
+note = "ROLSES electronics housing below/clear of fixed S-band HGA (c462). 4× 2.5 m stacer monopoles deploy post-landing via frangibolt (arXiv:2603.22600). IM-1 Odysseus; not on IM-3 bus-pure profile."
+
+[[components]]
 id = "lga_omni"
 name = "S-Band Hemispheric LGA Omni Array (4x, 5 dBiC)"
 category = "antenna"

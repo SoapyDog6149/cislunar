@@ -1125,6 +1125,8 @@ pub struct CraftPackage {
     pub model_config: CraftModelConfig,
     pub rigging: CraftRiggingFile,
     pub collider: crate::collider::CraftColliderSpec,
+    /// Per-craft live 3×3 / Housner mass model (`mass_properties.toml`; optional).
+    pub mass_properties: crate::mass_properties::MassPropertiesFile,
     /// Resolved base directory containing `model.gltf` / `model.bin` (honors `base_model_dir`).
     pub model_dir_abs: PathBuf,
     /// This craft's own `model/` directory (checked first for per-variant texture/decal overrides).
@@ -1312,6 +1314,13 @@ impl CraftPackage {
                 by_cfg_base
             }
         };
+        let mass_props_path = resolve_file("mass_properties.toml");
+        let mass_properties: crate::mass_properties::MassPropertiesFile = if mass_props_path.is_file() {
+            read_toml(&mass_props_path)?
+        } else {
+            crate::mass_properties::MassPropertiesFile::default()
+        };
+
         let thumbnail_abs = manifest
             .thumbnail_path
             .as_deref()
@@ -1348,6 +1357,7 @@ impl CraftPackage {
             model_config,
             rigging,
             collider,
+            mass_properties,
             model_dir_abs,
             local_model_dir_abs,
             model_abs,

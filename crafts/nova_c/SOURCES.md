@@ -49,3 +49,19 @@ Last audited: 2026-12-31
   - Exact 8-iteration Newton-Raphson supersonic area-Mach solver (`gamma = 1.22` for LOX/LCH4 vacuum exhaust), turbulent recovery temperature `T_aw(M)` (`r = 0.89`), and Bartz convective scaling `h_g(s) ∝ (A*/A(s))^0.90 * (T_c / T_film)^0.68`.
   - **Regen-cooling assumption (`regen_end_frac = 0.10`):** Chamber and upper converging/throat manifold above the recessed gimbal shroud are regeneratively cooled (`s < 0.10`); the visible upper diverging collar (`s = 0.10..0.35`) below the shroud is radiatively cooled, peaking bright orange-yellow-white while the lower `60–70%` (`s >= 0.55..1.00`) drops steeply into dark plum-grey/metallic under sunlit lunar exposure.
   - **Wall thickness taper:** Structural throat/collar `~3.1 mm` tapering to thin radiative skirt/exit `~0.85 mm`, so post-MECO cooldown chills the thin exit much faster than the thicker upper throat.
+
+
+## ROLSES (Phase 13 Stage 4 verification)
+
+| Fact | Status | Source |
+|------|--------|--------|
+| Acronym: **Radio-wave Observations at the Lunar Surface of the photoElectron Sheath** | Verified | [arXiv:2603.22600](https://arxiv.org/abs/2603.22600) (Gopalswamy et al., 2026); also NASA CLPS / IM-1 payload lists |
+| 4 deployable monopole antennas, ~2.5 m each | Verified | arXiv:2603.22600 abstract: "four 2.5 meter radio monopole antennas" |
+| Stowed at launch; deployed after landing via frangibolt | Verified | arXiv:2603.22600 |
+| Frequency coverage 2 kHz–30 MHz | Verified | arXiv:2603.22600 |
+| Flown on IM-1 Odysseus (Malapert A); ROLSES-2 under development | Verified | arXiv:2603.22600 |
+| Mounting relative to fixed S-band HGA (c462) / lower side bays | **Assumed** for this CAD | Housing placed at body `[0.28, -0.62, 0.55]` clear of HGA/PRV/NDL; exact flight bracket geometry not in public CAD |
+| Stacer / spring-tape boom mechanism class | **Assumed** (common LF monopole deployable) | Paper says "deployable" + frangibolt; stacer/spring-tape class inferred for animation |
+| Not part of IM-3 bus-pure profile | Verified (mission distinction) | IM-1 payload set vs IM-3 CLPS suite (see IM-1 vs IM-2 vs IM-3 note above) |
+
+Do not invent additional citations beyond the URLs above.
