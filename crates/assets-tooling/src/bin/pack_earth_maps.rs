@@ -228,12 +228,86 @@ fn write_ebck(path: &Path, w: u32, h: u32, fmt_id: u16, rgba_top: Vec<u8>) -> Re
     Ok(payload_bytes)
 }
 
+
+fn smooth_mask_3x3(src: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let mut dst = vec![0u8; src.len()];
+    let wi = w as i32;
+    let hi = h as i32;
+    for y in 0..hi {
+        for x in 0..wi {
+            let mut sum = 0u32;
+            for dy in -1..=1 {
+                let sy = (y + dy).clamp(0, hi - 1) as u32;
+                for dx in -1..=1 {
+                    let sx = (x + dx).rem_euclid(wi) as u32;
+                    let wgt = if dx == 0 && dy == 0 { 4 } else if dx == 0 || dy == 0 { 2 } else { 1 };
+                    sum += src[(sy * w + sx) as usize] as u32 * wgt;
+                }
+            }
+            dst[(y as u32 * w + x as u32) as usize] = ((sum + 8) / 16) as u8;
+        }
+    }
+    dst
+}
+
+fn derive_mask_from_flat_ocean(flat: &ImageBuffer<Rgba<u8>, Vec<u8>>) -> Vec<u8> {
+    let (w, h) = flat.dimensions();
+    let raw = flat.as_raw();
+    let mut mask = vec![0u8; (w * h) as usize];
+    for i in 0..(w * h) as usize {
+        let r = raw[i * 4] as i32;
+        let g = raw[i * 4 + 1] as i32;
+        let b = raw[i * 4 + 2] as i32;
+        let is_ocean = r <= 14 && g <= 26 && b <= 56 && b >= r + 4;
+        mask[i] = if is_ocean { 0 } else { 255 };
+    }
+    smooth_mask_3x3(&mask, w, h)
+}
+
+fn elevation_to_tangent_normal(elev: &ImageBuffer<Rgba<u8>, Vec<u8>>, strength: f32) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
+    let (w, h) = elev.dimensions();
+    let raw = elev.as_raw();
+    let wi = w as i32;
+    let hi = h as i32;
+    let sample = |x: i32, y: i32| -> f32 {
+        let sx = x.rem_euclid(wi) as u32;
+        let sy = y.clamp(0, hi - 1) as u32;
+        raw[((sy * w + sx) * 4) as usize] as f32 / 255.0
+    };
+    let mut out = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(w, h);
+    for y in 0..hi {
+        for x in 0..wi {
+            let tl = sample(x - 1, y - 1);
+            let t  = sample(x,     y - 1);
+            let tr = sample(x + 1, y - 1);
+            let l  = sample(x - 1, y);
+            let r  = sample(x + 1, y);
+            let bl = sample(x - 1, y + 1);
+            let b  = sample(x,     y + 1);
+            let br = sample(x + 1, y + 1);
+            let dx = (tr + 2.0 * r + br) - (tl + 2.0 * l + bl);
+            let dy = (bl + 2.0 * b + br) - (tl + 2.0 * t + tr);
+            let nx = (-dx * strength).clamp(-1.0, 1.0);
+            let ny = (dy * strength).clamp(-1.0, 1.0);
+            let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
+            let inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+            let rx = ((nx * inv * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let ry = ((ny * inv * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let rz = ((nz * inv * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+            out.put_pixel(x as u32, y as u32, Rgba([rx, ry, rz, 255]));
+        }
+    }
+    out
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut albedo_in: Option<PathBuf> = None;
     let mut clouds_in: Option<PathBuf> = None;
     let mut mask_in: Option<PathBuf> = None;
+    let mut flat_ocean_in: Option<PathBuf> = None;
     let mut normal_in: Option<PathBuf> = None;
+    let mut elev_in: Option<PathBuf> = None;
     let mut night_in: Option<PathBuf> = None;
     let mut format = String::from("rgba8");
     let mut out_dir = PathBuf::from("assets/earth");
@@ -253,8 +327,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mask_in = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--mask-from-flat-ocean" if i + 1 < args.len() => {
+                flat_ocean_in = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--normal" if i + 1 < args.len() => {
                 normal_in = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--elevation" if i + 1 < args.len() => {
+                elev_in = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--nightlights" if i + 1 < args.len() => {
@@ -295,11 +377,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut albedo = load_and_fit(&albedo_path, tw, th)?;
-    if let Some(ref mp) = mask_in {
+    let mut derived_land_mask: Option<Vec<u8>> = None;
+    if let Some(ref fp) = flat_ocean_in {
+        let flat = load_and_fit(fp, tw, th)?;
+        let mask = derive_mask_from_flat_ocean(&flat);
+        for (idx, a) in albedo.pixels_mut().enumerate() {
+            a[3] = mask[idx];
+        }
+        derived_land_mask = Some(mask);
+    } else if let Some(ref mp) = mask_in {
         let mask = load_and_fit(mp, tw, th)?;
+        let mut mv = Vec::with_capacity((tw * th) as usize);
         for (a, m) in albedo.pixels_mut().zip(mask.pixels()) {
             a[3] = m[0];
+            mv.push(m[0]);
         }
+        derived_land_mask = Some(mv);
     }
 
     let mut total_vram_bytes = 0usize;
@@ -323,14 +416,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Wrote {}", out.display());
         }
     }
-    if let Some(np) = night_in {
-        let night = load_and_fit(&np, tw, th)?;
-        let out = out_dir.join("nightlights.png");
-        night.save(&out)?;
-        println!("Wrote {}", out.display());
-    }
+    let night_img = if let Some(ref np) = night_in {
+        let night = load_and_fit(np, tw, th)?;
+        if !use_bc {
+            let out = out_dir.join("nightlights.png");
+            night.save(&out)?;
+            println!("Wrote {}", out.display());
+        }
+        Some(night)
+    } else {
+        None
+    };
     if let Some(cp) = clouds_in {
-        let clouds = load_and_fit(&cp, tw, th)?;
+        let mut clouds = load_and_fit(&cp, tw, th)?;
+        if let Some(ref night) = night_img {
+            for (idx, (c, n)) in clouds.pixels_mut().zip(night.pixels()).enumerate() {
+                let lum = (0.299 * n[0] as f32 + 0.587 * n[1] as f32 + 0.114 * n[2] as f32)
+                    .clamp(0.0, 255.0) as u8;
+                let land_ok = derived_land_mask.as_ref().map(|m| m[idx] > 96).unwrap_or(true);
+                c[3] = if land_ok { lum } else { 0 };
+            }
+        }
         if use_bc {
             let out_bc7 = out_dir.join("clouds_4k.bc7");
             let bytes = write_ebck(&out_bc7, tw, th, 8, clouds.into_raw())?;
@@ -343,8 +449,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Wrote {}", out.display());
         }
     }
-    if let Some(norm_p) = normal_in {
-        let norm = load_and_fit(&norm_p, tw, th)?;
+    let resolved_normal = if let Some(ref norm_p) = normal_in {
+        Some(load_and_fit(norm_p, tw, th)?)
+    } else if let Some(ref ep) = elev_in {
+        let elev = load_and_fit(ep, tw, th)?;
+        Some(elevation_to_tangent_normal(&elev, 3.2))
+    } else {
+        None
+    };
+    if let Some(norm) = resolved_normal {
         if use_bc {
             let out_bc5 = out_dir.join("land_normal_4k.bc5");
             let bytes = write_ebck(&out_bc5, tw, th, 5, norm.into_raw())?;

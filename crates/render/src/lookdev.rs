@@ -3269,7 +3269,7 @@ impl LookdevSession {
                 .and_then(|v| v.parse::<f32>().ok())
                 .filter(|v| *v > 1.0 && *v < 120.0)
                 .unwrap_or(40.0_f32);
-            (eye, target, (MOON_RADIUS_M * 0.05) as f32, fovy, sun, 0.0083_f32, 2.40_f32)
+            (eye, target, (MOON_RADIUS_M * 0.05) as f32, fovy, sun, 0.0083_f32, 1.55_f32)
         }
         LookdevView::NearField | LookdevView::NearFieldLowSun => {
             // Mid-altitude above Reiner Gamma (~12 km up, ~24 km east).
@@ -6051,7 +6051,7 @@ impl LookdevSession {
         // Update cached Earth uniforms for this frame's camera.
         if let Some(ref earth) = self.earth_pass {
             let shell_steps = settings.earth_shell_steps;
-            let earth_exp = if is_llo_parity { exposure } else { -1.0_f32 };
+            let earth_exp = if is_llo_parity { exposure } else if matches!(req.view, LookdevView::EarthLimb) { -1.55_f32 } else { -1.0_f32 };
             let eu = crate::earth::EarthUniforms::build(&sky, view_proj, eye, earth_exp, shell_steps);
             earth.update_uniforms(queue, &eu);
         }

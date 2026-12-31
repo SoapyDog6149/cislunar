@@ -37,6 +37,8 @@ struct EarthUniforms {
 // Linear weather & night pack: R = synoptic cloud density, G = cloud-top height/turret,
 // B = high wispy cirrus density, A = land nightside city lights intensity.
 @group(0) @binding(3) var cloud_tex: texture_2d<f32>;
+// Tangent-space land normal map (BC5 RG from NASA GEBCO_08 elevation; 0.5,0.5 = flat).
+@group(0) @binding(4) var normal_tex: texture_2d<f32>;
 
 struct VsIn {
     @location(0) position: vec3<f32>,
@@ -74,7 +76,7 @@ const PI: f32 = 3.141592653589793;
 
 // Atmosphere shell in Earth radii (R_earth = 6371 km).
 const RG: f32 = 1.0;
-const RT: f32 = 1.018; // ~114.7 km atmosphere shell (R_atmo = 1.018 * R_earth)
+const RT: f32 = 1.044; // ~280 km atmosphere shell (smooth 5-6 px Rayleigh outer-limb fade)
 const KM: f32 = 6371.0;
 const CLOUD_HEIGHT_RADII: f32 = 9.0 / KM; // ~9 km convective cloud deck for shadow projection
 const CIRRUS_HEIGHT_RADII: f32 = 11.5 / KM; // ~11.5 km high cirrus layer for subtle parallax
@@ -342,12 +344,16 @@ fn fs_earth(in: VsOut) -> FsOut {
     // Evaluate limb shell whenever pixel is outside or straddling the solid limb.
     var limb_lit = vec3<f32>(0.0);
     if (ground_cov < 0.999) {
-        let steps = max(i32(earth.params.w), 6);
+        let steps = max(i32(earth.params.w), 8);
         let sc_l = integrate(c, dir, l, t_enter, top.z, steps);
-        // Smooth physical window to 0 at RT so there is no hard quad edge.
-        let edge_fade = smoothstep(RT, RT - 0.0028, perp);
-        // True optical-depth Rayleigh + Mie scattering (natural cyan-blue veil fading to black space).
-        limb_lit = sc_l.inscat * vec3<f32>(0.58, 0.90, 1.24) * edge_fade * 0.95;
+        let limb_t = clamp((perp - RG) / (RT - RG), 0.0, 1.0);
+        let edge_fade = smoothstep(1.0, 0.0, limb_t);
+        // Sunlit phase factor at the limb point so the nightside limb stays pitch black.
+        let n_limb = normalize(dir * b - c);
+        let sun_limb = smoothstep(-0.14, 0.22, dot(n_limb, l));
+        // Upper-atmosphere mesospheric Rayleigh multiple-scatter veil (~4-6 px smooth cyan-blue decay).
+        let meso_veil = exp(-limb_t * 3.2) * edge_fade * sun_limb * vec3<f32>(0.045, 0.165, 0.420) * sun_scale * 0.28;
+        limb_lit = sc_l.inscat * vec3<f32>(0.34, 0.86, 1.48) * edge_fade * 1.25 + meso_veil;
     }
 
     var disk_lit = vec3<f32>(0.0);
@@ -375,25 +381,27 @@ fn fs_earth(in: VsOut) -> FsOut {
         let east = normalize(cross(earth.axis_z.xyz, n) + vec3<f32>(1e-5, 0.0, 0.0));
         let north = normalize(cross(n, east));
 
-        // 1. Surface albedo: deep Apollo cobalt/cerulean ocean + smooth coastal shelf + shaded polar ice.
+        // 1. Surface albedo: deep Apollo 8 cobalt/cerulean ocean + smooth coastal shelf + GEBCO_08 land relief.
         let surf = textureSampleGrad(surface_tex, earth_samp, uv, dx, dy);
         let raw_albedo = surf.rgb;
-        let land_mask = clamp(surf.a, 0.0, 1.0);
+        // Clean coastline transition prevents dark mixed land/water pixels around tropical islands (PNG/Indonesia).
+        let land_mask = smoothstep(0.28, 0.72, clamp(surf.a, 0.0, 1.0));
         let ocean_mask = 1.0 - land_mask;
 
-        // Smooth bathymetry floor: deep trenches never drop into dark navy blotches;
-        // coastal shelves transition smoothly into cerulean-turquoise.
+        // Deep water strongly absorbs red (>600 nm), yielding Apollo 8 cobalt (post-AgX B-R ~95-105, S ~55%).
         let bathy_lum = clamp(dot(raw_albedo, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 0.40);
-        let shallow_t = smoothstep(0.025, 0.16, bathy_lum);
-        // Deep water strongly absorbs red (>600 nm), yielding saturated Apollo cobalt (post-AgX B-R >= +80).
-        let ocean_deep  = vec3<f32>(0.0055, 0.052, 0.228);
-        let ocean_shelf = vec3<f32>(0.0140, 0.118, 0.305);
+        let shallow_t = smoothstep(0.030, 0.17, bathy_lum);
+        let ocean_deep  = vec3<f32>(0.0014, 0.038, 0.265);
+        let ocean_shelf = vec3<f32>(0.0055, 0.100, 0.335);
         let ocean_base = mix(ocean_deep, ocean_shelf, shallow_t);
-        // Subtle texture variation only on shallow shelves, strictly floored above ocean_deep.
-        let ocean_tex_hint = max(raw_albedo * vec3<f32>(0.18, 0.48, 0.85), ocean_deep);
-        let ocean_albedo = mix(ocean_base, ocean_tex_hint, shallow_t * 0.22);
+        let ocean_tex_hint = max(raw_albedo * vec3<f32>(0.10, 0.44, 0.92), ocean_deep);
+        let ocean_albedo = mix(ocean_base, ocean_tex_hint, shallow_t * 0.18);
 
-        // Land & Polar Glaciological Relief (eliminates flat stenciled Antarctica).
+        // Real NASA GEBCO_08 tangent-space land normal + polar glaciological relief.
+        let n_rg = textureSampleGrad(normal_tex, earth_samp, uv, dx, dy).rg * 2.0 - vec2<f32>(1.0);
+        let n_z = sqrt(max(1.0 - dot(n_rg, n_rg), 0.0));
+        let topo_n = normalize(east * (n_rg.x * 0.55) + north * (n_rg.y * 0.55) + n * n_z);
+
         let raw_min = min(raw_albedo.r, min(raw_albedo.g, raw_albedo.b));
         let polar_ice_mask = land_mask * smoothstep(0.88, 1.12, abs_lat) * smoothstep(0.35, 0.65, raw_min);
         let ice_h0 = polar_ice_fbm(body_n);
@@ -402,22 +410,22 @@ fn fs_earth(in: VsOut) -> FsOut {
         let ice_hz = polar_ice_fbm(normalize(body_n + vec3<f32>(0.0, 0.0, 0.008)));
         let ice_grad = vec3<f32>(ice_hx - ice_h0, ice_hy - ice_h0, ice_hz - ice_h0);
         let ice_n_world = normalize(
-            n - (earth.axis_x.xyz * ice_grad.x + earth.axis_y.xyz * ice_grad.y + earth.axis_z.xyz * ice_grad.z) * 3.2
+            topo_n - (earth.axis_x.xyz * ice_grad.x + earth.axis_y.xyz * ice_grad.y + earth.axis_z.xyz * ice_grad.z) * 2.8
         );
-        let n_surf = normalize(mix(n, ice_n_world, polar_ice_mask * 0.85));
+        let land_n = normalize(mix(topo_n, ice_n_world, polar_ice_mask * 0.85));
+        let n_surf = normalize(mix(n, land_n, land_mask));
         let ndotl_surf = dot(n_surf, l);
-        // Calibrate snow albedo (~0.48-0.62 linear with sastrugi modulation) so Antarctica has
-        // crisp shaded relief instead of clipping flat white under AgX.
         let ice_albedo = vec3<f32>(0.50, 0.54, 0.60) * (0.80 + 0.36 * ice_h0);
-        let desert_forest_albedo = raw_albedo * vec3<f32>(0.88, 0.86, 0.80);
-        let land_albedo = mix(desert_forest_albedo, ice_albedo, polar_ice_mask);
+        // Subtle tropical rainforest albedo floor + gentle Rayleigh blue-lift prevents dark ink-blot patches on PNG/Indonesia.
+        let lifted_land = max(raw_albedo * vec3<f32>(0.90, 0.90, 0.84), vec3<f32>(0.036, 0.068, 0.042));
+        let land_albedo = mix(lifted_land, ice_albedo, polar_ice_mask);
         let albedo = mix(land_albedo, ocean_albedo, ocean_mask);
 
-        // Wind-roughened anisotropic GGX sunglint + Fresnel sky sheen on open ocean.
-        let trade_wind = 0.085 + 0.055 * cos(abs_lat * 2.0);
-        let glint = ocean_ggx_sunglint(n, v, l, east, north, trade_wind * 1.35, trade_wind * 0.85) * 0.32 * ocean_mask;
+        // Restrained wind-roughened anisotropic GGX sunglint + Fresnel sky sheen on open ocean.
+        let trade_wind = 0.090 + 0.055 * cos(abs_lat * 2.0);
+        let glint = ocean_ggx_sunglint(n, v, l, east, north, trade_wind * 1.35, trade_wind * 0.85) * 0.24 * ocean_mask;
         let fresnel_view = 0.02 + 0.98 * pow(1.0 - view_cos, 5.0);
-        let ocean_sky_refl = vec3<f32>(0.015, 0.075, 0.22) * fresnel_view * ocean_mask * smoothstep(-0.06, 0.20, ndotl);
+        let ocean_sky_refl = vec3<f32>(0.008, 0.062, 0.235) * fresnel_view * ocean_mask * smoothstep(-0.06, 0.20, ndotl);
 
         // 2. Volumetric Multi-Layer Cloud Deck (continuous Beer-Lambert optical thickness tau).
         let cpack = evolved_cloud_pack(uv, dx, dy);
@@ -426,10 +434,11 @@ fn fs_earth(in: VsOut) -> FsOut {
         let cirrus_uv = sphere_uv(normalize(n - view_tang * (CIRRUS_HEIGHT_RADII / max(view_cos, 0.30))));
         let cpack_hi = evolved_cloud_pack(cirrus_uv, dx, dy);
 
-        // Continuous optical thickness tau (zero hard binary cutouts; preserves wispy edges & 35-48% open ocean).
+        // Continuous Beer-Lambert optical thickness tau (feathery edges, wispy cirrus, 38-48% open ocean).
         let d_low = max(cpack.r - 0.05, 0.0) / 0.95;
-        let tau_low = pow(d_low, 1.35) * 3.15;
-        let tau_high = cpack_hi.b * 0.72;
+        let tau_low = pow(d_low, 1.24) * 3.15;
+        let d_hi = max(cpack_hi.b - 0.16, 0.0) / 0.84;
+        let tau_high = pow(d_hi, 1.30) * 0.44;
         let tau_total = tau_low + tau_high;
         let cloud_trans = exp(-tau_total);
         let cov = 1.0 - cloud_trans;
@@ -438,17 +447,17 @@ fn fs_earth(in: VsOut) -> FsOut {
         let sun_tang = l - n * ndotl;
         let shadow_uv = sphere_uv(normalize(n + sun_tang * (CLOUD_HEIGHT_RADII / max(ndotl, 0.24))));
         let sh_pack = evolved_cloud_pack(shadow_uv, dx, dy);
-        let sh_tau = pow(max(sh_pack.r - 0.08, 0.0) / 0.92, 1.25) * 2.2;
-        let cloud_shadow = 1.0 - 0.13 * (1.0 - exp(-sh_tau)) * smoothstep(0.04, 0.24, ndotl);
+        let sh_tau = pow(max(sh_pack.r - 0.06, 0.0) / 0.94, 1.25) * 2.0;
+        let cloud_shadow = 1.0 - 0.12 * (1.0 - exp(-sh_tau)) * smoothstep(0.04, 0.24, ndotl);
 
         // Direct surface illumination attenuated by atmosphere transmittance along Sun ray.
         let sun_t_surf = exp(-sun_optical_depth(hit + n * (1.5 / KM), l, c));
         let day_surf = smoothstep(-0.02, 0.07, ndotl_surf) * max(ndotl_surf, 0.0);
-        // Subtle blue Rayleigh sky fill on sunlit land & ocean.
-        let sky_fill = vec3<f32>(0.014, 0.036, 0.082) * smoothstep(-0.06, 0.18, ndotl);
+        // Subtle blue Rayleigh sky fill on sunlit land & ocean (keeps ocean cobalt deep).
+        let sky_fill = vec3<f32>(0.002, 0.026, 0.105) * smoothstep(-0.06, 0.18, ndotl);
         let surface_lit = (albedo * (day_surf * sun_t_surf * cloud_shadow + sky_fill)
             + vec3<f32>(glint) * sun_t_surf * cloud_trans
-            + ocean_sky_refl) * sun_scale * 0.86;
+            + ocean_sky_refl) * sun_scale * 0.92;
 
         // Short 4-tap raymarched cloud-top self-shadowing along L_sun.
         let sun_east = dot(l, east);
@@ -483,24 +492,26 @@ fn fs_earth(in: VsOut) -> FsOut {
         // Delicate warm-to-cobalt twilight right on the terminator.
         let twilight = smoothstep(-0.035, 0.035, ndotl) * (1.0 - smoothstep(0.04, 0.18, ndotl));
         let twilight_tint = mix(vec3<f32>(1.0), vec3<f32>(1.14, 0.92, 0.78), twilight * 0.48);
-        // Turret height modulation adds organic tonal relief across convective tops (zero flat clipping).
-        let turret_relief = 0.76 + 0.32 * cpack.g;
-        let cloud_lit = (direct_cloud + rayleigh_sky_cloud) * twilight_tint * turret_relief * sun_scale * 0.76;
+        // Turret height modulation adds organic tonal relief across convective tops (p90 ~235-245, zero flat clipping).
+        let turret_relief = 0.78 + 0.32 * cpack.g;
+        let cloud_lit = (direct_cloud * vec3<f32>(0.96, 0.99, 1.04) + rayleigh_sky_cloud * vec3<f32>(0.72, 0.94, 1.22)) * twilight_tint * turret_relief * sun_scale * 1.38;
 
         // 3. Faint warm golden-amber nightside city lights over land (attenuated by clouds).
         let night_mask = smoothstep(-0.015, -0.15, ndotl);
         let city_lights = vec3<f32>(1.00, 0.72, 0.34) * (cpack.a * land_mask * night_mask * cloud_trans * 0.28);
 
-        let combined = surface_lit * cloud_trans + cloud_lit * cov + city_lights;
-
         // 4. Seamless aerial perspective & Rayleigh/Mie atmosphere over the disk.
         let sc = integrate(c, dir, l, t_enter, t, VIEW_STEPS);
-        // Aerial perspective naturally blue-shifts distant horizons & grazing limb angles
-        // without washing out deep mid-disk ocean cobalt.
-        let grazing = pow(1.0 - view_cos, 2.2);
-        let atmo_disc = sc.inscat * mix(0.32, 0.96, grazing) * vec3<f32>(0.54, 0.88, 1.26);
+        // Clouds at ~9 km sit above ~68% of Rayleigh optical depth, so they only traverse the upper 32%
+        // of the atmosphere along the view ray (eliminates warm cream tinting of sunlit cloud tops).
+        let cloud_view_trans = pow(max(sc.trans, vec3<f32>(1e-4)), vec3<f32>(0.32));
+        let grazing = pow(1.0 - view_cos, 2.0);
+        let atmo_disc = sc.inscat * mix(0.22, 1.05, grazing) * vec3<f32>(0.22, 0.72, 1.50);
         let ms = BETA_R / (BETA_R + vec3<f32>(BETA_M_EXT)) * MS_AMBIENT * smoothstep(-0.18, 0.12, ndotl) * sun_scale;
-        disk_lit = combined * sc.trans + atmo_disc + ms * (vec3<f32>(1.0) - sc.trans);
+        disk_lit = (surface_lit * cloud_trans + city_lights) * sc.trans
+            + cloud_lit * cov * cloud_view_trans
+            + atmo_disc * (1.0 - 0.55 * cov)
+            + ms * (vec3<f32>(1.0) - sc.trans);
 
         let clip = earth.view_proj * vec4<f32>(hit * radius, 1.0);
         frag_depth_val = clip.z / clip.w;

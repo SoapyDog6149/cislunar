@@ -559,8 +559,13 @@ fn main() {
         run_egui_capture(&ctx, &mut textures, phys_w, phys_h, ppp, &out_dir.join("01_earth_apollo_closeup_and_horizon_1080p.png"), |_ctx, ui| {
             let r = ui.max_rect();
             ui.painter().image(pair_tex.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-            ui.painter().text(Pos2::new(16.0, 18.0), egui::Align2::LEFT_CENTER, "PHASE 10 APOLLO EARTH — CLOSE-UP (BLUE RAYLEIGH LIMB · COBALT OCEAN · BRIGHT CLOUDS)", egui::FontId::monospace(10.5), Color32::from_rgb(232, 234, 236));
-            ui.painter().text(Pos2::new(r.center().x + 16.0, 18.0), egui::Align2::LEFT_CENTER, "APOLLO HORIZON FRAMING (LUNAR LIMB + EARTH)", egui::FontId::monospace(10.5), Color32::from_rgb(232, 234, 236));
+            let src_tag = if Path::new("assets/earth/albedo_4k.bc7").is_file() && Path::new("assets/earth/clouds_4k.bc7").is_file() {
+                "REAL_ASSETS"
+            } else {
+                "PROCEDURAL_FALLBACK"
+            };
+            ui.painter().text(Pos2::new(16.0, 18.0), egui::Align2::LEFT_CENTER, format!("PHASE 11 APOLLO EARTH v2 - CLOSE-UP [{src_tag} | RAYLEIGH/MIE | VIIRS CLOUDS | COBALT OCEAN]"), egui::FontId::monospace(10.5), Color32::from_rgb(232, 234, 236));
+            ui.painter().text(Pos2::new(r.center().x + 16.0, 18.0), egui::Align2::LEFT_CENTER, "PHASE 11 APOLLO HORIZON FRAMING (CURVED LUNAR LIMB + RISING EARTH)", egui::FontId::monospace(10.5), Color32::from_rgb(232, 234, 236));
         });
         timing_log.push_str(&format!("Shot 1 (Apollo Earth Pair): close_ms={dt_ms:.1}\n"));
     }

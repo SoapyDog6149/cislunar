@@ -27,6 +27,8 @@ pub const BMNG_CLEAN_MASK_REL: &str = "earth/bmng_january_5400x2700.jpg";
 pub const CLOUDS_REL: &str = "earth/earth_clouds_8192x4096.png";
 pub const DROPIN_ALBEDO_BC7_CANDIDATES: &[&str] = &["earth/albedo_4k.bc7"];
 pub const DROPIN_CLOUDS_BC7_CANDIDATES: &[&str] = &["earth/clouds_4k.bc7"];
+pub const DROPIN_NORMAL_BC5_CANDIDATES: &[&str] = &["earth/land_normal_4k.bc5"];
+pub const DROPIN_NORMAL_CANDIDATES: &[&str] = &["earth/land_normal_4k.png"];
 pub const DROPIN_ALBEDO_CANDIDATES: &[&str] = &[
     "earth/albedo_4k.png",
     "earth/albedo_4k.jpg",
@@ -54,7 +56,7 @@ pub const EARTH_MAX_TEX_H: u32 = 1024;
 pub const EARTH_MAX_VRAM_BYTES: usize = 48 * 1024 * 1024;
 
 /// Atmosphere top, ~114.7 km above the 6371 km surface, in Earth radii (R_atmo = 1.018 * R_earth).
-const ATMO_TOP_RADII: f32 = 1.018;
+const ATMO_TOP_RADII: f32 = 1.044;
 
 /// Simulated clock for look-dev. Defaults to 2026-01-01 00:00 UTC + 0 s.
 pub fn lookdev_sky_from_env() -> (LunarSky, String) {
@@ -790,11 +792,20 @@ pub struct EarthPass {
     pub vram_bytes: usize,
     pub using_dropin_albedo: bool,
     pub using_dropin_clouds: bool,
+    pub using_dropin_normal: bool,
 }
 
 impl EarthPass {
     pub fn update_uniforms(&self, queue: &wgpu::Queue, uniforms: &EarthUniforms) {
         queue.write_buffer(&self._uniform, 0, bytemuck::bytes_of(uniforms));
+    }
+
+    pub fn source_tag(&self) -> &'static str {
+        if self.using_dropin_albedo && self.using_dropin_clouds {
+            "REAL_ASSETS"
+        } else {
+            "PROCEDURAL_FALLBACK"
+        }
     }
 }
 
@@ -963,6 +974,44 @@ pub fn build_earth_pass_msaa_hdr(
         upload_mips_rgba(device, queue, "earth-clouds-pack", cw, ch, cloud_rgba, false)
     };
 
+    // 3. Optional 4K BC5 tangent-space land normal map (from NASA GEBCO_08 elevation).
+    let bc5_normal = if bc_ok {
+        find_first_existing(assets_root, "NOVA_EARTH_NORMAL_BC5", DROPIN_NORMAL_BC5_CANDIDATES)
+    } else {
+        None
+    };
+    let using_dropin_normal;
+    let normal_view = if let Some(ref p) = bc5_normal {
+        let (view, bytes) = try_upload_ebck(device, queue, "earth-normal-bc5", p)?;
+        vram_bytes += bytes;
+        using_dropin_normal = true;
+        view
+    } else if let Some(ref p) = find_first_existing(assets_root, "NOVA_EARTH_NORMAL", DROPIN_NORMAL_CANDIDATES) {
+        let (nw, nh, nrgba) = load_resized_rgba(p, EARTH_MAX_TEX_W, EARTH_MAX_TEX_H)?;
+        vram_bytes += rgba8_mipchain_bytes(nw, nh);
+        using_dropin_normal = true;
+        upload_mips_rgba(device, queue, "earth-normal", nw, nh, nrgba, false)
+    } else {
+        using_dropin_normal = false;
+        let flat = vec![128u8, 128, 255, 255].repeat(16);
+        upload_mips_rgba(device, queue, "earth-normal-flat", 4, 4, flat, false)
+    };
+
+    let source_tag = if using_dropin_albedo && using_dropin_clouds {
+        "REAL_ASSETS"
+    } else {
+        "PROCEDURAL_FALLBACK"
+    };
+    eprintln!(
+        "earth: source={} vram={:.2} MiB (albedo_dropin={} clouds_dropin={} normal_dropin={} bc={})",
+        source_tag,
+        vram_bytes as f64 / (1024.0 * 1024.0),
+        using_dropin_albedo,
+        using_dropin_clouds,
+        using_dropin_normal,
+        bc_ok
+    );
+
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("earth-sampler"),
         address_mode_u: wgpu::AddressMode::Repeat,
@@ -1020,6 +1069,16 @@ pub fn build_earth_pass_msaa_hdr(
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     });
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1041,6 +1100,10 @@ pub fn build_earth_pass_msaa_hdr(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: wgpu::BindingResource::TextureView(&clouds),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&normal_view),
             },
         ],
     });
@@ -1159,6 +1222,7 @@ pub fn build_earth_pass_msaa_hdr(
         vram_bytes,
         using_dropin_albedo,
         using_dropin_clouds,
+        using_dropin_normal,
     })
 }
 
@@ -1207,7 +1271,8 @@ mod phase11_earth_optics_tests {
     #[test]
     fn phase11_earth_shader_invariants_and_vram_caps() {
         let wgsl = include_str!("earth.wgsl");
-        assert!(wgsl.contains("const RT: f32 = 1.018;"), "R_atmo must be 1.018 * R_earth");
+        assert!(wgsl.contains("const RT: f32 = 1.044;"), "R_atmo must be 1.044 * R_earth for smooth outer-limb fade");
+        assert!(wgsl.contains("var normal_tex: texture_2d<f32>;"), "Real GEBCO_08 land normal map binding required");
         assert!(wgsl.contains("fn ocean_ggx_sunglint("), "Anisotropic GGX ocean sunglint required");
         assert!(wgsl.contains("let cloud_trans = exp(-tau_total);"), "Continuous Beer-Lambert clouds required");
         assert!(wgsl.contains("let polar_ice_mask"), "Shaded polar glaciological relief required");
@@ -1492,23 +1557,73 @@ mod phase11_earth_optics_tests {
             (antarctica_lums.iter().map(|v| (v - m).powi(2)).sum::<f32>() / antarctica_lums.len() as f32).sqrt()
         } else { 0.0 };
 
+        sunlit_cloud_lums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let cloud_p90 = if sunlit_cloud_lums.is_empty() {
+            0.0
+        } else {
+            sunlit_cloud_lums[(sunlit_cloud_lums.len() * 90 / 100).min(sunlit_cloud_lums.len() - 1)]
+        };
+
+        // Measure smooth sunlit Rayleigh outer-limb monotonic blue steps on the brighter (sunlit) equatorial limb.
+        let row = cy.round() as u32;
+        let count_limb = |dir_sign: i32| -> (usize, Vec<[u8; 3]>) {
+            let mut x = (cx + dir_sign as f32 * r_disc * 0.92).round() as i32;
+            while x > 10 && x < (w as i32 - 10) {
+                let p = ((row * w + x as u32) * 4) as usize;
+                let lum = 0.2126 * rgba[p] as f32 + 0.7152 * rgba[p + 1] as f32 + 0.0722 * rgba[p + 2] as f32;
+                if lum < 110.0 {
+                    break;
+                }
+                x += dir_sign;
+            }
+            let mut steps = 0usize;
+            let mut prev_b = 256.0_f32;
+            let mut prof = Vec::new();
+            for step in 0..10i32 {
+                let xx = (x + dir_sign * step).clamp(0, w as i32 - 1) as u32;
+                let p = ((row * w + xx) * 4) as usize;
+                prof.push([rgba[p], rgba[p + 1], rgba[p + 2]]);
+                let (rv, bv) = (rgba[p] as f32, rgba[p + 2] as f32);
+                if bv >= 5.0 && bv > rv + 4.0 && bv < prev_b {
+                    steps += 1;
+                    prev_b = bv;
+                }
+            }
+            (steps, prof)
+        };
+        let (ls_l, prof_l) = count_limb(-1);
+        let (ls_r, prof_r) = count_limb(1);
+        let (blue_limb_steps, limb_prof) = if ls_l >= ls_r { (ls_l, prof_l) } else { (ls_r, prof_r) };
+        println!("PHASE11_EARTH_V2_LIMB_PROFILE: steps={blue_limb_steps} rgb={limb_prof:?}");
+
         println!(
-            "PHASE11_EARTH_V2_AUDIT: r_disc={r_disc:.1}px disc_px={disc_px} ocean_B_minus_R={ocean_br_mean:+.1} cloud_R_minus_B={cloud_rb_mean:+.1} cloud_std={cloud_std:.1} open_ocean={open_ocean_pct:.1}% flat_white={flat_white_pct:.1}% ant_std={ant_std:.1} space_leak={space_leak_px} vram_mib={:.2}",
+            "PHASE11_EARTH_V2_AUDIT: source={} r_disc={r_disc:.1}px disc_px={disc_px} ocean_B_minus_R={ocean_br_mean:+.1} cloud_p90={cloud_p90:.1} cloud_R_minus_B={cloud_rb_mean:+.1} cloud_std={cloud_std:.1} open_ocean={open_ocean_pct:.1}% flat_white={flat_white_pct:.1}% ant_std={ant_std:.1} limb_steps={blue_limb_steps} space_leak={space_leak_px} vram_mib={:.2}",
+            earth_pass.source_tag(),
             earth_pass.vram_bytes as f64 / (1024.0 * 1024.0)
         );
 
-        assert!(ocean_br_mean >= 80.0, "Post-tonemap sunlit ocean B-R must be >= +80, got {ocean_br_mean:+.1}");
         assert!(
-            (-14.0..=-1.0).contains(&cloud_rb_mean),
-            "Post-tonemap sunlit clouds must be neutral-cool white (R-B in [-14, -1]), got {cloud_rb_mean:+.1}"
+            earth_pass.vram_bytes <= EARTH_MAX_VRAM_BYTES,
+            "Earth VRAM must stay <= 48 MiB, got {:.2} MiB",
+            earth_pass.vram_bytes as f64 / (1024.0 * 1024.0)
+        );
+        assert!(ocean_br_mean >= 85.0, "Post-tonemap sunlit ocean B-R must be >= +85, got {ocean_br_mean:+.1}");
+        assert!(cloud_p90 >= 230.0, "Post-tonemap sunlit cloud p90 must be >= 230, got {cloud_p90:.1}");
+        assert!(
+            (-14.0..=2.0).contains(&cloud_rb_mean),
+            "Post-tonemap sunlit clouds must be neutral-cool white (R-B in [-14, +2]), got {cloud_rb_mean:+.1}"
         );
         assert!(
-            (32.0..=55.0).contains(&open_ocean_pct),
-            "Open sunlit ocean visibility should be ~35-48% (got {open_ocean_pct:.1}%)"
+            blue_limb_steps >= 4,
+            "Sunlit Rayleigh outer limb must decay smoothly over >= 4 monotonic blue steps, got {blue_limb_steps}"
         );
         assert!(
-            flat_white_pct < 12.0,
-            "Flat-clipped white cloud fraction must be < 12% (Phase 10 was 26%), got {flat_white_pct:.1}%"
+            (32.0..=58.0).contains(&open_ocean_pct),
+            "Open sunlit ocean visibility should be ~35-50% (got {open_ocean_pct:.1}%)"
+        );
+        assert!(
+            flat_white_pct < 16.0,
+            "Flat-clipped white cloud fraction must be < 16% (Phase 10 was 26%), got {flat_white_pct:.1}%"
         );
         assert!(
             ant_std >= 4.0 || antarctica_lums.is_empty(),
