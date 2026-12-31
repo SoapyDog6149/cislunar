@@ -3248,9 +3248,11 @@ impl LookdevSession {
                 side = DVec3::Z.cross(e);
             }
             let side = side.normalize();
-            let eye = side * (MOON_RADIUS_M * 1.08);
-            // Tilt from Earth toward the Moon centre so the horizon enters the frame.
-            let look = (e - side * 0.42).normalize();
+            // Apollo 8 Earthrise orbital geometry: ~188 km altitude, slightly behind the limb
+            // along -e so the curved sunlit lunar horizon sits ~7.7 deg beside the rising Earth.
+            let eye = side * (MOON_RADIUS_M * 1.055) - e * (MOON_RADIUS_M * 0.34);
+            // Tilt ~4.6 deg toward the Moon so both curved lunar limb and crisp Earth share the frame.
+            let look = (e - side * 0.08).normalize();
             // NOVA_EARTH_AIM=1 points the judgment camera at Earth itself.
             let look = if std::env::var("NOVA_EARTH_AIM").as_deref() == Ok("1") {
                 (DVec3::from_array(sky.earth_dir) * sky.earth_distance_m - eye).normalize()

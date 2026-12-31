@@ -519,7 +519,7 @@ fn main() {
             live_sim_pose: None,
         };
         unsafe { std::env::set_var("NOVA_EARTH_AIM", "0"); }
-        unsafe { std::env::set_var("NOVA_EARTH_FOVY", "36.0"); }
+        unsafe { std::env::set_var("NOVA_EARTH_FOVY", "20.0"); }
         let t0 = Instant::now();
         let horizon_rgba = flight.session.render_frame(make_req()).expect("Earth horizon").rgba;
         frame_ms.push(t0.elapsed().as_secs_f64() * 1000.0);

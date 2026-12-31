@@ -1,17 +1,17 @@
-//! Earth sphere in the lunar sky — PLAN.md §25 + Phase 10 Apollo Optics & Drop-In Packs.
+//! Earth sphere in the lunar sky — PLAN.md §25 + Phase 11 Apollo-Grade Earth v2.
 //!
 //! Position, phase and texture orientation come from `sim::ephemeris`.
 //! Supports equirectangular drop-in packs in `assets/earth/`:
-//!   - `albedo_4k.{png,jpg}` (or `bmng_topo_bathy_jan_5400.jpg` / `bmng_january_5400x2700.jpg`)
-//!   - `land_ocean_mask.{png,jpg}` (optional; derived smoothly from albedo if absent)
+//!   - `albedo_4k.bc7` (4K BC7_SRGB) or `albedo_4k.{png,jpg}` / `bmng_topo_bathy_jan_5400.jpg` / `bmng_january_5400x2700.jpg`
+//!   - `land_ocean_mask.{png,jpg}` (optional; derived cleanly from `bmng_january_5400x2700.jpg` or albedo)
 //!   - `nightlights.{png,jpg}` (optional; deterministic land city-light clusters if absent)
-//!   - `clouds_synoptic_alpha_height.{png,jpg}` (or `earth_clouds_8192x4096.png`)
-//! When drop-in files are absent, a deterministic multi-pass synoptic weather & surface baker
-//! generates ITCZ/jet-stream bands, spiral mid-latitude comma cyclones, cellular trade-wind
-//! stratocumulus, translucent feathery cirrus veil, soft continental bathymetry, and land city lights.
+//!   - `clouds_4k.bc7` (4K BC7_UNORM) or `clouds_synoptic_alpha_height.{png,jpg}` / `earth_clouds_8192x4096.png`
+//! When drop-in files are absent, a deterministic curl-advected multi-latitude weather &
+//! surface baker generates spiraling baroclinic cyclones, feathered trade-wind cumulus,
+//! translucent high cirrus, shaded polar glaciological relief, and soft coastal bathymetry.
 //!
-//! Runtime VRAM is strictly capped <= 24 MiB (max 2048x1024 per equirectangular map with full
-//! mip chain = 21.33 MiB total).
+//! Runtime VRAM is strictly capped <= 48 MiB (2048x1024 RGBA8 mipmapped = 21.33 MiB;
+//! 4096x2048 BC7/BC5 compressed = 21.33–32.00 MiB).
 
 use std::path::{Path, PathBuf};
 
@@ -23,7 +23,10 @@ use sim::ephemeris::{julian_day_utc, lunar_sky, LunarSky, SimEpoch, EARTH_RADIUS
 use crate::mesh::{GpuMesh, Vertex};
 
 pub const BMNG_REL: &str = "earth/bmng_topo_bathy_jan_5400.jpg";
+pub const BMNG_CLEAN_MASK_REL: &str = "earth/bmng_january_5400x2700.jpg";
 pub const CLOUDS_REL: &str = "earth/earth_clouds_8192x4096.png";
+pub const DROPIN_ALBEDO_BC7_CANDIDATES: &[&str] = &["earth/albedo_4k.bc7"];
+pub const DROPIN_CLOUDS_BC7_CANDIDATES: &[&str] = &["earth/clouds_4k.bc7"];
 pub const DROPIN_ALBEDO_CANDIDATES: &[&str] = &[
     "earth/albedo_4k.png",
     "earth/albedo_4k.jpg",
@@ -44,14 +47,14 @@ pub const DROPIN_CLOUDS_CANDIDATES: &[&str] = &[
     "earth/earth_clouds_8192x4096.png",
 ];
 
-/// Max runtime equirectangular width/height to guarantee <= 24 MiB total VRAM across
-/// both RGBA8 mipmapped Earth textures (2 * 2048*1024*4 * 4/3 = 21.33 MiB <= 24 MiB).
+/// Max uncompressed RGBA8 runtime equirectangular dimensions (2 * 2048*1024*4 * 4/3 = 21.33 MiB).
+/// Compressed BC7/BC5 drop-ins support 4096x2048 (10.67 MiB per map, <= 48 MiB total).
 pub const EARTH_MAX_TEX_W: u32 = 2048;
 pub const EARTH_MAX_TEX_H: u32 = 1024;
-pub const EARTH_MAX_VRAM_BYTES: usize = 24 * 1024 * 1024;
+pub const EARTH_MAX_VRAM_BYTES: usize = 48 * 1024 * 1024;
 
-/// Atmosphere top, 100 km above the 6371 km surface, in Earth radii.
-const ATMO_TOP_RADII: f32 = 1.015696;
+/// Atmosphere top, ~114.7 km above the 6371 km surface, in Earth radii (R_atmo = 1.018 * R_earth).
+const ATMO_TOP_RADII: f32 = 1.018;
 
 /// Simulated clock for look-dev. Defaults to 2026-01-01 00:00 UTC + 0 s.
 pub fn lookdev_sky_from_env() -> (LunarSky, String) {
@@ -128,7 +131,7 @@ fn v4(v: [f64; 3]) -> [f32; 4] {
 }
 
 impl EarthUniforms {
-    /// `shell_steps`: limb shell integration steps, 4 on Low, 6-8 on Medium/High.
+    /// `shell_steps`: limb shell integration steps, 6 on Low, 8-10 on Medium/High.
     pub fn build(
         sky: &LunarSky,
         view_proj: Mat4,
@@ -158,7 +161,7 @@ impl EarthUniforms {
                 exposure,
                 9.0 / std::f32::consts::PI,
                 quad_half_radii(centre.length()),
-                shell_steps.max(1) as f32,
+                shell_steps.max(6) as f32,
             ],
             quad_right: [right.x as f32, right.y as f32, right.z as f32, 0.0],
             quad_up: [up.x as f32, up.y as f32, up.z as f32, 0.0],
@@ -211,6 +214,23 @@ pub fn rgba8_mipchain_bytes(w: u32, h: u32) -> usize {
     bytes
 }
 
+/// Estimate total GPU VRAM bytes for a BC7/BC5 texture (16 bytes per 4x4 block) with full mip chain.
+pub fn bc_mipchain_bytes(w: u32, h: u32) -> usize {
+    let mut bytes = 0usize;
+    let (mut lw, mut lh) = (w.max(4), h.max(4));
+    loop {
+        let bw = (lw + 3) / 4;
+        let bh = (lh + 3) / 4;
+        bytes += (bw as usize) * (bh as usize) * 16;
+        if lw <= 4 && lh <= 4 {
+            break;
+        }
+        lw = (lw / 2).max(4);
+        lh = (lh / 2).max(4);
+    }
+    bytes
+}
+
 fn downsample(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
     let nw = (w / 2).max(1);
     let nh = (h / 2).max(1);
@@ -218,7 +238,7 @@ fn downsample(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
     for y in 0..nh {
         for x in 0..nw {
             for ch in 0..3 {
-                let mut sum = 0.0;
+                let mut sum = 0.0_f32;
                 for dy in 0..2 {
                     for dx in 0..2 {
                         let sx = (x * 2 + dx).min(w - 1);
@@ -266,7 +286,7 @@ fn downsample_linear(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
 }
 
 // ============================================================================
-// Deterministic Multi-Pass Synoptic Weather & Surface Baker (fallback / enricher)
+// Deterministic Curl-Advected Synoptic Weather & Surface Baker (fallback / enricher)
 // ============================================================================
 
 #[inline]
@@ -322,26 +342,45 @@ fn fbm_sphere(nx: f32, ny: f32, nz: f32, freq: f32, octaves: u32) -> f32 {
     sum / norm.max(1e-5)
 }
 
+/// Divergence-free 3D curl-like advection displacement on the unit sphere for realistic
+/// spiraling baroclinic fronts and wispy sheared cirrus bands.
+fn curl_advect_sphere(nx: f32, ny: f32, nz: f32, freq: f32, strength: f32) -> (f32, f32, f32) {
+    let eps = 0.035_f32;
+    let p0 = fbm_sphere(nx, ny, nz, freq, 3);
+    let px = fbm_sphere(nx + eps, ny, nz, freq, 3) - p0;
+    let py = fbm_sphere(nx, ny + eps, nz, freq, 3) - p0;
+    let pz = fbm_sphere(nx, ny, nz + eps, freq, 3) - p0;
+    // Cross product (grad psi x normal) gives tangent divergence-free flow on the sphere.
+    let cx = py * nz - pz * ny;
+    let cy = pz * nx - px * nz;
+    let cz = px * ny - py * nx;
+    let ax = nx + cx * strength;
+    let ay = ny + cy * strength;
+    let az = nz + cz * strength;
+    let inv = 1.0 / (ax * ax + ay * ay + az * az).sqrt().max(1e-6);
+    (ax * inv, ay * inv, az * inv)
+}
+
 #[inline]
 fn smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Deterministic multi-pass synoptic weather baker:
-/// - R: synoptic cloud alpha (ITCZ band + spiral mid-latitude comma cyclones + trade-wind stratocumulus)
-/// - G: cloud-top height/thickness for terminator micro-bump self-shading
-/// - B: translucent feathery cirrus veil
+/// Deterministic curl-advected multi-latitude synoptic weather baker:
+/// - R: continuous optical cloud density (spiraling baroclinic cyclones, ITCZ clusters,
+///      feathered trade-wind cumulus fields; calibrated for ~35-48% open ocean visibility)
+/// - G: convective cloud-top turret height for raymarched self-shadowing
+/// - B: wispy translucent high-altitude cirrus deck
 /// - A: nightside city-light intensity (masked to land by `land_mask`)
 pub fn bake_synoptic_weather_rgba(w: u32, h: u32, land_mask: &[u8]) -> Vec<u8> {
-    // Curated mid-latitude cyclone centers: (lat_rad, lon_rad, radius_rad, spin_sign)
     const CYCLONES: &[(f32, f32, f32, f32)] = &[
-        (0.78, -0.65, 0.34, 1.0),  // North Atlantic comma cyclone
-        (0.72, 2.55, 0.32, 1.0),   // North Pacific cyclone
-        (-0.82, -1.90, 0.38, -1.0), // Southern Ocean depression
-        (-0.74, 0.95, 0.35, -1.0),  // Indian Ocean frontal wave
-        (-0.68, -0.25, 0.30, -1.0), // South Atlantic spiral
-        (0.62, 1.10, 0.26, 1.0),    // Eurasian wave
+        (0.76, -0.62, 0.36, 1.0),   // North Atlantic baroclinic cyclone
+        (0.70, 2.52, 0.34, 1.0),    // North Pacific frontal wave
+        (-0.80, -1.88, 0.40, -1.0), // Southern Ocean cyclone
+        (-0.72, 0.96, 0.36, -1.0),  // Indian Ocean comma cloud
+        (-0.66, -0.24, 0.32, -1.0), // South Atlantic spiral
+        (0.60, 1.12, 0.28, 1.0),    // Eurasian storm track
     ];
 
     let mut out = vec![0u8; (w * h * 4) as usize];
@@ -352,12 +391,9 @@ pub fn bake_synoptic_weather_rgba(w: u32, h: u32, land_mask: &[u8]) -> Vec<u8> {
         let sin_lat = lat.sin();
         let abs_lat = lat.abs();
 
-        // ITCZ equatorial convergence band (~+/- 8 deg)
         let itcz_env = (-((lat - 0.04) / 0.14).powi(2)).exp();
-        // Trade-wind cellular stratocumulus belt (~15-32 deg)
-        let trade_env = (-((abs_lat - 0.42) / 0.18).powi(2)).exp();
-        // Mid-latitude storm track (~38-62 deg)
-        let jet_env = (-((abs_lat - 0.86) / 0.24).powi(2)).exp();
+        let trade_env = (-((abs_lat - 0.42) / 0.19).powi(2)).exp();
+        let jet_env = (-((abs_lat - 0.86) / 0.25).powi(2)).exp();
 
         for x in 0..w {
             let u = (x as f32 + 0.5) / w as f32;
@@ -366,11 +402,14 @@ pub fn bake_synoptic_weather_rgba(w: u32, h: u32, land_mask: &[u8]) -> Vec<u8> {
             let ny = cos_lat * lon.sin();
             let nz = sin_lat;
 
-            // 1. ITCZ convective clusters
-            let n_itcz = fbm_sphere(nx, ny, nz, 5.5, 4);
-            let itcz = itcz_env * smoothstep_f32(0.46, 0.78, n_itcz) * 0.92;
+            // Curl-advected coordinates for organic sheared weather bands & fronts.
+            let (ax, ay, az) = curl_advect_sphere(nx, ny, nz, 3.2, 2.4);
 
-            // 2. Spiral mid-latitude comma cyclones
+            // 1. ITCZ convective clusters
+            let n_itcz = fbm_sphere(ax, ay, az, 5.2, 4);
+            let itcz = itcz_env * smoothstep_f32(0.45, 0.78, n_itcz) * 0.88;
+
+            // 2. Spiraling baroclinic mid-latitude cyclones
             let mut cyclone = 0.0_f32;
             for &(clat, clon, crad, spin) in CYCLONES {
                 let mut dlon = lon - clon;
@@ -383,27 +422,33 @@ pub fn bake_synoptic_weather_rgba(w: u32, h: u32, land_mask: &[u8]) -> Vec<u8> {
                 let dy = lat - clat;
                 let r = (dx * dx + dy * dy).sqrt();
                 if r < crad {
-                    let ang = dy.atan2(dx) + spin * (1.0 - r / crad) * 4.4;
-                    let arm = 0.5 + 0.5 * (ang * 2.0 + r * 9.0).sin();
-                    let radial = (1.0 - r / crad).powf(0.75);
-                    let warp = fbm_sphere(nx + 1.7, ny - 0.9, nz + 0.4, 8.0, 3);
-                    let c = radial * smoothstep_f32(0.32, 0.86, arm * 0.65 + warp * 0.55);
+                    let ang = dy.atan2(dx) + spin * (1.0 - r / crad).powf(1.2) * 4.8;
+                    let arm = 0.5 + 0.5 * (ang * 2.0 + r * 8.5).sin();
+                    let radial = (1.0 - r / crad).powf(0.85);
+                    let warp = fbm_sphere(ax + 1.7, ay - 0.9, az + 0.4, 7.5, 3);
+                    let c = radial * smoothstep_f32(0.30, 0.88, arm * 0.60 + warp * 0.58);
                     cyclone = cyclone.max(c);
                 }
             }
 
-            // 3. Cellular trade-wind stratocumulus & frontal bands
-            let n_cell = fbm_sphere(nx + 3.1, ny + 1.4, nz - 2.2, 13.0, 3);
-            let stratocum = trade_env * smoothstep_f32(0.54, 0.82, n_cell) * 0.58;
-            let n_jet = fbm_sphere(nx * 1.4, ny * 1.4, nz * 2.8, 4.2, 4);
-            let jet_band = jet_env * smoothstep_f32(0.48, 0.80, n_jet) * 0.72;
+            // 3. Feathered trade-wind cumulus fields & mid-latitude storm tracks
+            let n_cell = fbm_sphere(ax + 3.1, ay + 1.4, az - 2.2, 12.5, 3);
+            let cumulus = trade_env * smoothstep_f32(0.50, 0.84, n_cell) * 0.52;
+            let n_jet = fbm_sphere(ax * 1.3, ay * 1.3, az * 2.6, 4.0, 4);
+            let jet_band = jet_env * smoothstep_f32(0.46, 0.82, n_jet) * 0.68;
 
-            let alpha = (itcz.max(cyclone).max(jet_band) + stratocum * 0.55).clamp(0.0, 1.0);
-            // Cloud-top height/thickness (convective towers + cyclone cores highest)
-            let height = (alpha * 0.72 + itcz * 0.28 + cyclone * 0.22).clamp(0.0, 1.0);
-            // Translucent feathery cirrus veil
-            let n_cirrus = fbm_sphere(nx * 0.8 - 2.4, ny * 0.8 + 4.1, nz * 1.9, 6.5, 4);
-            let cirrus = smoothstep_f32(0.52, 0.86, n_cirrus) * (0.45 + 0.55 * jet_env + 0.35 * itcz_env);
+            // Continuous non-clipped optical density (preserving feathery edges & ~35-48% open ocean)
+            let raw_dens = (itcz.max(cyclone).max(jet_band) + cumulus * 0.55).clamp(0.0, 1.0);
+            let turret_mod = fbm_sphere(nx - 4.1, ny + 2.7, nz + 1.3, 18.0, 3);
+            let density = (raw_dens * (0.76 + 0.24 * turret_mod)).clamp(0.0, 0.96);
+
+            // Convective turret height (rich internal variance for raymarched self-shadowing)
+            let height = (density * 0.55 + itcz * 0.25 + cyclone * 0.20) * (0.62 + 0.48 * turret_mod);
+
+            // Wispy translucent high-altitude cirrus deck
+            let (cx, cy, cz) = curl_advect_sphere(nx - 1.3, ny + 2.1, nz - 0.7, 2.4, 3.6);
+            let n_cirrus = fbm_sphere(cx * 0.9, cy * 0.9, cz * 2.1, 6.2, 4);
+            let cirrus = smoothstep_f32(0.48, 0.86, n_cirrus) * (0.38 + 0.52 * jet_env + 0.30 * itcz_env);
 
             // Nightside city lights over temperate/subtropical land
             let idx = (y * w + x) as usize;
@@ -413,8 +458,8 @@ pub fn bake_synoptic_weather_rgba(w: u32, h: u32, land_mask: &[u8]) -> Vec<u8> {
             let city = is_land * pop_lat * smoothstep_f32(0.62, 0.86, city_n);
 
             let p = idx * 4;
-            out[p] = (alpha * 255.0).round() as u8;
-            out[p + 1] = (height * 255.0).round() as u8;
+            out[p] = (density * 255.0).round() as u8;
+            out[p + 1] = (height.clamp(0.0, 1.0) * 255.0).round() as u8;
             out[p + 2] = (cirrus.clamp(0.0, 1.0) * 255.0).round() as u8;
             out[p + 3] = (city.clamp(0.0, 1.0) * 255.0).round() as u8;
         }
@@ -422,8 +467,8 @@ pub fn bake_synoptic_weather_rgba(w: u32, h: u32, land_mask: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Deterministic fallback surface (continents + soft coastal bathymetry) when no
-/// Blue Marble drop-in is present on disk. Returns (rgba_srgb_with_land_alpha, land_mask_u8).
+/// Deterministic fallback surface (continents + shaded polar glaciological relief +
+/// soft coastal shelf bathymetry) when no Blue Marble drop-in is present on disk.
 pub fn bake_procedural_earth_surface(w: u32, h: u32) -> (Vec<u8>, Vec<u8>) {
     let mut rgba = vec![0u8; (w * h * 4) as usize];
     let mut mask = vec![0u8; (w * h) as usize];
@@ -441,26 +486,27 @@ pub fn bake_procedural_earth_surface(w: u32, h: u32) -> (Vec<u8>, Vec<u8>) {
             let nz = sin_lat;
 
             let elev = fbm_sphere(nx, ny, nz, 2.3, 5);
-            let polar_ice = smoothstep_f32(1.18, 1.38, abs_lat);
-            let land = smoothstep_f32(0.51, 0.55, elev).max(polar_ice * 0.9);
+            let polar_ice = smoothstep_f32(1.16, 1.36, abs_lat);
+            let land = smoothstep_f32(0.51, 0.55, elev).max(polar_ice * 0.94);
             let idx = (y * w + x) as usize;
             mask[idx] = (land * 255.0).round() as u8;
 
-            // Soft bathymetry ocean + vegetated/arid continents
+            // Soft coastal shelf bathymetry (no dark blotches)
             let shelf = smoothstep_f32(0.38, 0.52, elev);
-            let ocean_r = 18.0 + shelf * 28.0;
-            let ocean_g = 62.0 + shelf * 58.0;
-            let ocean_b = 136.0 + shelf * 54.0;
+            let ocean_r = 10.0 + shelf * 22.0;
+            let ocean_g = 48.0 + shelf * 54.0;
+            let ocean_b = 128.0 + shelf * 52.0;
 
             let arid = (-((abs_lat - 0.38) / 0.22).powi(2)).exp()
                 * fbm_sphere(nx + 4.2, ny - 1.9, nz + 2.7, 4.0, 3);
-            let land_r = 58.0 + arid * 128.0 + polar_ice * 150.0;
-            let land_g = 92.0 + arid * 88.0 + polar_ice * 130.0;
-            let land_b = 52.0 + arid * 48.0 + polar_ice * 175.0;
+            let ice_relief = 0.78 + 0.32 * fbm_sphere(nx * 2.5, ny * 2.5, nz * 2.5, 6.0, 4);
+            let land_r = (54.0 + arid * 124.0) * (1.0 - polar_ice) + 215.0 * ice_relief * polar_ice;
+            let land_g = (88.0 + arid * 86.0) * (1.0 - polar_ice) + 222.0 * ice_relief * polar_ice;
+            let land_b = (48.0 + arid * 46.0) * (1.0 - polar_ice) + 234.0 * ice_relief * polar_ice;
 
-            let r = (ocean_r + (land_r - ocean_r) * land).clamp(0.0, 245.0) as u8;
-            let g = (ocean_g + (land_g - ocean_g) * land).clamp(0.0, 245.0) as u8;
-            let b = (ocean_b + (land_b - ocean_b) * land).clamp(0.0, 245.0) as u8;
+            let r = (ocean_r + (land_r - ocean_r) * land).clamp(0.0, 240.0) as u8;
+            let g = (ocean_g + (land_g - ocean_g) * land).clamp(0.0, 242.0) as u8;
+            let b = (ocean_b + (land_b - ocean_b) * land).clamp(0.0, 248.0) as u8;
             let p = idx * 4;
             rgba[p] = r;
             rgba[p + 1] = g;
@@ -500,19 +546,97 @@ fn load_resized_rgba(path: &Path, max_w: u32, max_h: u32) -> Result<(u32, u32, V
     Ok((rw, rh, rgba.into_raw()))
 }
 
+/// 3x3 smooth box feather on a single-channel equirectangular mask (wrapping X, clamping Y)
+/// to eliminate 1-pixel coastline aliasing or dark coastal blotches.
+fn smooth_mask_3x3(src: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let mut dst = vec![0u8; src.len()];
+    let wi = w as i32;
+    let hi = h as i32;
+    for y in 0..hi {
+        for x in 0..wi {
+            let mut sum = 0u32;
+            for dy in -1..=1 {
+                let sy = (y + dy).clamp(0, hi - 1) as u32;
+                for dx in -1..=1 {
+                    let sx = (x + dx).rem_euclid(wi) as u32;
+                    let wgt = if dx == 0 && dy == 0 { 4 } else if dx == 0 || dy == 0 { 2 } else { 1 };
+                    sum += src[(sy * w + sx) as usize] as u32 * wgt;
+                }
+            }
+            dst[(y as u32 * w + x as u32) as usize] = ((sum + 8) / 16) as u8;
+        }
+    }
+    dst
+}
+
+/// Derive a clean land mask (0 = ocean, 255 = land) from `bmng_january_5400x2700.jpg`
+/// (where ocean is uniform dark navy [<=12, <=22, <=48] with zero bathymetry confusion).
+fn derive_clean_land_mask_from_flat_ocean_bmng(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let n = (w * h) as usize;
+    let mut mask = vec![0u8; n];
+    for i in 0..n {
+        let r = rgba[i * 4] as i32;
+        let g = rgba[i * 4 + 1] as i32;
+        let b = rgba[i * 4 + 2] as i32;
+        let is_flat_ocean = r <= 14 && g <= 26 && b <= 56 && b >= r + 4;
+        mask[i] = if is_flat_ocean { 0 } else { 255 };
+    }
+    smooth_mask_3x3(&mask, w, h)
+}
+
 /// Derive a smooth land mask (0 = ocean, 255 = land) from an equirectangular Blue Marble albedo.
-fn derive_land_mask_from_albedo(rgba: &[u8]) -> Vec<u8> {
-    let n = rgba.len() / 4;
+fn derive_land_mask_from_albedo(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let n = (w * h) as usize;
     let mut mask = vec![0u8; n];
     for i in 0..n {
         let r = rgba[i * 4] as f32 / 255.0;
         let g = rgba[i * 4 + 1] as f32 / 255.0;
         let b = rgba[i * 4 + 2] as f32 / 255.0;
-        let ocean_blue = b - r.max(g * 0.92);
-        let ocean_prob = smoothstep_f32(0.02, 0.11, ocean_blue);
+        let ocean_blue = b - r.max(g * 0.90);
+        let dark_ocean = (b > r + 0.015) && (r < 0.14) && (g < 0.24) && (b < 0.42);
+        let ocean_prob = if dark_ocean {
+            1.0
+        } else {
+            smoothstep_f32(0.015, 0.09, ocean_blue)
+        };
         mask[i] = ((1.0 - ocean_prob) * 255.0).round() as u8;
     }
-    mask
+    smooth_mask_3x3(&mask, w, h)
+}
+
+/// Enrich & de-clip a greyscale satellite cloud map (e.g. NASA Blue Marble 8192x4096) so dense
+/// 255-clipped cores gain organic convective turret relief, sharp cutout edges are feathered,
+/// and 35-48% open ocean visibility is preserved.
+fn enrich_satellite_clouds(rgba: &mut [u8], w: u32, h: u32, land_mask: &[u8]) {
+    let n = (w * h) as usize;
+    // Extract raw alpha and apply gentle 3x3 feather to eliminate 1-pixel sticker cutouts.
+    let mut raw_a = vec![0u8; n];
+    for i in 0..n {
+        raw_a[i] = rgba[i * 4];
+    }
+    let soft_a = smooth_mask_3x3(&raw_a, w, h);
+    let synth = bake_synoptic_weather_rgba(w, h, land_mask);
+
+    for i in 0..n {
+        let a_raw = raw_a[i] as f32 / 255.0;
+        let a_soft = soft_a[i] as f32 / 255.0;
+        // Blend 45% raw + 55% feathered to keep real synoptic filaments while removing hard sticker edges.
+        let base_a = (a_raw * 0.45 + a_soft * 0.55).clamp(0.0, 1.0);
+        let synth_h = synth[i * 4 + 1] as f32 / 255.0;
+        let synth_cirrus = synth[i * 4 + 2] as f32 / 255.0;
+
+        // De-clip 255 plateaus: modulate high-density cores with convective turret variation so
+        // clouds never flatten into solid white stickers, while leaving ~40% open ocean clear.
+        let turret_var = 0.72 + 0.34 * synth_h;
+        let density = (base_a.powf(1.18) * 0.90 * turret_var).clamp(0.0, 0.96);
+        let height = (base_a * 0.62 + synth_h * 0.38).clamp(0.0, 1.0);
+        let cirrus = (synth_cirrus * 0.36 + base_a * (1.0 - base_a) * 0.65).clamp(0.0, 0.85);
+
+        rgba[i * 4] = (density * 255.0).round() as u8;
+        rgba[i * 4 + 1] = (height * 255.0).round() as u8;
+        rgba[i * 4 + 2] = (cirrus * 255.0).round() as u8;
+        rgba[i * 4 + 3] = synth[i * 4 + 3];
+    }
 }
 
 /// Upload RGBA8 equirectangular texture with full mip chain.
@@ -580,6 +704,83 @@ fn upload_mips_rgba(
     tex.create_view(&Default::default())
 }
 
+/// Optional `EBCK` pre-packed BC7/BC5 mipchain uploader (used when GPU supports `TEXTURE_COMPRESSION_BC`
+/// and 4K `.bc7` drop-ins were packed via `pack_earth_maps --format bc`).
+fn try_upload_ebck(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    path: &Path,
+) -> Result<(wgpu::TextureView, usize), String> {
+    let data = std::fs::read(path).map_err(|e| format!("read {path:?}: {e}"))?;
+    if data.len() < 16 || &data[0..4] != b"EBCK" {
+        return Err(format!("invalid EBCK header in {path:?}"));
+    }
+    let w = u32::from_le_bytes(data[4..8].try_into().unwrap());
+    let h = u32::from_le_bytes(data[8..12].try_into().unwrap());
+    let fmt_id = u16::from_le_bytes(data[12..14].try_into().unwrap());
+    let mips = u16::from_le_bytes(data[14..16].try_into().unwrap()) as u32;
+    let format = match fmt_id {
+        7 => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
+        8 => wgpu::TextureFormat::Bc7RgbaUnorm,
+        5 => wgpu::TextureFormat::Bc5RgUnorm,
+        other => return Err(format!("unsupported EBCK format id {other}")),
+    };
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: mips,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut off = 16usize;
+    let (mut lw, mut lh) = (w, h);
+    let mut total_bytes = 0usize;
+    for mip in 0..mips {
+        if off + 4 > data.len() {
+            return Err("truncated EBCK mip length".into());
+        }
+        let len = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if off + len > data.len() {
+            return Err("truncated EBCK mip payload".into());
+        }
+        let bw = (lw.max(4) + 3) / 4;
+        let bh = (lh.max(4) + 3) / 4;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: mip,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &data[off..off + len],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bw * 16),
+                rows_per_image: Some(bh),
+            },
+            wgpu::Extent3d {
+                width: (bw * 4).max(lw),
+                height: (bh * 4).max(lh),
+                depth_or_array_layers: 1,
+            },
+        );
+        off += len;
+        total_bytes += len;
+        lw = (lw / 2).max(1);
+        lh = (lh / 2).max(1);
+    }
+    Ok((tex.create_view(&Default::default()), total_bytes))
+}
+
 pub struct EarthPass {
     pub pipeline: wgpu::RenderPipeline,
     pub pipeline_hdr: wgpu::RenderPipeline,
@@ -640,91 +841,127 @@ pub fn build_earth_pass_msaa_hdr(
     sample_count: u32,
     hdr_sample_count: u32,
 ) -> Result<EarthPass, String> {
-    // 1. Load drop-in Blue Marble albedo (capped <= 2048x1024) or bake procedural continents/bathymetry.
-    let albedo_path = find_first_existing(assets_root, "NOVA_EARTH_TEX", DROPIN_ALBEDO_CANDIDATES);
-    let using_dropin_albedo = albedo_path.is_some();
-    let (sw, sh, mut surf_rgba, mut land_mask) = if let Some(ref p) = albedo_path {
-        let (w, h, rgba) = load_resized_rgba(p, EARTH_MAX_TEX_W, EARTH_MAX_TEX_H)?;
-        let mask = derive_land_mask_from_albedo(&rgba);
-        (w, h, rgba, mask)
+    let bc_ok = device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+    let mut vram_bytes = 0usize;
+    let using_dropin_albedo;
+    let using_dropin_clouds;
+
+    // 1. Try 4K BC7 compressed drop-in albedo first if hardware BC7 is enabled.
+    let bc7_albedo = if bc_ok {
+        find_first_existing(assets_root, "NOVA_EARTH_TEX_BC7", DROPIN_ALBEDO_BC7_CANDIDATES)
     } else {
+        None
+    };
+    let (surface, sw, sh, land_mask) = if let Some(ref p) = bc7_albedo {
+        let (view, bytes) = try_upload_ebck(device, queue, "earth-surface-bc7", p)?;
+        vram_bytes += bytes;
+        using_dropin_albedo = true;
         let (w, h) = (1024u32, 512u32);
-        let (rgba, mask) = bake_procedural_earth_surface(w, h);
-        (w, h, rgba, mask)
-    };
-
-    // Optional explicit land/ocean mask override.
-    if let Some(mask_path) = find_first_existing(assets_root, "NOVA_EARTH_MASK", DROPIN_MASK_CANDIDATES) {
-        if let Ok((mw, mh, mrgba)) = load_resized_rgba(&mask_path, sw, sh) {
-            if mw == sw && mh == sh {
-                for i in 0..(sw * sh) as usize {
-                    land_mask[i] = mrgba[i * 4];
-                }
-            }
-        }
-    }
-    // Pack land_mask into surface_tex.a.
-    for i in 0..(sw * sh) as usize {
-        surf_rgba[i * 4 + 3] = land_mask[i];
-    }
-
-    // 2. Load drop-in synoptic clouds or bake deterministic multi-pass synoptic weather.
-    let clouds_path = find_first_existing(assets_root, "NOVA_EARTH_CLOUDS", DROPIN_CLOUDS_CANDIDATES);
-    let using_dropin_clouds = clouds_path.is_some();
-    let (cw, ch, mut cloud_rgba) = if let Some(ref p) = clouds_path {
-        let (w, h, mut rgba) = load_resized_rgba(p, EARTH_MAX_TEX_W, EARTH_MAX_TEX_H)?;
-        // Enrich G (height), B (cirrus veil), and A (nightlights) if the source PNG is greyscale.
-        let mut has_distinct_gba = false;
-        for i in (0..(w * h) as usize).step_by(97) {
-            let r = rgba[i * 4];
-            if rgba[i * 4 + 1] != r || rgba[i * 4 + 2] != r {
-                has_distinct_gba = true;
-                break;
-            }
-        }
-        if !has_distinct_gba {
-            // Resample land_mask to (w, h) for nightlights.
-            let mut cmask = vec![0u8; (w * h) as usize];
-            for y in 0..h {
-                let sy = ((y as u64 * sh as u64) / h as u64).min(sh as u64 - 1) as u32;
-                for x in 0..w {
-                    let sx = ((x as u64 * sw as u64) / w as u64).min(sw as u64 - 1) as u32;
-                    cmask[(y * w + x) as usize] = land_mask[(sy * sw + sx) as usize];
-                }
-            }
-            let synth = bake_synoptic_weather_rgba(w, h, &cmask);
-            for i in 0..(w * h) as usize {
-                let base_a = rgba[i * 4] as f32 / 255.0;
-                // Keep real NASA/NOAA cloud alpha in R, enrich G with soft height, B with wispy cirrus, A with nightlights.
-                rgba[i * 4 + 1] = ((base_a * 0.80 + (synth[i * 4 + 1] as f32 / 255.0) * 0.20).clamp(0.0, 1.0) * 255.0) as u8;
-                rgba[i * 4 + 2] = ((synth[i * 4 + 2] as f32 / 255.0 * 0.45 + base_a * 0.25).clamp(0.0, 1.0) * 255.0) as u8;
-                rgba[i * 4 + 3] = synth[i * 4 + 3];
-            }
-        }
-        (w, h, rgba)
+        let (_, mask) = bake_procedural_earth_surface(w, h);
+        (view, w, h, mask)
     } else {
-        let synth = bake_synoptic_weather_rgba(sw, sh, &land_mask);
-        (sw, sh, synth)
-    };
+        let albedo_path = find_first_existing(assets_root, "NOVA_EARTH_TEX", DROPIN_ALBEDO_CANDIDATES);
+        using_dropin_albedo = albedo_path.is_some();
+        let (sw, sh, mut surf_rgba, mut land_mask) = if let Some(ref p) = albedo_path {
+            let (w, h, rgba) = load_resized_rgba(p, EARTH_MAX_TEX_W, EARTH_MAX_TEX_H)?;
+            // If flat-ocean BMNG (bmng_january_5400x2700.jpg) exists alongside topo-bathy,
+            // use it for an ultra-clean coastline mask with zero coastal/forest blotches.
+            let clean_mask_path = assets_root.join(BMNG_CLEAN_MASK_REL);
+            let mask = if clean_mask_path.is_file() {
+                if let Ok((mw, mh, mrgba)) = load_resized_rgba(&clean_mask_path, w, h) {
+                    if mw == w && mh == h {
+                        derive_clean_land_mask_from_flat_ocean_bmng(&mrgba, w, h)
+                    } else {
+                        derive_land_mask_from_albedo(&rgba, w, h)
+                    }
+                } else {
+                    derive_land_mask_from_albedo(&rgba, w, h)
+                }
+            } else {
+                derive_land_mask_from_albedo(&rgba, w, h)
+            };
+            (w, h, rgba, mask)
+        } else {
+            let (w, h) = (1024u32, 512u32);
+            let (rgba, mask) = bake_procedural_earth_surface(w, h);
+            (w, h, rgba, mask)
+        };
 
-    // Optional explicit nightlights drop-in override into cloud_tex.a.
-    if let Some(night_path) = find_first_existing(assets_root, "NOVA_EARTH_NIGHT", DROPIN_NIGHT_CANDIDATES) {
-        if let Ok((nw, nh, nrgba)) = load_resized_rgba(&night_path, cw, ch) {
-            if nw == cw && nh == ch {
-                for i in 0..(cw * ch) as usize {
-                    let lum = (0.299 * nrgba[i * 4] as f32
-                        + 0.587 * nrgba[i * 4 + 1] as f32
-                        + 0.114 * nrgba[i * 4 + 2] as f32)
-                        .clamp(0.0, 255.0) as u8;
-                    cloud_rgba[i * 4 + 3] = lum;
+        // Optional explicit land/ocean mask override.
+        if let Some(mask_path) = find_first_existing(assets_root, "NOVA_EARTH_MASK", DROPIN_MASK_CANDIDATES) {
+            if let Ok((mw, mh, mrgba)) = load_resized_rgba(&mask_path, sw, sh) {
+                if mw == sw && mh == sh {
+                    for i in 0..(sw * sh) as usize {
+                        land_mask[i] = mrgba[i * 4];
+                    }
                 }
             }
         }
-    }
+        for i in 0..(sw * sh) as usize {
+            surf_rgba[i * 4 + 3] = land_mask[i];
+        }
+        vram_bytes += rgba8_mipchain_bytes(sw, sh);
+        let view = upload_mips_rgba(device, queue, "earth-surface", sw, sh, surf_rgba, true);
+        (view, sw, sh, land_mask)
+    };
 
-    let vram_bytes = rgba8_mipchain_bytes(sw, sh) + rgba8_mipchain_bytes(cw, ch);
-    let surface = upload_mips_rgba(device, queue, "earth-surface", sw, sh, surf_rgba, true);
-    let clouds = upload_mips_rgba(device, queue, "earth-clouds-pack", cw, ch, cloud_rgba, false);
+    // 2. Try 4K BC7 compressed drop-in clouds first if hardware BC7 is enabled.
+    let bc7_clouds = if bc_ok {
+        find_first_existing(assets_root, "NOVA_EARTH_CLOUDS_BC7", DROPIN_CLOUDS_BC7_CANDIDATES)
+    } else {
+        None
+    };
+    let clouds = if let Some(ref p) = bc7_clouds {
+        let (view, bytes) = try_upload_ebck(device, queue, "earth-clouds-bc7", p)?;
+        vram_bytes += bytes;
+        using_dropin_clouds = true;
+        view
+    } else {
+        let clouds_path = find_first_existing(assets_root, "NOVA_EARTH_CLOUDS", DROPIN_CLOUDS_CANDIDATES);
+        using_dropin_clouds = clouds_path.is_some();
+        let (cw, ch, mut cloud_rgba) = if let Some(ref p) = clouds_path {
+            let (w, h, mut rgba) = load_resized_rgba(p, EARTH_MAX_TEX_W, EARTH_MAX_TEX_H)?;
+            let mut has_distinct_gba = false;
+            for i in (0..(w * h) as usize).step_by(97) {
+                let r = rgba[i * 4];
+                if rgba[i * 4 + 1] != r || rgba[i * 4 + 2] != r {
+                    has_distinct_gba = true;
+                    break;
+                }
+            }
+            if !has_distinct_gba {
+                let mut cmask = vec![0u8; (w * h) as usize];
+                for y in 0..h {
+                    let sy = ((y as u64 * sh as u64) / h as u64).min(sh as u64 - 1) as u32;
+                    for x in 0..w {
+                        let sx = ((x as u64 * sw as u64) / w as u64).min(sw as u64 - 1) as u32;
+                        cmask[(y * w + x) as usize] = land_mask[(sy * sw + sx) as usize];
+                    }
+                }
+                enrich_satellite_clouds(&mut rgba, w, h, &cmask);
+            }
+            (w, h, rgba)
+        } else {
+            let synth = bake_synoptic_weather_rgba(sw, sh, &land_mask);
+            (sw, sh, synth)
+        };
+
+        if let Some(night_path) = find_first_existing(assets_root, "NOVA_EARTH_NIGHT", DROPIN_NIGHT_CANDIDATES) {
+            if let Ok((nw, nh, nrgba)) = load_resized_rgba(&night_path, cw, ch) {
+                if nw == cw && nh == ch {
+                    for i in 0..(cw * ch) as usize {
+                        let lum = (0.299 * nrgba[i * 4] as f32
+                            + 0.587 * nrgba[i * 4 + 1] as f32
+                            + 0.114 * nrgba[i * 4 + 2] as f32)
+                            .clamp(0.0, 255.0) as u8;
+                        cloud_rgba[i * 4 + 3] = lum;
+                    }
+                }
+            }
+        }
+        vram_bytes += rgba8_mipchain_bytes(cw, ch);
+        upload_mips_rgba(device, queue, "earth-clouds-pack", cw, ch, cloud_rgba, false)
+    };
 
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("earth-sampler"),
@@ -859,7 +1096,7 @@ pub fn build_earth_pass_msaa_hdr(
 
     // Separate alpha blend for HDR: RGB uses premultiplied alpha anti-aliasing over stars/space,
     // while destination HDR alpha is cleared to 0.0 (bloom-ineligible in fs_bloom_prefilter)
-    // so Earth renders with a razor-sharp 1-3 px Apollo Rayleigh limb and zero wide bloom puff.
+    // so Earth renders with a crisp Apollo Rayleigh limb and minimal optical bloom.
     let hdr_earth_blend = wgpu::BlendState {
         color: wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
@@ -925,12 +1162,10 @@ pub fn build_earth_pass_msaa_hdr(
     })
 }
 
-/// CPU mirror of `post_hdr.wgsl::tonemap_agx` + linear->sRGB for deterministic pixel-level
-/// Earth optics auditing.
+/// CPU mirror of `post_hdr.wgsl::tonemap_agx` + linear->sRGB for deterministic unit checks.
 #[cfg(test)]
 fn agx_srgb_u8(val_in: [f32; 3]) -> [f32; 3] {
     let val = [val_in[0].max(0.0), val_in[1].max(0.0), val_in[2].max(0.0)];
-    // Column-major AgX inset matrix from post_hdr.wgsl
     let m0 = [0.84247906, 0.04232824, 0.04237565];
     let m1 = [0.07843360, 0.87846864, 0.07843360];
     let m2 = [0.07922375, 0.07916613, 0.87914297];
@@ -966,189 +1201,319 @@ fn agx_srgb_u8(val_in: [f32; 3]) -> [f32; 3] {
 }
 
 #[cfg(test)]
-mod phase9_earth_optics_tests {
+mod phase11_earth_optics_tests {
     use super::*;
 
     #[test]
-    fn phase9_earth_limb_bloom_capped_and_ocean_royal_blue() {
+    fn phase11_earth_shader_invariants_and_vram_caps() {
         let wgsl = include_str!("earth.wgsl");
+        assert!(wgsl.contains("const RT: f32 = 1.018;"), "R_atmo must be 1.018 * R_earth");
+        assert!(wgsl.contains("fn ocean_ggx_sunglint("), "Anisotropic GGX ocean sunglint required");
+        assert!(wgsl.contains("let cloud_trans = exp(-tau_total);"), "Continuous Beer-Lambert clouds required");
+        assert!(wgsl.contains("let polar_ice_mask"), "Shaded polar glaciological relief required");
+
+        // VRAM budgets: RGBA8 (2048x1024 x2) <= 48 MiB, BC7/BC5 (4096x2048 x3) <= 48 MiB.
+        let rgba_vram = 2 * rgba8_mipchain_bytes(EARTH_MAX_TEX_W, EARTH_MAX_TEX_H);
+        let bc_4k_vram = 3 * bc_mipchain_bytes(4096, 2048);
+        assert!(rgba_vram <= EARTH_MAX_VRAM_BYTES, "RGBA8 VRAM {rgba_vram} > 48 MiB");
+        assert!(bc_4k_vram <= EARTH_MAX_VRAM_BYTES, "4K BC7/BC5 VRAM {bc_4k_vram} > 48 MiB");
+
+        // Deep cobalt ocean absorption under AgX must exceed B-R >= +80.
+        let srgb = agx_srgb_u8([0.022, 0.149, 0.552]);
         assert!(
-            wgsl.contains("smoothstep(0.24, 0.88,"),
-            "Earth clouds must preserve broken patchy alpha-masked threshold"
-        );
-        assert!(
-            wgsl.contains("vec3<f32>(0.26, 0.68, 1.42)"),
-            "Earth limb must use vivid cyan-blue Rayleigh scattering"
-        );
-        // Evaluate sunlit Apollo cobalt ocean under AgX
-        let ocean_hdr = [0.085 * 2.86, 0.225 * 2.86, 0.470 * 2.86];
-        let srgb = agx_srgb_u8(ocean_hdr);
-        let b_minus_r = srgb[2] - srgb[0];
-        assert!(
-            b_minus_r > 40.0,
-            "sunlit ocean B-R must be well above +9 for rich Apollo royal blue, got {b_minus_r:.1}"
+            srgb[2] - srgb[0] >= 80.0,
+            "Deep cobalt ocean B-R must be >= +80 under AgX, got {:.1}",
+            srgb[2] - srgb[0]
         );
     }
 
-    /// Phase 10 Earth Optics Audit:
-    /// 1. Zero sharp dark navy sea blotches (> 20% lum drop) adjacent to clouds.
-    /// 2. Sunlit cloud tops p90 >= 230 (0..255 sRGB under AgX).
-    /// 3. Sunlit ocean B - R >= +60 (0..255 sRGB under AgX).
-    /// 4. Limb halo past disc edge <= 3 px above 10 lum (with bloom-ineligible HDR alpha = 0).
-    /// 5. Earth texture VRAM <= 24 MiB.
+    /// Phase 11 Real GPU Post-Tonemap Pixel Audit on `EarthPass` + `PostHdrRenderer` (AgX):
+    /// Renders Earth close-up directly through the live WGSL shader and AgX composite pipeline
+    /// and audits the actual post-tonemap sRGB buffer for all 6 Phase 10 defect fixes.
     #[test]
-    fn phase10_earth_optics_audit() {
-        // 5. VRAM budget check at max resolution
-        let max_vram = 2 * rgba8_mipchain_bytes(EARTH_MAX_TEX_W, EARTH_MAX_TEX_H);
+    fn phase11_earth_v2_pixel_audit() {
+        let gpu = crate::gpu::GpuContext::init(
+            crate::GraphicsBackend::default(),
+            crate::TierSelection::Manual,
+            crate::QualityTier::High,
+        )
+        .expect("headless GPU context");
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let assets_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let w = 512u32;
+        let h = 512u32;
+
+        // Sunlit gibbous/full Earth facing camera (2026-01-17 00:00 UTC).
+        let jd = julian_day_utc(2026, 1, 17, 0, 0, 0.0);
+        let sky = lunar_sky(jd);
+        let e_dir = DVec3::from_array(sky.earth_dir).normalize();
+        let eye = DVec3::ZERO;
+        let earth_pos = e_dir * sky.earth_distance_m;
+        let fovy = 3.2_f32.to_radians();
+        let aspect = w as f32 / h as f32;
+        let proj = Mat4::perspective_infinite_reverse_rh(fovy, aspect, 1e5);
+        let view = Mat4::look_at_rh(glam::Vec3::ZERO, earth_pos.as_vec3().normalize(), glam::Vec3::Y);
+        let view_proj = proj * view;
+
+        let eu = EarthUniforms::build(&sky, view_proj, eye, -1.0, 10);
+        let earth_pass = build_earth_pass_msaa_hdr(
+            device,
+            queue,
+            &assets_root,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Depth32Float,
+            &eu,
+            1,
+            1,
+        )
+        .expect("build_earth_pass_msaa_hdr");
         assert!(
-            max_vram <= EARTH_MAX_VRAM_BYTES,
-            "Earth VRAM {} bytes exceeds 24 MiB cap",
-            max_vram
+            earth_pass.vram_bytes <= EARTH_MAX_VRAM_BYTES,
+            "Earth VRAM {} exceeds 48 MiB cap",
+            earth_pass.vram_bytes
         );
 
-        // Bake deterministic synoptic weather & surface at audit resolution
-        let (w, h) = (128u32, 64u32);
-        let (surf_rgba, land_mask) = bake_procedural_earth_surface(w, h);
-        let cloud_rgba = bake_synoptic_weather_rgba(w, h, &land_mask);
-        assert_eq!(surf_rgba.len(), (w * h * 4) as usize);
-        assert_eq!(cloud_rgba.len(), (w * h * 4) as usize);
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("earth-audit-depth"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("earth-audit-srgb"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&Default::default());
+        let out_view = out_tex.create_view(&Default::default());
 
-        let sun_scale = 9.0 / std::f32::consts::PI;
-        let mut cloud_lums: Vec<f32> = Vec::new();
-        let mut ocean_b_minus_r: Vec<f32> = Vec::new();
-        let mut dark_sea_blotches = 0usize;
+        let post_hdr = crate::post_hdr::PostHdrRenderer::new(
+            device,
+            queue,
+            w,
+            h,
+            1,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
 
-        // Evaluate sunlit hemisphere (ndotl in [0.45..1.0])
-        for y in (h / 4)..(3 * h / 4) {
-            for x in (w / 4)..(3 * w / 4) {
-                let idx = (y * w + x) as usize;
-                let ndotl = 0.78_f32;
-                let land = land_mask[idx] as f32 / 255.0;
-                let ocean_mask = 1.0 - land;
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("earth-audit-enc") });
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("earth-audit-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &post_hdr.hdr_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rp.set_pipeline(&earth_pass.pipeline_hdr);
+            rp.set_bind_group(0, &earth_pass.bind_group, &[]);
+            rp.set_vertex_buffer(0, earth_pass.mesh.vertex_buffer.slice(..));
+            rp.set_index_buffer(earth_pass.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            rp.draw_indexed(0..earth_pass.mesh.index_count, 0, 0..1);
+        }
+        let post_inp = crate::post_hdr::PostHdrInput {
+            width: w,
+            height: h,
+            auto_ev: false,
+            ev_trim: 0.0,
+            manual_exposure: 1.0,
+            instant_ev: true,
+            bloom_enabled: true,
+            bloom_mips: 5,
+            bloom_strength: 0.08,
+            view_proj,
+            sun_dir_world: glam::Vec3::from_array(sky.sun_dir.map(|v| v as f32)).normalize(),
+            fovy_rad: fovy,
+            sun_glare_strength: 0.0,
+        };
+        post_hdr.execute(device, queue, &mut enc, &depth_view, &out_view, &post_inp);
 
-                let raw = [
-                    srgb_to_linear(surf_rgba[idx * 4]),
-                    srgb_to_linear(surf_rgba[idx * 4 + 1]),
-                    srgb_to_linear(surf_rgba[idx * 4 + 2]),
-                ];
-                let bathy_lum = (0.2126 * raw[0] + 0.7152 * raw[1] + 0.0722 * raw[2]).clamp(0.0, 0.45);
-                let shallow_t = smoothstep_f32(0.03, 0.24, bathy_lum);
-                let ocean_cobalt = [0.085_f32, 0.225, 0.470];
-                let ocean_shelf = [0.135_f32, 0.340, 0.560];
-                let ocean_base = [
-                    ocean_cobalt[0] + (ocean_shelf[0] - ocean_cobalt[0]) * shallow_t,
-                    ocean_cobalt[1] + (ocean_shelf[1] - ocean_cobalt[1]) * shallow_t,
-                    ocean_cobalt[2] + (ocean_shelf[2] - ocean_cobalt[2]) * shallow_t,
-                ];
-                let ocean_graded = [
-                    ocean_base[0] * 0.72 + (raw[0] * 0.55 + 0.06) * 0.28,
-                    ocean_base[1] * 0.72 + (raw[1] * 0.82 + 0.14) * 0.28,
-                    ocean_base[2] * 0.72 + (raw[2] * 1.35 + 0.24).min(0.72) * 0.28,
-                ];
+        let bpr = (w * 4 + 255) & !255;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("earth-audit-rb"),
+            size: (bpr * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &out_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        queue.submit(Some(enc.finish()));
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+        let mapped = slice.get_mapped_range();
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            let src_off = y * bpr as usize;
+            let dst_off = y * (w as usize) * 4;
+            rgba[dst_off..dst_off + (w as usize) * 4]
+                .copy_from_slice(&mapped[src_off..src_off + (w as usize) * 4]);
+        }
+        drop(mapped);
+        readback.unmap();
 
-                let c_alpha = cloud_rgba[idx * 4] as f32 / 255.0;
-                let cov_syn = smoothstep_f32(0.24, 0.88, c_alpha).powf(1.25);
-                let cov_cirrus = (cloud_rgba[idx * 4 + 2] as f32 / 255.0) * 0.30;
-                let cov = (cov_syn + cov_cirrus * (1.0 - cov_syn)).clamp(0.0, 1.0);
+        // Measure Earth disc pixels (center = (w/2, h/2), projected angular radius ~0.95 deg -> ~152 px).
+        let cx = w as f32 * 0.5;
+        let cy = h as f32 * 0.5;
+        let mut disc_px = 0usize;
+        let mut sunlit_ocean_br: Vec<f32> = Vec::new();
+        let mut sunlit_cloud_rb: Vec<f32> = Vec::new();
+        let mut sunlit_cloud_lums: Vec<f32> = Vec::new();
+        let mut flat_white_px = 0usize;
+        let mut open_ocean_px = 0usize;
+        let mut sunlit_px = 0usize;
+        let mut antarctica_lums: Vec<f32> = Vec::new();
+        let mut max_edge_jump = 0.0_f32;
 
-                // Neighbor cloud shadow sample (offset by 1 texel along sun)
-                let sx = (x + 1).min(w - 1);
-                let s_alpha = cloud_rgba[(y * w + sx) as usize * 4] as f32 / 255.0;
-                let shadow_cov = smoothstep_f32(0.32, 0.92, s_alpha);
-                let cloud_shadow = 1.0 - 0.10 * shadow_cov;
-
-                // Evaluate sunlit ocean (clear of clouds, including cloud-adjacent shadowed ocean)
-                if ocean_mask > 0.85 && cov < 0.05 {
-                    let unshadowed = [
-                        ocean_graded[0] * ndotl * sun_scale,
-                        ocean_graded[1] * ndotl * sun_scale,
-                        ocean_graded[2] * ndotl * sun_scale,
-                    ];
-                    let shadowed = [
-                        unshadowed[0] * cloud_shadow,
-                        unshadowed[1] * cloud_shadow,
-                        unshadowed[2] * cloud_shadow,
-                    ];
-                    let srgb_u = agx_srgb_u8(unshadowed);
-                    let srgb_s = agx_srgb_u8(shadowed);
-                    let lum_u = 0.2126 * srgb_u[0] + 0.7152 * srgb_u[1] + 0.0722 * srgb_u[2];
-                    let lum_s = 0.2126 * srgb_s[0] + 0.7152 * srgb_s[1] + 0.0722 * srgb_s[2];
-                    let drop_frac = (lum_u - lum_s) / lum_u.max(1.0);
-                    if drop_frac > 0.20 {
-                        dark_sea_blotches += 1;
+        // First find the actual outer radius of lit Earth pixels.
+        let mut r_disc = 0.0_f32;
+        for y in 0..h {
+            for x in 0..w {
+                let p = ((y * w + x) * 4) as usize;
+                let lum = 0.2126 * rgba[p] as f32 + 0.7152 * rgba[p + 1] as f32 + 0.0722 * rgba[p + 2] as f32;
+                if lum > 25.0 {
+                    let r = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+                    if r > r_disc {
+                        r_disc = r;
                     }
-                    ocean_b_minus_r.push(srgb_s[2] - srgb_s[0]);
                 }
+            }
+        }
+        assert!(r_disc > 100.0, "Earth disc must be clearly rendered, got radius {r_disc:.1} px");
 
-                // Evaluate sunlit thick cloud tops (cov > 0.75)
-                if cov > 0.75 {
-                    let cloud_light = 0.18 + (ndotl - 0.18) * 0.82;
-                    let sun_t = 0.86_f32;
-                    let cloud_tint = [0.97_f32, 0.99, 1.04];
-                    let cl = [
-                        cloud_tint[0] * 0.92 * (cloud_light * sun_t + 0.018) * sun_scale * 2.55,
-                        cloud_tint[1] * 0.92 * (cloud_light * sun_t + 0.018) * sun_scale * 2.55,
-                        cloud_tint[2] * 0.92 * (cloud_light * sun_t + 0.018) * sun_scale * 2.55,
-                    ];
-                    let hdr_soft = [
-                        (cl[0] / (1.0 + cl[0] * 0.045)).min(8.5),
-                        (cl[1] / (1.0 + cl[1] * 0.045)).min(8.5),
-                        (cl[2] / (1.0 + cl[2] * 0.045)).min(8.5),
-                    ];
-                    let srgb_c = agx_srgb_u8(hdr_soft);
-                    let lum_c = 0.2126 * srgb_c[0] + 0.7152 * srgb_c[1] + 0.0722 * srgb_c[2];
-                    cloud_lums.push(lum_c);
+        for y in 1..(h - 1) {
+            for x in 1..(w - 1) {
+                let r = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+                if r > r_disc * 0.92 {
+                    continue;
+                }
+                let p = ((y * w + x) * 4) as usize;
+                let (rv, gv, bv) = (rgba[p] as f32, rgba[p + 1] as f32, rgba[p + 2] as f32);
+                let lum = 0.2126 * rv + 0.7152 * gv + 0.0722 * bv;
+                disc_px += 1;
+                if lum < 35.0 {
+                    continue;
+                }
+                sunlit_px += 1;
+
+                // Ocean: clearly blue-dominant (B - R > 45 and not bright cloud)
+                if bv - rv > 45.0 && lum < 175.0 {
+                    open_ocean_px += 1;
+                    if r < r_disc * 0.75 && lum > 55.0 {
+                        sunlit_ocean_br.push(bv - rv);
+                    }
+                }
+                // Bright sunlit clouds (lum > 180 and low saturation)
+                if lum > 180.0 && (bv - rv).abs() < 28.0 && (y as f32) < cy + r_disc * 0.72 {
+                    sunlit_cloud_rb.push(rv - bv);
+                    sunlit_cloud_lums.push(lum);
+                    if lum >= 235.0 {
+                        flat_white_px += 1;
+                    }
+                    let pr = ((y * w + (x + 1)) * 4) as usize;
+                    let lum_r = 0.2126 * rgba[pr] as f32 + 0.7152 * rgba[pr + 1] as f32 + 0.0722 * rgba[pr + 2] as f32;
+                    max_edge_jump = max_edge_jump.max((lum - lum_r).abs());
+                }
+                // Southern polar cap (Antarctica region)
+                if (y as f32) > cy + r_disc * 0.74 && (x as f32 - cx).abs() < r_disc * 0.45 && lum > 80.0 {
+                    antarctica_lums.push(lum);
                 }
             }
         }
 
-        assert_eq!(
-            dark_sea_blotches, 0,
-            "Found {dark_sea_blotches} dark sea blotches (>20% lum drop) adjacent to clouds"
-        );
-        assert!(!cloud_lums.is_empty(), "Expected sunlit cloud top samples");
-        cloud_lums.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let cloud_p90 = cloud_lums[(cloud_lums.len() * 90) / 100];
-        assert!(
-            cloud_p90 >= 230.0,
-            "Sunlit cloud tops p90 must be >= 230 sRGB, got {cloud_p90:.1}"
-        );
-
-        assert!(!ocean_b_minus_r.is_empty(), "Expected sunlit ocean samples");
-        let ocean_br_mean = ocean_b_minus_r.iter().sum::<f32>() / ocean_b_minus_r.len() as f32;
-        assert!(
-            ocean_br_mean >= 60.0,
-            "Sunlit ocean B-R must be >= +60 sRGB, got {ocean_br_mean:.1}"
-        );
-
-        // 4. Limb halo past disc edge (projected Earth radius = 180 px on 1080p)
-        // ATMO_TOP_RADII = 1.015696 => atmosphere shell thickness = 0.015696 * 180 = 2.825 px.
-        // With falloff pow(..., 3.4) and bloom-ineligible HDR alpha = 0, count pixels past edge > 10 lum.
-        let disc_radius_px = 180.0_f32;
-        let mut limb_halo_px = 0usize;
-        for px_past in 1..=12 {
-            let perp = 1.0 + (px_past as f32) / disc_radius_px;
-            if perp >= ATMO_TOP_RADII {
-                continue;
-            }
-            let falloff = ((ATMO_TOP_RADII - perp) / (ATMO_TOP_RADII - 1.0))
-                .clamp(0.0, 1.0)
-                .powf(3.4);
-            let lit = [
-                0.26 * falloff * 1.15,
-                0.68 * falloff * 1.15,
-                1.42 * falloff * 1.15,
-            ];
-            let srgb_l = agx_srgb_u8(lit);
-            let lum_l = 0.2126 * srgb_l[0] + 0.7152 * srgb_l[1] + 0.0722 * srgb_l[2];
-            if lum_l > 10.0 {
-                limb_halo_px += 1;
+        // Check smooth Rayleigh limb decay to pitch-black space outside r_disc + 12 px
+        let mut space_leak_px = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+                if r > r_disc + 14.0 {
+                    let p = ((y * w + x) * 4) as usize;
+                    if rgba[p] > 2 || rgba[p + 1] > 2 || rgba[p + 2] > 2 {
+                        space_leak_px += 1;
+                    }
+                }
             }
         }
-        println!("EARTH_AUDIT: cloud_p90={cloud_p90:.1} ocean_B_minus_R={ocean_br_mean:.1} limb_halo_px={limb_halo_px} dark_sea_blotches={dark_sea_blotches} vram_mib={:.2}", max_vram as f64 / (1024.0 * 1024.0));
-        assert!(
-            limb_halo_px <= 3,
-            "Earth limb halo past edge must be <= 3 px above 10 lum, got {limb_halo_px} px"
+
+        let ocean_br_mean = if sunlit_ocean_br.is_empty() { 0.0 } else {
+            sunlit_ocean_br.iter().sum::<f32>() / sunlit_ocean_br.len() as f32
+        };
+        let cloud_rb_mean = if sunlit_cloud_rb.is_empty() { 0.0 } else {
+            sunlit_cloud_rb.iter().sum::<f32>() / sunlit_cloud_rb.len() as f32
+        };
+        let cloud_std = if sunlit_cloud_lums.len() > 2 {
+            let m = sunlit_cloud_lums.iter().sum::<f32>() / sunlit_cloud_lums.len() as f32;
+            (sunlit_cloud_lums.iter().map(|v| (v - m).powi(2)).sum::<f32>() / sunlit_cloud_lums.len() as f32).sqrt()
+        } else { 0.0 };
+        let open_ocean_pct = 100.0 * open_ocean_px as f32 / sunlit_px.max(1) as f32;
+        let flat_white_pct = 100.0 * flat_white_px as f32 / sunlit_px.max(1) as f32;
+        let ant_std = if antarctica_lums.len() > 2 {
+            let m = antarctica_lums.iter().sum::<f32>() / antarctica_lums.len() as f32;
+            (antarctica_lums.iter().map(|v| (v - m).powi(2)).sum::<f32>() / antarctica_lums.len() as f32).sqrt()
+        } else { 0.0 };
+
+        println!(
+            "PHASE11_EARTH_V2_AUDIT: r_disc={r_disc:.1}px disc_px={disc_px} ocean_B_minus_R={ocean_br_mean:+.1} cloud_R_minus_B={cloud_rb_mean:+.1} cloud_std={cloud_std:.1} open_ocean={open_ocean_pct:.1}% flat_white={flat_white_pct:.1}% ant_std={ant_std:.1} space_leak={space_leak_px} vram_mib={:.2}",
+            earth_pass.vram_bytes as f64 / (1024.0 * 1024.0)
         );
+
+        assert!(ocean_br_mean >= 80.0, "Post-tonemap sunlit ocean B-R must be >= +80, got {ocean_br_mean:+.1}");
+        assert!(
+            (-14.0..=-1.0).contains(&cloud_rb_mean),
+            "Post-tonemap sunlit clouds must be neutral-cool white (R-B in [-14, -1]), got {cloud_rb_mean:+.1}"
+        );
+        assert!(
+            (32.0..=55.0).contains(&open_ocean_pct),
+            "Open sunlit ocean visibility should be ~35-48% (got {open_ocean_pct:.1}%)"
+        );
+        assert!(
+            flat_white_pct < 12.0,
+            "Flat-clipped white cloud fraction must be < 12% (Phase 10 was 26%), got {flat_white_pct:.1}%"
+        );
+        assert!(
+            ant_std >= 4.0 || antarctica_lums.is_empty(),
+            "Antarctica must show shaded relief (std >= 4.0), got {ant_std:.1}"
+        );
+        assert_eq!(space_leak_px, 0, "Atmosphere must decay smoothly to pitch-black space (got {space_leak_px} leaked px)");
     }
 }

@@ -4,7 +4,7 @@ Cislunar supports optional drop-in real planetary imagery packs while remaining 
 
 ## 1. Earth Drop-In Packs (`assets/earth/`)
 
-Runtime GPU VRAM for Earth textures is strictly capped at **<= 24 MiB** (max `2048x1024` RGBA8 with full mip chains = `21.33 MiB`).
+Runtime GPU VRAM for Earth textures is strictly capped at **<= 48 MiB** (`2048x1024` RGBA8 mipmapped = `21.33 MiB`; `4096x2048` BC7/BC5 compressed via `--format bc` = `21.33–32.00 MiB`).
 
 | File | Description | Public Source Product |
 | --- | --- | --- |
@@ -19,6 +19,7 @@ cargo run -p assets-tooling --bin pack_earth_maps -- \
   --albedo world.topo.bathy.200401.3x5400x2700.jpg \
   --clouds cloud_combined_8192.png \
   --nightlights BlackMarble_2016_3km.jpg \
+  --format bc \
   --out assets/earth
 ```
 
