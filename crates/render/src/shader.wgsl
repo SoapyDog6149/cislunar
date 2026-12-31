@@ -1438,7 +1438,8 @@ fn lit_lunar_micro(
     let world_p = cam_rel + frame.camera_pos_world_f32;
     let up_terr_s = safe_normalize3(world_p, n);
     let dist_cam_m = length(cam_rel);
-    let terr_min_off = select(0.024, 0.007, dist_cam_m < 18.0);
+    // Close-up footpad: keep receiver offset tiny so cast shadow meets sole (0-2 px target).
+    let terr_min_off = select(0.024, select(0.007, 0.0018, dist_cam_m < 8.0), dist_cam_m < 18.0);
     let terr_n_off = up_terr_s * clamp(dist_cam_m * 0.0012, terr_min_off, 0.050);
     let local_shadow_raw = sample_shadow(cam_rel + terr_n_off, max(raw_ndotl, 0.0));
     let local_shadow = mix(1.0, local_shadow_raw, smoothstep(0.0, 0.20, max(raw_ndotl, 0.0)));
@@ -1706,8 +1707,8 @@ fn lit_pbr(albedo_in: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, view_dir: vec3<f3
         let pad_rough = select(0.32, 0.38, geo.params0.x > 0.5);
         // Bevel/darken the lower pad rim underside so the sole lip doesn't bleed white into pale regolith
         // (closes the visual 5–9 px bright band above the cast-shadow core in ground-level close-ups).
-        let sole_crease = (1.0 - smoothstep(-0.12, -0.02, rel_h_m)) * smoothstep(-0.35, -0.18, rel_h_m);
-        let pad_shaded = pad_base * mix(1.0, 0.42, sole_crease);
+        let sole_crease = (1.0 - smoothstep(-0.14, 0.01, rel_h_m)) * smoothstep(-0.42, -0.12, rel_h_m);
+        let pad_shaded = pad_base * mix(1.0, 0.28, sole_crease);
         let pad_rough_sole = mix(pad_rough, 0.62, sole_crease);
         albedo = mix(albedo, pad_shaded, is_footpad_zone);
         metallic = mix(metallic, pad_met * mix(1.0, 0.55, sole_crease), is_footpad_zone);

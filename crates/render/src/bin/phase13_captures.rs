@@ -444,7 +444,7 @@ fn main() {
         for &idx in &[4usize, 5usize] {
             if let Some(p) = grounding.pads.get(idx) {
                 println!(
-                    "  DIAG pad_{}: glTF/collider pad_bottom={:.6} m  NAC_triangle_h={:.6} m  delta_mm={:+.3}  (shadow_bias_LanderPad=0.00018; normal_offset_pad_vs_ground in shader CSM)",
+                    "  DIAG pad_{}: sole_lowest_world/collider_pad_bottom={:.6} m  GPU_local_collar_NAC_triangle_h={:.6} m  delta_mm={:+.3}  shadow_bias_LanderPad=0.00012  terr_n_off_close=0.0018m  lander_n_off=0.085m",
                     idx, p.pad_bottom_h_m, p.terrain_h_m, (p.pad_bottom_h_m - p.terrain_h_m) * 1000.0
                 );
             }
@@ -1468,9 +1468,9 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
         let r_moon = moon_radius_m() + base_surf_h;
         let craft = up * (r_moon + 0.05);
         let body_north_rh = up.cross(east).normalize();
-        // Camera framed on HGA / lower -Y bay (ROLSES housing) — keep near collider family to avoid llvmpipe overrun.
-        let eye = craft + east * 5.2 + up * 2.55 - north * 4.8;
-        let target = craft + east * 0.25 - north * 0.55 + up * 2.55;
+        // Closer three-quarter on HGA underside / ROLSES housing bay (avoid exotic cams that overrun llvmpipe).
+        let eye = craft + east * 3.6 + up * 2.85 - north * 3.4;
+        let target = craft + east * 0.35 - north * 0.35 + up * 2.70;
         let sun_dir = (east * 0.55 + up * 0.50 - north * 0.35).normalize().as_vec3();
         let pose = LookdevCameraPose {
             eye,

@@ -1338,9 +1338,11 @@ pub fn procedural_rolses_mesh(deploy_frac: f32) -> crate::mesh::CpuMesh {
 
     // Housing box (model space) — below HGA, clear of PRV/NDL
     let housing_c = [0.28_f32, 2.63, 0.62];
-    add_box(&mut verts, &mut indices, housing_c, 0.11, 0.09, 0.14);
+    add_box(&mut verts, &mut indices, housing_c, 0.16, 0.12, 0.18);
     // Small electronics shelf under housing
-    add_box(&mut verts, &mut indices, [0.28, 2.52, 0.62], 0.13, 0.03, 0.10);
+    add_box(&mut verts, &mut indices, [0.28, 2.48, 0.62], 0.18, 0.04, 0.12);
+    // Hold-down collar (visible stowed cue below HGA)
+    add_box(&mut verts, &mut indices, [0.28, 2.74, 0.62], 0.08, 0.04, 0.08);
 
     // 4 boom roots on housing corners; deploy along directions clearing legs/HGA
     let roots: [[f32; 3]; 4] = [

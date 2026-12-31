@@ -1194,18 +1194,34 @@ impl VehicleSystemsState {
                 inertia,
             );
         }
+        // Facet-based SRP (tilted top PV + sides + hull + optional ROLSES); gated on live inertia.
+        let mut srp_f = [0.0_f64; 3];
+        let mut srp_tau = [0.0_f64; 3];
+        if self.mass_ledger.live_inertia_active {
+            let facets = crate::stage4_addendum::nova_c_srp_facets(self.config.rolses_enabled);
+            let (f, tau) = crate::stage4_addendum::facet_srp_force_torque_n(
+                &facets,
+                sun_dir_body,
+                4.56e-6,
+            );
+            srp_f = f;
+            srp_tau = tau;
+        }
 
         VehicleSystemsStepOutput {
             parasitic_force_body_n: [
                 v_lox.force_body_n[0]
                     + v_lch4.force_body_n[0]
-                    + self.propulsion.slosh.force_body_n[0],
+                    + self.propulsion.slosh.force_body_n[0]
+                    + srp_f[0],
                 v_lox.force_body_n[1]
                     + v_lch4.force_body_n[1]
-                    + self.propulsion.slosh.force_body_n[1],
+                    + self.propulsion.slosh.force_body_n[1]
+                    + srp_f[1],
                 v_lox.force_body_n[2]
                     + v_lch4.force_body_n[2]
-                    + self.propulsion.slosh.force_body_n[2],
+                    + self.propulsion.slosh.force_body_n[2]
+                    + srp_f[2],
             ],
             parasitic_torque_body_nm: [
                 v_lox.torque_body_nm[0]
@@ -1213,19 +1229,22 @@ impl VehicleSystemsState {
                     + self.propulsion.slosh.torque_body_nm[0]
                     + rw_tau_body[0]
                     + jet_tau[0]
-                    + gg_tau[0],
+                    + gg_tau[0]
+                    + srp_tau[0],
                 v_lox.torque_body_nm[1]
                     + v_lch4.torque_body_nm[1]
                     + self.propulsion.slosh.torque_body_nm[1]
                     + rw_tau_body[1]
                     + jet_tau[1]
-                    + gg_tau[1],
+                    + gg_tau[1]
+                    + srp_tau[1],
                 v_lox.torque_body_nm[2]
                     + v_lch4.torque_body_nm[2]
                     + self.propulsion.slosh.torque_body_nm[2]
                     + rw_tau_body[2]
                     + jet_tau[2]
-                    + gg_tau[2],
+                    + gg_tau[2]
+                    + srp_tau[2],
             ],
             prv_vent_intensity: self.propulsion.prv_vent_intensity(),
             bus_power_level: self.eps.bus_power_level(),
