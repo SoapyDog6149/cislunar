@@ -1,0 +1,21 @@
+schema_version = 1
+
+[[rules]]
+id = "probe_fdir_sel"
+name = "Probe SEL Auto Power-Cycle"
+severity = "critical"
+debounce_s = 0.015
+cooldown_s = 0.5
+condition = "sel_high_current"
+threshold = 5.0
+action = "power_cycle_branch"
+
+[[rules]]
+id = "probe_fdir_droop"
+name = "Probe Vbus Droop Shed"
+severity = "caution"
+debounce_s = 0.04
+cooldown_s = 1.0
+condition = "bus_voltage_droop"
+threshold = 21.0
+action = "bus_tie_load_shed"

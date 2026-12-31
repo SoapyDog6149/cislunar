@@ -1,0 +1,79 @@
+schema_version = 1
+
+[[rules]]
+id = "fdir_can_a_recover"
+name = "CAN-A Bus-Off Auto-Recovery"
+severity = "warning"
+debounce_s = 0.02
+cooldown_s = 0.5
+condition = "can_bus_off"
+target_id = "can_a"
+action = "can_auto_recover"
+action_target_id = "can_a"
+
+[[rules]]
+id = "fdir_i2c_hk_clear"
+name = "I2C Housekeeping 9-Clock SDA Clear"
+severity = "caution"
+debounce_s = 0.015
+cooldown_s = 0.5
+condition = "i2c_stuck_sda"
+target_id = "i2c_housekeeping"
+action = "i2c_nine_clock_clear"
+action_target_id = "i2c_housekeeping"
+
+[[rules]]
+id = "fdir_sel_12v_cycle"
+name = "SEL Latch-Up Auto Power-Cycle (12V Act)"
+severity = "critical"
+debounce_s = 0.02
+cooldown_s = 1.0
+condition = "sel_high_current"
+target_id = "rail_12v_act"
+threshold = 6.0
+action = "power_cycle_branch"
+action_target_id = "rail_12v_act"
+
+[[rules]]
+id = "fdir_bus_droop_shed"
+name = "Main Bus Droop RF Load-Shed"
+severity = "warning"
+debounce_s = 0.05
+cooldown_s = 2.0
+condition = "bus_voltage_droop"
+threshold = 22.0
+action = "bus_tie_load_shed"
+action_target_id = "sspc_rf"
+
+[[rules]]
+id = "fdir_fcc_wdt_failover"
+name = "FCC-A to FCC-B Watchdog Failover"
+severity = "critical"
+debounce_s = 0.03
+cooldown_s = 5.0
+condition = "watchdog_timeout"
+target_id = "sup_fcc"
+action = "fcc_failover"
+
+[[rules]]
+id = "fdir_rcs_stuck_iso"
+name = "Stuck-Open RCS Latch Valve Isolation"
+severity = "critical"
+debounce_s = 0.04
+cooldown_s = 1.0
+condition = "rcs_valve_stuck_open"
+target_id = "lv_lox_main"
+action = "isolate_valve"
+action_target_id = "lv_lox_main"
+
+[[rules]]
+id = "fdir_overtemp_sspc"
+name = "Rail Over-Temp SSPC Cut"
+severity = "warning"
+debounce_s = 0.05
+cooldown_s = 2.0
+condition = "over_temp"
+target_id = "rail_12v_act"
+threshold = 385.0
+action = "cut_sspc"
+action_target_id = "sspc_tvc"

@@ -456,6 +456,7 @@ fn build_schematic_layout(hw: &HardwareGraphState) -> (Vec<NodeBox>, Vec<(Pos2, 
                 PyroContinuity::Healthy => "BW OK",
                 PyroContinuity::Open => "OPEN",
                 PyroContinuity::Short => "SHORT",
+                PyroContinuity::Fired => "FIRED",
             }
         };
         nodes.push(NodeBox {

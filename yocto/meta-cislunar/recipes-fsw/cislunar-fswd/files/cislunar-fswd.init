@@ -2,25 +2,31 @@
 ### BEGIN INIT INFO
 # Provides:          cislunar-fswd
 # Required-Start:    $local_fs $network
-# Required-Stop:     $local_fs
+# Required-Stop:     $local_fs $network
 # Default-Start:     2 3 4 5
 # Default-Stop:      0 1 6
-# Short-Description: Cislunar Flight Software Daemon (cislunar-vbus-proto)
+# Short-Description: Cislunar Flight Software Daemon (cislunar-vbus-proto v2)
 ### END INIT INFO
 
 DAEMON=/usr/bin/cislunar-fswd
 PIDFILE=/var/run/cislunar-fswd.pid
 VPORT=/dev/virtio-ports/vport0p1
+DEVDIR=/dev/cislunar
 
-# Populate /dev/cislunar virtual device placeholders for guest introspection
-mkdir -p /dev/cislunar
-for dev in imu0 lidar0 radar0 st0 tvc0 rcs0 eps0 plumbing0 comms0; do
-    [ -e "/dev/cislunar/$dev" ] || touch "/dev/cislunar/$dev"
-done
+# Populate Linux-authentic peripheral mapper directories for vbus-devd / cislunar-vbus-muxd
+mkdir -p "$DEVDIR/iio" "$DEVDIR/gpio" "$DEVDIR/pwm"
+
+# In live YOCTO-QEMU, bring up optional real Linux vcan0 (SocketCAN) & i2c-stub if kernel supports them
+if command -v ip >/dev/null 2>&1; then
+    ip link show vcan0 >/dev/null 2>&1 || (ip link add dev vcan0 type vcan 2>/dev/null && ip link set up vcan0 2>/dev/null) || true
+fi
+if command -v modprobe >/dev/null 2>&1; then
+    modprobe i2c-stub chip_addr=0x48,0x49 2>/dev/null || true
+fi
 
 case "$1" in
   start)
-    echo "Starting cislunar-fswd..."
+    echo "Starting cislunar-fswd (vbus-proto v2)..."
     if [ -c "$VPORT" ]; then
         start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON" -- --device "$VPORT" --live-qemu --hostname cislunar-fcc
     else

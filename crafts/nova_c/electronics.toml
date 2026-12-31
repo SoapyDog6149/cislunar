@@ -25,8 +25,7 @@ thermal_node = "avionics_bay"
 [[regulators]]
 id = "rail_5v_avn"
 topology = "dc_dc_buck"
-parent_rail = "rail_12v_act"
-v_in_nom = 12.0
+v_in_nom = 28.0
 v_out_nom = 5.0
 v_dropout = 0.65
 pgood_min_frac = 0.90
@@ -152,3 +151,85 @@ id = "sup_fcc_a"
 monitored_rail = "rail_3v3_fcc"
 watchdog_ms = 120.0
 fpga_glue = true
+
+[[pv_strings]]
+id = "pv_top_deck"
+panel_id = "top_deck"
+series_cells = 18
+parallel_strings = 2
+bypass_substrings = 3
+voc_cell_v = 2.68
+isc_cell_a = 0.52
+voc_tempco_v_k = -0.0062
+isc_tempco_a_k = 0.00035
+blocking_diode_vf_v = 0.45
+bypass_diode_vf_v = 0.55
+thermal_node = "solar_arrays"
+
+[[pv_strings]]
+id = "pv_side_port"
+panel_id = "side_port"
+series_cells = 18
+parallel_strings = 2
+bypass_substrings = 3
+voc_cell_v = 2.68
+isc_cell_a = 0.48
+blocking_diode_vf_v = 0.45
+bypass_diode_vf_v = 0.55
+thermal_node = "solar_arrays"
+
+[[pv_strings]]
+id = "pv_side_stbd"
+panel_id = "side_stbd"
+series_cells = 18
+parallel_strings = 2
+bypass_substrings = 3
+voc_cell_v = 2.68
+isc_cell_a = 0.48
+blocking_diode_vf_v = 0.45
+bypass_diode_vf_v = 0.55
+thermal_node = "solar_arrays"
+
+[[battery_groups]]
+id = "batt_grp_a"
+n_series = 8
+n_parallel = 4
+capacity_ah = 8.33
+nom_v = 28.8
+esr_20c_ohm = 0.032
+balance_bleed_ohm = 33.0
+precharge_r_ohm = 15.0
+contactor_coil_a = 0.18
+thermal_node = "battery_pack"
+
+[[battery_groups]]
+id = "batt_grp_b"
+n_series = 8
+n_parallel = 4
+capacity_ah = 8.33
+nom_v = 28.8
+esr_20c_ohm = 0.034
+balance_bleed_ohm = 33.0
+precharge_r_ohm = 15.0
+contactor_coil_a = 0.18
+thermal_node = "battery_pack"
+
+[[battery_groups]]
+id = "batt_grp_c"
+n_series = 8
+n_parallel = 4
+capacity_ah = 8.33
+nom_v = 28.8
+esr_20c_ohm = 0.036
+balance_bleed_ohm = 33.0
+precharge_r_ohm = 15.0
+contactor_coil_a = 0.18
+thermal_node = "battery_pack"
+
+[radiation]
+spe_flux_mult = 1.0
+gcr_flux_p_cm2_s = 4.2
+sel_rate_per_day = 0.02
+set_rate_per_day = 0.5
+tid_krad_per_day = 0.035
+seed = 1392992710546954

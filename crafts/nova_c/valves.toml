@@ -2,6 +2,11 @@ schema_version = 1
 
 [[valves]]
 id = "lv_lox_main"
+trace_heater_w = 5.0
+freeze_temp_k = 180.0
+heater_rail_id = "rail_12v_act"
+fluid_density_kg_m3 = 1141.0
+acoustic_speed_m_s = 910.0
 kind = "solenoid_latch"
 coil_r_20c_ohm = 12.0
 pull_in_a = 1.8
@@ -14,6 +19,11 @@ thermal_node = "lox_tank"
 
 [[valves]]
 id = "lv_lch4_main"
+trace_heater_w = 4.5
+freeze_temp_k = 175.0
+heater_rail_id = "rail_12v_act"
+fluid_density_kg_m3 = 422.0
+acoustic_speed_m_s = 1350.0
 kind = "solenoid_latch"
 coil_r_20c_ohm = 12.0
 pull_in_a = 1.8

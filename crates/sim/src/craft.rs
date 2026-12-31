@@ -1199,6 +1199,8 @@ impl CraftPackage {
         let rf_pyro = if rf_p.is_file() { read_toml(&rf_p)? } else { Default::default() };
         let tr_p = load_hw("transducers.toml");
         let transducers = if tr_p.is_file() { read_toml(&tr_p)? } else { Default::default() };
+        let fdir_p = load_hw("fdir.toml");
+        let fdir = if fdir_p.is_file() { read_toml(&fdir_p)? } else { Default::default() };
         let hardware = crate::systems::hardware::CraftHardwareFiles {
             buses,
             electronics,
@@ -1206,6 +1208,7 @@ impl CraftPackage {
             valves,
             rf_pyro,
             transducers,
+            fdir,
         };
 
         let model_cfg_name = manifest

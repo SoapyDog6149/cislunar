@@ -1,0 +1,57 @@
+schema_version = 1
+
+[[rules]]
+id = "yocto_fdir_sel_cycle"
+name = "Yocto FDIR SEL Branch Power-Cycle"
+severity = "critical"
+debounce_s = 0.015
+cooldown_s = 0.8
+condition = "sel_high_current"
+target_id = "rail_12v_act"
+threshold = 5.5
+action = "power_cycle_branch"
+action_target_id = "rail_12v_act"
+
+[[rules]]
+id = "yocto_fdir_i2c_clear"
+name = "Yocto FDIR I2C 9-Clock Recovery"
+severity = "caution"
+debounce_s = 0.01
+cooldown_s = 0.4
+condition = "i2c_stuck_sda"
+target_id = "i2c_housekeeping"
+action = "i2c_nine_clock_clear"
+action_target_id = "i2c_housekeeping"
+
+[[rules]]
+id = "yocto_fdir_can_recover"
+name = "Yocto FDIR CAN-FD Auto-Recover"
+severity = "warning"
+debounce_s = 0.02
+cooldown_s = 0.5
+condition = "can_bus_off"
+target_id = "can_a"
+action = "can_auto_recover"
+action_target_id = "can_a"
+
+[[rules]]
+id = "yocto_fdir_msw_iso"
+name = "Yocto FDIR Valve Microswitch Mismatch Isolate"
+severity = "warning"
+debounce_s = 0.03
+cooldown_s = 1.0
+condition = "microswitch_mismatch"
+target_id = "lv_lox_main"
+action = "isolate_valve"
+action_target_id = "lv_lox_main"
+
+[[rules]]
+id = "yocto_fdir_conn_fret"
+name = "Yocto FDIR Connector Fretting Load-Shed"
+severity = "caution"
+debounce_s = 0.03
+cooldown_s = 1.5
+condition = "connector_fretting"
+target_id = "j2_tvc_pwr"
+action = "cut_sspc"
+action_target_id = "sspc_tvc"

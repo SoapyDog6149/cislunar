@@ -216,6 +216,8 @@ pub struct FlightComputerState {
     pub yocto_endpoint: Option<String>,
     #[serde(default)]
     pub yocto_snapshot: YoctoBridgeSnapshot,
+    #[serde(skip)]
+    pub yocto_manifest_sent: bool,
     #[serde(default)]
     yocto_sim_time_s: f64,
     #[serde(default = "default_true")]
@@ -308,6 +310,7 @@ impl FlightComputerState {
             adc_jitter_lsb: 0.5,
             yocto_endpoint: cfg.yocto_endpoint.clone(),
             yocto_snapshot: YoctoBridgeSnapshot::default(),
+            yocto_manifest_sent: false,
             yocto_sim_time_s: 0.0,
             yocto_last_powered: true,
             yocto_bridge: None,
@@ -377,6 +380,38 @@ impl FlightComputerState {
     pub fn flush_yocto_bridge(&mut self, timeout: Duration) {
         if let Some(ref bridge) = self.yocto_bridge {
             bridge.flush_wait(timeout);
+            self.yocto_snapshot = bridge.snapshot();
+        }
+    }
+
+
+    /// Non-blocking `cislunar-vbus-proto v2` sync between `HardwareGraphState` and `cislunar-fswd`.
+    /// Sends manifest once on connect, streams IIO/GPIO/PWM/Bus frames without blocking, and applies
+    /// returned `VBusPeripheralCmd`s (e.g., I2C 9-clock recovery) back onto `hw`.
+    pub fn sync_yocto_v2_hardware(
+        &mut self,
+        craft_id: &str,
+        hw_files: Option<&crate::systems::hardware::CraftHardwareFiles>,
+        hw: &mut crate::systems::hardware::HardwareGraphState,
+    ) {
+        if self.backend != FlightComputerBackend::YoctoLinux || !hw.enabled {
+            return;
+        }
+        self.ensure_yocto_bridge();
+        if let Some(ref bridge) = self.yocto_bridge {
+            if !self.yocto_manifest_sent {
+                let default_files = crate::systems::hardware::CraftHardwareFiles::default();
+                let files = hw_files.unwrap_or(&default_files);
+                let manifest = crate::systems::hardware::build_peripheral_manifest(craft_id, files, hw);
+                if bridge.try_send_manifest(manifest) {
+                    self.yocto_manifest_sent = true;
+                }
+            }
+            let (iio, gpio, pwm, buses) = crate::systems::hardware::pack_v2_frames(hw);
+            let _ = bridge.try_send_v2_peripherals(iio, gpio, pwm, buses);
+            for cmd in bridge.drain_peripheral_cmds() {
+                crate::systems::hardware::apply_v2_command(hw, cmd);
+            }
             self.yocto_snapshot = bridge.snapshot();
         }
     }

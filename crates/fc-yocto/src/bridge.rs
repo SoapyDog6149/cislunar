@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 use crate::fswd::{FswDaemon, YoctoVmConfig};
 use crate::protocol::{
     decode_frame, encode_frame, inject_bitflip, read_frame, write_frame, MsgKind, VBusActuatorCmd,
-    VBusFrame, VBusPowerRail, VBusSensorFrame,
+    VBusBusStatusFrame, VBusFrame, VBusGpioPowerFrame, VBusIioFrame, VBusPeripheralCmd,
+    VBusPeripheralManifest, VBusPowerRail, VBusPwmFrame, VBusSensorFrame,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +70,18 @@ pub struct YoctoBridgeSnapshot {
     pub ram_used_mib: u32,
     #[serde(default)]
     pub watchdog_bites: u32,
+    #[serde(default)]
+    pub boot_count: u32,
+    #[serde(default)]
+    pub vbus_backend_label: String,
+    #[serde(default)]
+    pub timed_out_actuators: Vec<String>,
+    #[serde(default)]
+    pub valve_mismatches: Vec<String>,
+    #[serde(default)]
+    pub i2c_recoveries_issued: u32,
+    #[serde(default)]
+    pub v2_frames_tx: u64,
 }
 
 impl Default for YoctoBridgeSnapshot {
@@ -95,6 +108,12 @@ impl Default for YoctoBridgeSnapshot {
             cpu_heat_w: 8.5,
             ram_used_mib: 52,
             watchdog_bites: 0,
+            boot_count: 1,
+            vbus_backend_label: "YOCTO-COMPAT (loopback vbus-devd)".to_owned(),
+            timed_out_actuators: Vec::new(),
+            valve_mismatches: Vec::new(),
+            i2c_recoveries_issued: 0,
+            v2_frames_tx: 0,
         }
     }
 }
@@ -109,6 +128,13 @@ enum BridgeRequest {
         bus_mv: u16,
     },
     ConsoleCmd(String),
+    Manifest(VBusPeripheralManifest),
+    V2Peripherals {
+        iio: VBusIioFrame,
+        gpio: VBusGpioPowerFrame,
+        pwm: VBusPwmFrame,
+        buses: VBusBusStatusFrame,
+    },
     Shutdown,
 }
 
@@ -116,6 +142,7 @@ struct SharedState {
     snap: YoctoBridgeSnapshot,
     console_ring: VecDeque<String>,
     pending_frames: u32,
+    outbound_cmds: VecDeque<VBusPeripheralCmd>,
 }
 
 impl SharedState {
@@ -279,6 +306,7 @@ impl YoctoQemuBridge {
             },
             console_ring: init_ring,
             pending_frames: 0,
+            outbound_cmds: VecDeque::with_capacity(32),
         }));
 
         // Bounded queue prevents unbounded backlog if guest stalls.
@@ -349,6 +377,56 @@ impl YoctoQemuBridge {
     }
 
     /// Read latest non-blocking snapshot for 200 Hz simulation / UI rendering.
+
+    /// Non-blocking send of craft peripheral manifest (`vbus-proto v2`).
+    pub fn try_send_manifest(&self, manifest: VBusPeripheralManifest) -> bool {
+        if let Ok(mut g) = self.shared.lock() {
+            g.pending_frames = g.pending_frames.saturating_add(1);
+        }
+        match self.tx.try_send(BridgeRequest::Manifest(manifest)) {
+            Ok(()) => true,
+            Err(_) => {
+                if let Ok(mut g) = self.shared.lock() {
+                    g.pending_frames = g.pending_frames.saturating_sub(1);
+                    g.snap.tx_overruns = g.snap.tx_overruns.saturating_add(1);
+                }
+                false
+            }
+        }
+    }
+
+    /// Non-blocking send of v2 IIO / GPIO-Power / PWM / BusStatus frames. Never blocks sim step!
+    pub fn try_send_v2_peripherals(
+        &self,
+        iio: VBusIioFrame,
+        gpio: VBusGpioPowerFrame,
+        pwm: VBusPwmFrame,
+        buses: VBusBusStatusFrame,
+    ) -> bool {
+        if let Ok(mut g) = self.shared.lock() {
+            g.pending_frames = g.pending_frames.saturating_add(1);
+        }
+        match self.tx.try_send(BridgeRequest::V2Peripherals { iio, gpio, pwm, buses }) {
+            Ok(()) => true,
+            Err(_) => {
+                if let Ok(mut g) = self.shared.lock() {
+                    g.pending_frames = g.pending_frames.saturating_sub(1);
+                    g.snap.tx_overruns = g.snap.tx_overruns.saturating_add(1);
+                }
+                false
+            }
+        }
+    }
+
+    /// Drain autonomous hardware recovery/control commands emitted by `cislunar-fswd` over v2.
+    pub fn drain_peripheral_cmds(&self) -> Vec<VBusPeripheralCmd> {
+        if let Ok(mut g) = self.shared.lock() {
+            g.outbound_cmds.drain(..).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn snapshot(&self) -> YoctoBridgeSnapshot {
         match self.shared.lock() {
             Ok(g) => g.snap.clone(),
@@ -539,6 +617,63 @@ fn handle_daemon_frame<W: Write>(frame: VBusFrame, stream: &mut W, daemon: &mut 
             };
             let _ = write_frame(stream, &out);
         }
+
+        MsgKind::PeripheralManifest => {
+            if let Ok(m) = VBusPeripheralManifest::from_bytes(&frame.payload) {
+                daemon.on_peripheral_manifest(m);
+            }
+            let ack = VBusFrame {
+                kind: MsgKind::Heartbeat,
+                seq: frame.seq,
+                timestamp_ms: frame.timestamp_ms,
+                payload: daemon.devd.backend_label().as_bytes().to_vec(),
+            };
+            let _ = write_frame(stream, &ack);
+        }
+        MsgKind::IioSampleFrame => {
+            if let Ok(f) = VBusIioFrame::from_bytes(&frame.payload) {
+                daemon.on_iio_frame(f);
+            }
+            let ack = VBusFrame { kind: MsgKind::Heartbeat, seq: frame.seq, timestamp_ms: frame.timestamp_ms, payload: b"IIO".to_vec() };
+            let _ = write_frame(stream, &ack);
+        }
+        MsgKind::GpioPowerFrame => {
+            if let Ok(f) = VBusGpioPowerFrame::from_bytes(&frame.payload) {
+                daemon.on_gpio_power_frame(f);
+            }
+            let summary = format!(
+                "{}|{}|{}|{}",
+                daemon.boot_count,
+                if daemon.powered { 1 } else { 0 },
+                daemon.devd.timed_out_actuators().join(","),
+                daemon.devd.valve_mismatches().join(",")
+            );
+            let ack = VBusFrame { kind: MsgKind::Heartbeat, seq: frame.seq, timestamp_ms: frame.timestamp_ms, payload: summary.into_bytes() };
+            let _ = write_frame(stream, &ack);
+        }
+        MsgKind::PwmActuatorFrame => {
+            if let Ok(f) = VBusPwmFrame::from_bytes(&frame.payload) {
+                daemon.on_pwm_frame(f);
+            }
+            let ack = VBusFrame { kind: MsgKind::Heartbeat, seq: frame.seq, timestamp_ms: frame.timestamp_ms, payload: b"PWM".to_vec() };
+            let _ = write_frame(stream, &ack);
+        }
+        MsgKind::BusStatusFrame => {
+            if let Ok(f) = VBusBusStatusFrame::from_bytes(&frame.payload) {
+                let cmds = daemon.on_bus_status_frame(f);
+                for c in cmds {
+                    let cf = VBusFrame {
+                        kind: MsgKind::PeripheralCommand,
+                        seq: frame.seq,
+                        timestamp_ms: frame.timestamp_ms,
+                        payload: c.to_bytes(),
+                    };
+                    let _ = write_frame(stream, &cf);
+                }
+            }
+            let ack = VBusFrame { kind: MsgKind::Heartbeat, seq: frame.seq, timestamp_ms: frame.timestamp_ms, payload: b"BUS".to_vec() };
+            let _ = write_frame(stream, &ack);
+        }
         MsgKind::Heartbeat => {
             let out = VBusFrame {
                 kind: MsgKind::Heartbeat,
@@ -659,6 +794,81 @@ fn run_bridge_io(
                             _ => break,
                         }
                     }
+                }
+            }
+
+            BridgeRequest::Manifest(m) => {
+                seq = seq.wrapping_add(1);
+                if let Ok(payload) = m.to_bytes() {
+                    let vf = VBusFrame { kind: MsgKind::PeripheralManifest, seq, timestamp_ms: 0, payload };
+                    if write_frame(&mut stream, &vf).is_ok() {
+                        if let Ok(resp) = read_frame(&mut stream) {
+                            let label = String::from_utf8_lossy(&resp.payload).into_owned();
+                            if let Ok(mut g) = shared.lock() {
+                                g.snap.vbus_backend_label = label;
+                                g.snap.v2_frames_tx = g.snap.v2_frames_tx.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut g) = shared.lock() {
+                    g.pending_frames = g.pending_frames.saturating_sub(1);
+                }
+            }
+            BridgeRequest::V2Peripherals { iio, gpio, pwm, buses } => {
+                // 1. IIO
+                seq = seq.wrapping_add(1);
+                let _ = write_frame(&mut stream, &VBusFrame { kind: MsgKind::IioSampleFrame, seq, timestamp_ms: 0, payload: iio.to_bytes() });
+                let _ = read_frame(&mut stream);
+                // 2. GPIO / Power Rails
+                seq = seq.wrapping_add(1);
+                if write_frame(&mut stream, &VBusFrame { kind: MsgKind::GpioPowerFrame, seq, timestamp_ms: 0, payload: gpio.to_bytes() }).is_ok() {
+                    if let Ok(resp) = read_frame(&mut stream) {
+                        let txt = String::from_utf8_lossy(&resp.payload);
+                        let parts: Vec<&str> = txt.split('|').collect();
+                        if parts.len() >= 4 {
+                            let boot_c: u32 = parts[0].parse().unwrap_or(1);
+                            let powered_ok = parts[1] == "1";
+                            let timed_out: Vec<String> = parts[2].split(',').filter(|s| !s.is_empty()).map(|s| s.to_owned()).collect();
+                            let mismatches: Vec<String> = parts[3].split(',').filter(|s| !s.is_empty()).map(|s| s.to_owned()).collect();
+                            if let Ok(mut g) = shared.lock() {
+                                g.snap.boot_count = boot_c;
+                                g.snap.boot_complete = powered_ok;
+                                if !powered_ok {
+                                    g.snap.boot_stage = "UNPOWERED".to_owned();
+                                }
+                                g.snap.timed_out_actuators = timed_out;
+                                g.snap.valve_mismatches = mismatches;
+                            }
+                        }
+                    }
+                }
+                // 3. PWM Actuators
+                seq = seq.wrapping_add(1);
+                let _ = write_frame(&mut stream, &VBusFrame { kind: MsgKind::PwmActuatorFrame, seq, timestamp_ms: 0, payload: pwm.to_bytes() });
+                let _ = read_frame(&mut stream);
+                // 4. Bus Status -> may return 0..N PeripheralCommand frames before Heartbeat ack
+                seq = seq.wrapping_add(1);
+                if write_frame(&mut stream, &VBusFrame { kind: MsgKind::BusStatusFrame, seq, timestamp_ms: 0, payload: buses.to_bytes() }).is_ok() {
+                    loop {
+                        match read_frame(&mut stream) {
+                            Ok(resp) if resp.kind == MsgKind::PeripheralCommand => {
+                                if let Ok(pcmd) = VBusPeripheralCmd::from_bytes(&resp.payload) {
+                                    if let Ok(mut g) = shared.lock() {
+                                        if matches!(pcmd, VBusPeripheralCmd::BusI2cNineClockRecover { .. }) {
+                                            g.snap.i2c_recoveries_issued = g.snap.i2c_recoveries_issued.saturating_add(1);
+                                        }
+                                        g.outbound_cmds.push_back(pcmd);
+                                    }
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                if let Ok(mut g) = shared.lock() {
+                    g.snap.v2_frames_tx = g.snap.v2_frames_tx.saturating_add(4);
+                    g.pending_frames = g.pending_frames.saturating_sub(1);
                 }
             }
             BridgeRequest::ConsoleCmd(cmd) => {

@@ -8,8 +8,11 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
+use crate::vbus_devd::VBusDevd;
+
 use crate::protocol::{
-    VBusActuatorCmd, VBusSensorFrame, PHASE_APPROACH, PHASE_CRASHED, PHASE_LANDED, PHASE_ORBIT,
+    VBusActuatorCmd, VBusBusStatusFrame, VBusGpioPowerFrame, VBusIioFrame,
+    VBusPeripheralCmd, VBusPeripheralManifest, VBusPwmFrame, VBusSensorFrame, PHASE_APPROACH, PHASE_CRASHED, PHASE_LANDED, PHASE_ORBIT,
     PHASE_PDI_BRAKING, PHASE_TERMINAL, PHASE_TOUCHDOWN,
 };
 
@@ -189,6 +192,7 @@ pub struct FswDaemon {
     pub rules: Vec<FswSituationRule>,
     pub fsw_reload_count: u32,
     pub ssr_ring: VecDeque<String>,
+    pub devd: VBusDevd,
 }
 
 impl FswDaemon {
@@ -216,6 +220,7 @@ impl FswDaemon {
             )
         };
         let base_ram = (vm_cfg.ram_mib / 5).clamp(24, vm_cfg.ram_mib.saturating_sub(16).max(24));
+        let dev_dir_init = vm_cfg.dev_dir.clone();
         let mut d = Self {
             hostname: vm_cfg.hostname.clone(),
             kernel_banner,
@@ -269,6 +274,7 @@ impl FswDaemon {
             vm_cfg,
             fsw_reload_count: 0,
             ssr_ring: VecDeque::with_capacity(64),
+            devd: VBusDevd::new(dev_dir_init, is_live_qemu),
         };
         d.cold_boot();
         d
@@ -492,6 +498,70 @@ impl FswDaemon {
         self.last_cmd.clone()
     }
 
+
+    // ---- cislunar-vbus-proto v2 peripheral & per-rail power-gating handlers ----
+
+    pub fn on_peripheral_manifest(&mut self, manifest: VBusPeripheralManifest) {
+        let n_devs = manifest.buses.len()
+            + manifest.iio_nodes.len()
+            + manifest.valves.len()
+            + manifest.pwm_nodes.len();
+        self.devd.apply_manifest(manifest);
+        self.push_dmesg(format!(
+            "vbus-devd: mounted {} peripherals under {} [{}]",
+            n_devs,
+            self.devd.dev_dir,
+            self.devd.backend_label()
+        ));
+    }
+
+    pub fn on_iio_frame(&mut self, frame: VBusIioFrame) {
+        self.devd.update_iio(frame);
+    }
+
+    /// Per-rail power gating: losing `rail_12v_act` keeps `rail_3v3_fcc` (Linux) alive while
+    /// downstream actuators go offline/timeout; only losing `rail_3v3_fcc` or tripping SEL on
+    /// the FCC rail reboots Linux.
+    pub fn on_gpio_power_frame(&mut self, frame: VBusGpioPowerFrame) {
+        let (fcc_alive, timed_out, mismatches) = self.devd.update_gpio_power(frame);
+        if !fcc_alive && self.powered {
+            self.powered = false;
+            self.boot_complete = false;
+            self.boot_stage = "UNPOWERED".to_owned();
+            self.push_dmesg("PMIC: FCC rail PGOOD lost / SEL trip -> hard power-off");
+        } else if fcc_alive && !self.powered {
+            self.powered = true;
+            self.cold_boot();
+            self.push_dmesg("PMIC: FCC rail restored -> cold reboot complete");
+        }
+        if !timed_out.is_empty() && self.powered {
+            self.push_fsw_log(format!("BUS TIMEOUT: actuators offline: {}", timed_out.join(",")));
+        }
+        if !mismatches.is_empty() && self.powered {
+            self.push_fsw_log(format!("VALVE_SW_MISMATCH: {}", mismatches.join(",")));
+        }
+    }
+
+    pub fn on_pwm_frame(&mut self, frame: VBusPwmFrame) {
+        self.devd.update_pwm(frame);
+    }
+
+    pub fn on_bus_status_frame(&mut self, frame: VBusBusStatusFrame) -> Vec<VBusPeripheralCmd> {
+        let cmds = self.devd.update_buses(frame);
+        for c in &cmds {
+            match c {
+                VBusPeripheralCmd::BusI2cNineClockRecover { bus_idx } => {
+                    self.push_fsw_log(format!("FDIR/vbus: issuing I2C 9-clock recovery on bus#{bus_idx}"));
+                }
+                VBusPeripheralCmd::BusCanRecover { bus_idx } => {
+                    self.push_fsw_log(format!("FDIR/vbus: issuing CAN Bus-Off recovery on bus#{bus_idx}"));
+                }
+                _ => {}
+            }
+        }
+        cmds
+    }
+
     /// Execute a serial-console shell command (`ttyAMA0`/`ttyS0`) using craft-configured identity & paths.
     pub fn exec_console_command(&mut self, raw_cmd: &str) -> Vec<String> {
         let cmd = raw_cmd.trim();
@@ -508,6 +578,18 @@ impl FswDaemon {
         let log_dir = self.vm_cfg.log_dir.clone();
         let ssr_mnt = self.vm_cfg.ssr_mount.clone();
 
+        if cmd == "fswctl bus" {
+            return self.devd.format_bus();
+        }
+        if cmd == "fswctl gpio" {
+            return self.devd.format_gpio();
+        }
+        if cmd == "fswctl pwm" {
+            return self.devd.format_pwm();
+        }
+        if cmd == "fswctl iio" {
+            return self.devd.format_iio();
+        }
         if cmd == "whoami" {
             return vec![self.vm_cfg.active_user().to_owned()];
         }
@@ -541,6 +623,10 @@ impl FswDaemon {
             ];
         }
         if cmd == format!("ls {dev_dir}") || cmd == format!("ls -l {dev_dir}") {
+            let devs = self.devd.device_paths();
+            if !devs.is_empty() {
+                return devs;
+            }
             return vec![
                 "comms0  eps0  imu0  lidar0  plumbing0  radar0  rcs0  st0  tvc0  wdt0".to_owned(),
             ];

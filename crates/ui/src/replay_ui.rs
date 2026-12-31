@@ -104,6 +104,7 @@ fn marker_color(m: ReplayMarkerKind) -> Color32 {
             Color32::from_rgb(248, 102, 96)
         }
         ReplayMarkerKind::Contact => Color32::from_rgb(122, 196, 248),
+        ReplayMarkerKind::FdirAction => Color32::from_rgb(248, 196, 86),
     }
 }
 

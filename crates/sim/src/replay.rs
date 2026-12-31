@@ -76,6 +76,7 @@ pub enum ReplayMarkerKind {
     Contact,
     CrushCoreYield,
     VehicleBreakup,
+    FdirAction,
 }
 
 impl ReplayMarkerKind {
@@ -91,6 +92,7 @@ impl ReplayMarkerKind {
             Self::Contact => "CONT",
             Self::CrushCoreYield => "CRSH",
             Self::VehicleBreakup => "BRKP",
+            Self::FdirAction => "FDIR",
         }
     }
 
@@ -106,6 +108,7 @@ impl ReplayMarkerKind {
             Self::Contact => "Contact",
             Self::CrushCoreYield => "Crush-Core Yield",
             Self::VehicleBreakup => "Vehicle Breakup",
+            Self::FdirAction => "FDIR Action",
         }
     }
 }

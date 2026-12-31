@@ -1,0 +1,31 @@
+schema_version = 1
+
+[[rules]]
+id = "lm_fdir_bus_droop"
+name = "LM 28V Bus Droop Load-Shed"
+severity = "warning"
+debounce_s = 0.06
+cooldown_s = 2.0
+condition = "bus_voltage_droop"
+threshold = 24.0
+action = "bus_tie_load_shed"
+
+[[rules]]
+id = "lm_fdir_sel_cycle"
+name = "LM Avionics Rail Power-Cycle"
+severity = "critical"
+debounce_s = 0.025
+cooldown_s = 1.0
+condition = "sel_high_current"
+threshold = 5.0
+action = "power_cycle_branch"
+
+[[rules]]
+id = "lm_fdir_overtemp"
+name = "LM Regulator Over-Temp Cut"
+severity = "warning"
+debounce_s = 0.05
+cooldown_s = 2.0
+condition = "over_temp"
+threshold = 380.0
+action = "cut_sspc"

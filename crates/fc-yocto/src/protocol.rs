@@ -1,14 +1,14 @@
-//! `cislunar-vbus-proto` — Canonical framed binary wire protocol between Cislunar host
-//! (`VirtualBus`) and the Yocto Linux flight-software daemon (`cislunar-fswd`).
+//! `cislunar-vbus-proto` v2 — Canonical framed binary wire protocol between Cislunar host
+//! (`VirtualBus` + `HardwareGraphState`) and the Yocto Linux flight-software daemon (`cislunar-fswd`).
 //!
 //! Wire layout (little-endian):
 //! ```text
 //! [0..4]   magic       = b"CSLV" (0x43534C56)
-//! [4]      version     = 1
+//! [4]      version     = 1 (legacy) or 2 (Phase 13 per-node peripherals)
 //! [5]      kind        = MsgKind as u8
 //! [6..10]  seq         = u32
 //! [10..18] timestamp_ms= u64
-//! [18..20] payload_len = u16 (<= 4096)
+//! [18..20] payload_len = u16 (<= 8192)
 //! [20..20+N] payload   = N bytes
 //! [20+N..24+N] crc32   = IEEE 802.3 CRC-32 over bytes [0..20+N]
 //! ```
@@ -18,10 +18,12 @@ use std::io::{Read, Write};
 use serde::{Deserialize, Serialize};
 
 pub const VBUS_MAGIC: [u8; 4] = *b"CSLV";
-pub const VBUS_VERSION: u8 = 1;
+pub const VBUS_VERSION_V1: u8 = 1;
+pub const VBUS_VERSION_V2: u8 = 2;
+pub const VBUS_VERSION: u8 = VBUS_VERSION_V2;
 pub const VBUS_HEADER_LEN: usize = 20;
 pub const VBUS_CRC_LEN: usize = 4;
-pub const VBUS_MAX_PAYLOAD: usize = 4096;
+pub const VBUS_MAX_PAYLOAD: usize = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -33,6 +35,13 @@ pub enum MsgKind {
     Heartbeat = 5,
     PowerRailEvent = 6,
     SeuFaultEvent = 7,
+    // v2 per-node peripheral descriptors & hardware-in-the-loop frames
+    PeripheralManifest = 8,
+    IioSampleFrame = 9,
+    GpioPowerFrame = 10,
+    PwmActuatorFrame = 11,
+    BusStatusFrame = 12,
+    PeripheralCommand = 13,
 }
 
 impl MsgKind {
@@ -45,6 +54,12 @@ impl MsgKind {
             5 => Some(Self::Heartbeat),
             6 => Some(Self::PowerRailEvent),
             7 => Some(Self::SeuFaultEvent),
+            8 => Some(Self::PeripheralManifest),
+            9 => Some(Self::IioSampleFrame),
+            10 => Some(Self::GpioPowerFrame),
+            11 => Some(Self::PwmActuatorFrame),
+            12 => Some(Self::BusStatusFrame),
+            13 => Some(Self::PeripheralCommand),
             _ => None,
         }
     }
@@ -129,16 +144,18 @@ pub fn encode_frame(frame: &VBusFrame) -> Result<Vec<u8>, FrameError> {
     Ok(out)
 }
 
+/// Decode one frame from the front of `buf`, returning `(frame, bytes_consumed)`.
+/// Accepts both protocol v1 (legacy) and v2 (Phase 13 per-node peripherals).
 pub fn decode_frame(buf: &[u8]) -> Result<(VBusFrame, usize), FrameError> {
     if buf.len() < VBUS_HEADER_LEN + VBUS_CRC_LEN {
         return Err(FrameError::TooShort);
     }
-    let magic = [buf[0], buf[1], buf[2], buf[3]];
+    let magic: [u8; 4] = [buf[0], buf[1], buf[2], buf[3]];
     if magic != VBUS_MAGIC {
         return Err(FrameError::BadMagic(magic));
     }
     let ver = buf[4];
-    if ver != VBUS_VERSION {
+    if ver != VBUS_VERSION_V1 && ver != VBUS_VERSION_V2 {
         return Err(FrameError::UnsupportedVersion(ver));
     }
     let kind = MsgKind::from_u8(buf[5]).ok_or(FrameError::UnknownKind(buf[5]))?;
@@ -215,7 +232,7 @@ pub fn read_frame<R: Read>(r: &mut R) -> Result<VBusFrame, std::io::Error> {
     Ok(frame)
 }
 
-/// Compact binary sensor frame sent host → Yocto Linux `cislunar-fswd` (fixed 84 bytes).
+/// Compact binary sensor frame sent host -> Yocto Linux `cislunar-fswd` (v1/v2 compatible).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct VBusSensorFrame {
     pub sim_time_s: f64,
@@ -236,7 +253,7 @@ pub struct VBusSensorFrame {
 
 impl VBusSensorFrame {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(96);
+        let mut b = Vec::with_capacity(100);
         b.extend_from_slice(&self.sim_time_s.to_le_bytes());
         b.push(self.phase_code);
         b.push(if self.crashed { 1 } else { 0 } | if self.powered { 2 } else { 0 });
@@ -286,7 +303,7 @@ impl VBusSensorFrame {
     }
 }
 
-/// Actuator command + flight status returned Yocto Linux `cislunar-fswd` → host.
+/// Compact actuator command frame sent Yocto Linux `cislunar-fswd` -> host.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct VBusActuatorCmd {
     pub seq_ack: u32,
@@ -302,9 +319,9 @@ pub struct VBusActuatorCmd {
 
 impl VBusActuatorCmd {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let sb = self.situation.as_bytes();
-        let slen = sb.len().min(64) as u8;
-        let mut b = Vec::with_capacity(38 + slen as usize);
+        let sit = self.situation.as_bytes();
+        let sit_len = sit.len().min(64);
+        let mut b = Vec::with_capacity(38 + sit_len);
         b.extend_from_slice(&self.seq_ack.to_le_bytes());
         for v in [
             self.throttle_cmd,
@@ -319,8 +336,8 @@ impl VBusActuatorCmd {
             b.extend_from_slice(&v.to_le_bytes());
         }
         b.push(if self.watchdog_ok { 1 } else { 0 });
-        b.push(slen);
-        b.extend_from_slice(&sb[..slen as usize]);
+        b.push(sit_len as u8);
+        b.extend_from_slice(&sit[..sit_len]);
         b
     }
 
@@ -331,13 +348,13 @@ impl VBusActuatorCmd {
         let rf = |off: usize| -> f32 {
             f32::from_le_bytes(b[off..off + 4].try_into().unwrap())
         };
-        let slen = b[37] as usize;
-        if b.len() < 38 + slen {
+        let sit_len = b[37] as usize;
+        if b.len() < 38 + sit_len {
             return Err(FrameError::DecodePayload("actuator situation truncated".into()));
         }
-        let situation = String::from_utf8_lossy(&b[38..38 + slen]).into_owned();
+        let situation = String::from_utf8_lossy(&b[38..38 + sit_len]).into_owned();
         Ok(Self {
-            seq_ack: u32::from_le_bytes(b[0..4].try_into().unwrap()),
+            seq_ack: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
             throttle_cmd: rf(4),
             tvc_pitch_rad: rf(8),
             tvc_yaw_rad: rf(12),
@@ -357,7 +374,7 @@ pub struct VBusPowerRail {
 }
 
 impl VBusPowerRail {
-    pub fn to_bytes(self) -> Vec<u8> {
+    pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(3);
         b.push(if self.powered { 1 } else { 0 });
         b.extend_from_slice(&self.bus_mv.to_le_bytes());
@@ -366,7 +383,7 @@ impl VBusPowerRail {
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, FrameError> {
         if b.len() < 3 {
-            return Err(FrameError::DecodePayload("power rail payload too short".into()));
+            return Err(FrameError::DecodePayload("power rail frame too short".into()));
         }
         Ok(Self {
             powered: b[0] != 0,
@@ -375,7 +392,541 @@ impl VBusPowerRail {
     }
 }
 
-/// Phase code mapping shared between `sim` and `cislunar-fswd`.
+// ============================================================================
+// cislunar-vbus-proto v2: Per-Node Peripheral Descriptors & HIL Payloads
+// ============================================================================
+
+pub const BUS_PROTO_CAN: u8 = 0;
+pub const BUS_PROTO_CAN_FD: u8 = 1;
+pub const BUS_PROTO_1553B: u8 = 2;
+pub const BUS_PROTO_SPACEWIRE: u8 = 3;
+pub const BUS_PROTO_ETH_TSN: u8 = 4;
+pub const BUS_PROTO_SPI: u8 = 5;
+pub const BUS_PROTO_I2C: u8 = 6;
+pub const BUS_PROTO_RS422: u8 = 7;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VBusRailDesc {
+    pub id: String,
+    pub feeds_fcc: bool,
+    pub v_nom_mv: i32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VBusSspcDesc {
+    pub id: String,
+    pub rail_idx: i16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VBusBusDesc {
+    pub id: String,
+    pub dev_name: String,
+    pub protocol: u8,
+    pub rail_idx: i16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VBusIioDesc {
+    pub id: String,
+    pub kind: String,
+    pub bits: u8,
+    pub rail_idx: i16,
+    pub bus_idx: i16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VBusValveDesc {
+    pub id: String,
+    pub rail_idx: i16,
+    pub bus_idx: i16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VBusPwmDesc {
+    pub id: String,
+    pub rail_idx: i16,
+    pub sspc_idx: i16,
+    pub bus_idx: i16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VBusPyroDesc {
+    pub id: String,
+    pub bank_id: String,
+}
+
+/// Typed per-node peripheral manifest generated from the craft's TOMLs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VBusPeripheralManifest {
+    pub craft_id: String,
+    pub rails: Vec<VBusRailDesc>,
+    pub sspcs: Vec<VBusSspcDesc>,
+    pub buses: Vec<VBusBusDesc>,
+    pub iio_nodes: Vec<VBusIioDesc>,
+    pub valves: Vec<VBusValveDesc>,
+    pub pwm_nodes: Vec<VBusPwmDesc>,
+    pub pyros: Vec<VBusPyroDesc>,
+}
+
+impl VBusPeripheralManifest {
+    fn write_str(b: &mut Vec<u8>, s: &str) {
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(255);
+        b.push(n as u8);
+        b.extend_from_slice(&bytes[..n]);
+    }
+
+    fn read_str(b: &[u8], o: &mut usize) -> Result<String, FrameError> {
+        if *o >= b.len() {
+            return Err(FrameError::DecodePayload("manifest str len eof".into()));
+        }
+        let n = b[*o] as usize;
+        *o += 1;
+        if *o + n > b.len() {
+            return Err(FrameError::DecodePayload("manifest str body eof".into()));
+        }
+        let s = String::from_utf8_lossy(&b[*o..*o + n]).into_owned();
+        *o += n;
+        Ok(s)
+    }
+
+    fn read_u8(b: &[u8], o: &mut usize) -> Result<u8, FrameError> {
+        if *o >= b.len() { return Err(FrameError::DecodePayload("manifest u8 eof".into())); }
+        let v = b[*o]; *o += 1; Ok(v)
+    }
+
+    fn read_i16(b: &[u8], o: &mut usize) -> Result<i16, FrameError> {
+        if *o + 2 > b.len() { return Err(FrameError::DecodePayload("manifest i16 eof".into())); }
+        let v = i16::from_le_bytes([b[*o], b[*o + 1]]); *o += 2; Ok(v)
+    }
+
+    fn read_i32(b: &[u8], o: &mut usize) -> Result<i32, FrameError> {
+        if *o + 4 > b.len() { return Err(FrameError::DecodePayload("manifest i32 eof".into())); }
+        let v = i32::from_le_bytes([b[*o], b[*o + 1], b[*o + 2], b[*o + 3]]); *o += 4; Ok(v)
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, FrameError> {
+        let mut b = Vec::with_capacity(512);
+        Self::write_str(&mut b, &self.craft_id);
+        b.push(self.rails.len().min(32) as u8);
+        for r in self.rails.iter().take(32) {
+            Self::write_str(&mut b, &r.id);
+            b.push(if r.feeds_fcc { 1 } else { 0 });
+            b.extend_from_slice(&r.v_nom_mv.to_le_bytes());
+        }
+        b.push(self.sspcs.len().min(32) as u8);
+        for s in self.sspcs.iter().take(32) {
+            Self::write_str(&mut b, &s.id);
+            b.extend_from_slice(&s.rail_idx.to_le_bytes());
+        }
+        b.push(self.buses.len().min(32) as u8);
+        for bus in self.buses.iter().take(32) {
+            Self::write_str(&mut b, &bus.id);
+            Self::write_str(&mut b, &bus.dev_name);
+            b.push(bus.protocol);
+            b.extend_from_slice(&bus.rail_idx.to_le_bytes());
+        }
+        b.push(self.iio_nodes.len().min(64) as u8);
+        for n in self.iio_nodes.iter().take(64) {
+            Self::write_str(&mut b, &n.id);
+            Self::write_str(&mut b, &n.kind);
+            b.push(n.bits);
+            b.extend_from_slice(&n.rail_idx.to_le_bytes());
+            b.extend_from_slice(&n.bus_idx.to_le_bytes());
+        }
+        b.push(self.valves.len().min(32) as u8);
+        for v in self.valves.iter().take(32) {
+            Self::write_str(&mut b, &v.id);
+            b.extend_from_slice(&v.rail_idx.to_le_bytes());
+            b.extend_from_slice(&v.bus_idx.to_le_bytes());
+        }
+        b.push(self.pwm_nodes.len().min(32) as u8);
+        for p in self.pwm_nodes.iter().take(32) {
+            Self::write_str(&mut b, &p.id);
+            b.extend_from_slice(&p.rail_idx.to_le_bytes());
+            b.extend_from_slice(&p.sspc_idx.to_le_bytes());
+            b.extend_from_slice(&p.bus_idx.to_le_bytes());
+        }
+        b.push(self.pyros.len().min(16) as u8);
+        for py in self.pyros.iter().take(16) {
+            Self::write_str(&mut b, &py.id);
+            Self::write_str(&mut b, &py.bank_id);
+        }
+        Ok(b)
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, FrameError> {
+        let mut o = 0usize;
+        let craft_id = Self::read_str(b, &mut o)?;
+        let n_rails = Self::read_u8(b, &mut o)? as usize;
+        let mut rails = Vec::with_capacity(n_rails);
+        for _ in 0..n_rails {
+            let id = Self::read_str(b, &mut o)?;
+            let feeds_fcc = Self::read_u8(b, &mut o)? != 0;
+            let v_nom_mv = Self::read_i32(b, &mut o)?;
+            rails.push(VBusRailDesc { id, feeds_fcc, v_nom_mv });
+        }
+        let n_sspcs = Self::read_u8(b, &mut o)? as usize;
+        let mut sspcs = Vec::with_capacity(n_sspcs);
+        for _ in 0..n_sspcs {
+            let id = Self::read_str(b, &mut o)?;
+            let rail_idx = Self::read_i16(b, &mut o)?;
+            sspcs.push(VBusSspcDesc { id, rail_idx });
+        }
+        let n_buses = Self::read_u8(b, &mut o)? as usize;
+        let mut buses = Vec::with_capacity(n_buses);
+        for _ in 0..n_buses {
+            let id = Self::read_str(b, &mut o)?;
+            let dev_name = Self::read_str(b, &mut o)?;
+            let protocol = Self::read_u8(b, &mut o)?;
+            let rail_idx = Self::read_i16(b, &mut o)?;
+            buses.push(VBusBusDesc { id, dev_name, protocol, rail_idx });
+        }
+        let n_iio = Self::read_u8(b, &mut o)? as usize;
+        let mut iio_nodes = Vec::with_capacity(n_iio);
+        for _ in 0..n_iio {
+            let id = Self::read_str(b, &mut o)?;
+            let kind = Self::read_str(b, &mut o)?;
+            let bits = Self::read_u8(b, &mut o)?;
+            let rail_idx = Self::read_i16(b, &mut o)?;
+            let bus_idx = Self::read_i16(b, &mut o)?;
+            iio_nodes.push(VBusIioDesc { id, kind, bits, rail_idx, bus_idx });
+        }
+        let n_valves = Self::read_u8(b, &mut o)? as usize;
+        let mut valves = Vec::with_capacity(n_valves);
+        for _ in 0..n_valves {
+            let id = Self::read_str(b, &mut o)?;
+            let rail_idx = Self::read_i16(b, &mut o)?;
+            let bus_idx = Self::read_i16(b, &mut o)?;
+            valves.push(VBusValveDesc { id, rail_idx, bus_idx });
+        }
+        let n_pwm = Self::read_u8(b, &mut o)? as usize;
+        let mut pwm_nodes = Vec::with_capacity(n_pwm);
+        for _ in 0..n_pwm {
+            let id = Self::read_str(b, &mut o)?;
+            let rail_idx = Self::read_i16(b, &mut o)?;
+            let sspc_idx = Self::read_i16(b, &mut o)?;
+            let bus_idx = Self::read_i16(b, &mut o)?;
+            pwm_nodes.push(VBusPwmDesc { id, rail_idx, sspc_idx, bus_idx });
+        }
+        let n_pyro = Self::read_u8(b, &mut o)? as usize;
+        let mut pyros = Vec::with_capacity(n_pyro);
+        for _ in 0..n_pyro {
+            let id = Self::read_str(b, &mut o)?;
+            let bank_id = Self::read_str(b, &mut o)?;
+            pyros.push(VBusPyroDesc { id, bank_id });
+        }
+        Ok(Self { craft_id, rails, sspcs, buses, iio_nodes, valves, pwm_nodes, pyros })
+    }
+}
+
+/// Raw quantized IIO-style ADC/sensor sample (NOT pre-cleaned sim float).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VBusIioSample {
+    pub node_idx: u16,
+    pub raw_counts: u32,
+    pub bits: u8,
+    pub set_glitch: bool,
+    pub stale: bool,
+    pub fault_flags: u16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VBusIioFrame {
+    pub samples: Vec<VBusIioSample>,
+}
+
+impl VBusIioFrame {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let n = self.samples.len().min(64);
+        let mut b = Vec::with_capacity(2 + n * 11);
+        b.extend_from_slice(&(n as u16).to_le_bytes());
+        for s in &self.samples[..n] {
+            b.extend_from_slice(&s.node_idx.to_le_bytes());
+            b.extend_from_slice(&s.raw_counts.to_le_bytes());
+            b.push(s.bits);
+            b.push((if s.set_glitch { 1 } else { 0 }) | (if s.stale { 2 } else { 0 }));
+            b.extend_from_slice(&s.fault_flags.to_le_bytes());
+            b.push(0);
+        }
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, FrameError> {
+        if b.len() < 2 {
+            return Err(FrameError::DecodePayload("iio frame too short".into()));
+        }
+        let n = u16::from_le_bytes([b[0], b[1]]) as usize;
+        if b.len() < 2 + n * 11 {
+            return Err(FrameError::DecodePayload("iio samples truncated".into()));
+        }
+        let mut samples = Vec::with_capacity(n);
+        for k in 0..n {
+            let o = 2 + k * 11;
+            let flags = b[o + 7];
+            samples.push(VBusIioSample {
+                node_idx: u16::from_le_bytes([b[o], b[o + 1]]),
+                raw_counts: u32::from_le_bytes([b[o + 2], b[o + 3], b[o + 4], b[o + 5]]),
+                bits: b[o + 6],
+                set_glitch: (flags & 1) != 0,
+                stale: (flags & 2) != 0,
+                fault_flags: u16::from_le_bytes([b[o + 8], b[o + 9]]),
+            });
+        }
+        Ok(Self { samples })
+    }
+}
+
+/// Digital I/O & Power rail GPIO/sysfs frame (per-rail PGOOD/SEL, SSPC, valve cmd vs microswitch, pyro).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VBusGpioPowerFrame {
+    pub rail_pgood_mask: u32,
+    pub rail_fcc_mask: u32,
+    pub rail_sel_mask: u32,
+    pub sspc_closed_mask: u32,
+    pub sspc_tripped_mask: u32,
+    pub valve_cmd_mask: u32,
+    pub valve_sw_mask: u32,
+    pub pyro_cont_mask: u16,
+    pub pyro_arm_mask: u16,
+}
+
+impl VBusGpioPowerFrame {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(32);
+        for v in [
+            self.rail_pgood_mask,
+            self.rail_fcc_mask,
+            self.rail_sel_mask,
+            self.sspc_closed_mask,
+            self.sspc_tripped_mask,
+            self.valve_cmd_mask,
+            self.valve_sw_mask,
+        ] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&self.pyro_cont_mask.to_le_bytes());
+        b.extend_from_slice(&self.pyro_arm_mask.to_le_bytes());
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, FrameError> {
+        if b.len() < 32 {
+            return Err(FrameError::DecodePayload("gpio power frame too short".into()));
+        }
+        let ru = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        Ok(Self {
+            rail_pgood_mask: ru(0),
+            rail_fcc_mask: ru(4),
+            rail_sel_mask: ru(8),
+            sspc_closed_mask: ru(12),
+            sspc_tripped_mask: ru(16),
+            valve_cmd_mask: ru(20),
+            valve_sw_mask: ru(24),
+            pyro_cont_mask: u16::from_le_bytes([b[28], b[29]]),
+            pyro_arm_mask: u16::from_le_bytes([b[30], b[31]]),
+        })
+    }
+}
+
+/// PWM / register-style actuator state & encoder/driver readback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VBusPwmState {
+    pub node_idx: u16,
+    pub duty_q15: i16,
+    pub enable: bool,
+    pub online: bool,
+    pub encoder_counts: i32,
+    pub driver_temp_dk: u16,
+    pub fault_flags: u16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VBusPwmFrame {
+    pub nodes: Vec<VBusPwmState>,
+}
+
+impl VBusPwmFrame {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let n = self.nodes.len().min(32);
+        let mut b = Vec::with_capacity(2 + n * 14);
+        b.extend_from_slice(&(n as u16).to_le_bytes());
+        for s in &self.nodes[..n] {
+            b.extend_from_slice(&s.node_idx.to_le_bytes());
+            b.extend_from_slice(&s.duty_q15.to_le_bytes());
+            b.push((if s.enable { 1 } else { 0 }) | (if s.online { 2 } else { 0 }));
+            b.push(0);
+            b.extend_from_slice(&s.encoder_counts.to_le_bytes());
+            b.extend_from_slice(&s.driver_temp_dk.to_le_bytes());
+            b.extend_from_slice(&s.fault_flags.to_le_bytes());
+        }
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, FrameError> {
+        if b.len() < 2 {
+            return Err(FrameError::DecodePayload("pwm frame too short".into()));
+        }
+        let n = u16::from_le_bytes([b[0], b[1]]) as usize;
+        if b.len() < 2 + n * 14 {
+            return Err(FrameError::DecodePayload("pwm nodes truncated".into()));
+        }
+        let mut nodes = Vec::with_capacity(n);
+        for k in 0..n {
+            let o = 2 + k * 14;
+            let flags = b[o + 4];
+            nodes.push(VBusPwmState {
+                node_idx: u16::from_le_bytes([b[o], b[o + 1]]),
+                duty_q15: i16::from_le_bytes([b[o + 2], b[o + 3]]),
+                enable: (flags & 1) != 0,
+                online: (flags & 2) != 0,
+                encoder_counts: i32::from_le_bytes([b[o + 6], b[o + 7], b[o + 8], b[o + 9]]),
+                driver_temp_dk: u16::from_le_bytes([b[o + 10], b[o + 11]]),
+                fault_flags: u16::from_le_bytes([b[o + 12], b[o + 13]]),
+            });
+        }
+        Ok(Self { nodes })
+    }
+}
+
+/// Protocol-level bus status frame (CAN-FD ID/DLC/TEC/REC/bus-off, I2C stuck-SDA, SPI CS, RS-422 parity).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VBusBusStatus {
+    pub bus_idx: u16,
+    pub protocol: u8,
+    pub dlc: u8,
+    pub frame_id: u32,
+    pub tec: u16,
+    pub rec: u16,
+    pub bus_off: bool,
+    pub i2c_sda_stuck: bool,
+    pub spi_cs_err: u16,
+    pub rs422_parity_err: u16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VBusBusStatusFrame {
+    pub buses: Vec<VBusBusStatus>,
+}
+
+impl VBusBusStatusFrame {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let n = self.buses.len().min(32);
+        let mut b = Vec::with_capacity(2 + n * 18);
+        b.extend_from_slice(&(n as u16).to_le_bytes());
+        for s in &self.buses[..n] {
+            b.extend_from_slice(&s.bus_idx.to_le_bytes());
+            b.push(s.protocol);
+            b.push(s.dlc);
+            b.extend_from_slice(&s.frame_id.to_le_bytes());
+            b.extend_from_slice(&s.tec.to_le_bytes());
+            b.extend_from_slice(&s.rec.to_le_bytes());
+            b.push((if s.bus_off { 1 } else { 0 }) | (if s.i2c_sda_stuck { 2 } else { 0 }));
+            b.push(0);
+            b.extend_from_slice(&s.spi_cs_err.to_le_bytes());
+            b.extend_from_slice(&s.rs422_parity_err.to_le_bytes());
+        }
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, FrameError> {
+        if b.len() < 2 {
+            return Err(FrameError::DecodePayload("bus status frame too short".into()));
+        }
+        let n = u16::from_le_bytes([b[0], b[1]]) as usize;
+        if b.len() < 2 + n * 18 {
+            return Err(FrameError::DecodePayload("bus status truncated".into()));
+        }
+        let mut buses = Vec::with_capacity(n);
+        for k in 0..n {
+            let o = 2 + k * 18;
+            let flags = b[o + 12];
+            buses.push(VBusBusStatus {
+                bus_idx: u16::from_le_bytes([b[o], b[o + 1]]),
+                protocol: b[o + 2],
+                dlc: b[o + 3],
+                frame_id: u32::from_le_bytes([b[o + 4], b[o + 5], b[o + 6], b[o + 7]]),
+                tec: u16::from_le_bytes([b[o + 8], b[o + 9]]),
+                rec: u16::from_le_bytes([b[o + 10], b[o + 11]]),
+                bus_off: (flags & 1) != 0,
+                i2c_sda_stuck: (flags & 2) != 0,
+                spi_cs_err: u16::from_le_bytes([b[o + 14], b[o + 15]]),
+                rs422_parity_err: u16::from_le_bytes([b[o + 16], b[o + 17]]),
+            });
+        }
+        Ok(Self { buses })
+    }
+}
+
+/// Guest (`cislunar-fswd`) -> Host (`HardwareGraphState`) hardware control & FDIR command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VBusPeripheralCmd {
+    GpioSetSspc { sspc_idx: u16, closed: bool },
+    GpioSetValve { valve_idx: u16, open: bool },
+    PwmSetActuator { node_idx: u16, duty_q15: i16, enable: bool },
+    BusI2cNineClockRecover { bus_idx: u16 },
+    BusCanRecover { bus_idx: u16 },
+    PowerCycleRail { rail_idx: u16 },
+}
+
+impl VBusPeripheralCmd {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(8);
+        match *self {
+            Self::GpioSetSspc { sspc_idx, closed } => {
+                b.push(1);
+                b.extend_from_slice(&sspc_idx.to_le_bytes());
+                b.push(if closed { 1 } else { 0 });
+            }
+            Self::GpioSetValve { valve_idx, open } => {
+                b.push(2);
+                b.extend_from_slice(&valve_idx.to_le_bytes());
+                b.push(if open { 1 } else { 0 });
+            }
+            Self::PwmSetActuator { node_idx, duty_q15, enable } => {
+                b.push(3);
+                b.extend_from_slice(&node_idx.to_le_bytes());
+                b.extend_from_slice(&duty_q15.to_le_bytes());
+                b.push(if enable { 1 } else { 0 });
+            }
+            Self::BusI2cNineClockRecover { bus_idx } => {
+                b.push(4);
+                b.extend_from_slice(&bus_idx.to_le_bytes());
+            }
+            Self::BusCanRecover { bus_idx } => {
+                b.push(5);
+                b.extend_from_slice(&bus_idx.to_le_bytes());
+            }
+            Self::PowerCycleRail { rail_idx } => {
+                b.push(6);
+                b.extend_from_slice(&rail_idx.to_le_bytes());
+            }
+        }
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, FrameError> {
+        if b.len() < 3 {
+            return Err(FrameError::DecodePayload("peripheral cmd too short".into()));
+        }
+        let idx = u16::from_le_bytes([b[1], b[2]]);
+        match b[0] {
+            1 if b.len() >= 4 => Ok(Self::GpioSetSspc { sspc_idx: idx, closed: b[3] != 0 }),
+            2 if b.len() >= 4 => Ok(Self::GpioSetValve { valve_idx: idx, open: b[3] != 0 }),
+            3 if b.len() >= 6 => Ok(Self::PwmSetActuator {
+                node_idx: idx,
+                duty_q15: i16::from_le_bytes([b[3], b[4]]),
+                enable: b[5] != 0,
+            }),
+            4 => Ok(Self::BusI2cNineClockRecover { bus_idx: idx }),
+            5 => Ok(Self::BusCanRecover { bus_idx: idx }),
+            6 => Ok(Self::PowerCycleRail { rail_idx: idx }),
+            _ => Err(FrameError::DecodePayload("unknown peripheral cmd tag".into())),
+        }
+    }
+}
+
 pub const PHASE_ORBIT: u8 = 0;
 pub const PHASE_PDI_BRAKING: u8 = 1;
 pub const PHASE_APPROACH: u8 = 2;

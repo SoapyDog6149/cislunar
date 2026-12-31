@@ -74,3 +74,14 @@ range_max = 0.3
 adc_id = "adc_prop"
 bus_id = "can_a"
 rail_id = "rail_5v_avn"
+
+[[transducers]]
+id = "tc_chamber_wall"
+kind = "thermocouple"
+source = "avionics_temp_k"
+range_min = 100.0
+range_max = 600.0
+cjc_temp_k = 293.15
+adc_id = "adc_cryo"
+bus_id = "spi_adc"
+rail_id = "rail_3v3_fcc"

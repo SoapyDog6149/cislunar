@@ -870,6 +870,9 @@ impl VehicleSystemsState {
                 gimbal_activity: inp.gimbal_activity,
                 active_rcs_mask: inp.active_rcs_mask,
                 ignition_pulse: inp.main_throttle > 0.05 && self.propulsion.chamber_pressure_bar < 2.0,
+                hat_m: inp.alt_agl_m,
+                lateral_accel_m_s2: 0.0,
+                vibration_g: if inp.main_throttle > 0.05 { 1.5 + 2.0 * inp.main_throttle } else { 0.05 },
             };
             let hw_out = self.hardware.step(dt_s, &hw_inp);
             if dt_s > 0.0 {

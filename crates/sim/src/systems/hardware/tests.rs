@@ -363,3 +363,440 @@ fn stage2_multicraft_serde_and_cpu_budget_p95() {
         );
     }
 }
+
+// ============================================================================
+// Phase 13 Stage 2 Automated Tests
+// ============================================================================
+
+#[test]
+fn phase13_stage2_electronics_radiation_bms_and_transducers() {
+    let mut hw = load_hw("nova_c");
+    let mut inp = HardwareStepInput::default();
+    // Run baseline step
+    hw.step(0.005, &inp);
+
+    // 1. Shaded PV sub-string conducts bypass diode (no flat global area scaling)
+    let p_unshaded = hw.power.pv_power_w[0];
+    assert!(p_unshaded > 10.0, "unshaded PV string must produce power, got {p_unshaded}");
+    assert_eq!(hw.power.pv_bypass_active_mask[0], 0);
+
+    // Shade sub-string 0 of 3 to 5% illumination
+    hw.inject_fault(&PinFaultCommand::by_index(
+        HardwareTargetKind::PvString,
+        0,
+        PinFaultKind::PvShadow { substring_mask: 0b001, illum: 0.05 },
+    ));
+    hw.step(0.005, &inp);
+    let p_shaded = hw.power.pv_power_w[0];
+    assert_eq!(
+        hw.power.pv_bypass_active_mask[0], 0b001,
+        "shaded sub-string 0 must conduct its bypass diode"
+    );
+    // Bypass keeps ~2/3 of string voltage minus Vf instead of collapsing entire string to 5%
+    assert!(
+        p_shaded > p_unshaded * 0.45 && p_shaded < p_unshaded * 0.75,
+        "bypassed 1/3 shaded string should yield ~55-66% power (got {p_shaded:.2} vs {p_unshaded:.2})"
+    );
+
+    // 2. Li-Ion BMS cell imbalance bleed & pre-charge resistor limiting inrush
+    assert!(hw.power.batt_ids.len() >= 2);
+    hw.power.batt_soc[0] = 0.90;
+    hw.power.batt_soc[1] = 0.80;
+    hw.power.begin_battery_precharge(0, 0.0);
+    for _ in 0..80 {
+        hw.step(0.005, &inp);
+    }
+    assert!(hw.power.batt_bleed_active[0], "higher-SoC cell group must engage passive balance bleed");
+    let v_pack = hw.power.batt_v_group[0];
+    let r_pre = hw.power.batt_precharge_r_ohm[0];
+    let i_lim = v_pack / r_pre + 0.05;
+    assert!(
+        hw.power.batt_peak_inrush_a[0] > 0.5 && hw.power.batt_peak_inrush_a[0] <= i_lim,
+        "pre-charge resistor must limit peak inrush <= {i_lim:.2} A, got {:.2} A",
+        hw.power.batt_peak_inrush_a[0]
+    );
+    assert_eq!(
+        hw.power.batt_contactor_state[0], CONTACTOR_CLOSED,
+        "contactor must latch closed once bus capacitor pre-charges >= 95%"
+    );
+
+    // 3. SEL spikes branch current until FDIR power-cycles that branch
+    let r12 = hw.power.rail_ids.iter().position(|x| x == "rail_12v_act").unwrap();
+    let i_nom = hw.power.rail_i_out_a[r12];
+    hw.inject_fault(&PinFaultCommand::by_index(
+        HardwareTargetKind::PowerRail,
+        r12,
+        PinFaultKind::SelLatchUp,
+    ));
+    // Step 1 tick (5 ms < 20 ms FDIR debounce) -> SEL spike visible before FDIR clears it
+    hw.step(0.005, &inp);
+    assert!(hw.power.rail_sel_latched[r12], "SEL latch-up must persist during debounce");
+    assert!(
+        hw.power.rail_i_out_a[r12] > i_nom + 5.0,
+        "SEL must spike rail current (+6.5 A), got {:.2} A vs nom {i_nom:.2} A",
+        hw.power.rail_i_out_a[r12]
+    );
+    // Continue stepping so FDIR debounces (20 ms) and power-cycles rail_12v_act
+    let mut fdir_fired = false;
+    for _ in 0..20 {
+        hw.step(0.005, &inp);
+        if hw.fdir.event_queue.len > 0 {
+            fdir_fired = true;
+        }
+    }
+    assert!(fdir_fired, "FDIR must trigger power-cycle on SEL latch-up");
+    assert!(!hw.power.rail_sel_latched[r12], "FDIR power-cycle must clear SEL latch-up");
+
+    // 4. TID drifts ADC offset monotonically
+    let off0 = hw.power.tid_adc_offset_mv;
+    hw.inject_fault(&PinFaultCommand::by_index(
+        HardwareTargetKind::DataConverter,
+        0,
+        PinFaultKind::TidDose { krad: 10.0 },
+    ));
+    hw.step(0.005, &inp);
+    let off1 = hw.power.tid_adc_offset_mv;
+    hw.inject_fault(&PinFaultCommand::by_index(
+        HardwareTargetKind::DataConverter,
+        0,
+        PinFaultKind::TidDose { krad: 15.0 },
+    ));
+    hw.step(0.005, &inp);
+    let off2 = hw.power.tid_adc_offset_mv;
+    assert!(
+        off1 > off0 && off2 > off1,
+        "TID ADC offset must drift monotonically: {off0:.3} -> {off1:.3} -> {off2:.3} mV"
+    );
+
+    // 5. 4-wire RTD open sense wire & thermocouple CJC drift shift readouts
+    // Clear TID offset for clean delta measurement
+    hw.power.tid_krad = 0.0;
+    hw.power.tid_adc_offset_mv = 0.0;
+    let pt_idx = hw.transducers.ids.iter().position(|x| x == "pt100_lox").unwrap();
+    let tc_idx = hw.transducers.ids.iter().position(|x| x == "tc_chamber_wall").unwrap();
+    inp.lox_temp_k = 92.0;
+    for _ in 0..10 {
+        hw.step(0.005, &inp);
+    }
+    let pt_nom = hw.transducers.routed_val[pt_idx];
+    let tc_nom = hw.transducers.routed_val[tc_idx];
+
+    hw.inject_fault(&PinFaultCommand::by_index(
+        HardwareTargetKind::Transducer,
+        pt_idx,
+        PinFaultKind::RtdOpenSense,
+    ));
+    hw.inject_fault(&PinFaultCommand::by_index(
+        HardwareTargetKind::Transducer,
+        tc_idx,
+        PinFaultKind::CjcDrift { delta_k: 12.0 },
+    ));
+    for _ in 0..10 {
+        hw.step(0.005, &inp);
+    }
+    let pt_open = hw.transducers.routed_val[pt_idx];
+    let tc_drift = hw.transducers.routed_val[tc_idx];
+    assert!(
+        (pt_open - pt_nom) > 4.0,
+        "RTD open sense wire must shift PT100 readout upward by +2*R_lead (~6.2 K), got {:.2} K",
+        pt_open - pt_nom
+    );
+    assert!(
+        (tc_drift - tc_nom - 12.0).abs() < 1.5,
+        "thermocouple CJC +12 K drift must shift readout by ~+12 K, got {:.2} K",
+        tc_drift - tc_nom
+    );
+}
+
+#[test]
+fn phase13_stage2_bus_framing_connectors_and_fluid_transients() {
+    let mut hw = load_hw("nova_c");
+    let mut inp = HardwareStepInput::default();
+
+    // 1. CAN-FD arbitration latency histogram & DLC framing
+    let can_a = hw.buses.ids.iter().position(|x| x == "can_a").unwrap();
+    for _ in 0..20 {
+        hw.step(0.005, &inp);
+    }
+    let hist_sum: u32 = hw.buses.can_arb_latency_hist[can_a].iter().sum();
+    assert!(hist_sum >= 20, "CAN-FD arbitration latency histogram must record frames");
+    assert!(hw.buses.can_arb_latency_us[can_a] > 0.0);
+
+    // 2. MIL-STD-1553B minor/major frame sync & Bus A/B retry on no-response
+    let mut lm = load_hw("apollo_lm_block2");
+    let b1553 = lm.buses.ids.iter().position(|x| x == "mil1553b_a").unwrap();
+    lm.inject_fault(&PinFaultCommand::by_index(
+        HardwareTargetKind::Bus,
+        b1553,
+        PinFaultKind::Rs422ParityBurst,
+    ));
+    for _ in 0..16 {
+        lm.step(0.005, &inp);
+    }
+    assert!(lm.buses.mil1553_major_frame[b1553] >= 1, "1553B must advance major frames");
+    assert!(lm.buses.mil1553_bus_b_retries[b1553] >= 16, "1553B must retry on Bus B");
+
+    // 3. SpaceWire RMAP & credit starvation
+    let spw = hw.buses.ids.iter().position(|x| x == "spw_nav").unwrap();
+    assert!(hw.buses.spw_rmap_txns[spw] > 0, "SpaceWire RMAP transactions must increment");
+    hw.inject_fault(&PinFaultCommand::by_index(
+        HardwareTargetKind::Bus,
+        spw,
+        PinFaultKind::SpwCreditStarve,
+    ));
+    for _ in 0..12 {
+        hw.step(0.005, &inp);
+    }
+    assert!(hw.buses.spw_credit_starved[spw], "SpaceWire must detect credit starvation");
+    assert_eq!(hw.buses.spw_credits[spw], 0);
+
+    // 4. Connector pin vibration fretting -> intermittent open
+    assert!(!hw.connectors.ids.is_empty());
+    hw.inject_fault(&PinFaultCommand::by_index(
+        HardwareTargetKind::Connector,
+        0,
+        PinFaultKind::ConnectorFretting,
+    ));
+    for _ in 0..15 {
+        hw.step(0.005, &inp);
+    }
+    assert!(
+        hw.connectors.open_events[0] >= 2,
+        "fretting connector must exhibit intermittent open-pin dropouts"
+    );
+
+    // 5. Water-hammer ΔP = ρ c Δv on fast valve slam
+    let lv_idx = hw.valves.valve_ids.iter().position(|x| x == "lv_lox_main").unwrap();
+    hw.valves.valve_cmd_open[lv_idx] = 1.0;
+    inp.main_mdot_kg_s = 2.0;
+    for _ in 0..10 {
+        hw.step(0.005, &inp);
+    }
+    assert!(hw.valves.valve_pintle_pos[lv_idx] > 0.9);
+    // Slam valve shut while flowing
+    hw.valves.valve_cmd_open[lv_idx] = 0.0;
+    hw.step(0.005, &inp);
+    assert!(
+        hw.valves.valve_water_hammer_bar[lv_idx] > 1.5,
+        "fast valve slam must generate water-hammer ΔP spike, got {:.2} bar",
+        hw.valves.valve_water_hammer_bar[lv_idx]
+    );
+
+    // 6. Cold unheated valve freeze-lock on trace-heater trip
+    hw.inject_fault(&PinFaultCommand::by_index(
+        HardwareTargetKind::Valve,
+        lv_idx,
+        PinFaultKind::TraceHeaterTrip,
+    ));
+    // Cryogenic ambient at LOX tank node (idx 4)
+    inp.thermal_node_temps_k[4] = 95.0;
+    for _ in 0..40 {
+        hw.step(0.25, &inp);
+    }
+    assert!(hw.valves.valve_frozen[lv_idx], "unheated cryo valve must freeze-lock below freeze_temp_k");
+    let pos_frozen = hw.valves.valve_pintle_pos[lv_idx];
+    hw.valves.valve_cmd_open[lv_idx] = 1.0;
+    hw.step(0.005, &inp);
+    assert!(
+        (hw.valves.valve_pintle_pos[lv_idx] - pos_frozen).abs() < 1e-6,
+        "frozen valve pintle must refuse to actuate"
+    );
+}
+
+#[test]
+fn phase13_stage2_fdir_determinism_replay_markers_and_cpu_budget() {
+    use crate::replay::{ReplayEventKind, ReplayHeader, ReplayInitialState, ReplayMarkerKind, ReplayRecorder};
+
+    // 1. Verify distinct per-craft fdir.toml rulesets across all 4 crafts
+    let hw_nc = load_hw("nova_c");
+    let hw_yo = load_hw("nova_c_yocto");
+    let hw_lm = load_hw("apollo_lm_block2");
+    let hw_pr = load_hw("_test_probe");
+    assert_ne!(hw_nc.fdir.ids, hw_yo.fdir.ids);
+    assert_ne!(hw_nc.fdir.ids, hw_lm.fdir.ids);
+    assert_ne!(hw_lm.fdir.ids, hw_pr.fdir.ids);
+    assert!(hw_nc.fdir.ids.len() >= 5);
+
+    // 2. Deterministic FDIR debounce -> trigger -> .cslrep ReplayMarkerKind::FdirAction
+    let mut hw = load_hw("nova_c");
+    let inp = HardwareStepInput::default();
+    let mut rec = ReplayRecorder::new(
+        ReplayHeader {
+            magic: "CSLREP".to_owned(),
+            format_version: 1,
+            git_sha: "stage2".to_owned(),
+            craft_id: "nova_c".to_owned(),
+            craft_fsw_hash: "0".to_owned(),
+            utc_epoch_jd: 2461405.5,
+            gravity_mode: "spherical".to_owned(),
+            nbody_mode: "off".to_owned(),
+            realism_preset: "Realistic".to_owned(),
+            site_lat_deg: 7.5,
+            site_lon_east_deg: -58.9,
+            initial_state: ReplayInitialState::default(),
+            rng_seed: 42,
+        },
+        0.5,
+    );
+    let r12 = hw.power.rail_ids.iter().position(|x| x == "rail_12v_act").unwrap();
+    hw.inject_fault(&PinFaultCommand::by_index(
+        HardwareTargetKind::PowerRail,
+        r12,
+        PinFaultKind::SelLatchUp,
+    ));
+    for _ in 0..20 {
+        hw.step(0.005, &inp);
+        let qlen = hw.fdir.event_queue.len as usize;
+        for k in 0..qlen {
+            let ev = hw.fdir.event_queue.entries[k];
+            rec.record_event(ReplayEventKind::Marker {
+                marker: ReplayMarkerKind::FdirAction,
+                detail: format!("{}:{:?}", hw.fdir.ids[ev.rule_idx as usize], ev.action),
+            });
+        }
+    }
+    let fdir_markers: Vec<_> = rec
+        .events
+        .iter()
+        .filter(|e| matches!(e.kind, ReplayEventKind::Marker { marker: ReplayMarkerKind::FdirAction, .. }))
+        .collect();
+    assert!(!fdir_markers.is_empty(), "FDIR action must emit ReplayMarkerKind::FdirAction into .cslrep");
+
+    // 3. Measure p50 / p95 / p99 CPU budget (< 1.0 ms = 1000 us) for 200 Hz & 1000x warp
+    for cid in ["nova_c", "nova_c_yocto", "apollo_lm_block2", "_test_probe"] {
+        let mut h = load_hw(cid);
+        let mut t200 = Vec::with_capacity(500);
+        for _ in 0..500 {
+            h.step(0.005, &inp);
+            t200.push(h.last_step_us_total);
+        }
+        t200.sort_by(|a, b| a.total_cmp(b));
+        let p50 = t200[t200.len() / 2];
+        let p95 = t200[(t200.len() * 95) / 100];
+        let p99 = t200[(t200.len() * 99) / 100];
+        eprintln!("[CPU 200Hz {cid}] p50={p50:.2}us p95={p95:.2}us p99={p99:.2}us");
+        assert!(p95 < 1000.0, "{cid} 200Hz p95={p95:.2}us >= 1000us");
+    }
+}
+
+#[test]
+fn phase13_stage2_yocto_vbus_v2_hil_rail_gating_microswitch_and_i2c_recovery() {
+    use std::time::{Duration, Instant};
+    use fc_yocto::YoctoQemuBridge;
+
+    let pkg = CraftPackage::load_from_dir(&crafts_root().join("nova_c_yocto"))
+        .expect("load nova_c_yocto");
+    let mut hw = HardwareGraphState::compile(&pkg.hardware);
+    let inp = HardwareStepInput::default();
+    hw.step(0.005, &inp);
+
+    let bridge = YoctoQemuBridge::start("nova-c-fcc", None).expect("start loopback bridge");
+    let manifest = build_peripheral_manifest("nova_c_yocto", &pkg.hardware, &hw);
+    assert!(bridge.try_send_manifest(manifest));
+    bridge.flush_wait(Duration::from_millis(500));
+
+    let snap0 = bridge.snapshot();
+    assert!(
+        snap0.vbus_backend_label.contains("YOCTO-COMPAT"),
+        "loopback must be transparently badged YOCTO-COMPAT, got {}",
+        snap0.vbus_backend_label
+    );
+    let boot_count_initial = snap0.boot_count.max(1);
+
+    // (a) Cutting rail_12v_act keeps Linux (rail_3v3_fcc) running while tvc_pitch times out
+    let r12 = hw.power.rail_ids.iter().position(|x| x == "rail_12v_act").unwrap();
+    let r3v3 = hw.power.rail_ids.iter().position(|x| x == "rail_3v3_fcc").unwrap();
+    hw.inject_fault(&PinFaultCommand::by_index(
+        HardwareTargetKind::PowerRail,
+        r12,
+        PinFaultKind::ShortToGnd,
+    ));
+    hw.step(0.005, &inp);
+    assert!(!hw.power.rail_pgood[r12], "rail_12v_act must lose PGOOD");
+    assert!(hw.power.rail_pgood[r3v3], "rail_3v3_fcc must remain PGOOD when rail_12v_act fails");
+
+    let (iio, gpio, pwm, buses) = pack_v2_frames(&hw);
+    assert!(bridge.try_send_v2_peripherals(iio, gpio, pwm, buses));
+    bridge.flush_wait(Duration::from_millis(500));
+    let snap_a = bridge.snapshot();
+    assert!(snap_a.boot_complete, "Linux guest must remain alive when only rail_12v_act is cut");
+    assert_eq!(snap_a.boot_count, boot_count_initial, "Linux must NOT reboot when rail_12v_act is cut");
+    assert!(
+        snap_a.timed_out_actuators.iter().any(|id| id == "tvc_pitch"),
+        "tvc_pitch must time out on bus when rail_12v_act is cut; got {:?}",
+        snap_a.timed_out_actuators
+    );
+
+    // Restore rail_12v_act
+    hw.inject_fault(&PinFaultCommand::by_index(
+        HardwareTargetKind::PowerRail,
+        r12,
+        PinFaultKind::Repair,
+    ));
+    hw.step(0.005, &inp);
+
+    // (b) Injecting lv_lox_main microswitch lie is observed differently on cmd vs gpio readback inside fswd
+    let lv = hw.valves.valve_ids.iter().position(|x| x == "lv_lox_main").unwrap();
+    hw.valves.valve_cmd_open[lv] = 1.0;
+    hw.step(0.005, &inp);
+    hw.inject_fault(&PinFaultCommand::by_index(
+        HardwareTargetKind::Valve,
+        lv,
+        PinFaultKind::ValveMicroswitchLie { forced_open: false },
+    ));
+    hw.step(0.005, &inp);
+    let (iio_b, gpio_b, pwm_b, buses_b) = pack_v2_frames(&hw);
+    assert!(bridge.try_send_v2_peripherals(iio_b, gpio_b, pwm_b, buses_b));
+    bridge.flush_wait(Duration::from_millis(500));
+    let snap_b = bridge.snapshot();
+    assert!(
+        snap_b.valve_mismatches.iter().any(|id| id == "lv_lox_main"),
+        "cislunar-fswd must detect lv_lox_main cmd vs gpio microswitch mismatch; got {:?}",
+        snap_b.valve_mismatches
+    );
+    // Verify fswctl gpio console command shows cmd=OPEN vs gpio_sw=CLOSED [MISMATCH]
+    bridge.send_console_command("fswctl gpio");
+    bridge.flush_wait(Duration::from_millis(500));
+    let gpio_out = bridge.snapshot().console_lines.join("\n");
+    assert!(
+        gpio_out.contains("lv_lox_main_sw cmd=OPEN gpio_sw=CLOSED [MISMATCH]"),
+        "fswctl gpio must distinguish cmd vs microswitch readback; got:\n{gpio_out}"
+    );
+
+    // (c) I2C stuck-SDA recovery executes via cislunar-fswd over vbus-proto v2
+    let i2c_idx = hw.buses.ids.iter().position(|x| x == "i2c_housekeeping").unwrap();
+    hw.inject_fault(&PinFaultCommand::by_index(
+        HardwareTargetKind::Bus,
+        i2c_idx,
+        PinFaultKind::I2cStuckSda,
+    ));
+    assert!(hw.buses.i2c_sda_stuck[i2c_idx]);
+    let (iio_c, gpio_c, pwm_c, buses_c) = pack_v2_frames(&hw);
+    assert!(bridge.try_send_v2_peripherals(iio_c, gpio_c, pwm_c, buses_c));
+    bridge.flush_wait(Duration::from_millis(500));
+    let cmds = bridge.drain_peripheral_cmds();
+    assert!(
+        cmds.iter().any(|c| matches!(c, fc_yocto::VBusPeripheralCmd::BusI2cNineClockRecover { bus_idx } if *bus_idx as usize == i2c_idx)),
+        "cislunar-fswd must emit BusI2cNineClockRecover over vbus-proto v2; got {cmds:?}"
+    );
+    for c in cmds {
+        apply_v2_command(&mut hw, c);
+    }
+    assert!(
+        !hw.buses.i2c_sda_stuck[i2c_idx],
+        "applying v2 BusI2cNineClockRecover must clear stuck I2C SDA on host"
+    );
+
+    // (d) Zero frame-time stall from non-blocking IPC (host step + try_send p95 < 1.0 ms)
+    let mut step_us = Vec::with_capacity(100);
+    for _ in 0..100 {
+        let t0 = Instant::now();
+        hw.step(0.005, &inp);
+        let (ii, gp, pw, bu) = pack_v2_frames(&hw);
+        let _ = bridge.try_send_v2_peripherals(ii, gp, pw, bu);
+        step_us.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+    step_us.sort_by(|a, b| a.total_cmp(b));
+    let p95 = step_us[(step_us.len() * 95) / 100];
+    assert!(p95 < 1000.0, "non-blocking v2 IPC + host SoA p95={p95:.1}us >= 1000us");
+}

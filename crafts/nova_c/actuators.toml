@@ -2,6 +2,7 @@ schema_version = 1
 
 [[actuators]]
 id = "tvc_pitch"
+rail_id = "rail_12v_act"
 kind = "tvc_ema"
 k_e_v_s_rad = 0.085
 k_t_nm_a = 0.085
@@ -28,6 +29,7 @@ thermal_node = "vr900_chamber"
 
 [[actuators]]
 id = "tvc_yaw"
+rail_id = "rail_12v_act"
 kind = "tvc_ema"
 k_e_v_s_rad = 0.085
 k_t_nm_a = 0.085

@@ -91,3 +91,27 @@ nominal_val = 2.5
 shield_factor = 0.80
 source_id = "fcc_a"
 sink_id = "tvc_pitch"
+
+[[connectors]]
+id = "j1_main_28v"
+harness_id = "harn_main_28v"
+pin_count = 12
+contact_r_mohm = 5.0
+fretting_g_thresh = 2.5
+thermal_node = "battery_pack"
+
+[[connectors]]
+id = "j2_tvc_pwr"
+harness_id = "harn_tvc_pwr"
+pin_count = 19
+contact_r_mohm = 8.0
+fretting_g_thresh = 2.0
+thermal_node = "vr900_chamber"
+
+[[connectors]]
+id = "j3_avn_bus"
+harness_id = "harn_avn_bus"
+pin_count = 37
+contact_r_mohm = 10.0
+fretting_g_thresh = 3.0
+thermal_node = "avionics_bay"

@@ -11,13 +11,20 @@
 pub mod bridge;
 pub mod fswd;
 pub mod protocol;
+pub mod vbus_devd;
 
 pub use bridge::{discover_local_yocto_image, LocalYoctoImageDiscovery, YoctoBridgeSnapshot, YoctoQemuBridge, YoctoTransportMode};
 pub use fswd::{FswDaemon, FswSituationRule};
 pub use protocol::{
     decode_frame, encode_frame, ieee_crc32, inject_bitflip, FrameError, MsgKind, VBusActuatorCmd,
-    VBusFrame, VBusPowerRail, VBusSensorFrame, VBUS_MAGIC, VBUS_VERSION,
+    VBusBusDesc, VBusBusStatus, VBusBusStatusFrame, VBusFrame, VBusGpioPowerFrame, VBusIioDesc,
+    VBusIioFrame, VBusIioSample, VBusPeripheralCmd, VBusPeripheralManifest, VBusPowerRail,
+    VBusPwmDesc, VBusPwmFrame, VBusPwmState, VBusPyroDesc, VBusRailDesc, VBusSensorFrame,
+    VBusSspcDesc, VBusValveDesc, BUS_PROTO_1553B, BUS_PROTO_CAN, BUS_PROTO_CAN_FD,
+    BUS_PROTO_ETH_TSN, BUS_PROTO_I2C, BUS_PROTO_RS422, BUS_PROTO_SPACEWIRE, BUS_PROTO_SPI,
+    VBUS_MAGIC, VBUS_VERSION, VBUS_VERSION_V1, VBUS_VERSION_V2,
 };
+pub use vbus_devd::VBusDevd;
 
 #[cfg(test)]
 mod tests {
