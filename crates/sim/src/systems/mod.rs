@@ -717,6 +717,16 @@ impl VehicleSystemsState {
     ) -> VehicleSystemsStepOutput {
         self.met_s += dt_s.max(0.0);
         self.last_jd_utc = inp.jd_utc;
+        self.sensors.decay_pyroshock(dt_s);
+        // ROLSES / leg hold-down frangibolt: rising edge of deploy injects IMU pyroshock.
+        for d in &self.avionics.deployables {
+            if (d.id.contains("rolses") || d.id.contains("leg_latch"))
+                && d.deploying
+                && d.deploy_progress < 0.05
+            {
+                self.sensors.inject_pyroshock(35.0);
+            }
+        }
         let preset = self.config.preset;
         let allow_cryo = !matches!(preset, RealismPreset::Simplified);
         let allow_prv = !matches!(preset, RealismPreset::Simplified);

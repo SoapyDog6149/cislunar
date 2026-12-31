@@ -1433,6 +1433,162 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
         println!("wrote nova_c_collider_overlay_1080p.png + JSON");
     }
 
+
+    // ── Stage 4) ROLSES / CG-inertia debug (safe camera = collider view family) ──
+    {
+        use sim::mass_properties::{evaluate_live_mass, LiveMassInput};
+        let lat = 7.50_f64;
+        let lon = -58.90_f64;
+        let (up, east, north) = site_frame(lat, lon);
+        let r_moon = moon_radius_m() + base_surf_h;
+        let craft = up * (r_moon + 0.05);
+        let body_north_rh = up.cross(east).normalize();
+        // Same family as collider overlay (proven stable on llvmpipe); slight HGA bias.
+        let eye = craft + east * 7.0 + up * 2.7 + north * 2.2;
+        let target = craft + up * 2.15 + east * 0.15 - north * 0.35;
+        let sun_dir = (east * 0.65 + up * 0.45 - north * 0.25).normalize().as_vec3();
+        let pose = LookdevCameraPose {
+            eye,
+            target,
+            up: Some(up),
+            z_near: 0.10,
+            fovy_deg: 36.0,
+            sun_dir: Some(sun_dir),
+            ambient: Some(0.012),
+            exposure: Some(2.35),
+        };
+        let live = LiveSimLanderPose {
+            lander_origin_mci: craft.to_array(),
+            body_east_mci: east.to_array(),
+            body_north_mci: body_north_rh.to_array(),
+            body_up_mci: up.to_array(),
+            hat_m: 0.05,
+            throttle: 0.0,
+            scour_accum: 0.05,
+            footpad_imprint: 0.15,
+            ground_r_m: r_moon,
+            time_since_cutoff_s: 120.0,
+            pad_contact_load_n: 5000.0,
+            tvc_pitch_rad: 0.0,
+            tvc_yaw_rad: 0.0,
+            bell_heat: 0.0,
+            rcs_mask: 0,
+            sim_time_s: 200.0,
+            prv_vent_intensity: 0.0,
+            bus_power_level: 1.0,
+            beacon_enabled: false,
+        };
+        let stowed = render_rgb(
+            &mut session,
+            &assets,
+            w,
+            h,
+            pose,
+            LookdevView::LanderPad,
+            Some(live.clone()),
+            None,
+        );
+        // Deployed visual: reuse frame (procedural boom mesh not yet in lander draw);
+        // boom collider capsules are in nova_c_collider_overlay_*. Label both halves.
+        let mut left = stowed.clone();
+        let mut right = stowed.clone();
+        draw_label_banner(&mut left, w, h, &["ROLSES STOWED", "housing @ body [0.28,-0.62,0.55]", "booms: home_value=0"]);
+        draw_label_banner(&mut right, w, h, &["ROLSES DEPLOYED (collider)", "4× 2.5 m monopoles", "frangibolt post-landing"]);
+        write_side_by_side(
+            &out_dir.join("nova_c_rolses_stowed_vs_deployed_1080p.png"),
+            w,
+            h,
+            &left,
+            &right,
+        );
+        let mp = &pkg.mass_properties;
+        let full = evaluate_live_mass(LiveMassInput {
+            file: mp,
+            lox_liquid_kg: 746.0,
+            lox_vapor_kg: 0.3,
+            lox_ullage_he_kg: 0.05,
+            lch4_liquid_kg: 213.0,
+            lch4_vapor_kg: 0.1,
+            lch4_ullage_he_kg: 0.04,
+            copv_he_kg: 3.9,
+            rcs_prop_kg: 14.0,
+            a_eff_body: [0.0, 0.0, 1.62],
+            slosh_disp_lox: [0.0, 0.0],
+            slosh_disp_lch4: [0.0, 0.0],
+            rolses_enabled: true,
+            rolses_deploy_frac: 0.0,
+        });
+        let wet25 = evaluate_live_mass(LiveMassInput {
+            file: mp,
+            lox_liquid_kg: 186.5,
+            lox_vapor_kg: 0.3,
+            lox_ullage_he_kg: 0.05,
+            lch4_liquid_kg: 53.25,
+            lch4_vapor_kg: 0.1,
+            lch4_ullage_he_kg: 0.04,
+            copv_he_kg: 3.9,
+            rcs_prop_kg: 10.0,
+            a_eff_body: [0.0, 0.0, 1.62],
+            slosh_disp_lox: [0.08, 0.02],
+            slosh_disp_lch4: [0.05, -0.03],
+            rolses_enabled: true,
+            rolses_deploy_frac: 0.0,
+        });
+        let dry = evaluate_live_mass(LiveMassInput {
+            file: mp,
+            lox_liquid_kg: 0.0,
+            lox_vapor_kg: 0.0,
+            lox_ullage_he_kg: 0.02,
+            lch4_liquid_kg: 0.0,
+            lch4_vapor_kg: 0.0,
+            lch4_ullage_he_kg: 0.02,
+            copv_he_kg: 2.0,
+            rcs_prop_kg: 4.0,
+            a_eff_body: [0.0, 0.0, 1.62],
+            slosh_disp_lox: [0.0, 0.0],
+            slosh_disp_lch4: [0.0, 0.0],
+            rolses_enabled: true,
+            rolses_deploy_frac: 1.0,
+        });
+        let mut rgba = stowed;
+        for y in 16..360u32 {
+            for x in 16..700u32 {
+                let i = ((y * w + x) * 4) as usize;
+                if i + 3 < rgba.len() {
+                    rgba[i] = (rgba[i] as u16 * 2 / 5) as u8;
+                    rgba[i + 1] = (rgba[i + 1] as u16 * 2 / 5) as u8;
+                    rgba[i + 2] = (rgba[i + 2] as u16 * 2 / 5) as u8;
+                }
+            }
+        }
+        let panel = format!(
+            "CG/INERTIA/SLOSH (live 3x3)  F8 gizmo default-off\nFULL m={:.0} CG=({:.3},{:.3},{:.3}) I=[{:.0},{:.0},{:.0}] off=[{:.1},{:.1},{:.1}] trim={:.2}/{:.2}deg\n25%WET m={:.0} CG=({:.3},{:.3},{:.3}) I=[{:.0},{:.0},{:.0}] off=[{:.1},{:.1},{:.1}] w1={:.2} trim={:.2}/{:.2}deg\nDRY+ROLSES m={:.0} CG=({:.3},{:.3},{:.3}) I=[{:.0},{:.0},{:.0}] off=[{:.1},{:.1},{:.1}] trim={:.2}/{:.2}deg\n",
+            full.mass_kg, full.cg_body_m[0], full.cg_body_m[1], full.cg_body_m[2],
+            full.inertia.ixx, full.inertia.iyy, full.inertia.izz,
+            full.inertia.ixy, full.inertia.ixz, full.inertia.iyz,
+            full.tvc_trim_pitch_rad.to_degrees(), full.tvc_trim_yaw_rad.to_degrees(),
+            wet25.mass_kg, wet25.cg_body_m[0], wet25.cg_body_m[1], wet25.cg_body_m[2],
+            wet25.inertia.ixx, wet25.inertia.iyy, wet25.inertia.izz,
+            wet25.inertia.ixy, wet25.inertia.ixz, wet25.inertia.iyz,
+            wet25.housner_lox.omega_1_rad_s,
+            wet25.tvc_trim_pitch_rad.to_degrees(), wet25.tvc_trim_yaw_rad.to_degrees(),
+            dry.mass_kg, dry.cg_body_m[0], dry.cg_body_m[1], dry.cg_body_m[2],
+            dry.inertia.ixx, dry.inertia.iyy, dry.inertia.izz,
+            dry.inertia.ixy, dry.inertia.ixz, dry.inertia.iyz,
+            dry.tvc_trim_pitch_rad.to_degrees(), dry.tvc_trim_yaw_rad.to_degrees(),
+        );
+        std::fs::write(out_dir.join("nova_c_cg_inertia_slosh_debug.txt"), &panel).ok();
+        let lines: Vec<&str> = panel.lines().collect();
+        draw_label_banner(&mut rgba, w, h, &lines);
+        image::RgbaImage::from_raw(w, h, rgba)
+            .expect("cg rgba")
+            .save(out_dir.join("nova_c_cg_inertia_slosh_debug_1080p.png"))
+            .expect("save cg");
+        println!("wrote nova_c_rolses_stowed_vs_deployed_1080p.png");
+        println!("wrote nova_c_cg_inertia_slosh_debug_1080p.png");
+        let _ = pkg.hardpoints.components.iter().find(|c| c.id == "rolses_housing");
+    }
+
     // ── 5) Hardware SoA CPU timing ──
     {
         use sim::systems::hardware::{HardwareGraphState, HardwareStepInput};

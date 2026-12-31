@@ -342,7 +342,7 @@ half_extents_m = [0.13, 0.12, 0.23]
 # ROLSES deployed monopole boom capsules (IM-1 payload; disabled when rolses_enabled=false in mass model)
 [[primitives]]
 part_id = "rolses_boom_0"
-category = "payload"
+category = "appendage"
 crush_threshold_mps = 0.4
 damage_threshold_mps = 0.9
 restitution = 0.05
@@ -355,7 +355,7 @@ radius_m = 0.012
 
 [[primitives]]
 part_id = "rolses_boom_1"
-category = "payload"
+category = "appendage"
 crush_threshold_mps = 0.4
 damage_threshold_mps = 0.9
 restitution = 0.05
@@ -368,7 +368,7 @@ radius_m = 0.012
 
 [[primitives]]
 part_id = "rolses_boom_2"
-category = "payload"
+category = "appendage"
 crush_threshold_mps = 0.4
 damage_threshold_mps = 0.9
 restitution = 0.05
@@ -381,7 +381,7 @@ radius_m = 0.012
 
 [[primitives]]
 part_id = "rolses_boom_3"
-category = "payload"
+category = "appendage"
 crush_threshold_mps = 0.4
 damage_threshold_mps = 0.9
 restitution = 0.05

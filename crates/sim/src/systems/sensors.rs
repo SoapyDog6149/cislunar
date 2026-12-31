@@ -24,6 +24,11 @@ pub struct ImuState {
     pub pos_body_m: [f64; 3],
     #[serde(default)]
     pub lever_arm_accel_body_m_s2: [f64; 3],
+    /// Instantaneous pyroshock ring-down residual (g) after hold-down fire.
+    #[serde(default)]
+    pub pyroshock_g: f64,
+    #[serde(default)]
+    pub coning_sculling_accum_rad: f64,
 }
 
 fn default_imu_pos() -> [f64; 3] {
@@ -127,6 +132,8 @@ impl Default for SensorsState {
                 gyro_bias_deg_h: 0.015,
                 pos_body_m: default_imu_pos(),
                 lever_arm_accel_body_m_s2: [0.0; 3],
+                pyroshock_g: 0.0,
+                coning_sculling_accum_rad: 0.0,
             },
             star_tracker: StarTrackerState {
                 powered: true,
@@ -535,4 +542,22 @@ fn quat_rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
         v[1] + q[0] * t[1] + (q[3] * t[0] - q[1] * t[2]),
         v[2] + q[0] * t[2] + (q[1] * t[1] - q[2] * t[0]),
     ]
+}
+
+impl SensorsState {
+    /// Brief high-g damped pyroshock into IMU (leg / ROLSES hold-down frangibolt).
+    pub fn inject_pyroshock(&mut self, peak_g: f64) {
+        self.imu.pyroshock_g = self.imu.pyroshock_g.max(peak_g.max(0.0));
+    }
+
+    pub fn decay_pyroshock(&mut self, dt_s: f64) {
+        if dt_s <= 0.0 {
+            return;
+        }
+        let damp = (-dt_s * 25.0).exp();
+        self.imu.pyroshock_g *= damp;
+        if self.imu.pyroshock_g < 0.05 {
+            self.imu.pyroshock_g = 0.0;
+        }
+    }
 }

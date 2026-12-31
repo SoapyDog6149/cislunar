@@ -8,6 +8,20 @@ accel_vrw_mps_sqrt_hr = 0.025
 quantization_rad_s = 0.000015
 temp_drift_ppm_k = 18.0
 lever_arm_body_m = [0.06, -0.05, 0.92]
+# Phase 13 Stage 4: coning/sculling quantization + mounting misalignment
+coning_sculling_eps = 1.5e-7
+mount_misalign_deg = [0.02, -0.015, 0.01]
+pyroshock_ring_hz = 180.0
+pyroshock_peak_g = 35.0
+
+[ndl_beams]
+# NASA NDL 3-beam optical head geometry (IM-1): Beam A ~80° off-nadir, B/C ~57.5°
+beam_a_off_nadir_deg = 80.0
+beam_b_off_nadir_deg = 57.5
+beam_c_off_nadir_deg = 57.5
+beam_b_azimuth_deg = 120.0
+beam_c_azimuth_deg = 240.0
+dust_dropout_alt_m = 30.0
 
 [range]
 lidar_noise_m_at_1km = 0.18
@@ -92,3 +106,9 @@ hot_pixel_frac = 0.0020
 dead_pixel_frac = 0.0008
 sun_bloom_keepout_deg = 18.0
 dust_backscatter_alt_m = 16.0
+
+[star_tracker]
+sun_exclusion_deg = 35.0
+earth_exclusion_deg = 25.0
+moon_limb_exclusion_deg = 20.0
+slew_smear_rate_deg_s = 0.8

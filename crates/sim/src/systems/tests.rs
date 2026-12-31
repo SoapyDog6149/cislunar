@@ -1541,3 +1541,40 @@ fn stage4_cold_charge_lockout_below_0c() {
     sys.eps.battery.update_electrical_model_dt(50.0, 0.005);
     assert!(sys.eps.battery.cold_charge_lockout);
 }
+
+
+#[test]
+fn stage4_print_live_mass_panel() {
+    let raw = include_str!("../../../../crafts/nova_c/mass_properties.toml");
+    let f: crate::mass_properties::MassPropertiesFile = toml::from_str(raw).unwrap();
+    for (label, lox, lch4, deploy, sx, sy) in [
+        ("FULL", 746.0, 213.0, 0.0, 0.0, 0.0),
+        ("WET25", 186.5, 53.25, 0.0, 0.08, 0.02),
+        ("DRY", 0.0, 0.0, 1.0, 0.0, 0.0),
+    ] {
+        let o = crate::mass_properties::evaluate_live_mass(crate::mass_properties::LiveMassInput {
+            file: &f,
+            lox_liquid_kg: lox,
+            lox_vapor_kg: 0.3,
+            lox_ullage_he_kg: 0.05,
+            lch4_liquid_kg: lch4,
+            lch4_vapor_kg: 0.1,
+            lch4_ullage_he_kg: 0.04,
+            copv_he_kg: 3.9,
+            rcs_prop_kg: 14.0,
+            a_eff_body: [0.0, 0.0, 1.62],
+            slosh_disp_lox: [sx, sy],
+            slosh_disp_lch4: [sx * 0.6, -sy],
+            rolses_enabled: true,
+            rolses_deploy_frac: deploy,
+        });
+        println!(
+            "PANEL {label} m={:.1} cg=({:.4},{:.4},{:.4}) I=[{:.1},{:.1},{:.1}] off=[{:.2},{:.2},{:.2}] trim_deg={:.3}/{:.3} w1={:.3}",
+            o.mass_kg, o.cg_body_m[0], o.cg_body_m[1], o.cg_body_m[2],
+            o.inertia.ixx, o.inertia.iyy, o.inertia.izz,
+            o.inertia.ixy, o.inertia.ixz, o.inertia.iyz,
+            o.tvc_trim_pitch_rad.to_degrees(), o.tvc_trim_yaw_rad.to_degrees(),
+            o.housner_lox.omega_1_rad_s
+        );
+    }
+}
