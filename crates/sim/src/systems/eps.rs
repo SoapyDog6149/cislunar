@@ -904,6 +904,7 @@ impl EpsState {
         self.net_w = net_w;
         let cap_wh = self.battery.effective_capacity_wh().max(1.0);
 
+        self.battery.cold_charge_lockout = self.battery.temp_k < 273.15;
         if dt_s > 0.0 {
             let max_chg_w = cap_wh * self.battery.max_charge_c;
             let max_dis_w = cap_wh * self.battery.max_discharge_c;
@@ -920,7 +921,12 @@ impl EpsState {
 
             let new_wh = (self.battery.soc * cap_wh + d_wh).clamp(0.0, cap_wh);
             d_wh = new_wh - self.battery.soc * cap_wh;
-            if d_wh < 0.0 {
+            if d_wh > 0.0 && self.battery.temp_k < 273.15 {
+                // Charging below 0 C triggers lithium-plating degradation in BMS solver
+                self.battery.plating_degradation_count =
+                    self.battery.plating_degradation_count.saturating_add(1);
+                self.battery.equivalent_cycles += 0.25;
+            } else if d_wh < 0.0 {
                 self.battery.equivalent_cycles += (-d_wh) / cap_wh;
             }
             self.battery.soc = (new_wh / cap_wh).clamp(0.0, 1.0);

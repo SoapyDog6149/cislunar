@@ -706,11 +706,26 @@ mod tests {
             slosh_disp_lox: [0.0, 0.0],
             slosh_disp_lch4: [0.0, 0.0],
         });
+        // Exact analytical first-moment dCG_z for draining lower LOX (746 -> 100 kg) & upper LCH4 (213 -> 200 kg)
+        let lox_t = f.tanks.iter().find(|t| t.resource == "lox").unwrap();
+        let lch4_t = f.tanks.iter().find(|t| t.resource == "lch4").unwrap();
+        let a_eff = [0.0, 0.0, 1.62];
+        let z_lox_full = liquid_cg_body(lox_t, 746.0, a_eff)[2];
+        let z_lch4_full = liquid_cg_body(lch4_t, 213.0, a_eff)[2];
+        let z_lox_asym = liquid_cg_body(lox_t, 100.0, a_eff)[2];
+        let z_lch4_asym = liquid_cg_body(lch4_t, 200.0, a_eff)[2];
+        let m_fixed = full.mass_kg - 746.0 - 213.0;
+        let mz_fixed = full.mass_kg * full.cg_body_m[2] - 746.0 * z_lox_full - 213.0 * z_lch4_full;
+        let expected_z_asym = (mz_fixed + 100.0 * z_lox_asym + 200.0 * z_lch4_asym) / (m_fixed + 100.0 + 200.0);
+        let expected_dz = expected_z_asym - full.cg_body_m[2];
+        let actual_dz = asym.cg_body_m[2] - full.cg_body_m[2];
         assert!(
-            (full.cg_body_m[2] - asym.cg_body_m[2]).abs() > 0.03,
-            "asymmetric LOX/LCH4 drain must shift CG Z (stacked hex-core tanks): full={:?} asym={:?}",
-            full.cg_body_m,
-            asym.cg_body_m
+            expected_dz > 0.04,
+            "expected substantial upward CG_z shift on lower-LOX drain, got expected_dz={expected_dz:.6}"
+        );
+        assert!(
+            (actual_dz - expected_dz).abs() <= 0.005,
+            "actual dCG_z ({actual_dz:.6} m) must match analytical expected ({expected_dz:.6} m) within 5 mm"
         );
         assert!(
             asym.inertia.ixy.abs() + asym.inertia.ixz.abs() + asym.inertia.iyz.abs() > 1e-3,

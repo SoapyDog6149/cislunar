@@ -1542,3 +1542,67 @@ fn stage4_print_live_mass_panel() {
         );
     }
 }
+
+#[test]
+fn stage4j_bms_cold_soak_charge_increments_plating_through_vbus_fswd() {
+    use fc_yocto::{
+        fswd::FswDaemon,
+        protocol::{decode_frame, encode_frame, MsgKind, VBusFrame, VBusStage4TelemFrame},
+    };
+    let raw = include_str!("../../../../crafts/nova_c/mass_properties.toml");
+    let mp: crate::mass_properties::MassPropertiesFile = toml::from_str(raw).unwrap();
+    let mut cfg = VehicleSystemsConfig::default();
+    // Standard preset allows charging current below 0 C so cold-soak lithium plating actually occurs
+    cfg.preset = RealismPreset::Standard;
+    cfg.mass_properties_file = mp;
+    let mut sys = VehicleSystemsState::new(cfg);
+    sys.recompute_mass_ledger();
+
+    // Force cold-soak (< 0 C) on thermal battery node & pack, partial SoC so solar surplus charges
+    for n in &mut sys.thermal.nodes {
+        n.temp_k = 266.0;
+    }
+    sys.eps.battery.temp_k = 266.0;
+    sys.eps.battery.soc = 0.60;
+
+    // Shed non-essential loads so solar array generates clean charging surplus (net_w > 0)
+    for br in [PowerBranchId::Heaters, PowerBranchId::Payload, PowerBranchId::Cryocooler] {
+        if let Some(b) = sys.eps.breakers.get_mut(&br) { b.closed = false; }
+    }
+    let r = MOON_RADIUS_M + 100_000.0;
+    // Sun aligned with tilted +20 deg top solar array normal [0, -0.342, 0.940] for peak positive net_w
+    let mut inp = base_input(DEFAULT_EPOCH_JD_UTC, [0.0, 0.0, r], [0.0, -0.342, 0.940]);
+    inp.quat_body_to_mci = [1.0, 0.0, 0.0, 0.0];
+    let _ = sys.step(1.0, &inp);
+
+    assert!(
+        sys.eps.battery.plating_degradation_count > 0,
+        "expected BMS cold-soak charge to increment plating_degradation_count, got {} (net_w={}, temp_k={})",
+        sys.eps.battery.plating_degradation_count,
+        sys.eps.net_w,
+        sys.eps.battery.temp_k
+    );
+    assert_eq!(sys.stage4_telem.bms_plating_events, sys.eps.battery.plating_degradation_count);
+    assert!(sys.stage4_telem.bms_charge_inhibit, "cold_charge_lockout flag must reflect T < 273.15 K");
+
+    // Encode live Stage4TelemState -> VBusStage4TelemFrame -> wire -> FswDaemon -> fswctl stage4
+    let frame = sys.stage4_telem.to_vbus_frame();
+    let wire = VBusFrame {
+        kind: MsgKind::Stage4TelemFrame,
+        seq: 42,
+        timestamp_ms: 1000,
+        payload: frame.to_bytes(),
+    };
+    let bytes = encode_frame(&wire).expect("encode");
+    let (decoded_wire, _) = decode_frame(&bytes).expect("decode wire");
+    assert_eq!(decoded_wire.kind, MsgKind::Stage4TelemFrame);
+    let decoded = VBusStage4TelemFrame::from_bytes(&decoded_wire.payload).expect("decode payload");
+    assert!(decoded.bms_plating_events > 0);
+
+    let mut daemon = FswDaemon::new("cislunar-fcc", false);
+    daemon.on_stage4_telem_frame(decoded.clone());
+    let cli = daemon.exec_console_command("fswctl stage4").join("\n");
+    let expected_tok = format!("bms_plating={}", decoded.bms_plating_events);
+    assert!(cli.contains(&expected_tok), "expected {expected_tok} in fswctl stage4 output:\n{cli}");
+    assert!(cli.contains("bms_inhibit=1"), "expected bms_inhibit=1 in fswctl stage4 output:\n{cli}");
+}

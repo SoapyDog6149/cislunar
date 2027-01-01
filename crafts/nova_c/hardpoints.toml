@@ -123,25 +123,25 @@ note = "Upper hex-core LCH4 tank (213.33 kg @ t=0); keeps z_cg(0)=+0.120 m."
 
 [[components]]
 id = "copv_he"
-name = "COPV He Pressurant Bottle"
+name = "COPV He Pressurant Bottle (+Y side lobe)"
 category = "copv"
 gltf_node = "internal"
-pos_body_m = [0.000, 0.031, 0.900]
-pick_radius_m = 0.24
-box_half_extents_m = [0.22, 0.22, 0.26]
+pos_body_m = [0.000, 0.780, 0.180]
+pick_radius_m = 0.26
+box_half_extents_m = [0.255, 0.255, 0.260]
 mass_kg = 14.0
 legacy_hardcoded_pos_body_m = [0.000, 0.000, 0.900]
-internal = true
-note = "Composite overwrapped pressure vessel (3.91 kg He)."
+internal = false
+note = "Aligned with collider.toml copv_lobe_stbd & mass_properties.toml copv_he (3.91 kg He). Gold-MLI side-lobe-as-COPV assignment is an unverified engineering assumption pending primary NASA/IM schematic."
 
 [[components]]
 id = "tank_rcs_he"
-name = "RCS Cold-Gas He Tank"
+name = "RCS Cold-Gas He Tank (-Y side lobe)"
 category = "tank"
 gltf_node = "internal"
-pos_body_m = [0.000, 0.031, 1.100]
-pick_radius_m = 0.28
-box_half_extents_m = [0.28, 0.28, 0.22]
+pos_body_m = [0.000, -0.720, 0.160]
+pick_radius_m = 0.26
+box_half_extents_m = [0.250, 0.250, 0.220]
 mass_kg = 19.0
 legacy_hardcoded_pos_body_m = [0.000, 0.000, 1.100]
 internal = true
