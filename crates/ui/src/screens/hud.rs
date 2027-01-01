@@ -874,7 +874,12 @@ pub fn show(
                 rect,
             );
             if hud.hmi.cw_drawer_open {
-                av_pos.y = av_pos.y.max(rect.top() + 292.0);
+                let min_y = if hud.hmi.cw_drawer_bottom_y > rect.top() + 120.0 {
+                    hud.hmi.cw_drawer_bottom_y + 6.0
+                } else {
+                    rect.top() + 292.0
+                };
+                av_pos.y = av_pos.y.max(min_y);
             }
             let av_rect = crate::avionics_schematic::draw_avionics_schematic_window(
                 ctx,
@@ -1958,7 +1963,7 @@ fn draw_rolling_altimeter(
         })
         .unwrap_or_else(|| sim::constants::MAIN_PROP_INITIAL_KG.max(usable_prop_kg));
     let dv_tot = compute_deltav_stats(max_prop_kg, 0.0, 0.0, 0.0).ideal_dv_mps.max(dv.ideal_dv_mps);
-    let left_col_w = 188.0_f32;
+    let left_col_w = 174.0_f32;
     let right_col_w = 236.0_f32;
     let left_x = (pos.x - left_col_w - 6.0).max(screen.left() + 8.0);
     let right_x = (pos.x + total_w + 6.0).min(screen.right() - right_col_w - 8.0);

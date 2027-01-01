@@ -48,7 +48,7 @@ pub struct AvionicsSchematicState {
 impl Default for AvionicsSchematicState {
     fn default() -> Self {
         Self {
-            zoom: 0.88,
+            zoom: 0.86,
             pan: Vec2::ZERO,
             selected: None,
             fault_drawer_open: true,
@@ -72,7 +72,7 @@ fn z_border() -> Color32 {
 
 fn rail_voltage_color(v_nom: f64) -> Color32 {
     if v_nom >= 20.0 {
-        Color32::from_rgb(236, 178, 76) // 28 V main bus (amber-gold)
+        Color32::from_rgb(132, 162, 194) // 28 V main bus (muted steel-blue; amber reserved for abnormal)
     } else if v_nom >= 9.0 {
         Color32::from_rgb(112, 194, 238) // 12 V rail (ice cyan)
     } else if v_nom >= 4.2 {
@@ -84,14 +84,14 @@ fn rail_voltage_color(v_nom: f64) -> Color32 {
 
 fn bus_proto_tag(p: BusProtocol) -> (&'static str, Color32) {
     match p {
-        BusProtocol::Can => ("CAN", Color32::from_rgb(112, 198, 240)),
-        BusProtocol::CanFd => ("CAN-FD", Color32::from_rgb(96, 214, 234)),
-        BusProtocol::MilStd1553B => ("1553B", Color32::from_rgb(238, 178, 84)),
+        BusProtocol::Can => ("CAN", Color32::from_rgb(108, 178, 214)),
+        BusProtocol::CanFd => ("CAN-FD", Color32::from_rgb(92, 194, 216)),
+        BusProtocol::MilStd1553B => ("1553B", Color32::from_rgb(136, 164, 190)),
         BusProtocol::SpaceWire => ("SpW", crate::theme::LABEL_WHITE),
         BusProtocol::EthernetTsn => ("TSN", crate::theme::ACT_CYAN),
-        BusProtocol::Spi => ("SPI", Color32::from_rgb(126, 212, 156)),
-        BusProtocol::I2c => ("I2C", Color32::from_rgb(228, 206, 108)),
-        BusProtocol::Rs422 => ("RS-422", Color32::from_rgb(214, 158, 126)),
+        BusProtocol::Spi => ("SPI", Color32::from_rgb(106, 184, 142)),
+        BusProtocol::I2c => ("I2C", Color32::from_rgb(112, 146, 182)),
+        BusProtocol::Rs422 => ("RS-422", Color32::from_rgb(122, 142, 163)),
     }
 }
 
@@ -202,11 +202,12 @@ fn build_schematic_layout(hw: &HardwareGraphState) -> (Vec<NodeBox>, Vec<(Pos2, 
     let mut nodes: Vec<NodeBox> = Vec::new();
     let mut edges: Vec<(Pos2, Pos2, Color32, bool)> = Vec::new();
 
-    let col_x = [14.0_f32, 168.0, 326.0, 484.0, 642.0];
+    let col_x = [14.0_f32, 166.0, 320.0, 474.0, 628.0];
     let node_w = 136.0_f32;
-    let node_h = 38.0_f32;
-    let gap_y = 5.0_f32;
-    let top_y = 22.0_f32;
+    let col4_w = 156.0_f32;
+    let node_h = 44.0_f32;
+    let gap_y = 4.0_f32;
+    let top_y = 18.0_f32;
 
     // Column 0: Power Rails + SSPCs
     let mut rail_rects: Vec<Rect> = Vec::new();
@@ -261,7 +262,7 @@ fn build_schematic_layout(hw: &HardwareGraphState) -> (Vec<NodeBox>, Vec<(Pos2, 
     }
     let mut sspc_rects: Vec<Rect> = Vec::new();
     for i in 0..hw.power.sspc_ids.len().min(4) {
-        let r = Rect::from_min_size(Pos2::new(col_x[0], y0), Vec2::new(node_w, 36.0));
+        let r = Rect::from_min_size(Pos2::new(col_x[0], y0), Vec2::new(node_w, 42.0));
         sspc_rects.push(r);
         let tripped = hw.power.sspc_tripped[i];
         let closed = hw.power.sspc_closed[i];
@@ -271,15 +272,19 @@ fn build_schematic_layout(hw: &HardwareGraphState) -> (Vec<NodeBox>, Vec<(Pos2, 
             index: i,
             id: hw.power.sspc_ids[i].clone(),
             title: short_id(&hw.power.sspc_ids[i], 15),
-            line1: format!("{cur:.2}A / {:.1}A", hw.power.sspc_i_rated_a[i]),
-            line2: if tripped { "I2t TRIP".into() } else if closed { "CLOSED".into() } else { "OPEN".into() },
-            badge: if tripped { Some(("TRIP", ACCENT_ERR)) } else { Some(("SSPC", ACCENT_OK)) },
-            accent: if tripped { ACCENT_ERR } else { ACCENT_ICE },
+            line1: if tripped {
+                format!("{cur:.2}A / {:.1}A · OPEN", hw.power.sspc_i_rated_a[i])
+            } else {
+                format!("{cur:.2}A / {:.1}A", hw.power.sspc_i_rated_a[i])
+            },
+            line2: if tripped { "I2t TRIP · LATCHED".into() } else if closed { "CLOSED".into() } else { "OPEN".into() },
+            badge: if tripped { Some(("TRIP", ACCENT_ERR)) } else if !closed { Some(("OPEN", ACCENT_WARN)) } else { Some(("SSPC", ACCENT_OK)) },
+            accent: if tripped { ACCENT_ERR } else if !closed { ACCENT_WARN } else { ACCENT_ICE },
             faulted: tripped,
             bar_frac: None,
             world_rect: r,
         });
-        y0 += 36.0 + gap_y;
+        y0 += 42.0 + gap_y;
     }
 
     // Column 1: Heterogeneous Buses
@@ -469,7 +474,7 @@ fn build_schematic_layout(hw: &HardwareGraphState) -> (Vec<NodeBox>, Vec<(Pos2, 
     // Column 4: RF/Pyro & Transducers
     let mut y4 = top_y;
     for i in 0..hw.rf_pyro.bank_ids.len().min(2) {
-        let r = Rect::from_min_size(Pos2::new(col_x[4], y4), Vec2::new(node_w, 38.0));
+        let r = Rect::from_min_size(Pos2::new(col_x[4], y4), Vec2::new(col4_w, node_h));
         let v = hw.rf_pyro.bank_v_cap_v[i];
         let e = hw.rf_pyro.bank_energy_j[i];
         let armed = hw.rf_pyro.bank_armed[i];
@@ -486,10 +491,10 @@ fn build_schematic_layout(hw: &HardwareGraphState) -> (Vec<NodeBox>, Vec<(Pos2, 
             bar_frac: None,
             world_rect: r,
         });
-        y4 += 38.0 + gap_y;
+        y4 += node_h + gap_y;
     }
     for i in 0..hw.rf_pyro.init_ids.len().min(2) {
-        let r = Rect::from_min_size(Pos2::new(col_x[4], y4), Vec2::new(node_w, 38.0));
+        let r = Rect::from_min_size(Pos2::new(col_x[4], y4), Vec2::new(col4_w, node_h));
         let cont = hw.rf_pyro.init_continuity[i];
         let faulted = matches!(cont, PyroContinuity::Open | PyroContinuity::Short);
         let ctag = if hw.rf_pyro.init_fired[i] {
@@ -515,10 +520,10 @@ fn build_schematic_layout(hw: &HardwareGraphState) -> (Vec<NodeBox>, Vec<(Pos2, 
             bar_frac: None,
             world_rect: r,
         });
-        y4 += 38.0 + gap_y;
+        y4 += node_h + gap_y;
     }
     for i in 0..hw.transducers.ids.len().min(5) {
-        let r = Rect::from_min_size(Pos2::new(col_x[4], y4), Vec2::new(node_w, 38.0));
+        let r = Rect::from_min_size(Pos2::new(col_x[4], y4), Vec2::new(col4_w, node_h));
         let faulted = hw.transducers.short_to_gnd[i] || hw.transducers.open_circuit[i] || hw.transducers.stale[i];
         let btag = if hw.transducers.short_to_gnd[i] {
             ("SHORT", ACCENT_ERR)
@@ -534,7 +539,7 @@ fn build_schematic_layout(hw: &HardwareGraphState) -> (Vec<NodeBox>, Vec<(Pos2, 
             index: i,
             id: hw.transducers.ids[i].clone(),
             title: short_id(&hw.transducers.ids[i], 14),
-            line1: format!("Val {:.2} · ADC {}", hw.transducers.routed_val[i], hw.transducers.adc_code[i]),
+            line1: format!("Val {:.1} · ADC {}", hw.transducers.routed_val[i], hw.transducers.adc_code[i]),
             line2: format!("dT +{:.2}K", hw.transducers.self_heat_dt_k[i]),
             badge: Some(btag),
             accent: if faulted { ACCENT_ERR } else { ACCENT_ICE },
@@ -547,7 +552,7 @@ fn build_schematic_layout(hw: &HardwareGraphState) -> (Vec<NodeBox>, Vec<(Pos2, 
             let (_, pcol) = bus_proto_tag(hw.buses.protocol[bidx as usize]);
             edges.push((bus_rects[bidx as usize].right_center(), r.left_center(), pcol, true));
         }
-        y4 += 38.0 + gap_y;
+        y4 += node_h + gap_y;
     }
 
     (nodes, edges)
@@ -651,15 +656,16 @@ pub fn draw_avionics_schematic_window(
                                 state.zoom = (state.zoom + 0.12).clamp(0.55, 2.0);
                             }
                             if mini_btn(ui, "Reset", false, 44.0, 17.0, opacity).clicked() {
-                                state.zoom = 0.88;
+                                state.zoom = 0.86;
                                 state.pan = Vec2::ZERO;
                             }
                             ui.separator();
                             let pg_ok = hw.power.rail_pgood.iter().filter(|&&x| x).count();
                             let bus_ok = hw.buses.bus_healthy.iter().filter(|&&x| x).count();
                             let rail_faults = hw.power.rail_ids.len().saturating_sub(pg_ok);
+                            let sspc_faults = hw.power.sspc_tripped.iter().filter(|&&t| t).count();
                             let bus_faults = hw.buses.ids.len().saturating_sub(bus_ok);
-                            let anom = (hw.anomaly_queue.len as usize).max(rail_faults + bus_faults);
+                            let anom = (hw.anomaly_queue.len as usize).max(rail_faults + sspc_faults + bus_faults);
                             ui.label(
                                 egui::RichText::new(format!(
                                     "Rails PGOOD {pg_ok}/{}  ·  Buses OK {bus_ok}/{}  ·  Anom {anom}  ·  CPU {:.1} us",
@@ -679,7 +685,7 @@ pub fn draw_avionics_schematic_window(
                     });
 
                     // Interactive Schematic Canvas
-                    let canvas_h = 244.0_f32.min((screen.height() - 330.0).max(180.0));
+                    let canvas_h = 262.0_f32.min((screen.height() - 310.0).max(180.0));
                     let (canvas_rect, canvas_resp) = ui.allocate_exact_size(Vec2::new(win_w, canvas_h), Sense::click_and_drag());
                     if canvas_resp.dragged() {
                         state.pan += canvas_resp.drag_delta();
@@ -723,14 +729,14 @@ pub fn draw_avionics_schematic_window(
                     // Column headers
                     let col_headers = [
                         (14.0, "POWER RAILS / SSPC"),
-                        (168.0, "VIRTUAL BUSES"),
-                        (326.0, "ACTUATORS / DRV"),
-                        (484.0, "VALVES / FLUID"),
-                        (642.0, "RF / PYRO / XDCR"),
+                        (166.0, "VIRTUAL BUSES"),
+                        (320.0, "ACTUATORS / DRV"),
+                        (474.0, "VALVES / FLUID"),
+                        (628.0, "RF / PYRO / XDCR"),
                     ];
                     for (cx, label) in col_headers {
                         painter.text(
-                            to_screen(Pos2::new(cx, 12.0)),
+                            to_screen(Pos2::new(cx, 9.5)),
                             Align2::LEFT_CENTER,
                             label,
                             FontId::monospace((8.8 * state.zoom).clamp(7.5, 13.0)),
@@ -816,14 +822,14 @@ pub fn draw_avionics_schematic_window(
                             );
                         }
                         painter.text(
-                            Pos2::new(sr.left() + 6.0 * state.zoom, sr.top() + 20.5 * state.zoom),
+                            Pos2::new(sr.left() + 6.0 * state.zoom, sr.top() + 19.5 * state.zoom),
                             Align2::LEFT_CENTER,
                             &node.line1,
                             FontId::monospace(fs_sub),
                             TEXT_MID,
                         );
                         painter.text(
-                            Pos2::new(sr.left() + 6.0 * state.zoom, sr.top() + 30.5 * state.zoom),
+                            Pos2::new(sr.left() + 6.0 * state.zoom, sr.top() + 30.0 * state.zoom),
                             Align2::LEFT_CENTER,
                             &node.line2,
                             FontId::monospace(fs_sub),
@@ -868,7 +874,7 @@ pub fn draw_avionics_schematic_window(
                     Frame::new().inner_margin(Margin::symmetric(6, 3)).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new("RAILS: 28V[AMB] 12V[CYN] 5V[GRN] 3.3V[NEU]  |  DRAG PAN  SCROLL ZOOM  CLICK NODE INSPECT")
+                                egui::RichText::new("RAILS: 28V[STL] 12V[CYN] 5V[GRN] 3.3V[NEU]  |  DRAG PAN  SCROLL ZOOM  CLICK NODE INSPECT")
                                     .monospace()
                                     .size(9.0)
                                     .color(TEXT_DIM),
@@ -1276,7 +1282,7 @@ fn draw_power_radiation_fdir_strip(
                 .inner_margin(Margin::symmetric(5, 3))
                 .show(ui, |ui| {
             egui::ScrollArea::vertical()
-                .max_height(126.0)
+                .max_height(68.0)
                 .show(ui, |ui| {
                     for i in 0..hw.fdir.ids.len() {
                         ui.horizontal(|ui| {

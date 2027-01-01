@@ -389,9 +389,19 @@ fn main() {
             r12_idx,
             PinFaultKind::ShortToGnd,
         ));
-        let _ = sys
-            .hardware
-            .step(0.005, &sim::systems::hardware::HardwareStepInput::default());
+        // Also trip sspc_tvc I2t curve so C&W [WARN] SSPC I2T TRIP and Bus schematic sspc_tvc TRIP/OPEN reconcile 1:1.
+        if let Some(tvc_idx) = sys.hardware.power.sspc_ids.iter().position(|x| x == "sspc_tvc") {
+            let _ = sys.inject_hardware_fault(&PinFaultCommand::by_index(
+                HardwareTargetKind::Sspc,
+                tvc_idx,
+                PinFaultKind::ShortToGnd,
+            ));
+        }
+        for _ in 0..30 {
+            let _ = sys
+                .hardware
+                .step(0.005, &sim::systems::hardware::HardwareStepInput::default());
+        }
         sys.eps.battery.temp_k = 266.0;
         sys.eps.battery.cold_charge_lockout = true;
         sys.eps.battery.plating_degradation_count = 3;

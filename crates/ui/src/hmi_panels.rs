@@ -36,6 +36,7 @@ pub struct HmiHudState {
     pub trends: TelemetryTrends,
     pub guards: HazardGuardBank,
     pub cw_drawer_open: bool,
+    pub cw_drawer_bottom_y: f32,
     pub cw_tab: CwDrawerTab,
     pub proc_manual_done: [bool; 5],
 }
@@ -47,6 +48,7 @@ impl Default for HmiHudState {
             trends: TelemetryTrends::default(),
             guards: HazardGuardBank::default(),
             cw_drawer_open: false,
+            cw_drawer_bottom_y: 0.0,
             cw_tab: CwDrawerTab::Alerts,
             proc_manual_done: [false; 5],
         }
@@ -135,13 +137,19 @@ pub fn update_hmi_telemetry_and_alerts(flight: &LiveFlightSession, hmi: &mut Hmi
         );
     }
 
-    if hw.power.sspc_tripped.iter().any(|&t| t) {
+    if let Some(sspc_i) = hw.power.sspc_tripped.iter().position(|&t| t) {
+        let sspc_subsys: &'static str = match hw.power.sspc_ids.get(sspc_i).map(String::as_str) {
+            Some("sspc_tvc") => "SSPC_TVC",
+            Some("sspc_rcs") => "SSPC_RCS",
+            Some("sspc_rf") => "SSPC_RF",
+            _ => "SSPC_BUS",
+        };
         hmi.alerts.assert_alert(
             "sspc_i2t_trip",
             AlertLevel::Warn,
             "ELEC",
             "SSPC I2T TRIP",
-            "SSPC_TVC",
+            sspc_subsys,
             "RESET",
             false,
             false,
@@ -263,7 +271,7 @@ pub fn draw_master_alert_bar_and_drawer(
     let bar_x = screen.center().x - bar_w * 0.5;
     let bar_y = screen.top() + 114.0;
 
-    egui::Area::new(egui::Id::new("cislunar_master_cw_bar"))
+    let area_resp = egui::Area::new(egui::Id::new("cislunar_master_cw_bar"))
         .order(egui::Order::Foreground)
         .fixed_pos(Pos2::new(bar_x, bar_y))
         .show(ctx, |ui| {
@@ -557,6 +565,7 @@ pub fn draw_master_alert_bar_and_drawer(
                     }
                 });
         });
+    hmi.cw_drawer_bottom_y = area_resp.response.rect.bottom();
 }
 
 /// Custom vector P&ID inside the existing prop_cryo window.
