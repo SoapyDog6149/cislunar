@@ -445,7 +445,7 @@ fn main() {
         ui::live_settings::FloatingWindowState {
             open: true,
             collapsed: false,
-            pos: Some([298.0, 286.0]),
+            pos: Some([298.0, 294.0]),
         },
     );
     live_settings.windows.insert(

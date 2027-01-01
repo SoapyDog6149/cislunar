@@ -404,36 +404,32 @@ pub fn draw_sparkline<const N: usize>(
     height: f32,
 ) {
     let w = width.max(96.0);
-    let h = height.max(28.0);
+    let h = height.max(30.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     let p = ui.painter();
 
     p.rect_filled(rect, RADIUS, BG_PANEL);
-    p.rect_stroke(rect, RADIUS, Stroke::new(1.0, BORDER_HAIRLINE), StrokeKind::Inside);
+    p.rect_stroke(rect, RADIUS, Stroke::new(1.0_f32, BORDER_HAIRLINE), StrokeKind::Inside);
 
-    // Title + unit header
+    // Title + live numeric value + unit header
     p.text(
         Pos2::new(rect.left() + 4.0, rect.top() + 2.0),
         Align2::LEFT_TOP,
         title,
-        FontId::monospace(8.5),
+        FontId::monospace(8.2),
         TEXT_SECONDARY,
     );
-    p.text(
-        Pos2::new(rect.right() - 4.0, rect.top() + 2.0),
-        Align2::RIGHT_TOP,
-        unit,
-        FontId::monospace(8.5),
-        ACT_CYAN,
-    );
 
-    let plot = Rect::from_min_max(
-        Pos2::new(rect.left() + 4.0, rect.top() + 13.0),
-        Pos2::new(rect.right() - 4.0, rect.bottom() - 3.0),
-    );
-    if ring.is_empty() || plot.width() < 8.0 || plot.height() < 6.0 {
+    if ring.is_empty() {
         p.text(
-            plot.center(),
+            Pos2::new(rect.right() - 4.0, rect.top() + 2.0),
+            Align2::RIGHT_TOP,
+            format!("XX {unit}"),
+            FontId::monospace(8.2),
+            XX_AMBER,
+        );
+        p.text(
+            rect.center(),
             Align2::CENTER_CENTER,
             "XX",
             FontId::monospace(9.5),
@@ -441,6 +437,23 @@ pub fn draw_sparkline<const N: usize>(
         );
         return;
     }
+
+    let latest = ring.get(ring.len() - 1);
+    let dec = if latest.abs() >= 100.0 { 0 } else if latest.abs() >= 10.0 { 1 } else { 2 };
+    let mut val_buf = [0u8; 24];
+    let cur_s = write_f64(&mut val_buf, latest as f64, dec);
+    let hdr_val = if unit.is_empty() {
+        cur_s.to_owned()
+    } else {
+        format!("{cur_s} {unit}")
+    };
+    p.text(
+        Pos2::new(rect.right() - 4.0, rect.top() + 2.0),
+        Align2::RIGHT_TOP,
+        hdr_val,
+        FontId::monospace(8.2),
+        LABEL_WHITE,
+    );
 
     let (mut lo, mut hi) = ring.min_max();
     if let Some(c) = caut_limit {
@@ -452,6 +465,35 @@ pub fn draw_sparkline<const N: usize>(
         hi = hi.max(wl);
     }
     let span = (hi - lo).max(1e-4);
+
+    // Left Y-axis min/max bounds column
+    let y_lbl_w = 30.0_f32;
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + 4.0 + y_lbl_w, rect.top() + 13.0),
+        Pos2::new(rect.right() - 4.0, rect.bottom() - 3.0),
+    );
+    if plot.width() < 8.0 || plot.height() < 6.0 {
+        return;
+    }
+    let b_dec = if hi.abs().max(lo.abs()) >= 100.0 { 0 } else { 1 };
+    let mut hi_buf = [0u8; 24];
+    let mut lo_buf = [0u8; 24];
+    let hi_s = write_f64(&mut hi_buf, hi as f64, b_dec);
+    let lo_s = write_f64(&mut lo_buf, lo as f64, b_dec);
+    p.text(
+        Pos2::new(rect.left() + 4.0 + y_lbl_w - 3.0, plot.top()),
+        Align2::RIGHT_TOP,
+        hi_s,
+        FontId::monospace(7.2),
+        DIM_NEUTRAL,
+    );
+    p.text(
+        Pos2::new(rect.left() + 4.0 + y_lbl_w - 3.0, plot.bottom()),
+        Align2::RIGHT_BOTTOM,
+        lo_s,
+        FontId::monospace(7.2),
+        DIM_NEUTRAL,
+    );
     let y_of = |v: f32| -> f32 {
         let frac = ((v - lo) / span).clamp(0.0, 1.0);
         plot.bottom() - frac * plot.height()
@@ -1038,6 +1080,64 @@ pub fn draw_tabular_row(
         p.text(Pos2::new(rect.left() + w * 0.80, cy), Align2::RIGHT_CENTER, limit, FontId::monospace(8.2), DIM_NEUTRAL);
     }
     p.text(Pos2::new(rect.right(), cy), Align2::RIGHT_CENTER, stat, FontId::monospace(8.2), stat_col);
+}
+
+/// Flat, sharp-edged aerospace slider (2 px radius max, 1 px hairline border, crisp rectangular thumb).
+pub fn draw_sharp_slider(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+) -> bool {
+    let w = ui.available_width().max(180.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 16.0), Sense::click_and_drag());
+    let p = ui.painter();
+    let cy = rect.center().y;
+
+    let lbl_w = 62.0_f32;
+    let val_w = 42.0_f32;
+    let track = Rect::from_min_max(
+        Pos2::new(rect.left() + lbl_w, cy - 4.5),
+        Pos2::new(rect.right() - val_w, cy + 4.5),
+    );
+
+    let mut changed = false;
+    if (resp.clicked() || resp.dragged()) && track.width() > 2.0 {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let t = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
+            let new_val = min + t * (max - min);
+            if (new_val - *value).abs() > 1e-4 {
+                *value = new_val;
+                changed = true;
+            }
+        }
+    }
+
+    let frac = ((*value - min) / (max - min).max(1e-6)).clamp(0.0, 1.0);
+    p.text(Pos2::new(rect.left(), cy), Align2::LEFT_CENTER, label, FontId::monospace(8.8), TEXT_SECONDARY);
+    p.rect_filled(track, RADIUS, BG_PANEL);
+    if frac > 0.005 {
+        let fill = Rect::from_min_size(track.min, Vec2::new(track.width() * frac, track.height()));
+        p.rect_filled(fill, RADIUS, ACT_CYAN.gamma_multiply(0.55));
+    }
+    p.rect_stroke(track, RADIUS, Stroke::new(1.0_f32, BORDER_HAIRLINE), StrokeKind::Inside);
+
+    let thumb_x = track.left() + track.width() * frac;
+    let thumb = Rect::from_center_size(Pos2::new(thumb_x, cy), Vec2::new(5.0, 12.0));
+    p.rect_filled(thumb, CornerRadius::same(1), LABEL_WHITE);
+    p.rect_stroke(thumb, CornerRadius::same(1), Stroke::new(1.0_f32, BG_VOID), StrokeKind::Inside);
+
+    let mut buf = [0u8; 24];
+    let v_str = write_f64(&mut buf, (*value * 100.0) as f64, 0);
+    p.text(
+        Pos2::new(rect.right(), cy),
+        Align2::RIGHT_CENTER,
+        format!("{v_str}%"),
+        FontId::monospace(8.8),
+        LABEL_WHITE,
+    );
+    changed
 }
 
 // ---------------------------------------------------------------------------

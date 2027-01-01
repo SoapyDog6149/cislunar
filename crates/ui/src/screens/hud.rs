@@ -866,13 +866,16 @@ pub fn show(
             &mut action,
         );
         if !hud.map_view.active {
-            let av_pos = saved_win_pos(
+            let mut av_pos = saved_win_pos(
                 live_settings,
                 "avionics_schematic",
-                Pos2::new(rect.left() + 298.0, rect.top() + 286.0),
+                Pos2::new(rect.left() + 298.0, rect.top() + 292.0),
                 [740.0, 460.0],
                 rect,
             );
+            if hud.hmi.cw_drawer_open {
+                av_pos.y = av_pos.y.max(rect.top() + 292.0);
+            }
             let av_rect = crate::avionics_schematic::draw_avionics_schematic_window(
                 ctx,
                 rect,
@@ -1330,8 +1333,8 @@ fn draw_top_left_bar(
                             hud.dsn_popup_open = !hud.dsn_popup_open;
                         }
 
-                        if let Some(sys) = flight.sim.vehicle_systems() {
-                            let (caut_n, warn_n) = sys.active_anomaly_counts();
+                        {
+                            let (warn_n, caut_n, _, _) = hud.hmi.alerts.active_counts();
                             if caut_n > 0 || warn_n > 0 {
                                 let (chip_lbl, chip_col) = if warn_n > 0 {
                                     (format!("WARN {warn_n}"), ACCENT_ERR)
@@ -1347,14 +1350,14 @@ fn draw_top_left_bar(
                                     .fill(ztheme_recessed(opacity))
                                     .stroke(Stroke::new(0.8_f32, chip_col))
                                     .corner_radius(CornerRadius::same(1))
-                                    .min_size(Vec2::new(42.0, 17.0)),
+                                    .min_size(Vec2::new(44.0, 17.0)),
                                 );
                                 if btn
-                                    .on_hover_text("Click to open Comms & Systems anomaly log")
+                                    .on_hover_text("Click to open C&W Alerts drawer")
                                     .clicked()
                                 {
-                                    hud.win_comms_sys = true;
-                                    hud.col_comms_sys = false;
+                                    hud.hmi.cw_drawer_open = true;
+                                    hud.hmi.cw_tab = crate::hmi_panels::CwDrawerTab::Alerts;
                                 }
                             }
                         }
@@ -1811,12 +1814,13 @@ fn draw_rolling_altimeter(
 
     let drum_h = 28.0_f32;
     let digit_w = 21.0_f32;
+    let dot_w = 8.0_f32;
     let sub_w = 15.0_f32;
     let unit_w = 32.0_f32;
     let gap = 2.0_f32;
     let housing_w = 6.0 * digit_w
         + 5.0 * gap
-        + if use_km { 0.0 } else { sub_w + gap }
+        + if use_km { 0.0 } else { dot_w + sub_w + gap }
         + unit_w
         + 12.0;
     let total_w = housing_w + 16.0;
@@ -1886,11 +1890,13 @@ fn draw_rolling_altimeter(
                             x += digit_w + gap;
                         }
 
-                        // Compact tenths sub-drum ONLY in M mode (`001348 [7] M`); never in KM mode!
+                        // Decimal point separator + distinct tenths sub-drum ONLY in M mode (`001200.0 M`)
                         if let Some(tenth_d) = sub_tenth {
+                            p.circle_filled(Pos2::new(x + dot_w * 0.5 - 1.0, y + drum_h - 5.5), 2.1, TEXT_HI);
+                            x += dot_w;
                             let tenth_frac = ((alt_m.max(0.0) * 10.0).fract() as f32).clamp(0.0, 0.999);
-                            let sub_h = drum_h - 4.0;
-                            let s_rect = Rect::from_min_size(Pos2::new(x, y + 2.0), Vec2::new(sub_w, sub_h));
+                            let sub_h = drum_h - 6.0;
+                            let s_rect = Rect::from_min_size(Pos2::new(x, y + 4.0), Vec2::new(sub_w, sub_h));
                             paint_cylindrical_drum(p, s_rect, tenth_d, tenth_frac, true);
                             x += sub_w + gap;
                         }
@@ -1938,10 +1944,24 @@ fn draw_rolling_altimeter(
         flight.tvc.pitch_rad as f64,
         flight.tvc.yaw_rad as f64,
     );
-    let dv_tot = compute_deltav_stats(sim::constants::MAIN_PROP_INITIAL_KG, 0.0, 0.0, 0.0).ideal_dv_mps;
-    let col_w = 188.0_f32;
-    let left_x = (pos.x - col_w - 6.0).max(screen.left() + 8.0);
-    let right_x = (pos.x + total_w + 6.0).min(screen.right() - col_w - 8.0);
+    let max_prop_kg = flight
+        .sim
+        .vehicle_systems()
+        .map(|s| {
+            let lox_f = s.propulsion.lox.fill_fraction();
+            let ch4_f = s.propulsion.lch4.fill_fraction();
+            let full_lox = if lox_f > 0.01 { s.propulsion.lox.liquid_kg / lox_f } else { s.propulsion.lox.liquid_kg };
+            let full_ch4 = if ch4_f > 0.01 { s.propulsion.lch4.liquid_kg / ch4_f } else { s.propulsion.lch4.liquid_kg };
+            let full_usable = (full_lox - s.propulsion.lox.residual_trapped_kg).max(0.0)
+                + (full_ch4 - s.propulsion.lch4.residual_trapped_kg).max(0.0);
+            full_usable.max(usable_prop_kg).max(sim::constants::MAIN_PROP_INITIAL_KG)
+        })
+        .unwrap_or_else(|| sim::constants::MAIN_PROP_INITIAL_KG.max(usable_prop_kg));
+    let dv_tot = compute_deltav_stats(max_prop_kg, 0.0, 0.0, 0.0).ideal_dv_mps.max(dv.ideal_dv_mps);
+    let left_col_w = 188.0_f32;
+    let right_col_w = 236.0_f32;
+    let left_x = (pos.x - left_col_w - 6.0).max(screen.left() + 8.0);
+    let right_x = (pos.x + total_w + 6.0).min(screen.right() - right_col_w - 8.0);
     let callout_opacity = opacity.max(0.90);
     if !hud.cockpit.active && left_x > screen.left() + 260.0 {
         egui::Area::new(egui::Id::new("hud_alt_callout_left"))
@@ -1954,7 +1974,7 @@ fn draw_rolling_altimeter(
                     .corner_radius(CornerRadius::same(1))
                     .inner_margin(Margin::symmetric(6, 4))
                     .show(ui, |ui| {
-                        ui.set_width(col_w - 12.0);
+                        ui.set_width(left_col_w - 12.0);
                         ui.spacing_mut().item_spacing.y = 0.5;
                         kv_row(ui, "Apoapsis", &fmt_alt_m(orb.apoapsis_m), ACCENT_OK);
                         kv_row(ui, "Time to Ap", &fmt_hms_short(orb.time_to_ap_s), ACCENT_OK);
@@ -1965,7 +1985,7 @@ fn draw_rolling_altimeter(
                     });
             });
     }
-    if !hud.cockpit.active && right_x + col_w < screen.right() - 84.0 {
+    if !hud.cockpit.active && right_x + right_col_w < screen.right() - 84.0 {
         egui::Area::new(egui::Id::new("hud_alt_callout_right"))
             .fixed_pos(Pos2::new(right_x, screen.top() + 8.0))
             .interactable(false)
@@ -1976,13 +1996,13 @@ fn draw_rolling_altimeter(
                     .corner_radius(CornerRadius::same(1))
                     .inner_margin(Margin::symmetric(6, 4))
                     .show(ui, |ui| {
-                        ui.set_width(col_w - 12.0);
+                        ui.set_width(right_col_w - 12.0);
                         ui.spacing_mut().item_spacing.y = 0.5;
                         kv_row(ui, "Altitude (Terrain)", &fmt_alt_m(telem.hat_m), ACCENT_OK);
                         kv_row(ui, "Vertical Speed", &format!("{:+.2} m/s", telem.v_vert_mps), TEXT_HI);
                         kv_row(ui, "Horizontal Speed", &format!("{:.1} m/s", telem.v_horiz_mps), ACCENT_OK);
                         let region_info = sim::lunar_regions::overflown_region_from_mci(telem.pos_mci);
-                        let region_short = elide_text(region_info.name, 16);
+                        let region_short = elide_text(region_info.name, 22);
                         kv_row(ui, "Region", &region_short, TEXT_MID);
                         let sit_label = flight
                             .sim
@@ -3505,19 +3525,16 @@ fn draw_floating_windows(
                     }
                 }
             });
-            ui.spacing_mut().slider_width = 76.0;
-            ui.horizontal(|ui| {
+            {
                 let mut ox_v = sys.propulsion.ox_valve_throttle as f32;
-                if ui.add(Slider::new(&mut ox_v, 0.3..=1.0).text("LOX")).changed() {
+                if crate::synoptics::draw_sharp_slider(ui, "LOX FILL", &mut ox_v, 0.3, 1.0) {
                     sys.propulsion.ox_valve_throttle = ox_v as f64;
                 }
-            });
-            ui.horizontal(|ui| {
                 let mut fu_v = sys.propulsion.fuel_valve_throttle as f32;
-                if ui.add(Slider::new(&mut fu_v, 0.3..=1.0).text("CH4")).changed() {
+                if crate::synoptics::draw_sharp_slider(ui, "CH4 FILL", &mut fu_v, 0.3, 1.0) {
                     sys.propulsion.fuel_valve_throttle = fu_v as f64;
                 }
-            });
+            }
         },
     );
     persist_win(
@@ -3568,24 +3585,48 @@ fn draw_floating_windows(
                 (sim::systems::PowerBranchId::Payload, "PLD"),
                 (sim::systems::PowerBranchId::BusTie, "TIE"),
             ];
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                for (id, lbl) in row1 {
-                    let closed = sys.eps.breakers.get(&id).is_some_and(|b| b.closed);
-                    if ztheme_btn(ui, lbl, closed, 46.0, 17.0, opacity).clicked() {
-                        sys.set_breaker(id, !closed);
+            let mut draw_breaker_row = |ui: &mut Ui, items: &[(sim::systems::PowerBranchId, &str)], bw: f32| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for &(id, lbl) in items {
+                        let (closed, tripped) = sys
+                            .eps
+                            .breakers
+                            .get(&id)
+                            .map(|b| (b.closed, b.auto_shed || b.fuse != sim::systems::FuseState::Intact))
+                            .unwrap_or((false, false));
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(bw, 18.0), Sense::click());
+                        let p = ui.painter();
+                        let bg = if resp.hovered() { crate::theme::BG_CONTROL_HOVER } else { crate::theme::BG_CONTROL };
+                        let border = if tripped { crate::theme::WARN_RED } else if closed { crate::theme::NOM_GREEN } else { crate::theme::BORDER_HAIRLINE };
+                        p.rect_filled(rect, CornerRadius::same(2), bg);
+                        p.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0_f32, border), StrokeKind::Inside);
+                        // Crisp state glyph on left: solid green bar (closed), hollow rect (open), red X (tripped)
+                        let gr = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.center().y - 4.0), Vec2::new(6.0, 8.0));
+                        if tripped {
+                            p.rect_stroke(gr, CornerRadius::ZERO, Stroke::new(1.0_f32, crate::theme::WARN_RED), StrokeKind::Inside);
+                            p.line_segment([gr.left_top(), gr.right_bottom()], Stroke::new(1.1_f32, crate::theme::WARN_RED));
+                            p.line_segment([gr.right_top(), gr.left_bottom()], Stroke::new(1.1_f32, crate::theme::WARN_RED));
+                        } else if closed {
+                            p.rect_filled(gr, CornerRadius::ZERO, crate::theme::NOM_GREEN);
+                        } else {
+                            p.rect_stroke(gr, CornerRadius::ZERO, Stroke::new(1.0_f32, crate::theme::DIM_NEUTRAL), StrokeKind::Inside);
+                        }
+                        p.text(
+                            Pos2::new(gr.right() + 4.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            lbl,
+                            FontId::monospace(8.5),
+                            if tripped { crate::theme::WARN_RED } else if closed { crate::theme::LABEL_WHITE } else { crate::theme::TEXT_SECONDARY },
+                        );
+                        if resp.clicked() {
+                            sys.set_breaker(id, !closed);
+                        }
                     }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                for (id, lbl) in row2 {
-                    let closed = sys.eps.breakers.get(&id).is_some_and(|b| b.closed);
-                    if ztheme_btn(ui, lbl, closed, 62.0, 17.0, opacity).clicked() {
-                        sys.set_breaker(id, !closed);
-                    }
-                }
-            });
+                });
+            };
+            draw_breaker_row(ui, &row1, 56.0);
+            draw_breaker_row(ui, &row2, 76.0);
         },
     );
     persist_win(

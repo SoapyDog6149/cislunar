@@ -48,7 +48,7 @@ pub struct AvionicsSchematicState {
 impl Default for AvionicsSchematicState {
     fn default() -> Self {
         Self {
-            zoom: 0.92,
+            zoom: 0.88,
             pan: Vec2::ZERO,
             selected: None,
             fault_drawer_open: true,
@@ -58,18 +58,16 @@ impl Default for AvionicsSchematicState {
     }
 }
 
-fn z_body(opacity: f32) -> Color32 {
-    let a = (opacity.clamp(0.55, 0.96) * 255.0).round() as u8;
-    Color32::from_rgba_unmultiplied(0x20, 0x22, 0x1F, a)
+fn z_body(_opacity: f32) -> Color32 {
+    crate::theme::BG_VOID
 }
 
-fn z_header(opacity: f32) -> Color32 {
-    let a = ((opacity + 0.04).clamp(0.65, 0.98) * 255.0).round() as u8;
-    Color32::from_rgba_unmultiplied(0x2B, 0x2D, 0x2A, a)
+fn z_header(_opacity: f32) -> Color32 {
+    crate::theme::BG_HEADER
 }
 
 fn z_border() -> Color32 {
-    Color32::from_rgb(0x4A, 0x4E, 0x54)
+    crate::theme::BORDER_HAIRLINE
 }
 
 fn rail_voltage_color(v_nom: f64) -> Color32 {
@@ -89,8 +87,8 @@ fn bus_proto_tag(p: BusProtocol) -> (&'static str, Color32) {
         BusProtocol::Can => ("CAN", Color32::from_rgb(112, 198, 240)),
         BusProtocol::CanFd => ("CAN-FD", Color32::from_rgb(96, 214, 234)),
         BusProtocol::MilStd1553B => ("1553B", Color32::from_rgb(238, 178, 84)),
-        BusProtocol::SpaceWire => ("SpW", Color32::from_rgb(186, 152, 242)),
-        BusProtocol::EthernetTsn => ("TSN", Color32::from_rgb(168, 170, 248)),
+        BusProtocol::SpaceWire => ("SpW", crate::theme::LABEL_WHITE),
+        BusProtocol::EthernetTsn => ("TSN", crate::theme::ACT_CYAN),
         BusProtocol::Spi => ("SPI", Color32::from_rgb(126, 212, 156)),
         BusProtocol::I2c => ("I2C", Color32::from_rgb(228, 206, 108)),
         BusProtocol::Rs422 => ("RS-422", Color32::from_rgb(214, 158, 126)),
@@ -169,12 +167,20 @@ fn kv_row(ui: &mut Ui, k: &str, v: &str, col: Color32) {
 }
 
 fn short_id(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_owned()
+    let mapped = match s {
+        "i2c_housekeeping" => "i2c_hk",
+        "tv_vr900_throttle" => "tv_vr900_thr",
+        "pyro_leg_deploy" => "pyro_leg_dep",
+        "pyro_he_iso_a" => "pyro_he_a",
+        "pyro_he_iso_b" => "pyro_he_b",
+        "bd_lox_overpress" => "bd_lox_ovp",
+        "bd_lch4_overpress" => "bd_lch4_ovp",
+        _ => s,
+    };
+    if mapped.chars().count() <= max_chars {
+        mapped.to_owned()
     } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('~');
-        out
+        mapped.chars().take(max_chars).collect()
     }
 }
 
@@ -198,9 +204,9 @@ fn build_schematic_layout(hw: &HardwareGraphState) -> (Vec<NodeBox>, Vec<(Pos2, 
 
     let col_x = [14.0_f32, 168.0, 326.0, 484.0, 642.0];
     let node_w = 136.0_f32;
-    let node_h = 44.0_f32;
-    let gap_y = 8.0_f32;
-    let top_y = 26.0_f32;
+    let node_h = 38.0_f32;
+    let gap_y = 5.0_f32;
+    let top_y = 22.0_f32;
 
     // Column 0: Power Rails + SSPCs
     let mut rail_rects: Vec<Rect> = Vec::new();
@@ -215,7 +221,7 @@ fn build_schematic_layout(hw: &HardwareGraphState) -> (Vec<NodeBox>, Vec<(Pos2, 
         let therm = hw.power.rail_thermal_tripped[i];
         let short_g = hw.power.rail_short_to_gnd[i];
         let faulted = !pgood || therm || short_g;
-        let unpowered = !pgood || v_out < 0.25 * v_nom;
+        let unpowered = !pgood || v_out.abs() < 0.25 * v_nom.abs();
         let badge = if short_g {
             Some(("SHORT", ACCENT_ERR))
         } else if therm {
@@ -247,7 +253,7 @@ fn build_schematic_layout(hw: &HardwareGraphState) -> (Vec<NodeBox>, Vec<(Pos2, 
             bar_frac: if unpowered {
                 None
             } else {
-                Some(((v_out / v_nom.max(0.1)).clamp(0.0, 1.0) as f32, accent, 0.0))
+                Some(((v_out.abs() / v_nom.abs().max(0.1)).clamp(0.0, 1.0) as f32, accent, 0.0))
             },
             world_rect: r,
         });
@@ -645,13 +651,15 @@ pub fn draw_avionics_schematic_window(
                                 state.zoom = (state.zoom + 0.12).clamp(0.55, 2.0);
                             }
                             if mini_btn(ui, "Reset", false, 44.0, 17.0, opacity).clicked() {
-                                state.zoom = 0.92;
+                                state.zoom = 0.88;
                                 state.pan = Vec2::ZERO;
                             }
                             ui.separator();
                             let pg_ok = hw.power.rail_pgood.iter().filter(|&&x| x).count();
                             let bus_ok = hw.buses.bus_healthy.iter().filter(|&&x| x).count();
-                            let anom = hw.anomaly_queue.len as usize;
+                            let rail_faults = hw.power.rail_ids.len().saturating_sub(pg_ok);
+                            let bus_faults = hw.buses.ids.len().saturating_sub(bus_ok);
+                            let anom = (hw.anomaly_queue.len as usize).max(rail_faults + bus_faults);
                             ui.label(
                                 egui::RichText::new(format!(
                                     "Rails PGOOD {pg_ok}/{}  ·  Buses OK {bus_ok}/{}  ·  Anom {anom}  ·  CPU {:.1} us",
@@ -671,7 +679,7 @@ pub fn draw_avionics_schematic_window(
                     });
 
                     // Interactive Schematic Canvas
-                    let canvas_h = 232.0_f32.min((screen.height() - 340.0).max(180.0));
+                    let canvas_h = 244.0_f32.min((screen.height() - 330.0).max(180.0));
                     let (canvas_rect, canvas_resp) = ui.allocate_exact_size(Vec2::new(win_w, canvas_h), Sense::click_and_drag());
                     if canvas_resp.dragged() {
                         state.pan += canvas_resp.drag_delta();
@@ -1105,6 +1113,22 @@ fn draw_power_radiation_fdir_strip(
                 .size(9.5)
                 .color(if hw.power.sel_event_count > 0 { ACCENT_ERR } else if hw.power.set_event_count > 0 { ACCENT_WARN } else { TEXT_HI }),
             );
+            ui.add_space(10.0);
+            if mini_btn(ui, "SEL PWR CYC", false, 92.0, 16.0, opacity).clicked() {
+                if let Some(idx) = hw.power.rail_sel_latched.iter().position(|&x| x) {
+                    pending = Some(PinFaultCommand::by_index(
+                        HardwareTargetKind::PowerRail,
+                        idx,
+                        PinFaultKind::PowerCycle,
+                    ));
+                } else if !hw.power.rail_ids.is_empty() {
+                    pending = Some(PinFaultCommand::by_index(
+                        HardwareTargetKind::PowerRail,
+                        0,
+                        PinFaultKind::PowerCycle,
+                    ));
+                }
+            }
         });
 
         // --- Solar / BMS / Radiation row ---
@@ -1162,36 +1186,6 @@ fn draw_power_radiation_fdir_strip(
                         .color(col),
                     );
                     ui.add_space(4.0);
-                }
-            }
-            ui.separator();
-            let sel_n = hw.power.sel_event_count;
-            let set_n = hw.power.set_event_count;
-            ui.label(
-                egui::RichText::new(format!(
-                    "TID {:.2} krad · SEL {sel_n} · SET {set_n}{}",
-                    hw.power.tid_krad,
-                    if hw.power.set_glitch_active { " GLITCH" } else { "" }
-                ))
-                .monospace()
-                .size(11.0)
-                .color(if sel_n > 0 || hw.power.set_glitch_active { ACCENT_WARN } else { TEXT_MID }),
-            );
-            ui.add_space(6.0);
-            if mini_btn(ui, "SEL Power-Cycle", false, 128.0, 18.0, opacity).clicked() {
-                // Clear SEL on first latched rail, else inject then clear via PowerCycle
-                if let Some(idx) = hw.power.rail_sel_latched.iter().position(|&x| x) {
-                    pending = Some(PinFaultCommand::by_index(
-                        HardwareTargetKind::PowerRail,
-                        idx,
-                        PinFaultKind::PowerCycle,
-                    ));
-                } else if !hw.power.rail_ids.is_empty() {
-                    pending = Some(PinFaultCommand::by_index(
-                        HardwareTargetKind::PowerRail,
-                        0,
-                        PinFaultKind::PowerCycle,
-                    ));
                 }
             }
         });
@@ -1277,8 +1271,12 @@ fn draw_power_radiation_fdir_strip(
             );
         });
         if state.fdir_drawer_open {
+            Frame::NONE
+                .fill(crate::theme::BG_PANEL)
+                .inner_margin(Margin::symmetric(5, 3))
+                .show(ui, |ui| {
             egui::ScrollArea::vertical()
-                .max_height(134.0)
+                .max_height(126.0)
                 .show(ui, |ui| {
                     for i in 0..hw.fdir.ids.len() {
                         ui.horizontal(|ui| {
@@ -1328,6 +1326,7 @@ fn draw_power_radiation_fdir_strip(
                         }
                     }
                 });
+            });
         }
     });
 

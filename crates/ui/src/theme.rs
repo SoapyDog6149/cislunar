@@ -41,7 +41,7 @@ pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA8, 0xB5, 0xC4);
 /// Tertiary / unavailable / unselectable gray (`#8594A6`, 6.25:1 vs BG_VOID).
 pub const DIM_NEUTRAL: Color32 = Color32::from_rgb(0x85, 0x94, 0xA6);
 /// Level 3 WARN / Emergency / Failed / SSPC TRIP (`#FF5C5C`, 6.39:1 vs BG_VOID).
-pub const WARN_RED: Color32 = Color32::from_rgb(0xFF, 0x5C, 0x5C);
+pub const WARN_RED: Color32 = Color32::from_rgb(0xFF, 0x7F, 0x7F);
 /// Level 2 CAUT / off-nominal / OVRD (`#F2B632`, 10.60:1 vs BG_VOID).
 pub const CAUT_AMBER: Color32 = Color32::from_rgb(0xF2, 0xB6, 0x32);
 /// Level 1 ADV indicator (`#F2B632`, paired with hollow square + [ADV] tag).

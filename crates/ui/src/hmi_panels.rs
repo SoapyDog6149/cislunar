@@ -162,14 +162,19 @@ pub fn update_hmi_telemetry_and_alerts(flight: &LiveFlightSession, hmi: &mut Hmi
         );
     }
     if sys.eps.battery.plating_degradation_count > 0 {
+        let (act_sub, act_verb, act_conf) = if sys.eps.battery.cold_charge_inhibit_override {
+            ("CHG OVRD", "LOCKOUT", false)
+        } else {
+            ("BATT HTR", "VERIFY ON", sys.eps.battery.temp_k >= 273.15)
+        };
         hmi.alerts.assert_alert(
             "bms_plating",
             AlertLevel::Caut,
             "ELEC",
             "LI-ION PLTG CNT > 0",
-            "CHG OVRD",
-            "SAFE",
-            !sys.eps.battery.cold_charge_inhibit_override,
+            act_sub,
+            act_verb,
+            act_conf,
             false,
         );
     }
@@ -263,7 +268,7 @@ pub fn draw_master_alert_bar_and_drawer(
         .fixed_pos(Pos2::new(bar_x, bar_y))
         .show(ctx, |ui| {
             Frame::NONE
-                .fill(body_bg(opacity))
+                .fill(BG_VOID)
                 .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
                 .corner_radius(RADIUS)
                 .inner_margin(Margin::symmetric(6, 3))
@@ -435,15 +440,18 @@ pub fn draw_master_alert_bar_and_drawer(
                                         continue;
                                     }
                                     shown += 1;
-                                    let col = if e.is_flashing(now_s) && !text_bright {
-                                        e.level.color().gamma_multiply(0.62)
-                                    } else {
-                                        e.level.color()
-                                    };
-                                    ui.horizontal(|ui| {
+                                    // Active alert text ALWAYS renders at full crisp luminance (>= 6.3:1 vs BG_VOID);
+                                    // unacknowledged flash pulses a crisp left-edge bar, NEVER dims text below WCAG 4.5:1.
+                                    let col = e.level.color();
+                                    let row_resp = ui.horizontal(|ui| {
+                                        if e.is_flashing(now_s) && text_bright {
+                                            let (bar_r, _) = ui.allocate_exact_size(Vec2::new(3.0, 13.0), Sense::hover());
+                                            ui.painter().rect_filled(bar_r, CornerRadius::ZERO, col);
+                                        }
                                         ui.label(
                                             egui::RichText::new(format!("[{}] {} : {}", e.level.code(), e.subsystem, e.title))
                                                 .font(FontId::monospace(9.5))
+                                                .strong()
                                                 .color(col),
                                         );
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -452,6 +460,7 @@ pub fn draw_master_alert_bar_and_drawer(
                                             }
                                         });
                                     });
+                                    let _ = row_resp;
                                     // ECAM / eProc action line: SUBSYSTEM .. ACTION
                                     let act_col = if e.confirmed { NOM_GREEN } else { ACT_CYAN };
                                     let act_tag = if e.confirmed { "CONF" } else { e.action_verb };
@@ -1137,6 +1146,20 @@ pub fn draw_comms_synoptic(ui: &mut Ui, flight: &LiveFlightSession, hmi: &HmiHud
         25.0,
         hmi.trends.snr_db.trend_dir(0.3),
     );
+    // Direction legend directly beneath FEC MARG bar: CLIFF (0 dB left) -> +MARG (safe right)
+    {
+        let (dir_r, _) = ui.allocate_exact_size(Vec2::new(w, 11.0), Sense::hover());
+        let dp = ui.painter();
+        let bar_l = dir_r.left() + 74.0;
+        let bar_r = dir_r.right() - 62.0;
+        if bar_r > bar_l + 24.0 {
+            let cliff_x = bar_l + (bar_r - bar_l) * (5.0 / 25.0);
+            let safe_r = Rect::from_min_max(Pos2::new(cliff_x, dir_r.top() + 1.0), Pos2::new(bar_r, dir_r.bottom() - 1.0));
+            dp.rect_filled(safe_r, CornerRadius::ZERO, NOM_GREEN.gamma_multiply(0.16));
+            dp.text(Pos2::new(bar_l, dir_r.center().y), Align2::LEFT_CENTER, "CLIFF 0dB", FontId::monospace(7.2), WARN_RED);
+            dp.text(Pos2::new(bar_r, dir_r.center().y), Align2::RIGHT_CENTER, "+MARG ->", FontId::monospace(7.2), NOM_GREEN);
+        }
+    }
     draw_isa101_bar(
         ui,
         "POL LOSS",
