@@ -6,7 +6,8 @@ use_live_inertia = true          # when false, MassLedger falls back to wet<->dr
 include_jet_damping = true
 include_housner_slosh = true
 
-# Dry stack sums to craft.toml dry_mass_kg (775 kg bus-pure incl. 100 kg generic CLPS payload allocation).
+# Dry stack breakdown: 675.0 kg public FCC dry bus (285+78+87+42+55+95+33) + 100.0 kg CLPS payload deck = 775.0 kg bus-pure dry.
+# Adding 17.91 kg GHe/RCS pressurant + 0.49 kg residual vapor/ullage He gives 793.4 kg in the F8 DRY sample.
 # [SOURCED] total dry (FCC SAT-LOA-20210423-00055 / eoPortal). Component split [ASSUMED].
 
 [[components]]
@@ -99,16 +100,17 @@ density_liquid_kg_m3 = 422.0
 zeta_baffle = 0.12
 pmd_retention = 0.85
 
+# External gold-MLI side-lobe pressurant pods (aligned with collider.toml copv_lobe_stbd / copv_lobe_port)
 [[pressurant]]
 id = "copv_he"
 mass_kg_initial = 3.91
-centroid_body_m = [0.0, 0.0, 0.90]
+centroid_body_m = [0.0, 0.78, 0.18]
 i_local = [0.8, 0.8, 0.5]
 
 [[pressurant]]
 id = "rcs_he"
 mass_kg_initial = 14.0
-centroid_body_m = [0.0, 0.0, 1.10]
+centroid_body_m = [0.0, -0.72, 0.16]
 i_local = [1.2, 1.2, 0.7]
 
 # VR900 nozzle exit plane (jet damping) & TVC gimbal pivot (matches rigging.toml [0, 1.055, 0.031] model -> [0, -0.031, -1.025] body)

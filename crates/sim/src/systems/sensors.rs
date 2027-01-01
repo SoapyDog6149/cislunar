@@ -27,6 +27,9 @@ pub struct ImuState {
     /// Instantaneous pyroshock ring-down residual (g) after hold-down fire.
     #[serde(default)]
     pub pyroshock_g: f64,
+    /// Latched counter of pyroshock hold-down firing events.
+    #[serde(default)]
+    pub pyroshock_event_count: u32,
     #[serde(default)]
     pub coning_sculling_accum_rad: f64,
 }
@@ -133,6 +136,7 @@ impl Default for SensorsState {
                 pos_body_m: default_imu_pos(),
                 lever_arm_accel_body_m_s2: [0.0; 3],
                 pyroshock_g: 0.0,
+                pyroshock_event_count: 0,
                 coning_sculling_accum_rad: 0.0,
             },
             star_tracker: StarTrackerState {
@@ -547,7 +551,10 @@ fn quat_rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
 impl SensorsState {
     /// Brief high-g damped pyroshock into IMU (leg hold-down frangibolt).
     pub fn inject_pyroshock(&mut self, peak_g: f64) {
-        self.imu.pyroshock_g = self.imu.pyroshock_g.max(peak_g.max(0.0));
+        if peak_g > 0.0 {
+            self.imu.pyroshock_g = self.imu.pyroshock_g.max(peak_g);
+            self.imu.pyroshock_event_count = self.imu.pyroshock_event_count.saturating_add(1);
+        }
     }
 
     pub fn decay_pyroshock(&mut self, dt_s: f64) {

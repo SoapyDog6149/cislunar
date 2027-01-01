@@ -68,4 +68,17 @@ Last audited: 2026-12-31
 | Stacer / spring-tape boom mechanism class | **Assumed** (common LF monopole deployable) | Paper says "deployable" + frangibolt; stacer/spring-tape class inferred for animation |
 | Not part of IM-3 bus-pure profile | Verified (mission distinction) | IM-1 payload set vs IM-3 CLPS suite (see IM-1 vs IM-2 vs IM-3 note above) |
 
+## Tank Layout, Dry-Mass & Slosh Reconciliation (Phase 13 Stage 4i)
+
+- **Main Propellant Tanks vs. External Gold-MLI Side Lobes:**
+  - Inside the hexagonal composite bus core (r ~ 0.72 m), Nova-C stacks two carbon-composite Type-V cryogenic main tanks along the centerline (y = +0.031 m, matching hardpoints.toml and systems.toml): lower LOX (0.849 m^3, z = 0.360 m) and upper LCH4 (0.654 m^3, z = 1.340 m).
+  - The two external gold-MLI domed side lobes (y = +0.78 / -0.72 m) are reconciled across collider.toml (copv_lobe_stbd / copv_lobe_port) and mass_properties.toml (copv_he / rcs_he pressurant pods).
+- **Dry-Mass Baseline (675.0 kg vs. 775.0 kg vs. 793.4 kg):**
+  - Bus-only dry structure + avionics + propulsion + legs sums to **675.0 kg** (matching FCC SAT-LOA-20210423-00055 / eoPortal public dry bus figure).
+  - Adding the **100.0 kg** generic CLPS payload deck allocation yields **775.0 kg** bus-pure dry stack (craft.toml).
+  - In the F8 DRY sample (phase13_captures.rs), residual pressurant (3.9 kg COPV He + 14.0 kg RCS He = 17.9 kg) plus 0.49 kg residual tank vapor/ullage He totals **793.4 kg**.
+- **25% WET CG_x & slosh w1 Audit:**
+  - At zero slosh (sx = sy = 0), CG_x shifts monotonically (+0.0047 -> +0.0080 -> +0.0104 m) toward the +0.25 m appendages dry centroid. The +0.0173 m value in the F8 25% WET panel is caused by the intentional sx = +0.08 m lateral slosh sample (slosh_disp_lox = [0.08, 0.02] m).
+  - At 25% WET (186.5 kg LOX, v = 0.16345 m^3), the 0.25 m oblate lower dome holds (2/3)*pi*R^2*h_dome = 0.15839 m^3, placing the free surface at h = 0.25533 m (h/R = 0.4642, vs. 0.313 for a flat-bottom cylinder), yielding w1 = sqrt((1.84 * 1.62 / 0.55) * tanh(1.84 * 0.4642)) = 1.938 rad/s.
+
 Do not invent additional citations beyond the URLs above.

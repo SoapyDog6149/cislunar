@@ -371,6 +371,15 @@ pub struct Stage4TelemState {
     pub lch4_ullage_bar: f64,
     pub ndl_slant_m: [f64; 3],
     pub imu_coning_sculling_rad: f64,
+    pub copv_temp_k: f64,
+    pub copv_pressure_bar: f64,
+    pub copv_reg_outlet_temp_k: f64,
+    pub copv_he_mass_kg: f64,
+    pub bms_charge_inhibit: bool,
+    pub bms_min_cell_temp_k: f64,
+    pub bms_plating_events: u32,
+    pub pyroshock_peak_g: f64,
+    pub pyroshock_event_count: u32,
 }
 
 impl Stage4TelemState {
@@ -388,6 +397,15 @@ impl Stage4TelemState {
             lch4_ullage_bar: self.lch4_ullage_bar,
             ndl_slant_m: self.ndl_slant_m,
             imu_coning_sculling_rad: self.imu_coning_sculling_rad,
+            copv_temp_k: self.copv_temp_k,
+            copv_pressure_bar: self.copv_pressure_bar,
+            copv_reg_outlet_temp_k: self.copv_reg_outlet_temp_k,
+            copv_he_mass_kg: self.copv_he_mass_kg,
+            bms_charge_inhibit: self.bms_charge_inhibit,
+            bms_min_cell_temp_k: self.bms_min_cell_temp_k,
+            bms_plating_events: self.bms_plating_events,
+            pyroshock_peak_g: self.pyroshock_peak_g,
+            pyroshock_event_count: self.pyroshock_event_count,
         }
     }
 }

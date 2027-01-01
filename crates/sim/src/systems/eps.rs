@@ -186,6 +186,9 @@ pub struct BatteryPack {
     /// Per-cell-group voltage imbalance offsets (V) across 4 cell groups.
     #[serde(default)]
     pub cell_group_imbalance_v: [f64; 4],
+    /// Cumulative BMS cold-soak lithium-plating degradation event counter.
+    #[serde(default)]
+    pub plating_degradation_count: u32,
 }
 
 fn default_r1_ohm() -> f64 { 0.045 }
@@ -218,6 +221,7 @@ impl BatteryPack {
             c2_f: default_c2_f(),
             v_rc2_v: 0.0,
             cell_group_imbalance_v: [0.004, -0.003, 0.002, -0.003],
+            plating_degradation_count: 0,
         };
         b.update_electrical_model_dt(0.0, 0.0);
         b

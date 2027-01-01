@@ -3616,16 +3616,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             // Soft blotchy apron instead of a concentric rim ring.
                             let apron = smoothstep(0.12, 0.34, rp_i) * (1.0 - smoothstep(0.34, 0.52, rp_i));
                             let blotch = 0.55 + 0.45 * hash31_micro(vec3<f32>(dp.x * 9.0, dp.y * 9.0, 2.3 + f32(pi)));
-                            // Bekker-Wong regolith sinkage depression + subtle displaced dust berm around settled pad rim.
-                            let berm_r = smoothstep(0.16, 0.26, rp_i) * (1.0 - smoothstep(0.26, 0.44, rp_i));
-                            let berm_slope = (smoothstep(0.15, 0.24, rp_i) - smoothstep(0.27, 0.44, rp_i)) * (0.65 + 0.35 * blotch);
+                            // Bekker-Wong regolith sinkage depression + subtle displaced dust berm outside settled pad rim (r_pad=0.235 m).
+                            let berm_r = smoothstep(0.26, 0.33, rp_i) * (1.0 - smoothstep(0.33, 0.48, rp_i));
+                            let berm_slope = (smoothstep(0.24, 0.32, rp_i) - smoothstep(0.33, 0.48, rp_i)) * (0.65 + 0.35 * blotch);
                             let dp_hat = dp / max(rp, 1e-4);
                             let berm_n = (tang_e * dp_hat.x + tang_n * dp_hat.y) * (0.13 * berm_slope * foot_s);
                             lunar_n = safe_normalize3(lunar_n + berm_n, lunar_n);
-                            // Tight perimeter contact AO ring directly under physical pad rim (r_pad=0.16 m -> 1.0..1.28x r_pad)
-                            let lip_ao = 1.0 - smoothstep(0.125, 0.208, rp_i);
-                            albedo = albedo * (1.0 - 0.42 * lip_ao * foot_s - 0.18 * bowl * foot_s - 0.07 * apron * blotch * foot_s + 0.05 * berm_r * blotch * foot_s);
-                            micro_cavity_ao = micro_cavity_ao * (1.0 - 0.40 * lip_ao * foot_s - 0.20 * bowl * foot_s - 0.08 * berm_r * foot_s);
+                            // Tight under-sole contact occlusion spanning true hexagonal dish radius (r_pad=0.235 m -> 1.0..1.25x r_pad)
+                            // Uses unwarped rp inside dish footprint so sun-facing rim (pad_4) never loses contact occlusion.
+                            let lip_ao = 1.0 - smoothstep(0.195, 0.295, rp);
+                            albedo = albedo * max(1.0 - 0.72 * lip_ao * foot_s - 0.16 * bowl * foot_s - 0.07 * apron * blotch * foot_s + 0.04 * berm_r * blotch * foot_s, 0.10);
+                            micro_cavity_ao = micro_cavity_ao * max(1.0 - 0.72 * lip_ao * foot_s - 0.18 * bowl * foot_s - 0.08 * berm_r * foot_s, 0.10);
                         }
                     }
                 }

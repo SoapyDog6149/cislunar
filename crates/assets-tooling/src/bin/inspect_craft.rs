@@ -313,7 +313,7 @@ fn main() {
                         sp_id, sp.normal_body[0], sp.normal_body[1], sp.normal_body[2], sp.area_m2);
                 }
             }
-            for tid in ["tank_lox_stbd", "tank_lch4_port"] {
+            for tid in ["copv_lobe_stbd", "copv_lobe_port"] {
                 if let Some(pr) = pkg.collider.primitives.iter().find(|p| p.part_id == tid) {
                     println!("{:<22} | vertical domed MLI fairing       | {:?} | OK", tid, pr.shape);
                 }

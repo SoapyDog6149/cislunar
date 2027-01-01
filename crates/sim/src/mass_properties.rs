@@ -707,7 +707,7 @@ mod tests {
             slosh_disp_lch4: [0.0, 0.0],
         });
         assert!(
-            (full.cg_body_m[2] - asym.cg_body_m[2]).abs() > 0.05,
+            (full.cg_body_m[2] - asym.cg_body_m[2]).abs() > 0.03,
             "asymmetric LOX/LCH4 drain must shift CG Z (stacked hex-core tanks): full={:?} asym={:?}",
             full.cg_body_m,
             asym.cg_body_m

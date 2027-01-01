@@ -955,11 +955,23 @@ pub struct VBusStage4TelemFrame {
     pub lch4_ullage_bar: f64,
     pub ndl_slant_m: [f64; 3],
     pub imu_coning_sculling_rad: f64,
+    // Stage 4i raw hardware registers: Helium/COPV blowdown & negative-JT warming
+    pub copv_temp_k: f64,
+    pub copv_pressure_bar: f64,
+    pub copv_reg_outlet_temp_k: f64,
+    pub copv_he_mass_kg: f64,
+    // Stage 4i raw hardware registers: Li-ion BMS cold-soak lockout
+    pub bms_charge_inhibit: bool,
+    pub bms_min_cell_temp_k: f64,
+    pub bms_plating_events: u32,
+    // Stage 4i raw hardware registers: Pyroshock hold-down sensor
+    pub pyroshock_peak_g: f64,
+    pub pyroshock_event_count: u32,
 }
 
 impl VBusStage4TelemFrame {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(120);
+        let mut b = Vec::with_capacity(19 * 8 + 2 + 8);
         for v in [
             self.surface_potential_v,
             self.pol_loss_db,
@@ -974,22 +986,34 @@ impl VBusStage4TelemFrame {
             self.ndl_slant_m[1],
             self.ndl_slant_m[2],
             self.imu_coning_sculling_rad,
+            self.copv_temp_k,
+            self.copv_pressure_bar,
+            self.copv_reg_outlet_temp_k,
+            self.copv_he_mass_kg,
+            self.bms_min_cell_temp_k,
+            self.pyroshock_peak_g,
         ] {
             b.extend_from_slice(&v.to_le_bytes());
         }
         b.push(if self.esd_clamp { 1 } else { 0 });
+        b.push(if self.bms_charge_inhibit { 1 } else { 0 });
+        b.extend_from_slice(&self.bms_plating_events.to_le_bytes());
+        b.extend_from_slice(&self.pyroshock_event_count.to_le_bytes());
         b
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, FrameError> {
-        if b.len() < 13 * 8 + 1 {
+        if b.len() < 19 * 8 + 10 {
             return Err(FrameError::DecodePayload("stage4 telem too short".into()));
         }
-        let mut vals = [0.0_f64; 13];
-        for i in 0..13 {
+        let mut vals = [0.0_f64; 19];
+        for i in 0..19 {
             let o = i * 8;
             vals[i] = f64::from_le_bytes(b[o..o + 8].try_into().unwrap());
         }
+        let base = 19 * 8;
+        let bms_plating_events = u32::from_le_bytes(b[base + 2..base + 6].try_into().unwrap());
+        let pyroshock_event_count = u32::from_le_bytes(b[base + 6..base + 10].try_into().unwrap());
         Ok(Self {
             surface_potential_v: vals[0],
             pol_loss_db: vals[1],
@@ -1002,7 +1026,16 @@ impl VBusStage4TelemFrame {
             lch4_ullage_bar: vals[8],
             ndl_slant_m: [vals[9], vals[10], vals[11]],
             imu_coning_sculling_rad: vals[12],
-            esd_clamp: b[13 * 8] != 0,
+            copv_temp_k: vals[13],
+            copv_pressure_bar: vals[14],
+            copv_reg_outlet_temp_k: vals[15],
+            copv_he_mass_kg: vals[16],
+            bms_min_cell_temp_k: vals[17],
+            pyroshock_peak_g: vals[18],
+            esd_clamp: b[base] != 0,
+            bms_charge_inhibit: b[base + 1] != 0,
+            bms_plating_events,
+            pyroshock_event_count,
         })
     }
 }

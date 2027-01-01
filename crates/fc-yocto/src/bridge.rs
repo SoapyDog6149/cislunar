@@ -972,6 +972,15 @@ mod stage4_telem_tests {
             lch4_ullage_bar: 16.40,
             ndl_slant_m: [120.0, 95.5, 88.25],
             imu_coning_sculling_rad: 1.5e-6,
+            copv_temp_k: 268.4,
+            copv_pressure_bar: 242.5,
+            copv_reg_outlet_temp_k: 282.3,
+            copv_he_mass_kg: 3.412,
+            bms_charge_inhibit: true,
+            bms_min_cell_temp_k: 266.5,
+            bms_plating_events: 2,
+            pyroshock_peak_g: 35.0,
+            pyroshock_event_count: 1,
         };
         let wire = VBusFrame {
             kind: MsgKind::Stage4TelemFrame,
@@ -1001,6 +1010,9 @@ mod stage4_telem_tests {
         assert!(lines.contains("feedline_k=118.500"), "{lines}");
         assert!(lines.contains("lox_ullage_bar=17.250"), "{lines}");
         assert!(lines.contains("lch4_ullage_bar=16.400"), "{lines}");
+        assert!(decoded.copv_reg_outlet_temp_k > decoded.copv_temp_k, "negative-JT warming must show outlet T > bottle T");
+        assert!(lines.contains("copv_t_k=268.40 copv_p_bar=242.50 reg_out_t_k=282.30 copv_he_kg=3.412"), "{lines}");
+        assert!(lines.contains("bms_inhibit=1 bms_min_t_k=266.50 bms_plating=2 pyro_peak_g=35.00 pyro_events=1"), "{lines}");
         assert!(lines.contains("ndl_slant_m=[120.000,95.500,88.250]"), "{lines}");
     }
 }

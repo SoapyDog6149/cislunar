@@ -553,6 +553,18 @@ impl FswDaemon {
                     s.chug_thrust_frac,
                     s.dribble_impulse_ns
                 ),
+                format!(
+                    "stage4: copv_t_k={:.2} copv_p_bar={:.2} reg_out_t_k={:.2} copv_he_kg={:.3}",
+                    s.copv_temp_k, s.copv_pressure_bar, s.copv_reg_outlet_temp_k, s.copv_he_mass_kg
+                ),
+                format!(
+                    "stage4: bms_inhibit={} bms_min_t_k={:.2} bms_plating={} pyro_peak_g={:.2} pyro_events={}",
+                    if s.bms_charge_inhibit { 1 } else { 0 },
+                    s.bms_min_cell_temp_k,
+                    s.bms_plating_events,
+                    s.pyroshock_peak_g,
+                    s.pyroshock_event_count
+                ),
             ],
         }
     }

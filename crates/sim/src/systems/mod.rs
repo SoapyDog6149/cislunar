@@ -1246,6 +1246,11 @@ impl VehicleSystemsState {
             for (i, rf) in self.sensors.rangefinders.iter().take(3).enumerate() {
                 if let Some(r) = rf.slant_range_m { ndl[i] = r; }
             }
+            let press = &self.propulsion.pressurization;
+            let dp_reg_bar = (press.copv_pressure_bar - press.regulator_target_bar).max(0.0);
+            let mu_jt_he = crate::systems::propulsion_sys::RcsPropellantKind::ColdGasHe.joule_thomson_k_per_bar();
+            // Negative Joule-Thomson coefficient (< 0 for He above inversion T ~40 K) warms gas across regulator drop
+            let reg_out_t_k = press.copv_temp_k - mu_jt_he * dp_reg_bar;
             self.stage4_telem = crate::stage4_addendum::Stage4TelemState {
                 surface_potential_v: surf_v,
                 esd_clamp: esd,
@@ -1259,6 +1264,15 @@ impl VehicleSystemsState {
                 lch4_ullage_bar: self.propulsion.lch4.pressure_bar,
                 ndl_slant_m: ndl,
                 imu_coning_sculling_rad: self.sensors.imu.coning_sculling_accum_rad,
+                copv_temp_k: press.copv_temp_k,
+                copv_pressure_bar: press.copv_pressure_bar,
+                copv_reg_outlet_temp_k: reg_out_t_k,
+                copv_he_mass_kg: press.copv_he_kg,
+                bms_charge_inhibit: self.eps.battery.cold_charge_lockout,
+                bms_min_cell_temp_k: self.eps.battery.temp_k,
+                bms_plating_events: self.eps.battery.plating_degradation_count,
+                pyroshock_peak_g: self.sensors.imu.pyroshock_g,
+                pyroshock_event_count: self.sensors.imu.pyroshock_event_count,
             };
         }
 

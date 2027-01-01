@@ -17,9 +17,9 @@ axis_body = [0.0, 0.0, 1.0]
 radius_m = 0.78
 half_height_m = 1.48
 
-# 2) Protruding vertical domed MLI propellant tank fairings (+/-Y lobes measured from model.gltf)
+# 2) Protruding external gold-MLI side-lobe pressurant/COPV pods (+/-Y lobes measured from model.gltf; main LOX/LCH4 Type-V tanks sit inside hex core)
 [[primitives]]
-part_id = "tank_lox_stbd"
+part_id = "copv_lobe_stbd"
 category = "tank"
 crush_threshold_mps = 1.2
 damage_threshold_mps = 2.0
@@ -27,13 +27,13 @@ restitution = 0.06
 friction = 0.58
 [primitives.shape]
 kind = "capsule"
-# Tightened Z to cover gold MLI dome extents seen in collider overlay (dome ~model Y 227..340 px class).
-a_body_m = [0.0, 0.80, -0.15]
-b_body_m = [0.0, 0.80, 0.65]
-radius_m = 0.275
+# Tightened to fit rendered +Y gold-MLI COPV/pressurant lobe dome cleanly.
+a_body_m = [0.0, 0.78, -0.08]
+b_body_m = [0.0, 0.78, 0.44]
+radius_m = 0.255
 
 [[primitives]]
-part_id = "tank_lch4_port"
+part_id = "copv_lobe_port"
 category = "tank"
 crush_threshold_mps = 1.2
 damage_threshold_mps = 2.0
@@ -41,9 +41,10 @@ restitution = 0.06
 friction = 0.58
 [primitives.shape]
 kind = "capsule"
-a_body_m = [0.0, -0.74, -0.14]
-b_body_m = [0.0, -0.74, 0.48]
-radius_m = 0.270
+# Tightened to fit rendered -Y gold-MLI RCS/pressurant lobe dome cleanly.
+a_body_m = [0.0, -0.72, -0.06]
+b_body_m = [0.0, -0.72, 0.38]
+radius_m = 0.250
 
 # 3) Top tilted solar-array slab (OBB measured from model.gltf: 20.00 deg tilt around +X, normal=[0,-0.3420,0.9397])
 [[primitives]]
