@@ -418,8 +418,8 @@ pub fn draw_sparkline<const N: usize>(
     width: f32,
     height: f32,
 ) {
-    let w = width.max(96.0);
-    let h = height.max(30.0);
+    let w = width.max(112.0);
+    let h = height.max(36.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     let p = ui.painter();
 
@@ -481,33 +481,38 @@ pub fn draw_sparkline<const N: usize>(
     }
     let span = (hi - lo).max(1e-4);
 
-    // Left Y-axis min/max bounds column
-    let y_lbl_w = 30.0_f32;
-    let plot = Rect::from_min_max(
-        Pos2::new(rect.left() + 4.0 + y_lbl_w, rect.top() + 13.0),
+    // Dedicated 40 px left Y-axis gutter outside a crisp inner plot frame (zero min/max overlap or trace collision)
+    let y_gutter_w = 40.0_f32;
+    let plot_frame = Rect::from_min_max(
+        Pos2::new(rect.left() + y_gutter_w, rect.top() + 13.0),
         Pos2::new(rect.right() - 4.0, rect.bottom() - 3.0),
     );
-    if plot.width() < 8.0 || plot.height() < 6.0 {
+    if plot_frame.width() < 12.0 || plot_frame.height() < 10.0 {
         return;
     }
+    p.rect_filled(plot_frame, CornerRadius::ZERO, BG_VOID);
+    p.rect_stroke(plot_frame, CornerRadius::ZERO, Stroke::new(0.8, BORDER_HAIRLINE), StrokeKind::Inside);
+
+    let plot = plot_frame.shrink2(Vec2::new(2.0, 2.0));
     let b_dec = if hi.abs().max(lo.abs()) >= 100.0 { 0 } else { 1 };
     let mut hi_buf = [0u8; 24];
     let mut lo_buf = [0u8; 24];
     let hi_s = write_f64(&mut hi_buf, hi as f64, b_dec);
     let lo_s = write_f64(&mut lo_buf, lo as f64, b_dec);
+    let gutter_r = plot_frame.left() - 3.0;
     p.text(
-        Pos2::new(rect.left() + 4.0 + y_lbl_w - 3.0, plot.top()),
+        Pos2::new(gutter_r, plot_frame.top()),
         Align2::RIGHT_TOP,
         hi_s,
-        FontId::monospace(7.2),
-        DIM_NEUTRAL,
+        FontId::monospace(7.5),
+        TEXT_SECONDARY,
     );
     p.text(
-        Pos2::new(rect.left() + 4.0 + y_lbl_w - 3.0, plot.bottom()),
+        Pos2::new(gutter_r, plot_frame.bottom()),
         Align2::RIGHT_BOTTOM,
         lo_s,
-        FontId::monospace(7.2),
-        DIM_NEUTRAL,
+        FontId::monospace(7.5),
+        TEXT_SECONDARY,
     );
     let y_of = |v: f32| -> f32 {
         let frac = ((v - lo) / span).clamp(0.0, 1.0);
@@ -550,6 +555,63 @@ pub fn draw_sparkline<const N: usize>(
         prev = cur;
     }
     p.circle_filled(prev, 2.0, LABEL_WHITE);
+}
+
+/// Compact quiet-dark collapsible subsection bar (`v LABEL` / `> LABEL`) with optional right-aligned summary.
+/// Zero heap allocations in the hot draw loop; toggles `*open` on click and returns `*open`.
+pub fn draw_collapsible_section_header(
+    ui: &mut Ui,
+    title: &str,
+    summary: &str,
+    open: &mut bool,
+    accent: Color32,
+) -> bool {
+    let w = ui.available_width().max(80.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 16.0), Sense::click());
+    if resp.clicked() {
+        *open = !*open;
+    }
+    let p = ui.painter();
+    let bg = if resp.hovered() {
+        BG_CONTROL_HOVER
+    } else if *open {
+        crate::theme::BG_HEADER
+    } else {
+        BG_PANEL
+    };
+    p.rect_filled(rect, CornerRadius::same(1), bg);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(1),
+        Stroke::new(1.0_f32, if resp.hovered() { BORDER_STRONG } else { BORDER_HAIRLINE }),
+        StrokeKind::Inside,
+    );
+    let chev = if *open { "v" } else { ">" };
+    let chev_col = if *open { accent } else { TEXT_SECONDARY };
+    p.text(
+        Pos2::new(rect.left() + 6.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        chev,
+        FontId::monospace(8.5),
+        chev_col,
+    );
+    p.text(
+        Pos2::new(rect.left() + 16.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::monospace(8.5),
+        if *open { LABEL_WHITE } else { TEXT_SECONDARY },
+    );
+    if !summary.is_empty() {
+        p.text(
+            Pos2::new(rect.right() - 5.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            summary,
+            FontId::monospace(8.0),
+            if *open { DIM_NEUTRAL } else { accent },
+        );
+    }
+    *open
 }
 
 // ---------------------------------------------------------------------------

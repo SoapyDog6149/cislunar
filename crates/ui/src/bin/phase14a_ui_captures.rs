@@ -356,50 +356,46 @@ fn make_2x2_before_after(
     phys_w: u32,
     phys_h: u32,
 ) {
-    let b_multi = before_dir.join("02_multifault_cw_prop_elec_bus_1080p.png");
-    let b_bus = before_dir.join("05_bus_avionics_schematic_1080p.png");
-    let a_prop = after_dir.join("01_prop_pid_idle_vs_active_burn_1080p.png");
-    let a_eps = after_dir.join("02_eps_sld_1080p.png");
+    let b_bus = before_dir.join("03_bus_orthogonal_all_1080p.png");
+    let b_bus_f = before_dir.join("03b_bus_layer_filter_1080p.png");
+    let b_map = before_dir.join("06_map_view_1080p.png");
+    let b_eps = before_dir.join("02_eps_sld_1080p.png");
+
     let a_bus = after_dir.join("03_bus_orthogonal_all_1080p.png");
-    let a_multi = after_dir.join("05_multifault_overview_1080p.png");
+    let a_bus_f = after_dir.join("03b_bus_layer_filter_1080p.png");
+    let a_map = after_dir.join("06_map_view_1080p.png");
+    let a_cmp = after_dir.join("05d_multifault_collapsed_compact_1080p.png");
 
     let mut canvas = image::RgbaImage::from_pixel(phys_w, phys_h, image::Rgba([0x0A, 0x0E, 0x14, 0xFF]));
     let cell_w = phys_w / 2 - 6;
     let hdr_h = 30u32;
     let cell_h = phys_h / 2 - 6 - hdr_h;
 
-    let blit_crop = |dst: &mut image::RgbaImage, path: &Path, crop: (u32, u32, u32, u32), dx: u32, dy: u32| {
+    let blit_crop_to = |dst: &mut image::RgbaImage, path: &Path, crop: (u32, u32, u32, u32), dx: u32, dy: u32, dw: u32, dh: u32| {
         if let Ok(img) = image::open(path) {
             let rgba = img.to_rgba8();
             let cw = crop.2.min(rgba.width().saturating_sub(crop.0)).max(1);
             let ch = crop.3.min(rgba.height().saturating_sub(crop.1)).max(1);
             let sub = image::imageops::crop_imm(&rgba, crop.0, crop.1, cw, ch).to_image();
-            let resized = image::imageops::resize(&sub, cell_w, cell_h, image::imageops::FilterType::Lanczos3);
+            let resized = image::imageops::resize(&sub, dw, dh, image::imageops::FilterType::Lanczos3);
             image::imageops::overlay(dst, &resized, dx as i64, dy as i64);
         }
     };
 
-    // Row 0: PROP & EPS (left half = BEFORE 0c1c2ab crop, right half = AFTER 14a.3)
-    blit_crop(&mut canvas, &b_multi, (0, 35, 370, 610), 2, hdr_h + 2);
-    let mut tr = image::RgbaImage::from_pixel(cell_w, cell_h, image::Rgba([0x0A, 0x0E, 0x14, 0xFF]));
-    if let Ok(p_img) = image::open(&a_prop) {
-        let rgba = p_img.to_rgba8();
-        let sub = image::imageops::crop_imm(&rgba, 960, 0, 960, 1080).to_image();
-        let rs = image::imageops::resize(&sub, cell_w / 2 - 2, cell_h, image::imageops::FilterType::Lanczos3);
-        image::imageops::overlay(&mut tr, &rs, 0, 0);
-    }
-    if let Ok(e_img) = image::open(&a_eps) {
-        let rgba = e_img.to_rgba8();
-        let sub = image::imageops::crop_imm(&rgba, 460, 40, 960, 980).to_image();
-        let rs = image::imageops::resize(&sub, cell_w / 2 - 2, cell_h, image::imageops::FilterType::Lanczos3);
-        image::imageops::overlay(&mut tr, &rs, (cell_w / 2 + 2) as i64, 0);
-    }
-    image::imageops::overlay(&mut canvas, &tr, (phys_w / 2 + 4) as i64, (hdr_h + 2) as i64);
+    let hw_cell = cell_w / 2 - 2;
+    // Row 0 Left: BEFORE d692ca2 (BUS colliding with navball + empty ACT/VLV filter void + dev header)
+    blit_crop_to(&mut canvas, &b_bus, (460, 170, 990, 860), 2, hdr_h + 2, hw_cell, cell_h);
+    blit_crop_to(&mut canvas, &b_bus_f, (460, 170, 990, 560), 2 + hw_cell + 4, hdr_h + 2, hw_cell, cell_h);
+    // Row 0 Right: AFTER 14a.4 (navball-safe BUS + repacked ACT/VLV + clean header)
+    blit_crop_to(&mut canvas, &a_bus, (460, 160, 990, 860), phys_w / 2 + 4, hdr_h + 2, hw_cell, cell_h);
+    blit_crop_to(&mut canvas, &a_bus_f, (460, 160, 990, 560), phys_w / 2 + 4 + hw_cell + 4, hdr_h + 2, hw_cell, cell_h);
 
-    // Row 1: BUS spiderweb vs orthogonal Manhattan + 45° hazard tape
-    blit_crop(&mut canvas, &b_bus, (340, 290, 960, 660), 2, phys_h / 2 + hdr_h + 4);
-    blit_crop(&mut canvas, &a_bus, (440, 185, 1020, 780), phys_w / 2 + 4, phys_h / 2 + hdr_h + 4);
-    let _ = a_multi;
+    // Row 1 Left: BEFORE d692ca2 (cluttered Map View left limb + clipped EPS PDU bottom)
+    blit_crop_to(&mut canvas, &b_map, (300, 180, 1180, 660), 2, phys_h / 2 + hdr_h + 4, hw_cell, cell_h);
+    blit_crop_to(&mut canvas, &b_eps, (460, 420, 960, 660), 2 + hw_cell + 4, phys_h / 2 + hdr_h + 4, hw_cell, cell_h);
+    // Row 1 Right: AFTER 14a.4 (decluttered Map View + collapsible compact multi-window mode)
+    blit_crop_to(&mut canvas, &a_map, (300, 180, 1180, 660), phys_w / 2 + 4, phys_h / 2 + hdr_h + 4, hw_cell, cell_h);
+    blit_crop_to(&mut canvas, &a_cmp, (0, 0, 1920, 1080), phys_w / 2 + 4 + hw_cell + 4, phys_h / 2 + hdr_h + 4, hw_cell, cell_h);
 
     let color_img = egui::ColorImage::from_rgba_unmultiplied(
         [phys_w as usize, phys_h as usize],
@@ -420,10 +416,10 @@ fn make_2x2_before_after(
             Color32::WHITE,
         );
         let headers = [
-            (Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(hw_log - 1.0, hdr_log)), "BEFORE 0c1c2ab: PROP + EPS", theme::TEXT_SECONDARY),
-            (Rect::from_min_size(Pos2::new(hw_log + 1.0, 0.0), Vec2::new(hw_log - 1.0, hdr_log)), "AFTER 14a.3: PROP P&ID + IEEE 315 EPS", theme::ACT_CYAN),
-            (Rect::from_min_size(Pos2::new(0.0, hh_log + 1.0), Vec2::new(hw_log - 1.0, hdr_log)), "BEFORE 0c1c2ab: BUS SPIDERWEB + DASHED BOX", theme::TEXT_SECONDARY),
-            (Rect::from_min_size(Pos2::new(hw_log + 1.0, hh_log + 1.0), Vec2::new(hw_log - 1.0, hdr_log)), "AFTER 14a.3: ORTHOGONAL BUS + 45° HAZARD TAPE", theme::ACT_CYAN),
+            (Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(hw_log - 1.0, hdr_log)), "BEFORE d692ca2: NAVBALL OVERLAP + DEV HEADER + EMPTY FILTER", theme::TEXT_SECONDARY),
+            (Rect::from_min_size(Pos2::new(hw_log + 1.0, 0.0), Vec2::new(hw_log - 1.0, hdr_log)), "AFTER 14a.4: NAVBALL-SAFE BUS + REPACKED ACT/VLV + CLEAN HEADER", theme::ACT_CYAN),
+            (Rect::from_min_size(Pos2::new(0.0, hh_log + 1.0), Vec2::new(hw_log - 1.0, hdr_log)), "BEFORE d692ca2: MAP LABEL COLLISIONS + CLIPPED EPS BOTTOM", theme::TEXT_SECONDARY),
+            (Rect::from_min_size(Pos2::new(hw_log + 1.0, hh_log + 1.0), Vec2::new(hw_log - 1.0, hdr_log)), "AFTER 14a.4: DECLUTTERED MAP VIEW + COLLAPSIBLE COMPACT MODE", theme::ACT_CYAN),
         ];
         for (hr, label, col) in headers {
             p.rect_filled(hr, egui::CornerRadius::ZERO, theme::BG_HEADER);
@@ -435,7 +431,7 @@ fn make_2x2_before_after(
                 Pos2::new(hr.left() + 10.0, hr.center().y),
                 Align2::LEFT_CENTER,
                 label,
-                FontId::monospace(10.0),
+                FontId::monospace(9.5),
                 col,
             );
         }
@@ -450,6 +446,12 @@ fn make_2x2_before_after(
     });
 }
 
+fn fresh_ctx() -> (Context, HashMap<TextureId, TexImage>, Option<egui::TextureHandle>) {
+    let ctx = Context::default();
+    theme::apply_theme(&ctx);
+    (ctx, HashMap::new(), None)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "--init-synth-pak" {
@@ -460,30 +462,13 @@ fn main() {
     let out_dir = PathBuf::from(
         args.get(1)
             .map(String::as_str)
-            .unwrap_or("/tmp/phase14a3_captures"),
+            .unwrap_or("/tmp/phase14a4_captures"),
     );
     std::fs::create_dir_all(&out_dir).expect("out_dir");
 
     let phys_w = 1920u32;
     let phys_h = 1080u32;
     let ppp = 1.25_f32;
-    let ctx = Context::default();
-    theme::apply_theme(&ctx);
-    let mut textures: HashMap<TextureId, TexImage> = HashMap::new();
-
-    // ── 00 Symbol Legend Sheet (all symbols × all 14 SymbolStates) ──
-    run_egui_capture(
-        &ctx,
-        &mut textures,
-        phys_w,
-        phys_h,
-        ppp,
-        &out_dir.join("00_symbol_legend_sheet_1080p.png"),
-        |_ctx, ui| {
-            let full = ui.max_rect();
-            draw_symbol_legend_sheet(ui, full);
-        },
-    );
 
     let scenario = default_scenario();
     let vehicle = default_vehicle();
@@ -495,7 +480,6 @@ fn main() {
     live_settings.selected_craft_id = "nova_c".to_owned();
 
     let mut flight = load_flight("nova_c", phys_w, phys_h);
-    let mut viewport_tex: Option<egui::TextureHandle> = None;
 
     // Seed 24 s of telemetry history for rolling sparklines
     let mut seeded_hmi = ui::hmi_panels::HmiHudState::default();
@@ -506,6 +490,7 @@ fn main() {
 
     // ── 01 PROP P&ID Idle vs Active Burn side-by-side ──
     {
+        let (ctx, mut textures, _) = fresh_ctx();
         let pkg = flight.craft_package.clone().expect("nova_c package");
         let sch = load_or_generate_for_craft(&pkg).expect("nova_c schematics");
         let mut idle_sys = flight.sim.vehicle_systems().expect("sys").clone();
@@ -556,18 +541,18 @@ fn main() {
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left_r), |ui| {
                     ui.label(egui::RichText::new("PROP P&ID  |  IDLE (THROTTLE 0%, QUIET-DARK)").font(FontId::monospace(10.0)).color(theme::TEXT_SECONDARY));
                     ui.add_space(4.0);
-                    let _ = draw_schematic_canvas(ui, SchematicDomain::Prop, &sch, &idle_binds, &idle_sys, &mut vp_l, &mut cp_l, full.height() - 62.0, 0.0, 12.0, false, true);
+                    let _ = draw_schematic_canvas(ui, SchematicDomain::Prop, &sch, &idle_binds, &idle_sys, &mut vp_l, &mut cp_l, full.height() - 48.0, 0.0, 12.0, false, true);
                 });
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right_r), |ui| {
                     ui.label(egui::RichText::new("PROP P&ID  |  ACTIVE BURN (85% THR, SLOSH, 24-RING NOZZLE THERMAL)").font(FontId::monospace(10.0)).color(theme::ACT_CYAN));
                     ui.add_space(4.0);
-                    let _ = draw_schematic_canvas(ui, SchematicDomain::Prop, &sch, &burn_binds, &burn_sys, &mut vp_r, &mut cp_r, full.height() - 62.0, 0.85, 12.4, false, true);
+                    let _ = draw_schematic_canvas(ui, SchematicDomain::Prop, &sch, &burn_binds, &burn_sys, &mut vp_r, &mut cp_r, full.height() - 48.0, 0.85, 12.4, false, true);
                 });
             },
         );
     }
 
-    // Inject multi-fault state for 02..05c captures
+    // Inject multi-fault state for 02..05d captures
     if let Some(sys) = flight.sim.vehicle_systems_mut() {
         let r12_idx = find_rail_idx(sys, "12").unwrap_or(0);
         let _ = sys.inject_hardware_fault(&PinFaultCommand::by_index(
@@ -620,99 +605,128 @@ fn main() {
     flight.sim.last_telem.v_vert_mps = -25.0;
     flight.control.attitude_cmd = [0.42, -0.18, 0.04];
 
-    // ── 02 EPS / Power Expanded IEEE 315 SLD ──
+    // ── 02 EPS / Power Expanded IEEE 315 SLD (Right bay, clear of Altitude bar, navball & bottom edge) ──
     {
-        live_settings.windows.clear();
-        live_settings.windows.insert("eps_power".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([390.0, 146.0]) });
+        let (ctx, mut textures, mut viewport_tex) = fresh_ctx();
+        let mut s = live_settings.clone();
+        s.windows.clear();
+        s.windows.insert("eps_power".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([972.0, 134.0]) });
         let mut hud_state = HudState::default();
         hud_state.windows_initialized = true;
         hud_state.win_eps_power = true;
         hud_state.hmi.trends = seeded_hmi.trends.clone();
         hud_state.hmi.elec_vp.expanded = true;
+        hud_state.hmi.eps_sec.trends = true;
         hud_state.hmi.cw_drawer_open = false;
         run_egui_capture(&ctx, &mut textures, phys_w, phys_h, ppp, &out_dir.join("02_eps_sld_1080p.png"), |ctx, ui| {
-            let _ = hud::show(ctx, ui, &vehicle, &scenario, &mut flight, &mut hud_state, &mut live_settings, &mut viewport_tex);
+            let _ = hud::show(ctx, ui, &vehicle, &scenario, &mut flight, &mut hud_state, &mut s, &mut viewport_tex);
         });
     }
 
-    // ── 03 BUS Orthogonal ALL (RAW TELM collapsed, all 7 FDIR rules visible) ──
+    // ── 03 BUS Orthogonal ALL (Strictly clear above navball RD-/TGT, RAW TELM collapsed, FDIR open) ──
     {
-        live_settings.windows.clear();
-        live_settings.windows.insert("avionics_schematic".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([384.0, 148.0]) });
+        let (ctx, mut textures, mut viewport_tex) = fresh_ctx();
+        let mut s = live_settings.clone();
+        s.windows.clear();
+        s.windows.insert("avionics_schematic".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([384.0, 136.0]) });
         let mut hud_state = HudState::default();
         hud_state.windows_initialized = true;
         hud_state.win_avionics_schematic = true;
+        hud_state.avionics_schematic.sections.bus = true;
+        hud_state.avionics_schematic.sections.status = true;
+        hud_state.avionics_schematic.sections.fault_inj = false;
+        hud_state.avionics_schematic.sections.fdir = true;
         hud_state.avionics_schematic.fdir_drawer_open = true;
         hud_state.avionics_schematic.show_raw_telm = false;
         hud_state.hmi.trends = seeded_hmi.trends.clone();
         hud_state.hmi.cw_drawer_open = false;
         run_egui_capture(&ctx, &mut textures, phys_w, phys_h, ppp, &out_dir.join("03_bus_orthogonal_all_1080p.png"), |ctx, ui| {
-            let _ = hud::show(ctx, ui, &vehicle, &scenario, &mut flight, &mut hud_state, &mut live_settings, &mut viewport_tex);
+            let _ = hud::show(ctx, ui, &vehicle, &scenario, &mut flight, &mut hud_state, &mut s, &mut viewport_tex);
         });
     }
 
-    // ── 03b BUS Layer Filter (ACT/VLV active) ──
+    // ── 03b BUS Layer Filter (ACT/VLV auto-repacked vertically, zero empty void, clear above navball) ──
     {
-        live_settings.windows.clear();
-        live_settings.windows.insert("avionics_schematic".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([384.0, 148.0]) });
+        let (ctx, mut textures, mut viewport_tex) = fresh_ctx();
+        let mut s = live_settings.clone();
+        s.windows.clear();
+        s.windows.insert("avionics_schematic".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([384.0, 136.0]) });
         let mut hud_state = HudState::default();
         hud_state.windows_initialized = true;
         hud_state.win_avionics_schematic = true;
+        hud_state.avionics_schematic.sections.bus = true;
+        hud_state.avionics_schematic.sections.status = true;
+        hud_state.avionics_schematic.sections.fault_inj = false;
+        hud_state.avionics_schematic.sections.fdir = true;
         hud_state.avionics_schematic.fdir_drawer_open = true;
         hud_state.avionics_schematic.show_raw_telm = false;
         hud_state.hmi.bus_vp.active_layer = "ACT/VLV".to_owned();
         hud_state.hmi.trends = seeded_hmi.trends.clone();
         hud_state.hmi.cw_drawer_open = false;
         run_egui_capture(&ctx, &mut textures, phys_w, phys_h, ppp, &out_dir.join("03b_bus_layer_filter_1080p.png"), |ctx, ui| {
-            let _ = hud::show(ctx, ui, &vehicle, &scenario, &mut flight, &mut hud_state, &mut live_settings, &mut viewport_tex);
+            let _ = hud::show(ctx, ui, &vehicle, &scenario, &mut flight, &mut hud_state, &mut s, &mut viewport_tex);
         });
     }
 
-    // ── 04 COMM RF Block Expanded ──
+    // ── 04 COMM RF Block Expanded (Right bay, clear of Altitude bar & navball PRO/HLD/RET, trends + FAULT INJ open) ──
     {
-        live_settings.windows.clear();
-        live_settings.windows.insert("comms_sys".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([390.0, 148.0]) });
+        let (ctx, mut textures, mut viewport_tex) = fresh_ctx();
+        let mut s = live_settings.clone();
+        s.windows.clear();
+        s.windows.insert("comms_sys".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([972.0, 134.0]) });
         let mut hud_state = HudState::default();
         hud_state.windows_initialized = true;
         hud_state.win_comms_sys = true;
         hud_state.comms_fault_drawer_open = true;
+        hud_state.hmi.comm_sec.trends = true;
+        hud_state.hmi.comm_sec.fault_inj = true;
         hud_state.hmi.comm_vp.expanded = true;
         hud_state.hmi.trends = seeded_hmi.trends.clone();
         hud_state.hmi.cw_drawer_open = false;
         run_egui_capture(&ctx, &mut textures, phys_w, phys_h, ppp, &out_dir.join("04_comm_rf_block_1080p.png"), |ctx, ui| {
-            let _ = hud::show(ctx, ui, &vehicle, &scenario, &mut flight, &mut hud_state, &mut live_settings, &mut viewport_tex);
+            let _ = hud::show(ctx, ui, &vehicle, &scenario, &mut flight, &mut hud_state, &mut s, &mut viewport_tex);
         });
     }
 
-    // ── 05 Multi-Fault Overview + Cross-Probe + C&W + 45° Hazard Tape + Restyled PITCH/YAW/ROLL ──
-    let multi_fault_rgba = {
-        let ctx05 = Context::default();
-        theme::apply_theme(&ctx05);
-        let mut tex05: HashMap<TextureId, TexImage> = HashMap::new();
-        let mut vp_tex05: Option<egui::TextureHandle> = None;
+    // ── 05 Multi-Fault Overview (Readable multi-window layout, zero specks / side clips / navball overlap) ──
+    {
+        let (ctx05, mut tex05, mut vp_tex05) = fresh_ctx();
         let mut s05 = live_settings.clone();
         s05.windows.clear();
         s05.windows.insert("prop_cryo".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([8.0, 38.0]) });
-        s05.windows.insert("avionics_schematic".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([370.0, 294.0]) });
-        s05.windows.insert("eps_power".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([1166.0, 38.0]) });
+        s05.windows.insert("avionics_schematic".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([384.0, 294.0]) });
+        s05.windows.insert("eps_power".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([1176.0, 38.0]) });
         let mut hud_state = HudState::default();
         hud_state.windows_initialized = true;
         hud_state.win_prop_cryo = true;
         hud_state.win_eps_power = true;
         hud_state.win_avionics_schematic = true;
+        // Collapse narrow-sidebar P&ID/SLD diagrams to crisp telemetry strips while BUS stays full-width center
+        // so zero diagrams shrink into postage-stamp specks and every visible readout stays razor-sharp!
+        hud_state.hmi.prop_sec.pid = false;
+        hud_state.hmi.prop_sec.telem = true;
+        hud_state.hmi.prop_sec.trends = true;
+        hud_state.hmi.prop_sec.valves_fill = true;
+        hud_state.hmi.eps_sec.sld = false;
+        hud_state.hmi.eps_sec.telem = true;
+        hud_state.hmi.eps_sec.guards = true;
+        hud_state.hmi.eps_sec.trends = true;
+        hud_state.hmi.eps_sec.pdu = true;
+        hud_state.avionics_schematic.sections.bus = true;
+        hud_state.avionics_schematic.sections.status = true;
+        hud_state.avionics_schematic.sections.fdir = false;
         hud_state.avionics_schematic.fdir_drawer_open = false;
         hud_state.hmi.trends = seeded_hmi.trends.clone();
         hud_state.hmi.cw_drawer_open = true;
         hud_state.hmi.cw_tab = ui::hmi_panels::CwDrawerTab::Alerts;
-        // Pre-populate cross-probe highlight on rail_12v_act across all open synoptics without covering EPS
         if let (Some(pkg), Some(sys)) = (flight.craft_package.as_ref(), flight.sim.vehicle_systems()) {
             hud_state.hmi.schematics_cache.ensure_loaded(pkg, sys);
             if let (Some(sch), Some(binds)) = (
                 hud_state.hmi.schematics_cache.schematics.as_ref(),
-                hud_state.hmi.schematics_cache.bindings(SchematicDomain::Elec),
+                hud_state.hmi.schematics_cache.bindings(SchematicDomain::Bus),
             ) {
-                let diag = sch.diagram(SchematicDomain::Elec);
-                if let Some(idx) = diag.find_node_idx("rail_12v_act") {
+                let diag = sch.diagram(SchematicDomain::Bus);
+                if let Some(idx) = diag.find_node_idx("rail_12v_act").or_else(|| diag.find_node_idx("sspc_tvc")) {
                     let hw_tgt = binds.nodes.get(idx).and_then(|b| b.hw_target);
                     hud_state.hmi.cross_probe.select_node(diag, idx, hw_tgt);
                     hud_state.hmi.cross_probe.selected_hardpoint_id = None;
@@ -723,55 +737,66 @@ fn main() {
         ui::hmi_panels::update_hmi_telemetry_and_alerts(&flight, &mut hud_state.hmi);
         run_egui_capture(&ctx05, &mut tex05, phys_w, phys_h, ppp, &out_dir.join("05_multifault_overview_1080p.png"), |ctx, ui| {
             let _ = hud::show(ctx, ui, &vehicle, &scenario, &mut flight, &mut hud_state, &mut s05, &mut vp_tex05);
-        })
-    };
+        });
+    }
 
-    // ── 05b / 05c Colorblind Simulations ──
-    save_rgba(&out_dir.join("05b_multifault_protanopia_1080p.png"), phys_w, phys_h, simulate_colorblind(&multi_fault_rgba, "protanopia"));
-    save_rgba(&out_dir.join("05c_multifault_deuteranopia_1080p.png"), phys_w, phys_h, simulate_colorblind(&multi_fault_rgba, "deuteranopia"));
-
-    // ── Local 100% DPI Check (1920x1080 logical, NOT uploaded to Drive) ──
+    // ── 05d Multi-Fault Collapsed Compact Mode (NEW: all 4 system windows shrunk tightly to flight-deck strips) ──
     {
-        let ctx100 = Context::default();
-        theme::apply_theme(&ctx100);
-        let mut tex100: HashMap<TextureId, TexImage> = HashMap::new();
-        let mut vp_tex100: Option<egui::TextureHandle> = None;
+        let (ctx05d, mut tex05d, mut vp_tex05d) = fresh_ctx();
+        let mut s05d = live_settings.clone();
+        s05d.windows.clear();
+        s05d.windows.insert("prop_cryo".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([8.0, 38.0]) });
+        s05d.windows.insert("avionics_schematic".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([384.0, 140.0]) });
+        s05d.windows.insert("eps_power".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([1176.0, 38.0]) });
+        s05d.windows.insert("comms_sys".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([1176.0, 272.0]) });
         let mut hud_state = HudState::default();
         hud_state.windows_initialized = true;
         hud_state.win_prop_cryo = true;
         hud_state.win_eps_power = true;
         hud_state.win_avionics_schematic = true;
+        hud_state.win_comms_sys = true;
+        hud_state.hmi.prop_sec.set_compact(true);
+        hud_state.hmi.eps_sec.set_compact(true);
+        hud_state.hmi.comm_sec.set_compact(true);
+        hud_state.comms_fault_drawer_open = false;
+        hud_state.avionics_schematic.sections.set_compact(true);
+        hud_state.hmi.trends = seeded_hmi.trends.clone();
+        hud_state.hmi.cw_drawer_open = false;
+        ui::hmi_panels::update_hmi_telemetry_and_alerts(&flight, &mut hud_state.hmi);
+        run_egui_capture(&ctx05d, &mut tex05d, phys_w, phys_h, ppp, &out_dir.join("05d_multifault_collapsed_compact_1080p.png"), |ctx, ui| {
+            let _ = hud::show(ctx, ui, &vehicle, &scenario, &mut flight, &mut hud_state, &mut s05d, &mut vp_tex05d);
+        });
+    }
+
+    // ── Local 100% DPI Check (1920x1080 logical, NOT uploaded to Drive) ──
+    {
+        let (ctx100, mut tex100, mut vp_tex100) = fresh_ctx();
+        let mut hud_state = HudState::default();
+        hud_state.windows_initialized = true;
+        hud_state.win_prop_cryo = true;
+        hud_state.win_eps_power = true;
+        hud_state.win_avionics_schematic = true;
+        hud_state.hmi.prop_sec.pid = false;
+        hud_state.hmi.eps_sec.sld = false;
+        hud_state.avionics_schematic.sections.fdir = false;
         hud_state.hmi.trends = seeded_hmi.trends.clone();
         hud_state.hmi.cw_drawer_open = true;
-        if let (Some(pkg), Some(sys)) = (flight.craft_package.as_ref(), flight.sim.vehicle_systems()) {
-            hud_state.hmi.schematics_cache.ensure_loaded(pkg, sys);
-            if let (Some(sch), Some(binds)) = (
-                hud_state.hmi.schematics_cache.schematics.as_ref(),
-                hud_state.hmi.schematics_cache.bindings(SchematicDomain::Elec),
-            ) {
-                let diag = sch.diagram(SchematicDomain::Elec);
-                if let Some(idx) = diag.find_node_idx("rail_12v_act") {
-                    let hw_tgt = binds.nodes.get(idx).and_then(|b| b.hw_target);
-                    hud_state.hmi.cross_probe.select_node(diag, idx, hw_tgt);
-                    hud_state.hmi.cross_probe.selected_hardpoint_id = None;
-                    hud_state.hmi.cross_probe.selected_hw = None;
-                }
-            }
-        }
         ui::hmi_panels::update_hmi_telemetry_and_alerts(&flight, &mut hud_state.hmi);
         let mut s100 = live_settings.clone();
         s100.windows.clear();
         s100.windows.insert("prop_cryo".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([10.0, 42.0]) });
-        s100.windows.insert("avionics_schematic".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([378.0, 310.0]) });
-        s100.windows.insert("eps_power".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([1162.0, 46.0]) });
-        run_egui_capture(&ctx100, &mut tex100, phys_w, phys_h, 1.0, Path::new("/tmp/phase14a3_dpi100_check.png"), |ctx, ui| {
+        s100.windows.insert("avionics_schematic".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([576.0, 290.0]) });
+        s100.windows.insert("eps_power".into(), FloatingWindowState { open: true, collapsed: false, pos: Some([1556.0, 42.0]) });
+        run_egui_capture(&ctx100, &mut tex100, phys_w, phys_h, 1.0, Path::new("/tmp/phase14a4_dpi100_check.png"), |ctx, ui| {
             let _ = hud::show(ctx, ui, &vehicle, &scenario, &mut flight, &mut hud_state, &mut s100, &mut vp_tex100);
         });
     }
 
-    // ── 06 Map View (orbital overlay + aligned 3D lunar globe + maneuver node + 3s ellipse + Orbit Info) ──
+    // ── 06 Map View (decluttered left/right limb labels with leader lines, collapsible Orbit Info & Maneuver Node) ──
     {
-        live_settings.windows.clear();
+        let (ctx, mut textures, mut viewport_tex) = fresh_ctx();
+        let mut s = live_settings.clone();
+        s.windows.clear();
         let mut hud_state = HudState::default();
         hud_state.windows_initialized = true;
         hud_state.map_view.active = true;
@@ -787,13 +812,14 @@ fn main() {
         hud_state.map_view.place_maneuver_node(flight.current_telem().t_s + 420.0, [-18.0, 6.0, 4.0]);
         hud_state.win_orbit_info = true;
         run_egui_capture(&ctx, &mut textures, phys_w, phys_h, ppp, &out_dir.join("06_map_view_1080p.png"), |ctx, ui| {
-            let _ = hud::show(ctx, ui, &vehicle, &scenario, &mut flight, &mut hud_state, &mut live_settings, &mut viewport_tex);
+            let _ = hud::show(ctx, ui, &vehicle, &scenario, &mut flight, &mut hud_state, &mut s, &mut viewport_tex);
         });
         flight.map_camera_override = None;
     }
 
-    // ── 07 Auto-Gen Fallback Craft (apollo_lm_block2 — ZERO schematics.toml, pure-CPU load!) ──
+    // ── 07 Auto-Gen Fallback Craft (apollo_lm_block2 — clean operational headers without REV AUTO / AUTO-GEN) ──
     {
+        let (ctx, mut textures, _) = fresh_ctx();
         let reg = sim::craft::CraftRegistry::discover_default().expect("discover crafts/");
         let lm_pkg = reg.get("apollo_lm_block2").expect("apollo_lm_block2 package");
         let lm_sch = load_or_generate_for_craft(lm_pkg).expect("apollo_lm_block2 auto-gen schematics");
@@ -827,39 +853,43 @@ fn main() {
                 ui.painter().text(
                     Pos2::new(full.left() + 4.0, full.top() + 8.0),
                     Align2::LEFT_CENTER,
-                    format!("AUTO-GEN FALLBACK  |  {} ({})  |  NO schematics.toml  |  SOURCE: {}", lm_pkg.manifest.display_name.to_ascii_uppercase(), lm_pkg.manifest.id, lm_sch.source.short_label()),
+                    format!("{}  |  SYNOPTIC SCHEMATICS (PROP · ELEC · BUS · COMM)", lm_pkg.manifest.display_name.to_ascii_uppercase()),
                     FontId::monospace(10.0),
                     theme::ACT_CYAN,
                 );
                 let cw = (full.width() - 10.0) * 0.5;
                 let ch = (full.height() - top_h - 10.0) * 0.5;
                 let items = [
-                    (0, SchematicDomain::Prop, &b_prop, full.left(), full.top() + top_h),
-                    (1, SchematicDomain::Elec, &b_elec, full.left() + cw + 10.0, full.top() + top_h),
-                    (2, SchematicDomain::Bus, &b_bus, full.left(), full.top() + top_h + ch + 10.0),
-                    (3, SchematicDomain::Comm, &b_comm, full.left() + cw + 10.0, full.top() + top_h + ch + 10.0),
+                    (0, "PROP", SchematicDomain::Prop, &b_prop, full.left(), full.top() + top_h),
+                    (1, "ELEC", SchematicDomain::Elec, &b_elec, full.left() + cw + 10.0, full.top() + top_h),
+                    (2, "BUS", SchematicDomain::Bus, &b_bus, full.left(), full.top() + top_h + ch + 10.0),
+                    (3, "COMM", SchematicDomain::Comm, &b_comm, full.left() + cw + 10.0, full.top() + top_h + ch + 10.0),
                 ];
-                for (vi, dom, binds, x, y) in items {
+                for (vi, lbl, dom, binds, x, y) in items {
                     let cell = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cw, ch));
                     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(cell), |ui| {
-                        let _ = draw_schematic_canvas(ui, dom, &lm_sch, binds, &lm_sys, &mut vps[vi], &mut cp, ch - 44.0, 0.0, 8.0, false, true);
+                        ui.label(egui::RichText::new(lbl).font(FontId::monospace(9.5)).color(theme::TEXT_SECONDARY));
+                        let _ = draw_schematic_canvas(ui, dom, &lm_sch, binds, &lm_sys, &mut vps[vi], &mut cp, ch - 42.0, 0.0, 8.0, false, true);
                     });
                 }
             },
         );
     }
 
-    // ── 08 Before (0c1c2ab) vs After (14a.3) Comparison Sheet ──
-    make_2x2_before_after(
-        &ctx,
-        &mut textures,
-        ppp,
-        &out_dir.join("08_before_after_0c1c2ab_vs_14a3_1080p.png"),
-        Path::new("/tmp/phase14a3_baselines/ui_0c1c2ab"),
-        &out_dir,
-        phys_w,
-        phys_h,
-    );
+    // ── 08 Before (d692ca2) vs After (14a.4) Comparison Sheet ──
+    {
+        let (ctx, mut textures, _) = fresh_ctx();
+        make_2x2_before_after(
+            &ctx,
+            &mut textures,
+            ppp,
+            &out_dir.join("08_before_after_d692ca2_vs_14a4_1080p.png"),
+            Path::new("/tmp/phase14a4_baselines/ui_d692ca2"),
+            &out_dir,
+            phys_w,
+            phys_h,
+        );
+    }
 
-    eprintln!("PHASE14A3_UI_CAPTURES_DONE -> {}", out_dir.display());
+    eprintln!("PHASE14A4_UI_CAPTURES_DONE -> {}", out_dir.display());
 }

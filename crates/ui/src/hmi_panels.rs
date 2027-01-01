@@ -16,9 +16,9 @@ use crate::schematics::{
     SchematicsCache,
 };
 use crate::synoptics::{
-    draw_hazard_guarded_control, draw_isa101_bar, draw_sparkline, draw_tabular_row,
-    paint_alert_glyph, sharp_button, AlertLevel, AlertStateMachine, HazardGuardBank, PhaseInhibit,
-    TelemetryTrends,
+    draw_collapsible_section_header, draw_hazard_guarded_control, draw_isa101_bar, draw_sparkline,
+    draw_tabular_row, paint_alert_glyph, sharp_button, AlertLevel, AlertStateMachine,
+    HazardGuardBank, PhaseInhibit, TelemetryTrends,
 };
 use crate::theme::{
     ACT_CYAN, BG_PANEL, BG_VOID, BORDER_HAIRLINE, CAUT_AMBER, DIM_NEUTRAL, INHIB_MAGENTA,
@@ -33,7 +33,144 @@ pub enum CwDrawerTab {
     Proc,
 }
 
-/// Persistent UI-only state for Phase 14a C&W drawer, trends, hazard guards, and parametric schematics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PropSections {
+    pub pid: bool,
+    pub telem: bool,
+    pub trends: bool,
+    pub valves_fill: bool,
+}
+
+impl Default for PropSections {
+    fn default() -> Self {
+        Self {
+            pid: true,
+            telem: true,
+            trends: false,
+            valves_fill: true,
+        }
+    }
+}
+
+impl PropSections {
+    pub fn is_compact(&self) -> bool {
+        !self.pid && !self.trends
+    }
+    pub fn set_compact(&mut self, compact: bool) {
+        if compact {
+            self.pid = false;
+            self.telem = true;
+            self.trends = false;
+            self.valves_fill = false;
+        } else {
+            *self = Self::default();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EpsSections {
+    pub sld: bool,
+    pub telem: bool,
+    pub guards: bool,
+    pub trends: bool,
+    pub pdu: bool,
+}
+
+impl Default for EpsSections {
+    fn default() -> Self {
+        Self {
+            sld: true,
+            telem: true,
+            guards: true,
+            trends: false,
+            pdu: true,
+        }
+    }
+}
+
+impl EpsSections {
+    pub fn is_compact(&self) -> bool {
+        !self.sld && !self.trends
+    }
+    pub fn set_compact(&mut self, compact: bool) {
+        if compact {
+            self.sld = false;
+            self.telem = true;
+            self.guards = false;
+            self.trends = false;
+            self.pdu = false;
+        } else {
+            *self = Self::default();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommSections {
+    pub rf: bool,
+    pub link: bool,
+    pub trends: bool,
+    pub fault_inj: bool,
+}
+
+impl Default for CommSections {
+    fn default() -> Self {
+        Self {
+            rf: true,
+            link: true,
+            trends: false,
+            fault_inj: false,
+        }
+    }
+}
+
+impl CommSections {
+    pub fn is_compact(&self) -> bool {
+        !self.rf && !self.trends && !self.fault_inj
+    }
+    pub fn set_compact(&mut self, compact: bool) {
+        if compact {
+            self.rf = false;
+            self.link = true;
+            self.trends = false;
+            self.fault_inj = false;
+        } else {
+            *self = Self::default();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrbitSections {
+    pub orbit: bool,
+    pub limits: bool,
+}
+
+impl Default for OrbitSections {
+    fn default() -> Self {
+        Self {
+            orbit: true,
+            limits: true,
+        }
+    }
+}
+
+impl OrbitSections {
+    pub fn is_compact(&self) -> bool {
+        !self.orbit
+    }
+    pub fn set_compact(&mut self, compact: bool) {
+        if compact {
+            self.orbit = false;
+            self.limits = true;
+        } else {
+            *self = Self::default();
+        }
+    }
+}
+
+/// Persistent UI-only state for Phase 14a C&W drawer, trends, hazard guards, collapsible sections, and schematics.
 #[derive(Clone, Debug)]
 pub struct HmiHudState {
     pub alerts: AlertStateMachine,
@@ -50,6 +187,10 @@ pub struct HmiHudState {
     pub elec_vp: SchematicViewportState,
     pub bus_vp: SchematicViewportState,
     pub comm_vp: SchematicViewportState,
+    pub prop_sec: PropSections,
+    pub eps_sec: EpsSections,
+    pub comm_sec: CommSections,
+    pub orbit_sec: OrbitSections,
 }
 
 impl Default for HmiHudState {
@@ -69,6 +210,10 @@ impl Default for HmiHudState {
             elec_vp: SchematicViewportState::default(),
             bus_vp: SchematicViewportState::default(),
             comm_vp: SchematicViewportState::default(),
+            prop_sec: PropSections::default(),
+            eps_sec: EpsSections::default(),
+            comm_sec: CommSections::default(),
+            orbit_sec: OrbitSections::default(),
         }
     }
 }
@@ -723,7 +868,7 @@ pub fn draw_domain_canvas(
     }
 }
 
-/// Parametric ISA-5.1 / ISO 14617 P&ID inside the existing `prop_cryo` window.
+/// Parametric ISA-5.1 / ISO 14617 P&ID + collapsible TELEM & TRENDS inside `prop_cryo`.
 pub fn draw_prop_synoptic_pid(
     ui: &mut Ui,
     flight: &mut LiveFlightSession,
@@ -732,9 +877,21 @@ pub fn draw_prop_synoptic_pid(
     is_replay: bool,
 ) {
     let w = ui.available_width().max(220.0);
-    let canvas_h = if hmi.prop_vp.expanded { 384.0 } else { 208.0 };
-    let show_layers = hmi.prop_vp.expanded;
-    draw_domain_canvas(ui, flight, hmi, SchematicDomain::Prop, canvas_h, now_s, is_replay, show_layers);
+    let pid_summary = if let Some(sys) = flight.sim.vehicle_systems() {
+        format!(
+            "LOX {:.0}% · {:.2}b · {:.0}K",
+            sys.propulsion.lox.fill_fraction() * 100.0,
+            sys.propulsion.lox.pressure_bar,
+            sys.thermal.temp_k(ThermalNodeId::Vr900Chamber),
+        )
+    } else {
+        "NO DATA".to_owned()
+    };
+    if draw_collapsible_section_header(ui, "P&ID", &pid_summary, &mut hmi.prop_sec.pid, ACT_CYAN) {
+        let canvas_h = if hmi.prop_vp.expanded { 300.0 } else { 200.0 };
+        let show_layers = hmi.prop_vp.expanded;
+        draw_domain_canvas(ui, flight, hmi, SchematicDomain::Prop, canvas_h, now_s, is_replay, show_layers);
+    }
 
     let Some(sys) = flight.sim.vehicle_systems() else {
         draw_tabular_row(ui, "PROP SYS", None, "", "", "NO DATA", XX_AMBER);
@@ -746,107 +903,111 @@ pub fn draw_prop_synoptic_pid(
     let throat_t_val = sys.thermal.temp_k(ThermalNodeId::Vr900Chamber);
     let throat_t = if throat_t_val.is_finite() && throat_t_val > 1.0 { Some(throat_t_val) } else { None };
 
-    ui.add_space(4.0);
-
-    // ISA-101 Operating-Range Bars + Stage 4j COPV / Negative-JT / Chilldown / VR900 registers (all in K)
-    draw_isa101_bar(
-        ui,
-        "LOX ULL P",
-        Some(p.lox.pressure_bar),
-        2,
-        "bar",
-        0.0,
-        6.0,
-        1.8,
-        4.2,
-        1.2,
-        5.2,
-        hmi.trends.ullage_p_bar.trend_dir(0.03),
-    );
-    draw_isa101_bar(
-        ui,
-        "LCH4 INLT T",
-        Some(s4.feedline_temp_k),
-        1,
-        "K",
-        85.0,
-        260.0,
-        90.0,
-        p.feedline_chilled_threshold_k,
-        85.0,
-        220.0,
-        0,
-    );
-    draw_isa101_bar(
-        ui,
-        "VR900 THRT T",
-        throat_t,
-        0,
-        "K",
-        200.0,
-        1800.0,
-        250.0,
-        1150.0,
-        200.0,
-        1450.0,
-        hmi.trends.throat_t_k.trend_dir(5.0),
-    );
-
     ui.add_space(2.0);
-    {
-        let mut b0 = [0u8; 24];
-        let mut b1 = [0u8; 24];
-        let mut b2 = [0u8; 24];
-        let mut b3 = [0u8; 24];
-        let p_s = crate::synoptics::write_f64(&mut b0, s4.copv_pressure_bar, 1);
-        let t_s = crate::synoptics::write_f64(&mut b1, s4.copv_temp_k, 1);
-        let jt_s = crate::synoptics::write_f64(&mut b2, s4.copv_reg_outlet_temp_k, 1);
-        let he_s = crate::synoptics::write_f64(&mut b3, s4.copv_he_mass_kg, 2);
-        draw_tabular_row(ui, "COPV HE P", Some(p_s), "bar", ">40", if s4.copv_pressure_bar > 40.0 { "NOM" } else { "LOW" }, if s4.copv_pressure_bar > 40.0 { NOM_GREEN } else { CAUT_AMBER });
-        draw_tabular_row(ui, "COPV HE T", Some(t_s), "K", "120..320", "NOM", TEXT_SECONDARY);
-        draw_tabular_row(ui, "REG JT T", Some(jt_s), "K", "NEG-JT", if s4.copv_reg_outlet_temp_k > s4.copv_temp_k { "WARM" } else { "NOM" }, ACT_CYAN);
-        draw_tabular_row(ui, "HE REM", Some(he_s), "kg", ">0.5", if s4.copv_he_mass_kg > 0.5 { "NOM" } else { "CAUT" }, if s4.copv_he_mass_kg > 0.5 { NOM_GREEN } else { CAUT_AMBER });
+    let telem_sum = format!("ULL {:.2}b · HE {:.0}b", p.lox.pressure_bar, s4.copv_pressure_bar);
+    if draw_collapsible_section_header(ui, "TELEM", &telem_sum, &mut hmi.prop_sec.telem, ACT_CYAN) {
+        // ISA-101 Operating-Range Bars + Stage 4j COPV / Negative-JT / Chilldown / VR900 registers (all in K)
+        draw_isa101_bar(
+            ui,
+            "LOX ULL P",
+            Some(p.lox.pressure_bar),
+            2,
+            "bar",
+            0.0,
+            6.0,
+            1.8,
+            4.2,
+            1.2,
+            5.2,
+            hmi.trends.ullage_p_bar.trend_dir(0.03),
+        );
+        draw_isa101_bar(
+            ui,
+            "LCH4 INLT T",
+            Some(s4.feedline_temp_k),
+            1,
+            "K",
+            85.0,
+            260.0,
+            90.0,
+            p.feedline_chilled_threshold_k,
+            85.0,
+            220.0,
+            0,
+        );
+        draw_isa101_bar(
+            ui,
+            "VR900 THRT T",
+            throat_t,
+            0,
+            "K",
+            200.0,
+            1800.0,
+            250.0,
+            1150.0,
+            200.0,
+            1450.0,
+            hmi.trends.throat_t_k.trend_dir(5.0),
+        );
+
+        ui.add_space(2.0);
+        {
+            let mut b0 = [0u8; 24];
+            let mut b1 = [0u8; 24];
+            let mut b2 = [0u8; 24];
+            let mut b3 = [0u8; 24];
+            let p_s = crate::synoptics::write_f64(&mut b0, s4.copv_pressure_bar, 1);
+            let t_s = crate::synoptics::write_f64(&mut b1, s4.copv_temp_k, 1);
+            let jt_s = crate::synoptics::write_f64(&mut b2, s4.copv_reg_outlet_temp_k, 1);
+            let he_s = crate::synoptics::write_f64(&mut b3, s4.copv_he_mass_kg, 2);
+            draw_tabular_row(ui, "COPV HE P", Some(p_s), "bar", ">40", if s4.copv_pressure_bar > 40.0 { "NOM" } else { "LOW" }, if s4.copv_pressure_bar > 40.0 { NOM_GREEN } else { CAUT_AMBER });
+            draw_tabular_row(ui, "COPV HE T", Some(t_s), "K", "120..320", "NOM", TEXT_SECONDARY);
+            draw_tabular_row(ui, "REG JT T", Some(jt_s), "K", "NEG-JT", if s4.copv_reg_outlet_temp_k > s4.copv_temp_k { "WARM" } else { "NOM" }, ACT_CYAN);
+            draw_tabular_row(ui, "HE REM", Some(he_s), "kg", ">0.5", if s4.copv_he_mass_kg > 0.5 { "NOM" } else { "CAUT" }, if s4.copv_he_mass_kg > 0.5 { NOM_GREEN } else { CAUT_AMBER });
+        }
     }
 
-    ui.add_space(3.0);
-    draw_sparkline(
-        ui,
-        "LOX ULL P (30s)",
-        "bar",
-        &hmi.trends.ullage_p_bar,
-        ACT_CYAN,
-        Some(1.8),
-        Some(1.2),
-        w,
-        24.0,
-    );
     ui.add_space(2.0);
-    draw_sparkline(
-        ui,
-        "VR900 THRT T (30s)",
-        "K",
-        &hmi.trends.throat_t_k,
-        WARN_RED,
-        Some(1150.0),
-        Some(1450.0),
-        w,
-        24.0,
-    );
-    ui.add_space(2.0);
-    draw_sparkline(
-        ui,
-        "SLOSH W1 (30s)",
-        "rad/s",
-        &hmi.trends.slosh_w1,
-        ACT_CYAN,
-        None,
-        None,
-        w,
-        24.0,
-    );
+    if draw_collapsible_section_header(ui, "TRENDS", "30s", &mut hmi.prop_sec.trends, ACT_CYAN) {
+        draw_sparkline(
+            ui,
+            "LOX ULL P (30s)",
+            "bar",
+            &hmi.trends.ullage_p_bar,
+            ACT_CYAN,
+            Some(1.8),
+            Some(1.2),
+            w,
+            36.0,
+        );
+        ui.add_space(2.0);
+        draw_sparkline(
+            ui,
+            "VR900 THRT T (30s)",
+            "K",
+            &hmi.trends.throat_t_k,
+            WARN_RED,
+            Some(1150.0),
+            Some(1450.0),
+            w,
+            36.0,
+        );
+        ui.add_space(2.0);
+        draw_sparkline(
+            ui,
+            "SLOSH W1 (30s)",
+            "rad/s",
+            &hmi.trends.slosh_w1,
+            ACT_CYAN,
+            None,
+            None,
+            w,
+            36.0,
+        );
+    }
 }
 
-/// Parametric IEEE 315 vertical SLD + Stage 4j BMS cold-soak / PLTG CNT + hazard-guarded override inside `eps_power`.
+/// Parametric IEEE 315 vertical SLD + collapsible TELEM / GUARDS / TRENDS inside `eps_power`.
 pub fn draw_elec_synoptic_sld(
     ui: &mut Ui,
     flight: &mut LiveFlightSession,
@@ -855,9 +1016,21 @@ pub fn draw_elec_synoptic_sld(
     is_replay: bool,
 ) {
     let w = ui.available_width().max(220.0);
-    let canvas_h = if hmi.elec_vp.expanded { 384.0 } else { 214.0 };
-    let show_layers = hmi.elec_vp.expanded;
-    draw_domain_canvas(ui, flight, hmi, SchematicDomain::Elec, canvas_h, now_s, is_replay, show_layers);
+    let sld_summary = if let Some(sys) = flight.sim.vehicle_systems() {
+        let trip_n = sys.hardware.power.sspc_tripped.iter().filter(|&&t| t).count();
+        if trip_n > 0 {
+            format!("{:.1}V · {:.0}% · TRIP {}", sys.eps.battery.bus_voltage_v, sys.eps.battery.soc * 100.0, trip_n)
+        } else {
+            format!("{:.1}V · {:.0}%", sys.eps.battery.bus_voltage_v, sys.eps.battery.soc * 100.0)
+        }
+    } else {
+        "NO DATA".to_owned()
+    };
+    if draw_collapsible_section_header(ui, "SLD", &sld_summary, &mut hmi.eps_sec.sld, ACT_CYAN) {
+        let canvas_h = if hmi.elec_vp.expanded { 296.0 } else { 206.0 };
+        let show_layers = hmi.elec_vp.expanded;
+        draw_domain_canvas(ui, flight, hmi, SchematicDomain::Elec, canvas_h, now_s, is_replay, show_layers);
+    }
 
     let Some(sys) = flight.sim.vehicle_systems() else {
         draw_tabular_row(ui, "EPS SYS", None, "", "", "NO DATA", XX_AMBER);
@@ -876,96 +1049,104 @@ pub fn draw_elec_synoptic_sld(
     let soc_pct = batt.soc * 100.0;
     let sel_cnt = hw.power.sel_event_count;
 
-    ui.add_space(4.0);
-    draw_isa101_bar(ui, "BUS V", Some(bus_v), 2, "VDC", 20.0, 32.0, 25.5, 29.8, 22.5, 31.0, hmi.trends.bus_v.trend_dir(0.05));
-    draw_isa101_bar(ui, "BMS SOC", Some(soc_pct), 1, "%", 0.0, 100.0, 30.0, 98.0, 15.0, 100.0, hmi.trends.soc_pct.trend_dir(0.1));
-    {
-        let mut b0 = [0u8; 24];
-        let mut b1 = [0u8; 24];
-        let mut b2 = [0u8; 32];
-        let t_s = crate::synoptics::write_f64(&mut b0, min_cell_k, 1);
-        let p_s = crate::synoptics::write_f64(&mut b1, pltg_cnt as f64, 0);
-        use std::io::Write;
-        let mut c = std::io::Cursor::new(&mut b2[..]);
-        let _ = write!(c, "{gen_w:.0}/{load_w:.0}");
-        let n = c.position() as usize;
-        let gl = std::str::from_utf8(&b2[..n]).unwrap_or("XX");
-        draw_tabular_row(
-            ui,
-            "CELL MIN T",
-            Some(t_s),
-            "K",
-            ">=273.2",
-            if min_cell_k < 273.15 { "COLD-SOAK" } else { "NOM" },
-            if min_cell_k < 273.15 { CAUT_AMBER } else { NOM_GREEN },
-        );
-        draw_tabular_row(
-            ui,
-            "PLTG CNT",
-            Some(p_s),
-            "evt",
-            "0",
-            if pltg_cnt > 0 { "DEGR" } else { "NOM" },
-            if pltg_cnt > 0 { CAUT_AMBER } else { NOM_GREEN },
-        );
-        draw_tabular_row(
-            ui,
-            "GEN / LOAD",
-            Some(gl),
-            "W",
-            "MPPT",
-            if gen_w >= load_w { "CHG" } else { "DISCH" },
-            if gen_w >= load_w { NOM_GREEN } else { TEXT_SECONDARY },
-        );
-    }
-
-    // Hazard-tape guarded BMS cold-soak inhibit override (allows inducing/observing plating on Realistic preset)
-    ui.add_space(3.0);
-    let cmd_str = if ovrd_active { "OVRD" } else { "LOCKOUT" };
-    let conf_str = if cold_inhib { "INHIB" } else if ovrd_active { "OVRD" } else { "NOM" };
-    if draw_hazard_guarded_control(
-        ui,
-        &mut hmi.guards,
-        "bms_cold_ovrd",
-        "BMS COLD INHIB",
-        "ALLOWS LI-ION CHG <273K (PLATING RISK)",
-        cmd_str,
-        conf_str,
-        now_s,
-    ) {
-        if let Some(sys_mut) = flight.sim.vehicle_systems_mut() {
-            sys_mut.eps.battery.cold_charge_inhibit_override = !ovrd_active;
+    ui.add_space(2.0);
+    let telem_sum = format!("{bus_v:.2}V · {soc_pct:.0}% · {min_cell_k:.0}K");
+    if draw_collapsible_section_header(ui, "TELEM", &telem_sum, &mut hmi.eps_sec.telem, ACT_CYAN) {
+        draw_isa101_bar(ui, "BUS V", Some(bus_v), 2, "VDC", 20.0, 32.0, 25.5, 29.8, 22.5, 31.0, hmi.trends.bus_v.trend_dir(0.05));
+        draw_isa101_bar(ui, "BMS SOC", Some(soc_pct), 1, "%", 0.0, 100.0, 30.0, 98.0, 15.0, 100.0, hmi.trends.soc_pct.trend_dir(0.1));
+        {
+            let mut b0 = [0u8; 24];
+            let mut b1 = [0u8; 24];
+            let mut b2 = [0u8; 32];
+            let t_s = crate::synoptics::write_f64(&mut b0, min_cell_k, 1);
+            let p_s = crate::synoptics::write_f64(&mut b1, pltg_cnt as f64, 0);
+            use std::io::Write;
+            let mut c = std::io::Cursor::new(&mut b2[..]);
+            let _ = write!(c, "{gen_w:.0}/{load_w:.0}");
+            let n = c.position() as usize;
+            let gl = std::str::from_utf8(&b2[..n]).unwrap_or("XX");
+            draw_tabular_row(
+                ui,
+                "CELL MIN T",
+                Some(t_s),
+                "K",
+                ">=273.2",
+                if min_cell_k < 273.15 { "COLD-SOAK" } else { "NOM" },
+                if min_cell_k < 273.15 { CAUT_AMBER } else { NOM_GREEN },
+            );
+            draw_tabular_row(
+                ui,
+                "PLTG CNT",
+                Some(p_s),
+                "evt",
+                "0",
+                if pltg_cnt > 0 { "DEGR" } else { "NOM" },
+                if pltg_cnt > 0 { CAUT_AMBER } else { NOM_GREEN },
+            );
+            draw_tabular_row(
+                ui,
+                "GEN / LOAD",
+                Some(gl),
+                "W",
+                "MPPT",
+                if gen_w >= load_w { "CHG" } else { "DISCH" },
+                if gen_w >= load_w { NOM_GREEN } else { TEXT_SECONDARY },
+            );
         }
     }
 
-    // Hazard-tape guarded SEL power-cycle if SEL events present or operator needs reset
-    if sel_cnt > 0 {
+    // Collapsible [v] GUARDS (BMS cold-soak inhibit override + SEL rail power-cycle)
+    ui.add_space(2.0);
+    let guard_sum = if sel_cnt > 0 { "2 ARMED/LOCK" } else if cold_inhib { "COLD INHIB" } else { "NOM" };
+    if draw_collapsible_section_header(ui, "GUARDS", guard_sum, &mut hmi.eps_sec.guards, CAUT_AMBER) {
         ui.add_space(2.0);
+        let cmd_str = if ovrd_active { "OVRD" } else { "LOCKOUT" };
+        let conf_str = if cold_inhib { "INHIB" } else if ovrd_active { "OVRD" } else { "NOM" };
         if draw_hazard_guarded_control(
             ui,
             &mut hmi.guards,
-            "sel_pwr_cyc",
-            "SEL RAIL CYC",
-            "CYCLES LATCHED DC-DC RAIL",
-            "ARM",
-            "LATCH",
+            "bms_cold_ovrd",
+            "BMS COLD INHIB",
+            "ALLOWS LI-ION CHG <273K (PLATING RISK)",
+            cmd_str,
+            conf_str,
             now_s,
         ) {
             if let Some(sys_mut) = flight.sim.vehicle_systems_mut() {
-                for l in &mut sys_mut.hardware.power.rail_sel_latched {
-                    *l = false;
+                sys_mut.eps.battery.cold_charge_inhibit_override = !ovrd_active;
+            }
+        }
+
+        if sel_cnt > 0 {
+            ui.add_space(2.0);
+            if draw_hazard_guarded_control(
+                ui,
+                &mut hmi.guards,
+                "sel_pwr_cyc",
+                "SEL RAIL CYC",
+                "CYCLES LATCHED DC-DC RAIL",
+                "ARM",
+                "LATCH",
+                now_s,
+            ) {
+                if let Some(sys_mut) = flight.sim.vehicle_systems_mut() {
+                    for l in &mut sys_mut.hardware.power.rail_sel_latched {
+                        *l = false;
+                    }
                 }
             }
         }
     }
 
     ui.add_space(2.0);
-    draw_sparkline(ui, "BUS V (30s)", "VDC", &hmi.trends.bus_v, NOM_GREEN, Some(25.5), Some(22.5), w, 24.0);
-    ui.add_space(2.0);
-    draw_sparkline(ui, "BMS SOC (30s)", "%", &hmi.trends.soc_pct, ACT_CYAN, Some(30.0), Some(15.0), w, 24.0);
+    if draw_collapsible_section_header(ui, "TRENDS", "30s", &mut hmi.eps_sec.trends, ACT_CYAN) {
+        draw_sparkline(ui, "BUS V (30s)", "VDC", &hmi.trends.bus_v, NOM_GREEN, Some(25.5), Some(22.5), w, 36.0);
+        ui.add_space(2.0);
+        draw_sparkline(ui, "BMS SOC (30s)", "%", &hmi.trends.soc_pct, ACT_CYAN, Some(30.0), Some(15.0), w, 36.0);
+    }
 }
 
-/// Parametric RF link-block diagram inside the existing `comms_sys` window.
+/// Parametric RF link-block diagram + collapsible LINK & TRENDS inside `comms_sys`.
 pub fn draw_comms_synoptic(
     ui: &mut Ui,
     flight: &mut LiveFlightSession,
@@ -974,9 +1155,18 @@ pub fn draw_comms_synoptic(
     is_replay: bool,
 ) {
     let w = ui.available_width().max(210.0);
-    let canvas_h = if hmi.comm_vp.expanded { 248.0 } else { 148.0 };
-    let show_layers = hmi.comm_vp.expanded;
-    draw_domain_canvas(ui, flight, hmi, SchematicDomain::Comm, canvas_h, now_s, is_replay, show_layers);
+    let rf_summary = if let Some(sys) = flight.sim.vehicle_systems() {
+        let dsn = &sys.comms.dsn;
+        let sta = if dsn.active_station_id.is_empty() { "DSN" } else { dsn.active_station_id.as_str() };
+        format!("{sta} · {:.1} dB", dsn.link_margin_db)
+    } else {
+        "NO DATA".to_owned()
+    };
+    if draw_collapsible_section_header(ui, "RF", &rf_summary, &mut hmi.comm_sec.rf, ACT_CYAN) {
+        let canvas_h = if hmi.comm_vp.expanded { 208.0 } else { 148.0 };
+        let show_layers = hmi.comm_vp.expanded;
+        draw_domain_canvas(ui, flight, hmi, SchematicDomain::Comm, canvas_h, now_s, is_replay, show_layers);
+    }
 
     let Some(sys) = flight.sim.vehicle_systems() else {
         draw_tabular_row(ui, "RF SYS", None, "", "", "NO DATA", XX_AMBER);
@@ -986,86 +1176,95 @@ pub fn draw_comms_synoptic(
     let s4 = &sys.stage4_telem;
     let link_live = !sys.comms.earth_occulted && dsn.link_margin_db > -20.0;
 
-    ui.add_space(4.0);
-
-    draw_isa101_bar(
-        ui,
-        "FEC MARG",
-        if link_live { Some(dsn.link_margin_db) } else { None },
-        1,
-        "dB",
-        -5.0,
-        20.0,
-        3.0,
-        20.0,
-        0.0,
-        25.0,
-        hmi.trends.snr_db.trend_dir(0.3),
-    );
-    // Direction legend directly beneath FEC MARG bar: CLIFF (0 dB left) -> +MARG (safe right)
-    {
-        let (dir_r, _) = ui.allocate_exact_size(Vec2::new(w, 11.0), Sense::hover());
-        let dp = ui.painter();
-        let bar_l = dir_r.left() + 74.0;
-        let bar_r = dir_r.right() - 62.0;
-        if bar_r > bar_l + 24.0 {
-            let cliff_x = bar_l + (bar_r - bar_l) * (5.0 / 25.0);
-            let safe_r = Rect::from_min_max(Pos2::new(cliff_x, dir_r.top() + 1.0), Pos2::new(bar_r, dir_r.bottom() - 1.0));
-            dp.rect_filled(safe_r, CornerRadius::ZERO, NOM_GREEN.gamma_multiply(0.16));
-            dp.text(Pos2::new(bar_l, dir_r.center().y), Align2::LEFT_CENTER, "CLIFF 0dB", FontId::monospace(7.2), WARN_RED);
-            dp.text(Pos2::new(bar_r, dir_r.center().y), Align2::RIGHT_CENTER, "+MARG ->", FontId::monospace(7.2), NOM_GREEN);
-        }
-    }
-    draw_isa101_bar(
-        ui,
-        "POL LOSS",
-        if link_live { Some(s4.pol_loss_db) } else { None },
-        1,
-        "dB",
-        0.0,
-        25.0,
-        0.0,
-        3.0,
-        0.0,
-        15.0,
-        0,
-    );
-    let ber_str = format!("{:.1e}", s4.fec_ber);
-    draw_tabular_row(
-        ui,
-        "LDPC/RS BER",
-        if link_live { Some(&ber_str) } else { None },
-        "",
-        "<1e-5",
-        if !link_live { "NO DATA" } else if s4.fec_ber < 1e-5 { "LOCK" } else { "CLIFF" },
-        if !link_live { XX_AMBER } else if s4.fec_ber < 1e-5 { NOM_GREEN } else { WARN_RED },
-    );
-    let ant_lbl = if sys.comms.hga_body_masked || sys.comms.hga_gimbal_limited {
-        "LGA 4x OMNI"
+    ui.add_space(2.0);
+    let link_sum = if link_live {
+        format!("MARG {:.1}dB · LOCK", dsn.link_margin_db)
     } else {
-        "HGA + 4x LGA"
+        "LOS".to_owned()
     };
-    draw_tabular_row(
-        ui,
-        "ANTENNA",
-        Some(ant_lbl),
-        sys.comms.band.short_code(),
-        "RHCP",
-        if link_live { "ACTV" } else { "LOS" },
-        if link_live { NOM_GREEN } else { CAUT_AMBER },
-    );
-    if let Some(next_ho) = dsn.upcoming_handovers.first() {
-        let dt_min = ((next_ho.jd_utc - flight.sim.current_jd_utc()) * 1440.0).max(0.0);
+    if draw_collapsible_section_header(ui, "LINK", &link_sum, &mut hmi.comm_sec.link, ACT_CYAN) {
+        draw_isa101_bar(
+            ui,
+            "FEC MARG",
+            if link_live { Some(dsn.link_margin_db) } else { None },
+            1,
+            "dB",
+            -5.0,
+            20.0,
+            3.0,
+            20.0,
+            0.0,
+            25.0,
+            hmi.trends.snr_db.trend_dir(0.3),
+        );
+        // Direction legend directly beneath FEC MARG bar: CLIFF (0 dB left) -> +MARG (safe right)
+        {
+            let (dir_r, _) = ui.allocate_exact_size(Vec2::new(w, 11.0), Sense::hover());
+            let dp = ui.painter();
+            let bar_l = dir_r.left() + 74.0;
+            let bar_r = dir_r.right() - 62.0;
+            if bar_r > bar_l + 24.0 {
+                let cliff_x = bar_l + (bar_r - bar_l) * (5.0 / 25.0);
+                let safe_r = Rect::from_min_max(Pos2::new(cliff_x, dir_r.top() + 1.0), Pos2::new(bar_r, dir_r.bottom() - 1.0));
+                dp.rect_filled(safe_r, CornerRadius::ZERO, NOM_GREEN.gamma_multiply(0.16));
+                dp.text(Pos2::new(bar_l, dir_r.center().y), Align2::LEFT_CENTER, "CLIFF 0dB", FontId::monospace(7.2), WARN_RED);
+                dp.text(Pos2::new(bar_r, dir_r.center().y), Align2::RIGHT_CENTER, "+MARG ->", FontId::monospace(7.2), NOM_GREEN);
+            }
+        }
+        draw_isa101_bar(
+            ui,
+            "POL LOSS",
+            if link_live { Some(s4.pol_loss_db) } else { None },
+            1,
+            "dB",
+            0.0,
+            25.0,
+            0.0,
+            3.0,
+            0.0,
+            15.0,
+            0,
+        );
+        let ber_str = format!("{:.1e}", s4.fec_ber);
         draw_tabular_row(
             ui,
-            "DSN HO",
-            Some(&format!("T-{dt_min:.0}m")),
-            &next_ho.station_id,
+            "LDPC/RS BER",
+            if link_live { Some(&ber_str) } else { None },
             "",
-            "STBY",
-            ACT_CYAN,
+            "<1e-5",
+            if !link_live { "NO DATA" } else if s4.fec_ber < 1e-5 { "LOCK" } else { "CLIFF" },
+            if !link_live { XX_AMBER } else if s4.fec_ber < 1e-5 { NOM_GREEN } else { WARN_RED },
         );
+        let ant_lbl = if sys.comms.hga_body_masked || sys.comms.hga_gimbal_limited {
+            "LGA 4x OMNI"
+        } else {
+            "HGA + 4x LGA"
+        };
+        draw_tabular_row(
+            ui,
+            "ANTENNA",
+            Some(ant_lbl),
+            sys.comms.band.short_code(),
+            "RHCP",
+            if link_live { "ACTV" } else { "LOS" },
+            if link_live { NOM_GREEN } else { CAUT_AMBER },
+        );
+        if let Some(next_ho) = dsn.upcoming_handovers.first() {
+            let dt_min = ((next_ho.jd_utc - flight.sim.current_jd_utc()) * 1440.0).max(0.0);
+            draw_tabular_row(
+                ui,
+                "DSN HO",
+                Some(&format!("T-{dt_min:.0}m")),
+                &next_ho.station_id,
+                "",
+                "STBY",
+                ACT_CYAN,
+            );
+        }
     }
-    ui.add_space(3.0);
-    draw_sparkline(ui, "DSN SNR (30s)", "dB", &hmi.trends.snr_db, ACT_CYAN, Some(7.5), Some(4.5), w, 30.0);
+
+    ui.add_space(2.0);
+    if draw_collapsible_section_header(ui, "TRENDS", "DSN SNR 30s", &mut hmi.comm_sec.trends, ACT_CYAN) {
+        draw_sparkline(ui, "DSN SNR (30s)", "dB", &hmi.trends.snr_db, ACT_CYAN, Some(7.5), Some(4.5), w, 36.0);
+    }
 }

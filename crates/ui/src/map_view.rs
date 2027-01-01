@@ -42,6 +42,36 @@ pub enum ManeuverHandleAxis {
     RadialIn,
 }
 
+/// Collapsible subsection state for the Map View Maneuver Node Editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManeuverSections {
+    pub inputs: bool,
+    pub burn: bool,
+}
+
+impl Default for ManeuverSections {
+    fn default() -> Self {
+        Self {
+            inputs: true,
+            burn: true,
+        }
+    }
+}
+
+impl ManeuverSections {
+    pub fn is_compact(&self) -> bool {
+        !self.inputs
+    }
+    pub fn set_compact(&mut self, compact: bool) {
+        if compact {
+            self.inputs = false;
+            self.burn = true;
+        } else {
+            *self = Self::default();
+        }
+    }
+}
+
 /// Interactive camera & display state for Map View (`M`).
 #[derive(Debug, Clone)]
 pub struct MapViewState {
@@ -73,6 +103,8 @@ pub struct MapViewState {
     pub show_3sigma_ellipse: bool,
     /// Phase 10: Cached or JSON-loaded `3σ` landing dispersal summary.
     pub mc_summary: Option<MonteCarloSummary>,
+    /// Phase 14a.4: Collapsible subsection state for the Maneuver Node Editor.
+    pub maneuver_sec: ManeuverSections,
 }
 
 impl Default for MapViewState {
@@ -93,6 +125,7 @@ impl Default for MapViewState {
             dragging_handle: None,
             show_3sigma_ellipse: false,
             mc_summary: None,
+            maneuver_sec: ManeuverSections::default(),
         }
     }
 }
@@ -521,56 +554,7 @@ pub fn paint_map_overlay_ex(
     let elems = full_orbital_elements(craft_pos_mci, craft_vel_mci, MOON_RADIUS_M);
     let traj = sample_orbit_trajectory(craft_pos_mci, craft_vel_mci, MOON_RADIUS_M, 240);
 
-    // 1. Toggleable subtle lunar crater & mare labels (front-hemisphere only, collision-checked).
-    if map_state.show_crater_labels {
-        let mut placed: Vec<Rect> = Vec::with_capacity(24);
-        let safe_rect = viewport.shrink2(Vec2::new(64.0, 56.0));
-        for lm in MAP_LANDMARKS {
-            let pos3 = lat_lon_to_mci(lm.lat_deg, lm.lon_east_deg, MOON_RADIUS_M);
-            let to_eye = (basis.eye - pos3).normalize_or_zero();
-            let surf_n = pos3.normalize_or_zero();
-            if surf_n.dot(to_eye) < 0.16 || basis.is_occluded_by_moon(pos3, MOON_RADIUS_M) {
-                continue;
-            }
-            let Some((sp, _)) = basis.project(pos3, viewport) else {
-                continue;
-            };
-            if !safe_rect.contains(sp) {
-                continue;
-            }
-            let est_w = lm.name.len() as f32 * 5.8 + 14.0;
-            let lbl_rect = Rect::from_min_size(Pos2::new(sp.x + 5.0, sp.y - 7.0), Vec2::new(est_w, 14.0));
-            if placed.iter().any(|r| r.expand(3.0).intersects(lbl_rect)) {
-                continue;
-            }
-            placed.push(lbl_rect);
-
-            let fg = if lm.is_mare {
-                DIM_NEUTRAL
-            } else {
-                TEXT_SECONDARY
-            };
-            if !lm.is_mare {
-                p.circle_filled(sp, 1.8, TEXT_SECONDARY);
-            }
-            p.text(
-                Pos2::new(sp.x + 7.0, sp.y + 1.0),
-                Align2::LEFT_CENTER,
-                lm.name,
-                FontId::monospace(if lm.is_mare { 8.5 } else { 9.0 }),
-                BG_VOID,
-            );
-            p.text(
-                Pos2::new(sp.x + 6.0, sp.y),
-                Align2::LEFT_CENTER,
-                lm.name,
-                FontId::monospace(if lm.is_mare { 8.5 } else { 9.0 }),
-                fg,
-            );
-        }
-    }
-
-    // 1b. Subtle lunar solar terminator arc + SUB-SOLAR limb chevron when sun_dir_mci provided.
+    // 1. Subtle lunar solar terminator arc + SUB-SOLAR limb chevron when sun_dir_mci provided.
     if let Some(s_arr) = env.sun_dir_mci {
         let s_dir = DVec3::from_array(s_arr).normalize_or_zero();
         if s_dir.length_squared() > 0.5 {
@@ -680,54 +664,67 @@ pub fn paint_map_overlay_ex(
         p.add(Shape::line(near_run, Stroke::new(near_w, near_color)));
     }
 
-    // Screen-space badge collision tracker (prevents ANY badge overlap across entire Map View).
-    let mut placed_badges: Vec<Rect> = Vec::with_capacity(16);
+    // Screen-space badge & obstacle collision tracker (mission/orbital callouts always take priority over landmarks).
+    let mut placed_badges: Vec<Rect> = Vec::with_capacity(32);
+    // Reserve HUD chrome zones so orbital callouts never collide with fixed flight-deck overlays.
+    placed_badges.push(Rect::from_min_max(
+        Pos2::new(viewport.left(), viewport.top()),
+        Pos2::new((viewport.left() + 476.0).min(viewport.right()), viewport.top() + 92.0),
+    ));
+    placed_badges.push(Rect::from_min_max(
+        Pos2::new(viewport.center().x - 216.0, viewport.top()),
+        Pos2::new(viewport.center().x + 216.0, viewport.top() + 114.0),
+    ));
+    placed_badges.push(crate::screens::hud::navball_cluster_rect(viewport).expand(6.0));
+    placed_badges.push(crate::screens::hud::control_input_rect(viewport).expand(6.0));
+    placed_badges.push(Rect::from_min_max(
+        Pos2::new((viewport.right() - 242.0).max(viewport.left()), viewport.top() + 96.0),
+        Pos2::new(viewport.right(), (viewport.top() + 490.0).min(viewport.bottom())),
+    ));
+    if map_state.maneuver_node.is_some() {
+        placed_badges.push(Rect::from_min_max(
+            Pos2::new(viewport.left(), viewport.top() + 92.0),
+            Pos2::new((viewport.left() + 286.0).min(viewport.right()), (viewport.top() + 450.0).min(viewport.bottom())),
+        ));
+    }
+
     let moon_center_2d = basis
         .project(DVec3::ZERO, viewport)
         .map(|(mc, _)| mc)
         .unwrap_or_else(|| viewport.center());
 
-    // 3. Active Landing Site pin on lunar surface (routed through draw_map_badge_avoid).
-    let site_pos3 = lat_lon_to_mci(site_lat_deg, site_lon_deg, MOON_RADIUS_M);
-    let site_occ = basis.is_occluded_by_moon(site_pos3, MOON_RADIUS_M);
-    if let Some((sp, _)) = basis.project(site_pos3, viewport) {
-        if viewport.contains(sp) {
-            let pin_col = if site_occ {
-                NOM_GREEN.gamma_multiply(0.45)
-            } else {
-                NOM_GREEN
-            };
-            p.circle_stroke(sp, 5.5, Stroke::new(1.2, pin_col));
-            p.line_segment([Pos2::new(sp.x - 8.5, sp.y), Pos2::new(sp.x - 3.5, sp.y)], Stroke::new(1.0, pin_col));
-            p.line_segment([Pos2::new(sp.x + 3.5, sp.y), Pos2::new(sp.x + 8.5, sp.y)], Stroke::new(1.0, pin_col));
-            p.line_segment([Pos2::new(sp.x, sp.y - 8.5), Pos2::new(sp.x, sp.y - 3.5)], Stroke::new(1.0, pin_col));
-            p.line_segment([Pos2::new(sp.x, sp.y + 3.5), Pos2::new(sp.x, sp.y + 8.5)], Stroke::new(1.0, pin_col));
-            let short_site = site_name.split('(').next().unwrap_or(site_name).trim();
-            draw_map_badge_avoid(
-                &p,
-                &mut placed_badges,
-                viewport,
-                sp,
-                Vec2::new(12.0, -14.0),
-                "SITE",
-                short_site,
-                pin_col,
-                site_occ,
-                ppp,
-            );
+    // Pre-reserve the active Maneuver Node's PNR pull-handle halo so other badges avoid the 6 drag knobs.
+    if let Some(ref node) = map_state.maneuver_node {
+        let dt_node = (node.t_epoch_s - t_now_s).max(0.0);
+        let (r_node, _) = propagate_kepler(craft_pos_mci, craft_vel_mci, dt_node, MOON_MU_M3_S2);
+        if let Some((sn, _)) = basis.project(DVec3::from_array(r_node), viewport) {
+            if viewport.contains(sn) {
+                placed_badges.push(Rect::from_center_size(sn, Vec2::new(108.0, 108.0)));
+            }
         }
     }
 
-    // 4. Ascending & Descending Node markers (TEXT_SECONDARY neutral slate, ZERO lavender/purple).
+    // Helper: outward radial unit vector from lunar disc center so left-limb & right-limb labels fan cleanly outward.
+    let outward_from_moon = |sp: Pos2| -> Vec2 {
+        let v = sp - moon_center_2d;
+        if v.length_sq() > 16.0 {
+            v.normalized()
+        } else {
+            Vec2::new(1.0, -0.35).normalized()
+        }
+    };
+
+    // 3. Ascending & Descending Node markers (TEXT_SECONDARY neutral slate, ZERO lavender/purple).
     for (tag, pos_opt) in [("AN", elems.an_pos_mci), ("DN", elems.dn_pos_mci)] {
         if let Some(pos_arr) = pos_opt {
             let pos3 = DVec3::from_array(pos_arr);
             let occ = basis.is_occluded_by_moon(pos3, MOON_RADIUS_M);
             if let Some((sp, _)) = basis.project(pos3, viewport) {
                 if viewport.shrink(24.0).contains(sp) {
-                    let col = if occ { DIM_NEUTRAL } else { TEXT_SECONDARY };
+                    let col = if occ { TEXT_SECONDARY } else { LABEL_WHITE };
                     draw_diamond(&p, sp, 4.0, col);
                     p.line_segment([Pos2::new(sp.x - 6.5, sp.y), Pos2::new(sp.x + 6.5, sp.y)], Stroke::new(1.0, col));
+                    let lbl_r = Rect::from_min_size(Pos2::new(sp.x + 7.0, sp.y - 7.0), Vec2::new(20.0, 14.0));
                     p.text(
                         Pos2::new(sp.x + 8.0, sp.y),
                         Align2::LEFT_CENTER,
@@ -735,64 +732,13 @@ pub fn paint_map_overlay_ex(
                         FontId::monospace(9.0),
                         col,
                     );
+                    placed_badges.push(lbl_r.expand(2.0));
                 }
             }
         }
     }
 
-    // 5. Annotated Ap & Pe markers (altitude + time-to).
-    if let Some(ap_arr) = elems.ap_pos_mci {
-        let ap3 = DVec3::from_array(ap_arr);
-        let occ = basis.is_occluded_by_moon(ap3, MOON_RADIUS_M);
-        if let Some((sp, _)) = basis.project(ap3, viewport) {
-            if viewport.shrink(16.0).contains(sp) {
-                let col = if occ { ACT_CYAN.gamma_multiply(0.48) } else { ACT_CYAN };
-                draw_apsis_pin(&p, sp, "Ap", col);
-                let detail = format!("{}  {}", fmt_map_alt(elems.apoapsis_alt_m), fmt_map_eta(elems.time_to_ap_s));
-                let rad = (sp - moon_center_2d).normalized();
-                let pref = if rad.length_sq() > 0.25 {
-                    Vec2::new(rad.x * 46.0 + 10.0, rad.y * 30.0 - 12.0)
-                } else {
-                    Vec2::new(28.0, -24.0)
-                };
-                draw_map_badge_avoid(&p, &mut placed_badges, viewport, sp, pref, "AP", &detail, col, occ, ppp);
-            }
-        }
-    }
-
-    if !elems.is_suborbital {
-        if let Some(pe_arr) = elems.pe_pos_mci {
-            let pe3 = DVec3::from_array(pe_arr);
-            let occ = basis.is_occluded_by_moon(pe3, MOON_RADIUS_M);
-            if let Some((sp, _)) = basis.project(pe3, viewport) {
-                if viewport.shrink(16.0).contains(sp) {
-                    let col = if occ { NOM_GREEN.gamma_multiply(0.48) } else { NOM_GREEN };
-                    draw_apsis_pin(&p, sp, "Pe", col);
-                    let detail = format!("{}  {}", fmt_map_alt(elems.periapsis_alt_m), fmt_map_eta(elems.time_to_pe_s));
-                    draw_map_badge_avoid(&p, &mut placed_badges, viewport, sp, Vec2::new(-126.0, 20.0), "PE", &detail, col, occ, ppp);
-                }
-            }
-        }
-    }
-
-    // 6. Suborbital surface impact marker (`IMPACT` crosshair + ETA).
-    if let Some(imp_arr) = elems.impact_pos_mci {
-        let imp3 = DVec3::from_array(imp_arr);
-        let occ = basis.is_occluded_by_moon(imp3, MOON_RADIUS_M);
-        if let Some((sp, _)) = basis.project(imp3, viewport) {
-            if viewport.shrink(14.0).contains(sp) {
-                let col = if occ { WARN_RED.gamma_multiply(0.50) } else { WARN_RED };
-                let s = 6.0_f32;
-                p.line_segment([Pos2::new(sp.x - s, sp.y - s), Pos2::new(sp.x + s, sp.y + s)], Stroke::new(1.6, col));
-                p.line_segment([Pos2::new(sp.x - s, sp.y + s), Pos2::new(sp.x + s, sp.y - s)], Stroke::new(1.6, col));
-                p.circle_stroke(sp, 8.5, Stroke::new(1.1, col));
-                let detail = format!("SURFACE  {}", fmt_map_eta(elems.time_to_impact_s));
-                draw_map_badge_avoid(&p, &mut placed_badges, viewport, sp, Vec2::new(14.0, -14.0), "IMPACT", &detail, col, occ, ppp);
-            }
-        }
-    }
-
-    // 7. Live Spacecraft sharp vector chevron + DSN LOS arc + active `env.craft_label`.
+    // 4. Live Spacecraft sharp vector chevron + DSN LOS arc + active `env.craft_label` (highest badge priority).
     let craft3 = DVec3::from_array(craft_pos_mci);
     let craft_occ = basis.is_occluded_by_moon(craft3, MOON_RADIUS_M);
     if let Some((sp, _)) = basis.project(craft3, viewport) {
@@ -818,13 +764,18 @@ pub fn paint_map_overlay_ex(
                             } else {
                                 "LOS OCC".to_owned()
                             };
+                            let los_pos = los_end + d2 * 6.0;
                             p.text(
-                                los_end + d2 * 6.0,
+                                los_pos,
                                 Align2::LEFT_CENTER,
-                                los_lbl,
+                                &los_lbl,
                                 FontId::monospace(8.0),
                                 los_col,
                             );
+                            placed_badges.push(Rect::from_min_size(
+                                Pos2::new(los_pos.x - 2.0, los_pos.y - 7.0),
+                                Vec2::new(los_lbl.len() as f32 * 5.2 + 6.0, 14.0),
+                            ));
                         }
                     }
                 }
@@ -844,7 +795,7 @@ pub fn paint_map_overlay_ex(
             }
             let perp = Vec2::new(-dir2.y, dir2.x);
             let col = if craft_occ { TEXT_SECONDARY } else { LABEL_WHITE };
-            let accent = if craft_occ { ACT_CYAN.gamma_multiply(0.55) } else { ACT_CYAN };
+            let accent = if craft_occ { TEXT_SECONDARY } else { ACT_CYAN };
             let chev = vec![
                 sp + dir2 * 8.5,
                 sp - dir2 * 5.5 + perp * 5.5,
@@ -854,12 +805,18 @@ pub fn paint_map_overlay_ex(
             p.add(Shape::convex_polygon(chev, col, Stroke::new(1.0, BG_VOID)));
             p.line_segment([sp + dir2 * 9.5, sp + dir2 * 19.0], Stroke::new(1.2, accent));
 
+            let rad = outward_from_moon(sp);
+            let pref = if rad.x < 0.0 {
+                Vec2::new(-146.0, -48.0)
+            } else {
+                Vec2::new(22.0, -42.0)
+            };
             draw_map_badge_avoid(
                 &p,
                 &mut placed_badges,
                 viewport,
                 sp,
-                Vec2::new(18.0, -34.0),
+                pref,
                 env.craft_label,
                 &fmt_map_alt(craft3.length() - MOON_RADIUS_M),
                 accent,
@@ -869,7 +826,97 @@ pub fn paint_map_overlay_ex(
         }
     }
 
-    // 9. Phase 10/11: Toggleable Monte Carlo 3-sigma landing ellipse overlay.
+    // 5. Annotated Ap & Pe markers (altitude + time-to), placed outward from lunar limb.
+    if let Some(ap_arr) = elems.ap_pos_mci {
+        let ap3 = DVec3::from_array(ap_arr);
+        let occ = basis.is_occluded_by_moon(ap3, MOON_RADIUS_M);
+        if let Some((sp, _)) = basis.project(ap3, viewport) {
+            if viewport.shrink(16.0).contains(sp) {
+                let col = if occ { TEXT_SECONDARY } else { ACT_CYAN };
+                draw_apsis_pin(&p, sp, "Ap", col);
+                let detail = format!("{}  {}", fmt_map_alt(elems.apoapsis_alt_m), fmt_map_eta(elems.time_to_ap_s));
+                let rad = outward_from_moon(sp);
+                let pref = if rad.x < 0.0 {
+                    Vec2::new(-150.0, -34.0)
+                } else {
+                    Vec2::new(24.0, -40.0)
+                };
+                draw_map_badge_avoid(&p, &mut placed_badges, viewport, sp, pref, "AP", &detail, col, occ, ppp);
+            }
+        }
+    }
+
+    if !elems.is_suborbital {
+        if let Some(pe_arr) = elems.pe_pos_mci {
+            let pe3 = DVec3::from_array(pe_arr);
+            let occ = basis.is_occluded_by_moon(pe3, MOON_RADIUS_M);
+            if let Some((sp, _)) = basis.project(pe3, viewport) {
+                if viewport.shrink(16.0).contains(sp) {
+                    let col = if occ { TEXT_SECONDARY } else { NOM_GREEN };
+                    draw_apsis_pin(&p, sp, "Pe", col);
+                    let detail = format!("{}  {}", fmt_map_alt(elems.periapsis_alt_m), fmt_map_eta(elems.time_to_pe_s));
+                    let rad = outward_from_moon(sp);
+                    let pref = if rad.x < 0.0 {
+                        Vec2::new(-154.0, 22.0)
+                    } else {
+                        Vec2::new(24.0, 22.0)
+                    };
+                    draw_map_badge_avoid(&p, &mut placed_badges, viewport, sp, pref, "PE", &detail, col, occ, ppp);
+                }
+            }
+        }
+    }
+
+    // 6. Suborbital surface impact marker (`IMPACT` crosshair + ETA).
+    if let Some(imp_arr) = elems.impact_pos_mci {
+        let imp3 = DVec3::from_array(imp_arr);
+        let occ = basis.is_occluded_by_moon(imp3, MOON_RADIUS_M);
+        if let Some((sp, _)) = basis.project(imp3, viewport) {
+            if viewport.shrink(14.0).contains(sp) {
+                let col = if occ { CAUT_AMBER } else { WARN_RED };
+                let s = 6.0_f32;
+                p.line_segment([Pos2::new(sp.x - s, sp.y - s), Pos2::new(sp.x + s, sp.y + s)], Stroke::new(1.6, col));
+                p.line_segment([Pos2::new(sp.x - s, sp.y + s), Pos2::new(sp.x + s, sp.y - s)], Stroke::new(1.6, col));
+                p.circle_stroke(sp, 8.5, Stroke::new(1.1, col));
+                let detail = format!("SURFACE  {}", fmt_map_eta(elems.time_to_impact_s));
+                draw_map_badge_avoid(&p, &mut placed_badges, viewport, sp, Vec2::new(20.0, -24.0), "IMPACT", &detail, col, occ, ppp);
+            }
+        }
+    }
+
+    // 7. Active Landing Site pin on lunar surface (routed through draw_map_badge_avoid).
+    let site_pos3 = lat_lon_to_mci(site_lat_deg, site_lon_deg, MOON_RADIUS_M);
+    let site_occ = basis.is_occluded_by_moon(site_pos3, MOON_RADIUS_M);
+    if let Some((sp, _)) = basis.project(site_pos3, viewport) {
+        if viewport.contains(sp) {
+            let pin_col = if site_occ { TEXT_SECONDARY } else { NOM_GREEN };
+            p.circle_stroke(sp, 5.5, Stroke::new(1.2, pin_col));
+            p.line_segment([Pos2::new(sp.x - 8.5, sp.y), Pos2::new(sp.x - 3.5, sp.y)], Stroke::new(1.0, pin_col));
+            p.line_segment([Pos2::new(sp.x + 3.5, sp.y), Pos2::new(sp.x + 8.5, sp.y)], Stroke::new(1.0, pin_col));
+            p.line_segment([Pos2::new(sp.x, sp.y - 8.5), Pos2::new(sp.x, sp.y - 3.5)], Stroke::new(1.0, pin_col));
+            p.line_segment([Pos2::new(sp.x, sp.y + 3.5), Pos2::new(sp.x, sp.y + 8.5)], Stroke::new(1.0, pin_col));
+            let short_site = site_name.split('(').next().unwrap_or(site_name).trim();
+            let pref = if sp.x < moon_center_2d.x {
+                Vec2::new(22.0, -30.0)
+            } else {
+                Vec2::new(22.0, -22.0)
+            };
+            draw_map_badge_avoid(
+                &p,
+                &mut placed_badges,
+                viewport,
+                sp,
+                pref,
+                "SITE",
+                short_site,
+                pin_col,
+                site_occ,
+                ppp,
+            );
+        }
+    }
+
+    // 8. Phase 10/11: Toggleable Monte Carlo 3-sigma landing ellipse overlay.
     if map_state.show_3sigma_ellipse {
         let summary = map_state
             .ensure_mc_summary(site_lat_deg, site_lon_deg, site_name, "nova_c")
@@ -877,7 +924,7 @@ pub fn paint_map_overlay_ex(
         paint_3sigma_ellipse_with_avoid(&p, viewport, basis, &summary, &mut placed_badges);
     }
 
-    // 10. Phase 10: Click anywhere on the live trajectory to place a Maneuver Node.
+    // 9. Phase 10: Click anywhere on the live trajectory to place a Maneuver Node.
     let pointer_click = ui.ctx().input(|i| {
         if i.pointer.primary_clicked() && !ui.ctx().is_pointer_over_area() {
             i.pointer.interact_pos()
@@ -912,7 +959,7 @@ pub fn paint_map_overlay_ex(
         }
     }
 
-    // 11. Phase 10/14a.3: Active Maneuver Node, 6 PNR pull handles (zero lavender!), and dashed post-burn arc.
+    // 10. Phase 10/14a.4: Active Maneuver Node, 6 PNR pull handles (zero lavender!), and dashed post-burn arc.
     if let Some(mut node) = map_state.maneuver_node.clone() {
         let dt_node = (node.t_epoch_s - t_now_s).max(0.0);
         let (r_node, v_node) = propagate_kepler(craft_pos_mci, craft_vel_mci, dt_node, MOON_MU_M3_S2);
@@ -927,7 +974,7 @@ pub fn paint_map_overlay_ex(
             160,
         );
 
-        // 11a. Post-burn dashed trajectory preview (ACT_CYAN nominal, CAUT_AMBER on predicted impact).
+        // 10a. Post-burn dashed trajectory preview (ACT_CYAN nominal, CAUT_AMBER on predicted impact).
         let post_col = if preview.impact_predicted { CAUT_AMBER } else { ACT_CYAN };
         let post_far = if preview.impact_predicted {
             CAUT_AMBER.gamma_multiply(0.42)
@@ -952,7 +999,7 @@ pub fn paint_map_overlay_ex(
             }
         }
 
-        // Post-burn surface impact pin if predicted (routed through draw_map_badge_avoid)
+        // Post-burn surface impact pin if predicted (routed cleanly below/away from AP on right limb)
         if preview.impact_predicted {
             if let Some(last_pt) = preview.trajectory_mci.last() {
                 if let Some((sp, _)) = basis.project(DVec3::from_array(*last_pt), viewport) {
@@ -961,12 +1008,17 @@ pub fn paint_map_overlay_ex(
                         p.circle_stroke(sp, 7.0, Stroke::new(1.2, imp_col));
                         p.line_segment([Pos2::new(sp.x - 4.5, sp.y - 4.5), Pos2::new(sp.x + 4.5, sp.y + 4.5)], Stroke::new(1.4, imp_col));
                         p.line_segment([Pos2::new(sp.x - 4.5, sp.y + 4.5), Pos2::new(sp.x + 4.5, sp.y - 4.5)], Stroke::new(1.4, imp_col));
+                        let pref = if sp.x >= moon_center_2d.x {
+                            Vec2::new(22.0, 32.0)
+                        } else {
+                            Vec2::new(-160.0, 32.0)
+                        };
                         draw_map_badge_avoid(
                             &p,
                             &mut placed_badges,
                             viewport,
                             sp,
-                            Vec2::new(14.0, 12.0),
+                            pref,
                             "POST IMPACT",
                             &fmt_map_eta(preview.impact_time_s),
                             imp_col,
@@ -978,7 +1030,7 @@ pub fn paint_map_overlay_ex(
             }
         }
 
-        // 11b. Node marker + 6 PNR pull handles (+N -> LABEL_WHITE, -N -> TEXT_SECONDARY).
+        // 10b. Node marker + 6 PNR pull handles (+N -> LABEL_WHITE, -N -> TEXT_SECONDARY).
         let node3 = DVec3::from_array(r_node);
         if let Some((sn, _)) = basis.project(node3, viewport) {
             if viewport.contains(sn) {
@@ -1038,12 +1090,17 @@ pub fn paint_map_overlay_ex(
                     SoiCrossing::LunarEscape => " | ESCAPE",
                     SoiCrossing::LunarCapture => " | CAPTURE",
                 };
+                let mn_pref = if sn.x < moon_center_2d.x {
+                    Vec2::new(-164.0, -76.0)
+                } else {
+                    Vec2::new(62.0, -68.0)
+                };
                 draw_map_badge_avoid(
                     &p,
                     &mut placed_badges,
                     viewport,
                     sn,
-                    Vec2::new(16.0, -34.0),
+                    mn_pref,
                     &node.name,
                     &format!("{:.1} m/s  {:.1}s{}", preview.dv_mag_mps, preview.burn_duration_s, soi_tag),
                     post_col,
@@ -1057,6 +1114,70 @@ pub fn paint_map_overlay_ex(
     } else {
         map_state.maneuver_preview = None;
         map_state.dragging_handle = None;
+    }
+
+    // 11. Toggleable subtle lunar crater & mare labels LAST (lower priority than mission/orbital callouts;
+    //     offset slightly or suppressed cleanly if colliding with any placed mission badge or HUD obstacle).
+    if map_state.show_crater_labels {
+        let mut placed_landmarks: Vec<Rect> = Vec::with_capacity(24);
+        let safe_rect = viewport.shrink2(Vec2::new(64.0, 56.0));
+        for lm in MAP_LANDMARKS {
+            let pos3 = lat_lon_to_mci(lm.lat_deg, lm.lon_east_deg, MOON_RADIUS_M);
+            let to_eye = (basis.eye - pos3).normalize_or_zero();
+            let surf_n = pos3.normalize_or_zero();
+            if surf_n.dot(to_eye) < 0.16 || basis.is_occluded_by_moon(pos3, MOON_RADIUS_M) {
+                continue;
+            }
+            let Some((sp, _)) = basis.project(pos3, viewport) else {
+                continue;
+            };
+            if !safe_rect.contains(sp) {
+                continue;
+            }
+            let est_w = lm.name.len() as f32 * 5.8 + 14.0;
+            let offsets = [0.0_f32, -15.0_f32, 15.0_f32];
+            let mut chosen: Option<(Pos2, Rect)> = None;
+            for dy in offsets {
+                let lbl_pos = Pos2::new(sp.x + 6.0, sp.y + dy);
+                let lbl_rect = Rect::from_min_size(Pos2::new(sp.x + 4.0, sp.y + dy - 7.0), Vec2::new(est_w, 14.0));
+                let collides_mission = placed_badges.iter().any(|r| r.expand(7.0).intersects(lbl_rect));
+                let collides_lm = placed_landmarks.iter().any(|r| r.expand(4.0).intersects(lbl_rect));
+                if !collides_mission && !collides_lm && safe_rect.contains(lbl_rect.center()) {
+                    chosen = Some((lbl_pos, lbl_rect));
+                    break;
+                }
+            }
+            let Some((lbl_pos, lbl_rect)) = chosen else {
+                continue;
+            };
+            placed_landmarks.push(lbl_rect);
+
+            let fg = if lm.is_mare {
+                DIM_NEUTRAL
+            } else {
+                TEXT_SECONDARY
+            };
+            if !lm.is_mare {
+                p.circle_filled(sp, 1.8, TEXT_SECONDARY);
+            }
+            if (lbl_pos.y - sp.y).abs() > 4.0 {
+                p.line_segment([sp, Pos2::new(lbl_pos.x - 2.0, lbl_pos.y)], Stroke::new(0.8, DIM_NEUTRAL.gamma_multiply(0.6)));
+            }
+            p.text(
+                Pos2::new(lbl_pos.x + 1.0, lbl_pos.y + 1.0),
+                Align2::LEFT_CENTER,
+                lm.name,
+                FontId::monospace(if lm.is_mare { 8.5 } else { 9.0 }),
+                BG_VOID,
+            );
+            p.text(
+                lbl_pos,
+                Align2::LEFT_CENTER,
+                lm.name,
+                FontId::monospace(if lm.is_mare { 8.5 } else { 9.0 }),
+                fg,
+            );
+        }
     }
 
     elems
@@ -1095,15 +1216,25 @@ fn draw_map_badge(
     let w = (text.len() as f32 * 5.8 + 12.0).max(52.0);
     let r = crate::schematics::snap_rect(Rect::from_min_size(pos, Vec2::new(w, 16.0)), ppp);
     let bg = if occluded {
-        crate::theme::BG_VOID.gamma_multiply(0.75)
+        crate::theme::BG_VOID
     } else {
         crate::theme::BG_PANEL
+    };
+    let border_col = if occluded {
+        crate::theme::BORDER_STRONG
+    } else {
+        accent
+    };
+    let tag_col = if occluded {
+        crate::theme::TEXT_SECONDARY
+    } else {
+        accent
     };
     p.rect(
         r,
         crate::theme::RADIUS,
         bg,
-        Stroke::new(1.0, accent),
+        Stroke::new(1.0, border_col),
         StrokeKind::Inside,
     );
     p.text(
@@ -1111,7 +1242,7 @@ fn draw_map_badge(
         Align2::LEFT_CENTER,
         tag,
         FontId::monospace(9.0),
-        accent,
+        tag_col,
     );
     let tag_w = tag.len() as f32 * 5.8 + 9.0;
     p.text(
@@ -1125,6 +1256,101 @@ fn draw_map_badge(
             crate::theme::LABEL_WHITE
         },
     );
+}
+
+/// Deterministic multi-ring radial + vertically staggered Map View badge placement solver.
+/// Returns `(chosen_rect, had_collision)`.
+pub(crate) fn place_map_badge_rect(
+    anchor: Pos2,
+    preferred: Vec2,
+    size: Vec2,
+    safe: Rect,
+    placed: &[Rect],
+    pad: f32,
+) -> (Rect, bool) {
+    let w = size.x;
+    let h = size.y;
+    let clamp_rect = |off: Vec2| -> Rect {
+        let pos = Pos2::new(
+            (anchor.x + off.x).clamp(safe.left(), (safe.right() - w).max(safe.left())),
+            (anchor.y + off.y).clamp(safe.top(), (safe.bottom() - h).max(safe.top())),
+        );
+        Rect::from_min_size(pos, size)
+    };
+    let overlap_area = |cand: Rect| -> f32 {
+        let mut area = 0.0_f32;
+        for r in placed {
+            let ex = r.expand(pad);
+            if ex.intersects(cand) {
+                let inter = ex.intersect(cand);
+                area += inter.width().max(0.0) * inter.height().max(0.0);
+            }
+        }
+        area
+    };
+
+    let opp_x = if preferred.x >= 0.0 { -w - 18.0 } else { 20.0 };
+    let mut candidates: [Vec2; 38] = [Vec2::ZERO; 38];
+    let mut n = 0usize;
+    let mut push = |v: Vec2| {
+        if n < candidates.len() {
+            candidates[n] = v;
+            n += 1;
+        }
+    };
+
+    // Tier 1: preferred + vertical staggers on same side
+    push(preferred);
+    for dy in [-24.0, 24.0, -48.0, 48.0, -72.0, 72.0, -96.0, 96.0] {
+        push(Vec2::new(preferred.x, preferred.y + dy));
+    }
+    // Tier 2: opposite horizontal side + vertical staggers
+    for dy in [0.0, -24.0, 24.0, -48.0, 48.0, -72.0, 72.0] {
+        push(Vec2::new(opp_x, preferred.y + dy));
+    }
+    // Tier 3: concentric radial rings (36, 72, 114 px) across 8 compass directions
+    let dirs = [
+        Vec2::new(1.0, -0.45),
+        Vec2::new(1.0, 0.45),
+        Vec2::new(-1.0, -0.45),
+        Vec2::new(-1.0, 0.45),
+        Vec2::new(0.0, -1.0),
+        Vec2::new(0.0, 1.0),
+        Vec2::new(1.0, 0.0),
+    ];
+    for rad in [42.0_f32, 82.0_f32, 126.0_f32] {
+        for d in dirs {
+            let dn = d.normalized();
+            let ox = if dn.x < -0.15 {
+                dn.x * rad - w
+            } else if dn.x > 0.15 {
+                dn.x * rad
+            } else {
+                -w * 0.5
+            };
+            let oy = dn.y * rad - h * 0.5;
+            push(Vec2::new(ox, oy));
+        }
+    }
+
+    let mut best_rect = clamp_rect(preferred);
+    let mut best_overlap = f32::INFINITY;
+    let mut best_dist = f32::INFINITY;
+
+    for off in &candidates[..n] {
+        let cand = clamp_rect(*off);
+        let ov = overlap_area(cand);
+        let dist = anchor.distance(cand.center());
+        if ov <= 0.0 {
+            return (cand, false);
+        }
+        if ov < best_overlap - 0.5 || ((ov - best_overlap).abs() <= 0.5 && dist < best_dist) {
+            best_overlap = ov;
+            best_dist = dist;
+            best_rect = cand;
+        }
+    }
+    (best_rect, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1143,41 +1369,29 @@ fn draw_map_badge_avoid(
     let text = format!("{tag}  {detail}");
     let w = (text.len() as f32 * 5.8 + 12.0).max(52.0);
     let h = 16.0_f32;
-    let candidates = [
-        preferred,
-        Vec2::new(preferred.x, preferred.y - 22.0),
-        Vec2::new(preferred.x, preferred.y + 22.0),
-        Vec2::new(-w - 14.0, preferred.y),
-        Vec2::new(16.0, -34.0),
-        Vec2::new(16.0, 26.0),
-        Vec2::new(-w - 14.0, -24.0),
-        Vec2::new(-w - 14.0, 24.0),
-    ];
-    let safe = viewport.shrink2(Vec2::new(8.0, 44.0));
-    let mut chosen = Rect::from_min_size(
-        Pos2::new(
-            (anchor.x + preferred.x).clamp(safe.left(), (safe.right() - w).max(safe.left())),
-            (anchor.y + preferred.y).clamp(safe.top(), (safe.bottom() - h).max(safe.top())),
-        ),
-        Vec2::new(w, h),
+    let safe = viewport.shrink2(Vec2::new(10.0, 44.0));
+    let (chosen, _) = place_map_badge_rect(anchor, preferred, Vec2::new(w, h), safe, placed, 6.0);
+
+    // Draw clean angled 2-segment leader line + anchor dot whenever badge is offset from its pin
+    let edge_pt = Pos2::new(
+        if chosen.center().x >= anchor.x { chosen.left() } else { chosen.right() },
+        chosen.center().y,
     );
-    for off in candidates {
-        let pos = Pos2::new(
-            (anchor.x + off.x).clamp(safe.left(), (safe.right() - w).max(safe.left())),
-            (anchor.y + off.y).clamp(safe.top(), (safe.bottom() - h).max(safe.top())),
-        );
-        let cand = Rect::from_min_size(pos, Vec2::new(w, h));
-        if !placed.iter().any(|r| r.expand(6.0).intersects(cand)) {
-            chosen = cand;
-            break;
-        }
-    }
-    if anchor.distance(chosen.center()) > 22.0 {
-        let edge_pt = Pos2::new(
-            anchor.x.clamp(chosen.left(), chosen.right()),
-            anchor.y.clamp(chosen.top(), chosen.bottom()),
-        );
-        p.line_segment([anchor, edge_pt], Stroke::new(1.0, accent.gamma_multiply(0.65)));
+    if anchor.distance(edge_pt) > 14.0 {
+        let elbow_x = if chosen.center().x >= anchor.x {
+            (chosen.left() - 8.0).max(anchor.x)
+        } else {
+            (chosen.right() + 8.0).min(anchor.x)
+        };
+        let elbow = Pos2::new(elbow_x, chosen.center().y);
+        let lead_col = if occluded {
+            crate::theme::TEXT_SECONDARY.gamma_multiply(0.75)
+        } else {
+            accent.gamma_multiply(0.78)
+        };
+        p.line_segment([anchor, elbow], Stroke::new(1.0, lead_col));
+        p.line_segment([elbow, edge_pt], Stroke::new(1.0, lead_col));
+        p.circle_filled(anchor, 2.0, lead_col);
     }
     draw_map_badge(p, chosen.min, tag, detail, accent, occluded, ppp);
     placed.push(chosen);
@@ -1201,7 +1415,7 @@ fn paint_3sigma_ellipse_with_avoid(
     summary: &MonteCarloSummary,
     placed: &mut Vec<Rect>,
 ) {
-    use crate::theme::NOM_GREEN;
+    use crate::theme::{NOM_GREEN, TEXT_SECONDARY};
 
     let center3 = lat_lon_to_mci(summary.center_lat_deg, summary.center_lon_deg, MOON_RADIUS_M);
     let occ = basis.is_occluded_by_moon(center3, MOON_RADIUS_M);
@@ -1243,7 +1457,7 @@ fn paint_3sigma_ellipse_with_avoid(
 
     let ring_3s = project_ring(a_m, b_m);
     let ring_1s = project_ring(a_m * 0.38, b_m * 0.38);
-    let col = if occ { NOM_GREEN.gamma_multiply(0.45) } else { NOM_GREEN };
+    let col = if occ { TEXT_SECONDARY } else { NOM_GREEN };
     let fill = NOM_GREEN.gamma_multiply(if occ { 0.10 } else { 0.20 });
     let fill_1s = NOM_GREEN.gamma_multiply(if occ { 0.14 } else { 0.26 });
     if ring_3s.len() >= 4 {
@@ -1295,7 +1509,7 @@ fn paint_3sigma_ellipse_with_avoid(
         placed,
         viewport,
         sc,
-        Vec2::new(18.0, 18.0),
+        Vec2::new(22.0, 28.0),
         "3s ELLIPSE",
         &format!(
             "{:.0}x{:.0} m  az {:.0} deg ({:.0}% ok)",
@@ -1384,8 +1598,8 @@ pub fn draw_maneuver_node_editor(
     draw_maneuver_node_editor_ex(ctx, screen, map_state, t_now_s, 150.0, opacity)
 }
 
-/// Quiet-dark Maneuver Node Editor with `PROP REQ` ISA-101 bar and 5 px 45° diagonal hazard tape
-/// guarding the irreversible `ALIGN RCAH` / `Clear` actions.
+/// Quiet-dark Maneuver Node Editor with collapsible `DV / EPOCH` and `BURN` sections,
+/// `PROP REQ` ISA-101 bar, and 5 px 45° diagonal hazard tape guarding `ALIGN RCAH` / `CLEAR NODE`.
 pub fn draw_maneuver_node_editor_ex(
     ctx: &egui::Context,
     screen: Rect,
@@ -1405,8 +1619,10 @@ pub fn draw_maneuver_node_editor_ex(
     };
     let preview = map_state.maneuver_preview.clone();
     let w = 266.0_f32;
-    let pos = Pos2::new(screen.left() + 10.0, (screen.bottom() - 360.0).max(screen.top() + 92.0));
+    let pos = Pos2::new(screen.left() + 10.0, screen.top() + 94.0);
     let mut delete_node = false;
+    let is_cmp = map_state.maneuver_sec.is_compact();
+    let mut cmp_clicked = false;
 
     egui::Area::new(egui::Id::new("hud_maneuver_node_editor"))
         .fixed_pos(pos)
@@ -1432,109 +1648,135 @@ pub fn draw_maneuver_node_editor_ex(
                             if mini_map_btn(ui, "x", false, 18.0).clicked() {
                                 delete_node = true;
                             }
+                            if mini_map_btn(ui, "C", is_cmp, 18.0).clicked() {
+                                cmp_clicked = true;
+                            }
                         });
                     });
-                    ui.separator();
 
                     let mut dt_s = (node.t_epoch_s - t_now_s).max(0.0);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("T-Minus").font(FontId::monospace(9.0)).color(TEXT_SECONDARY));
-                        ui.add(egui::DragValue::new(&mut dt_s).speed(5.0).range(0.0..=86_400.0).suffix(" s"));
-                        ui.checkbox(&mut node.finite_burn, egui::RichText::new("Finite").font(FontId::monospace(9.0)));
-                    });
-                    node.t_epoch_s = t_now_s + dt_s;
-
-                    for (idx, lbl, col) in [
-                        (0usize, "Prograde  ", NOM_GREEN),
-                        (1usize, "Normal    ", LABEL_WHITE),
-                        (2usize, "Radial Out", ACT_CYAN),
-                    ] {
+                    let dv_sum = format!("T-{:.0}s  P:{:+.1}", dt_s, node.dv_pnr_mps[0]);
+                    if crate::synoptics::draw_collapsible_section_header(
+                        ui,
+                        "DV / EPOCH",
+                        &dv_sum,
+                        &mut map_state.maneuver_sec.inputs,
+                        ACT_CYAN,
+                    ) {
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(lbl).font(FontId::monospace(9.0)).color(col));
-                            ui.add(
-                                egui::DragValue::new(&mut node.dv_pnr_mps[idx])
-                                    .speed(0.5)
-                                    .range(-2500.0..=2500.0)
-                                    .fixed_decimals(1)
-                                    .suffix(" m/s"),
-                            );
+                            ui.label(egui::RichText::new("T-Minus").font(FontId::monospace(9.0)).color(TEXT_SECONDARY));
+                            ui.add(egui::DragValue::new(&mut dt_s).speed(5.0).range(0.0..=86_400.0).suffix(" s"));
+                            ui.checkbox(&mut node.finite_burn, egui::RichText::new("Finite").font(FontId::monospace(9.0)));
                         });
+                        node.t_epoch_s = t_now_s + dt_s;
+
+                        for (idx, lbl, col) in [
+                            (0usize, "Prograde  ", NOM_GREEN),
+                            (1usize, "Normal    ", LABEL_WHITE),
+                            (2usize, "Radial Out", ACT_CYAN),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(lbl).font(FontId::monospace(9.0)).color(col));
+                                ui.add(
+                                    egui::DragValue::new(&mut node.dv_pnr_mps[idx])
+                                        .speed(0.5)
+                                        .range(-2500.0..=2500.0)
+                                        .fixed_decimals(1)
+                                        .suffix(" m/s"),
+                                );
+                            });
+                        }
                     }
 
-                    if let Some(ref prev) = preview {
-                        ui.separator();
-                        let row = |ui: &mut Ui, k: &str, v: &str, col: Color32| {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(k).font(FontId::monospace(9.0)).color(TEXT_SECONDARY));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(egui::RichText::new(v).font(FontId::monospace(9.0)).color(col));
+                    let burn_sum = if let Some(ref prev) = preview {
+                        format!("{:.1} m/s  {:.1}s", prev.dv_mag_mps, prev.burn_duration_s)
+                    } else {
+                        "READY".to_owned()
+                    };
+                    if crate::synoptics::draw_collapsible_section_header(
+                        ui,
+                        "BURN",
+                        &burn_sum,
+                        &mut map_state.maneuver_sec.burn,
+                        CAUT_AMBER,
+                    ) {
+                        if let Some(ref prev) = preview {
+                            let row = |ui: &mut Ui, k: &str, v: &str, col: Color32| {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(k).font(FontId::monospace(9.0)).color(TEXT_SECONDARY));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(egui::RichText::new(v).font(FontId::monospace(9.0)).color(col));
+                                    });
+                                });
+                            };
+                            row(ui, "Total dV / Burn", &format!("{:.1} m/s  {:.1} s", prev.dv_mag_mps, prev.burn_duration_s), CAUT_AMBER);
+                            let avail = usable_prop_kg.max(1.0);
+                            crate::synoptics::draw_isa101_bar(
+                                ui,
+                                "PROP REQ",
+                                Some(prev.prop_mass_kg),
+                                1,
+                                "kg",
+                                0.0,
+                                avail,
+                                0.0,
+                                avail * 0.75,
+                                0.0,
+                                avail * 0.92,
+                                0,
+                            );
+                            row(
+                                ui,
+                                "Post Ap / Pe",
+                                &format!("{} / {}", fmt_map_alt(prev.post_apoapsis_alt_m), fmt_map_alt(prev.post_periapsis_alt_m)),
+                                ACT_CYAN,
+                            );
+                            let soi_str = match prev.soi_crossing {
+                                SoiCrossing::None => if prev.impact_predicted { "SURFACE IMPACT" } else { "BOUND LUNAR ORBIT" },
+                                SoiCrossing::LunarEscape => "LUNAR SOI ESCAPE",
+                                SoiCrossing::LunarCapture => "LUNAR CAPTURE",
+                            };
+                            row(
+                                ui,
+                                "Trajectory",
+                                soi_str,
+                                if prev.impact_predicted || prev.soi_crossing == SoiCrossing::LunarEscape {
+                                    WARN_RED
+                                } else {
+                                    NOM_GREEN
+                                },
+                            );
+                        }
+
+                        ui.add_space(4.0);
+                        let hz_resp = egui::Frame::NONE
+                            .fill(BG_PANEL)
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let lock_lbl = if map_state.rcah_node_locked {
+                                        "RCAH ALIGNED"
+                                    } else {
+                                        "ALIGN RCAH"
+                                    };
+                                    if mini_map_btn(ui, lock_lbl, map_state.rcah_node_locked, 134.0).clicked() {
+                                        map_state.rcah_node_locked = true;
+                                        align_rcah = true;
+                                    }
+                                    if mini_map_btn(ui, "CLEAR NODE", false, 84.0).clicked() {
+                                        delete_node = true;
+                                    }
                                 });
                             });
-                        };
-                        row(ui, "Total dV / Burn", &format!("{:.1} m/s  {:.1} s", prev.dv_mag_mps, prev.burn_duration_s), CAUT_AMBER);
-                        let avail = usable_prop_kg.max(1.0);
-                        crate::synoptics::draw_isa101_bar(
-                            ui,
-                            "PROP REQ",
-                            Some(prev.prop_mass_kg),
-                            1,
-                            "kg",
-                            0.0,
-                            avail,
-                            0.0,
-                            avail * 0.75,
-                            0.0,
-                            avail * 0.92,
-                            0,
-                        );
-                        row(
-                            ui,
-                            "Post Ap / Pe",
-                            &format!("{} / {}", fmt_map_alt(prev.post_apoapsis_alt_m), fmt_map_alt(prev.post_periapsis_alt_m)),
-                            ACT_CYAN,
-                        );
-                        let soi_str = match prev.soi_crossing {
-                            SoiCrossing::None => if prev.impact_predicted { "SURFACE IMPACT" } else { "BOUND LUNAR ORBIT" },
-                            SoiCrossing::LunarEscape => "LUNAR SOI ESCAPE",
-                            SoiCrossing::LunarCapture => "LUNAR CAPTURE",
-                        };
-                        row(
-                            ui,
-                            "Trajectory",
-                            soi_str,
-                            if prev.impact_predicted || prev.soi_crossing == SoiCrossing::LunarEscape {
-                                WARN_RED
-                            } else {
-                                NOM_GREEN
-                            },
-                        );
+                        crate::synoptics::paint_hazard_tape_border(ui.painter(), hz_resp.response.rect, 5.0);
                     }
-
-                    ui.add_space(4.0);
-                    let hz_resp = egui::Frame::NONE
-                        .fill(BG_PANEL)
-                        .inner_margin(egui::Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                let lock_lbl = if map_state.rcah_node_locked {
-                                    "RCAH ALIGNED"
-                                } else {
-                                    "ALIGN RCAH"
-                                };
-                                if mini_map_btn(ui, lock_lbl, map_state.rcah_node_locked, 134.0).clicked() {
-                                    map_state.rcah_node_locked = true;
-                                    align_rcah = true;
-                                }
-                                if mini_map_btn(ui, "CLEAR NODE", false, 84.0).clicked() {
-                                    delete_node = true;
-                                }
-                            });
-                        });
-                    crate::synoptics::paint_hazard_tape_border(ui.painter(), hz_resp.response.rect, 5.0);
                 });
         });
 
+    if cmp_clicked {
+        map_state.maneuver_sec.set_compact(!is_cmp);
+    }
     if delete_node {
         map_state.maneuver_node = None;
         map_state.maneuver_preview = None;
@@ -1653,5 +1895,58 @@ mod tests {
             !basis.is_occluded_by_moon(imp, MOON_RADIUS_M),
             "front-hemisphere impact marker must not self-occlude"
         );
+    }
+
+    #[test]
+    fn map_badge_placer_produces_zero_pairwise_overlaps_on_crowded_limb() {
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(1536.0, 864.0));
+        let safe = viewport.shrink2(Vec2::new(10.0, 44.0));
+        let mut obstacles = vec![
+            crate::screens::hud::navball_cluster_rect(viewport).expand(6.0),
+            crate::screens::hud::control_input_rect(viewport).expand(6.0),
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(476.0, 92.0)),
+            Rect::from_min_max(Pos2::new(1294.0, 96.0), Pos2::new(1536.0, 490.0)),
+            // PNR pull-handle halo around a maneuver node on the left limb
+            Rect::from_center_size(Pos2::new(520.0, 420.0), Vec2::new(108.0, 108.0)),
+        ];
+        let obstacle_count = obstacles.len();
+
+        // Simulate crowded left limb (NOVA-C, PE, SITE, 3s ELLIPSE, MN-1) + right limb (AP, POST IMPACT)
+        let specs = [
+            (Pos2::new(526.0, 408.0), Vec2::new(-146.0, -48.0), Vec2::new(118.0, 16.0)),
+            (Pos2::new(518.0, 426.0), Vec2::new(-154.0, 22.0), Vec2::new(124.0, 16.0)),
+            (Pos2::new(534.0, 442.0), Vec2::new(22.0, -30.0), Vec2::new(128.0, 16.0)),
+            (Pos2::new(536.0, 446.0), Vec2::new(22.0, 28.0), Vec2::new(186.0, 16.0)),
+            (Pos2::new(520.0, 420.0), Vec2::new(-164.0, -76.0), Vec2::new(132.0, 16.0)),
+            (Pos2::new(1010.0, 430.0), Vec2::new(24.0, -40.0), Vec2::new(124.0, 16.0)),
+            (Pos2::new(1016.0, 444.0), Vec2::new(22.0, 32.0), Vec2::new(134.0, 16.0)),
+        ];
+        for (idx, (anchor, pref, sz)) in specs.into_iter().enumerate() {
+            let (rect, collided) = place_map_badge_rect(anchor, pref, sz, safe, &obstacles, 6.0);
+            assert!(
+                !collided,
+                "Badge #{idx} at {anchor:?} should find a collision-free slot, got {rect:?}"
+            );
+            obstacles.push(rect);
+        }
+        let placed = &obstacles[obstacle_count..];
+        for i in 0..placed.len() {
+            for j in (i + 1)..placed.len() {
+                assert!(
+                    !placed[i].intersects(placed[j]),
+                    "Placed badges #{i} ({:?}) and #{j} ({:?}) must not overlap",
+                    placed[i],
+                    placed[j]
+                );
+            }
+            for (k, obs) in obstacles[..obstacle_count].iter().enumerate() {
+                assert!(
+                    !placed[i].intersects(*obs),
+                    "Placed badge #{i} ({:?}) must not overlap HUD/PNR obstacle #{k} ({:?})",
+                    placed[i],
+                    obs
+                );
+            }
+        }
     }
 }

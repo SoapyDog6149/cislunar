@@ -39,6 +39,41 @@ pub struct SelectedHardwareNode {
     pub id: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BusSections {
+    pub bus: bool,
+    pub status: bool,
+    pub fault_inj: bool,
+    pub fdir: bool,
+}
+
+impl Default for BusSections {
+    fn default() -> Self {
+        Self {
+            bus: true,
+            status: true,
+            fault_inj: false,
+            fdir: true,
+        }
+    }
+}
+
+impl BusSections {
+    pub fn is_compact(&self) -> bool {
+        !self.bus && !self.fault_inj && !self.fdir
+    }
+    pub fn set_compact(&mut self, compact: bool) {
+        if compact {
+            self.bus = false;
+            self.status = true;
+            self.fault_inj = false;
+            self.fdir = false;
+        } else {
+            *self = Self::default();
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AvionicsSchematicState {
     pub zoom: f32,
@@ -47,6 +82,7 @@ pub struct AvionicsSchematicState {
     pub fault_drawer_open: bool,
     pub fdir_drawer_open: bool,
     pub show_raw_telm: bool,
+    pub sections: BusSections,
     pub inspector_pos: Option<Pos2>,
 }
 
@@ -59,6 +95,7 @@ impl Default for AvionicsSchematicState {
             fault_drawer_open: true,
             fdir_drawer_open: true,
             show_raw_telm: false,
+            sections: BusSections::default(),
             inspector_pos: None,
         }
     }
@@ -208,11 +245,21 @@ pub fn draw_avionics_schematic_window(
         return None;
     }
     let win_w = 768.0_f32.min(screen.width() - 24.0);
-    let mut out_rect = None;
+    let max_bottom = crate::screens::hud::window_max_bottom_y(screen, default_pos.x, win_w, true);
+    let constrain_top = if hmi.cw_drawer_open {
+        default_pos.y.min(max_bottom - 120.0).max(screen.top() + 112.0)
+    } else {
+        screen.top() + 112.0
+    };
+    let eff_top = default_pos.y.max(constrain_top);
+    let max_body_h = (max_bottom - eff_top - 22.0).max(96.0);
 
     let area_resp = egui::Area::new(egui::Id::new("zwin_avionics_schematic"))
-        .default_pos(default_pos)
-        .constrain_to(screen.shrink(4.0))
+        .default_pos(Pos2::new(default_pos.x, eff_top))
+        .constrain_to(Rect::from_min_max(
+            Pos2::new(screen.left() + 4.0, constrain_top),
+            Pos2::new(screen.right() - 4.0, max_bottom),
+        ))
         .movable(true)
         .interactable(true)
         .show(ctx, |ui| {
@@ -242,13 +289,28 @@ pub fn draw_avionics_schematic_window(
                         FontId::proportional(11.0),
                         TEXT_HI,
                     );
-                    // Collapse + Close buttons
+                    // Compact [C] + Collapse [-] + Close [x] buttons
+                    let cmp_r = Rect::from_min_size(Pos2::new(hdr_rect.right() - 50.0, hdr_rect.top() + 2.0), Vec2::new(14.0, 14.0));
                     let col_r = Rect::from_min_size(Pos2::new(hdr_rect.right() - 34.0, hdr_rect.top() + 2.0), Vec2::new(14.0, 14.0));
                     let cls_r = Rect::from_min_size(Pos2::new(hdr_rect.right() - 17.0, hdr_rect.top() + 2.0), Vec2::new(14.0, 14.0));
+                    let cmp_resp = ui.interact(cmp_r, ui.id().with("cmp"), Sense::click());
                     let col_resp = ui.interact(col_r, ui.id().with("col"), Sense::click());
                     let cls_resp = ui.interact(cls_r, ui.id().with("cls"), Sense::click());
+                    let is_cmp = state.sections.is_compact();
+                    ui.painter().rect(
+                        cmp_r,
+                        CornerRadius::same(1),
+                        if is_cmp { ACCENT_ICE.gamma_multiply(0.25) } else { BG_CONTROL },
+                        Stroke::new(1.0, if is_cmp { ACCENT_ICE } else { z_border() }),
+                        StrokeKind::Inside,
+                    );
+                    ui.painter().text(cmp_r.center(), Align2::CENTER_CENTER, "C", FontId::monospace(9.0), if is_cmp { TEXT_HI } else { TEXT_MID });
                     ui.painter().text(col_r.center(), Align2::CENTER_CENTER, if *collapsed { "+" } else { "-" }, FontId::monospace(10.0), TEXT_MID);
                     ui.painter().text(cls_r.center(), Align2::CENTER_CENTER, "x", FontId::monospace(10.0), TEXT_MID);
+                    if cmp_resp.clicked() {
+                        state.sections.set_compact(!is_cmp);
+                        state.fdir_drawer_open = state.sections.fdir;
+                    }
                     if col_resp.clicked() {
                         *collapsed = !*collapsed;
                     }
@@ -273,88 +335,103 @@ pub fn draw_avionics_schematic_window(
                         return;
                     }
 
-                    // Compact status telemetry strip + [RAW TELM] toggle
-                    Frame::new().inner_margin(Margin::symmetric(6, 3)).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let pg_ok = hw.power.rail_pgood.iter().filter(|&&x| x).count();
-                            let bus_ok = hw.buses.bus_healthy.iter().filter(|&&x| x).count();
-                            let rail_faults = hw.power.rail_ids.len().saturating_sub(pg_ok);
-                            let sspc_faults = hw.power.sspc_tripped.iter().filter(|&&t| t).count();
-                            let bus_faults = hw.buses.ids.len().saturating_sub(bus_ok);
-                            let anom = (hw.anomaly_queue.len as usize).max(rail_faults + sspc_faults + bus_faults);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "RAILS PGOOD {pg_ok}/{}  |  BUSES OK {bus_ok}/{}  |  ANOM {anom}  |  CPU {:.1} us",
-                                    hw.power.rail_ids.len(),
-                                    hw.buses.ids.len(),
-                                    hw.last_step_us_total
-                                ))
-                                .monospace()
-                                .size(9.0)
-                                .color(if anom > 0 || pg_ok < hw.power.rail_ids.len() || bus_ok < hw.buses.ids.len() {
-                                    ACCENT_WARN
-                                } else {
-                                    ACCENT_OK
-                                }),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if mini_btn(ui, "RAW TELM", state.show_raw_telm, 68.0, 15.0, opacity).clicked() {
-                                    state.show_raw_telm = !state.show_raw_telm;
+                    // Internal vertical scroll clamp guarantees window NEVER overlaps navball or clips past screen bottom
+                    egui::ScrollArea::vertical()
+                        .id_salt("av_bus_body_scroll")
+                        .max_height(max_body_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.set_width(win_w);
+                            // Compact top health strip
+                            Frame::new().inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let pg_ok = hw.power.rail_pgood.iter().filter(|&&x| x).count();
+                                    let bus_ok = hw.buses.bus_healthy.iter().filter(|&&x| x).count();
+                                    let rail_faults = hw.power.rail_ids.len().saturating_sub(pg_ok);
+                                    let sspc_faults = hw.power.sspc_tripped.iter().filter(|&&t| t).count();
+                                    let bus_faults = hw.buses.ids.len().saturating_sub(bus_ok);
+                                    let anom = (hw.anomaly_queue.len as usize).max(rail_faults + sspc_faults + bus_faults);
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "RAILS PGOOD {pg_ok}/{}  |  BUSES OK {bus_ok}/{}  |  ANOM {anom}  |  CPU {:.1} us",
+                                            hw.power.rail_ids.len(),
+                                            hw.buses.ids.len(),
+                                            hw.last_step_us_total
+                                        ))
+                                        .monospace()
+                                        .size(9.0)
+                                        .color(if anom > 0 || pg_ok < hw.power.rail_ids.len() || bus_ok < hw.buses.ids.len() {
+                                            ACCENT_WARN
+                                        } else {
+                                            ACCENT_OK
+                                        }),
+                                    );
+                                });
+                            });
+
+                            // Collapsible [v] BUS Manhattan diagram
+                            Frame::new().inner_margin(Margin::symmetric(4, 0)).show(ui, |ui| {
+                                let bus_summary = format!("LAYER {} · TRUNKS {}", hmi.bus_vp.active_layer, hw.buses.ids.len());
+                                if crate::synoptics::draw_collapsible_section_header(
+                                    ui,
+                                    "BUS",
+                                    &bus_summary,
+                                    &mut state.sections.bus,
+                                    ACCENT_ICE,
+                                ) {
+                                    // Fit canvas cleanly inside available vertical headroom above navball
+                                    let base_h = if hmi.bus_vp.active_layer != "ALL" {
+                                        158.0_f32
+                                    } else if state.sections.fdir || state.sections.fault_inj {
+                                        178.0_f32
+                                    } else {
+                                        212.0_f32
+                                    };
+                                    let canvas_h = base_h.min((max_body_h - 104.0).max(132.0));
+                                    draw_domain_canvas(
+                                        ui,
+                                        flight,
+                                        hmi,
+                                        SchematicDomain::Bus,
+                                        canvas_h,
+                                        now_s,
+                                        is_replay,
+                                        true,
+                                    );
                                 }
                             });
+
+                            // Sync bidirectional cross-probe hardware selection into Component Inspector
+                            if let Some((kind, index, ref id)) = hmi.cross_probe.selected_hw {
+                                if state.selected.as_ref().is_none_or(|s| s.kind != kind || s.index != index || s.id != *id) {
+                                    state.selected = Some(SelectedHardwareNode {
+                                        kind,
+                                        index,
+                                        id: id.clone(),
+                                    });
+                                }
+                            }
+
+                            // Collapsible STATUS / FAULT INJ / FDIR / RAW TELM sections
+                            draw_power_radiation_fdir_strip(ui, flight, state, &hw, opacity, win_w);
+
+                            // Compact bottom trunk key (only when BUS diagram is open)
+                            if state.sections.bus {
+                                Frame::new().inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new("TRUNKS: 28V[STL] 12V[CYN] 5V[GRN] 3.3V[NEU]  |  CLICK NODE CROSS-PROBE")
+                                            .monospace()
+                                            .size(8.4)
+                                            .color(TEXT_DIM),
+                                    );
+                                });
+                            }
                         });
-                    });
-
-                    // Orthogonal parametric Manhattan BUS schematic canvas
-                    let canvas_h = if hmi.bus_vp.expanded {
-                        340.0_f32.min((screen.height() - 260.0).max(220.0))
-                    } else {
-                        248.0_f32.min((screen.height() - 340.0).max(190.0))
-                    };
-                    Frame::new().inner_margin(Margin::symmetric(4, 0)).show(ui, |ui| {
-                        draw_domain_canvas(
-                            ui,
-                            flight,
-                            hmi,
-                            SchematicDomain::Bus,
-                            canvas_h,
-                            now_s,
-                            is_replay,
-                            true,
-                        );
-                    });
-
-                    // Sync bidirectional cross-probe hardware selection into Component Inspector
-                    if let Some((kind, index, ref id)) = hmi.cross_probe.selected_hw {
-                        if state.selected.as_ref().is_none_or(|s| s.kind != kind || s.index != index || s.id != *id) {
-                            state.selected = Some(SelectedHardwareNode {
-                                kind,
-                                index,
-                                id: id.clone(),
-                            });
-                        }
-                    }
-
-                    // Phase 13/14a.3: FSW / Radiation / optional RAW TELM / 45° hazard FAULT INJ / FDIR strip
-                    draw_power_radiation_fdir_strip(ui, flight, state, &hw, opacity, win_w);
-
-                    // Bottom legend strip (matches exact trunk colors & layer chips)
-                    Frame::new().inner_margin(Margin::symmetric(6, 3)).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("TRUNKS: 28V[STL] 12V[CYN] 5V[GRN] 3.3V[NEU]  |  LAYERS: ALL PWR DATA ACT/VLV PYRO/XDCR  |  CLICK NODE CROSS-PROBE")
-                                    .monospace()
-                                    .size(8.6)
-                                    .color(TEXT_DIM),
-                            );
-                        });
-                    });
                 });
         });
 
-    out_rect = Some(area_resp.response.rect);
-    out_rect
+    Some(area_resp.response.rect)
 }
 
 /// Draw the Pin-Level Hardware Component Inspector & Fault Injection Drawer for the selected schematic node.
@@ -541,7 +618,7 @@ pub fn draw_hardware_pin_inspector(
     }
 }
 
-/// Compact Phase 13/14a.3 FSW / radiation / optional RAW TELM / 45° hazard FAULT INJ / FDIR strip.
+/// Collapsible Phase 14a.4 STATUS / FAULT INJ / FDIR / RAW TELM subsections.
 fn draw_power_radiation_fdir_strip(
     ui: &mut Ui,
     flight: &mut LiveFlightSession,
@@ -553,72 +630,208 @@ fn draw_power_radiation_fdir_strip(
     let mut pending: Option<PinFaultCommand> = None;
     let mut fdir_toggle: Option<(usize, bool, bool)> = None; // (idx, set_enabled, set_inhibited)
 
-    Frame::new().inner_margin(Margin::symmetric(6, 4)).show(ui, |ui| {
+    Frame::new().inner_margin(Margin::symmetric(6, 3)).show(ui, |ui| {
         ui.set_width(win_w - 12.0);
-        // --- Stage 4j Avionics / Pyroshock / Radiation / FSW Badge + Hazard-Walled SEL PWR CYC ---
-        ui.horizontal(|ui| {
-            let (fsw_badge, pyro_g, pyro_cnt) = if let Some(sys) = flight.sim.vehicle_systems() {
-                (
-                    sys.flight_computer.architecture_badge().to_owned(),
-                    sys.sensors.imu.pyroshock_g,
-                    sys.sensors.imu.pyroshock_event_count,
-                )
-            } else {
-                ("NO FSW".to_owned(), 0.0, 0)
-            };
-            ui.label(egui::RichText::new("FSW").monospace().size(9.0).color(TEXT_DIM));
-            ui.label(egui::RichText::new(fsw_badge).monospace().size(9.0).color(ACCENT_ICE));
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new("PYRO PK").monospace().size(9.0).color(TEXT_DIM));
-            ui.label(
-                egui::RichText::new(format!("{pyro_g:.1} g  EVT CNT {pyro_cnt}"))
+        ui.spacing_mut().item_spacing.y = 2.0;
+
+        // --- [v] STATUS: FSW / PYRO / RAD / SEL PWR CYC ---
+        let (fsw_badge, pyro_g, pyro_cnt) = if let Some(sys) = flight.sim.vehicle_systems() {
+            (
+                sys.flight_computer.architecture_badge().to_owned(),
+                sys.sensors.imu.pyroshock_g,
+                sys.sensors.imu.pyroshock_event_count,
+            )
+        } else {
+            ("NO FSW".to_owned(), 0.0, 0)
+        };
+        let status_sum = format!("{fsw_badge} · SEL {}", hw.power.sel_event_count);
+        if crate::synoptics::draw_collapsible_section_header(
+            ui,
+            "STATUS",
+            &status_sum,
+            &mut state.sections.status,
+            ACCENT_ICE,
+        ) {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("FSW").monospace().size(9.0).color(TEXT_DIM));
+                ui.label(egui::RichText::new(&fsw_badge).monospace().size(9.0).color(ACCENT_ICE));
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("PYRO PK").monospace().size(9.0).color(TEXT_DIM));
+                ui.label(
+                    egui::RichText::new(format!("{pyro_g:.1} g  EVT CNT {pyro_cnt}"))
+                        .monospace()
+                        .size(9.0)
+                        .color(if pyro_cnt > 0 { ACCENT_WARN } else { TEXT_HI }),
+                );
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("RAD").monospace().size(9.0).color(TEXT_DIM));
+                ui.label(
+                    egui::RichText::new(format!(
+                        "TID {:.3} krad  SET {}  SEL {}",
+                        hw.power.tid_krad, hw.power.set_event_count, hw.power.sel_event_count
+                    ))
                     .monospace()
                     .size(9.0)
-                    .color(if pyro_cnt > 0 { ACCENT_WARN } else { TEXT_HI }),
-            );
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new("RAD").monospace().size(9.0).color(TEXT_DIM));
-            ui.label(
-                egui::RichText::new(format!(
-                    "TID {:.3} krad  SET {}  SEL {}",
-                    hw.power.tid_krad, hw.power.set_event_count, hw.power.sel_event_count
-                ))
-                .monospace()
-                .size(9.0)
-                .color(if hw.power.sel_event_count > 0 { ACCENT_ERR } else if hw.power.set_event_count > 0 { ACCENT_WARN } else { TEXT_HI }),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let sel_hz = Frame::NONE
-                    .fill(BG_PANEL)
-                    .inner_margin(Margin::symmetric(7, 4))
-                    .show(ui, |ui| {
-                        if mini_btn(ui, "SEL PWR CYC", false, 88.0, 15.0, opacity).clicked() {
-                            if let Some(idx) = hw.power.rail_sel_latched.iter().position(|&x| x) {
-                                pending = Some(PinFaultCommand::by_index(
-                                    HardwareTargetKind::PowerRail,
-                                    idx,
-                                    PinFaultKind::PowerCycle,
-                                ));
-                            } else if !hw.power.rail_ids.is_empty() {
-                                pending = Some(PinFaultCommand::by_index(
-                                    HardwareTargetKind::PowerRail,
-                                    0,
-                                    PinFaultKind::PowerCycle,
-                                ));
+                    .color(if hw.power.sel_event_count > 0 { ACCENT_ERR } else if hw.power.set_event_count > 0 { ACCENT_WARN } else { TEXT_HI }),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let sel_hz = Frame::NONE
+                        .fill(BG_PANEL)
+                        .inner_margin(Margin::symmetric(7, 4))
+                        .show(ui, |ui| {
+                            if mini_btn(ui, "SEL PWR CYC", false, 88.0, 15.0, opacity).clicked() {
+                                if let Some(idx) = hw.power.rail_sel_latched.iter().position(|&x| x) {
+                                    pending = Some(PinFaultCommand::by_index(
+                                        HardwareTargetKind::PowerRail,
+                                        idx,
+                                        PinFaultKind::PowerCycle,
+                                    ));
+                                } else if !hw.power.rail_ids.is_empty() {
+                                    pending = Some(PinFaultCommand::by_index(
+                                        HardwareTargetKind::PowerRail,
+                                        0,
+                                        PinFaultKind::PowerCycle,
+                                    ));
+                                }
+                            }
+                        });
+                    crate::synoptics::paint_hazard_tape_border(ui.painter(), sel_hz.response.rect, 5.0);
+                });
+            });
+        }
+
+        // --- [>] FAULT INJ (default collapsed; 5 px 45-deg hazard tape when open) ---
+        if crate::synoptics::draw_collapsible_section_header(
+            ui,
+            "FAULT INJ",
+            "TEST BENCH",
+            &mut state.sections.fault_inj,
+            HAZARD_YELLOW,
+        ) {
+            let fi_resp = Frame::NONE
+                .fill(BG_PANEL)
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.label(
+                            egui::RichText::new("FAULT INJ")
+                                .monospace()
+                                .size(9.0)
+                                .color(HAZARD_YELLOW),
+                        );
+                        let mk = |kind: HardwareTargetKind, fault: PinFaultKind| PinFaultCommand {
+                            target_kind: kind,
+                            target_index: Some(0),
+                            target_id: None,
+                            fault,
+                        };
+                        let buttons: [(&str, PinFaultCommand); 9] = [
+                            ("PIN FRET", mk(HardwareTargetKind::Connector, PinFaultKind::ConnectorFretting)),
+                            ("SPI CS", mk(HardwareTargetKind::Bus, PinFaultKind::SpiCsConflict)),
+                            ("I2C COLL", mk(HardwareTargetKind::Bus, PinFaultKind::I2cAddrCollision)),
+                            ("RTD OPEN", mk(HardwareTargetKind::Transducer, PinFaultKind::RtdOpenSense)),
+                            ("CJC DRFT", mk(HardwareTargetKind::Transducer, PinFaultKind::CjcDrift { delta_k: 2.5 })),
+                            ("SEL LATCH", mk(HardwareTargetKind::PowerRail, PinFaultKind::SelLatchUp)),
+                            ("SET GLCH", mk(HardwareTargetKind::PowerRail, PinFaultKind::SetGlitch { mv: 45.0 })),
+                            ("CV CHAT", mk(HardwareTargetKind::CheckValve, PinFaultKind::CheckValveChatter)),
+                            ("HTR TRIP", mk(HardwareTargetKind::Valve, PinFaultKind::TraceHeaterTrip)),
+                        ];
+                        for (label, cmd) in buttons {
+                            if mini_btn(ui, label, false, (label.len() as f32) * 5.8 + 8.0, 15.0, opacity).clicked() {
+                                pending = Some(cmd);
                             }
                         }
                     });
-                crate::synoptics::paint_hazard_tape_border(ui.painter(), sel_hz.response.rect, 5.0);
-            });
-        });
+                });
+            crate::synoptics::paint_hazard_tape_border(ui.painter(), fi_resp.response.rect, 5.0);
+        }
 
-        // --- Redundant raw text dump collapsed behind [RAW TELM] (default false) ---
-        if state.show_raw_telm {
+        // --- [v] FDIR (rules / event log, synced with fdir_drawer_open) ---
+        let fdir_sum = format!(
+            "{} rules · {} trips · q {}",
+            hw.fdir.ids.len(),
+            hw.fdir.trip_count.iter().sum::<u32>(),
+            hw.fdir.event_queue.len
+        );
+        if crate::synoptics::draw_collapsible_section_header(
+            ui,
+            "FDIR",
+            &fdir_sum,
+            &mut state.sections.fdir,
+            ACCENT_ICE,
+        ) {
+            state.fdir_drawer_open = true;
+            Frame::NONE
+                .fill(BG_PANEL)
+                .inner_margin(Margin::symmetric(5, 3))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.5;
+                    for i in 0..hw.fdir.ids.len() {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let en = hw.fdir.enabled[i];
+                            let inh = hw.fdir.inhibited[i];
+                            let armed = hw.fdir.armed[i];
+                            let active = hw.fdir.condition_active[i];
+                            let col = if active {
+                                ACCENT_ERR
+                            } else if inh {
+                                ACCENT_INHIB
+                            } else if armed && en {
+                                ACCENT_OK
+                            } else {
+                                ACCENT_WARN
+                            };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{:<28}  trips={}  {}",
+                                    hw.fdir.names[i],
+                                    hw.fdir.trip_count[i],
+                                    if active { "ACTIVE" } else if inh { "INHIB" } else if !en { "OFF" } else if armed { "ARMED" } else { "SAFE" }
+                                ))
+                                .monospace()
+                                .size(8.6)
+                                .color(col),
+                            );
+                            if mini_btn(ui, if en { "Dis" } else { "En" }, false, 28.0, 14.0, opacity).clicked() {
+                                fdir_toggle = Some((i, !en, inh));
+                            }
+                            if mini_btn(ui, if inh { "Allow" } else { "Inhib" }, false, 40.0, 14.0, opacity).clicked() {
+                                fdir_toggle = Some((i, en, !inh));
+                            }
+                        });
+                    }
+                    if hw.fdir.event_queue.len > 0 {
+                        ui.label(egui::RichText::new("Recent FDIR events:").monospace().size(8.6).color(TEXT_DIM));
+                        for e in hw.fdir.event_queue.entries.iter().take(hw.fdir.event_queue.len as usize) {
+                            let name = hw.fdir.names.get(e.rule_idx as usize).map(|s| s.as_str()).unwrap_or("?");
+                            ui.label(
+                                egui::RichText::new(format!("  #{name} -> {:?}", e.action))
+                                    .monospace()
+                                    .size(8.4)
+                                    .color(ACCENT_WARN),
+                            );
+                        }
+                    }
+                });
+        } else {
+            state.fdir_drawer_open = false;
+        }
+
+        // --- [>] RAW TELM (default collapsed; all temperatures in K) ---
+        if crate::synoptics::draw_collapsible_section_header(
+            ui,
+            "RAW TELM",
+            "PV · BMS · BUS",
+            &mut state.show_raw_telm,
+            TEXT_MID,
+        ) {
             ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("SOLAR").monospace().size(9.0).color(ACCENT_ICE));
+                ui.label(egui::RichText::new("SOLAR").monospace().size(8.8).color(ACCENT_ICE));
                 ui.add_space(4.0);
                 if hw.power.pv_ids.is_empty() {
-                    ui.label(egui::RichText::new("no PV strings").monospace().size(8.8).color(TEXT_DIM));
+                    ui.label(egui::RichText::new("no PV strings").monospace().size(8.6).color(TEXT_DIM));
                 } else {
                     for i in 0..hw.power.pv_ids.len().min(3) {
                         let bypass = hw.power.pv_bypass_active_mask[i];
@@ -633,7 +846,7 @@ fn draw_power_radiation_fdir_strip(
                                 if bypass != 0 { format!(" BYP:{bypass:02b}") } else { String::new() }
                             ))
                             .monospace()
-                            .size(8.8)
+                            .size(8.6)
                             .color(col),
                         );
                         ui.add_space(4.0);
@@ -641,10 +854,10 @@ fn draw_power_radiation_fdir_strip(
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("BMS").monospace().size(9.0).color(ACCENT_ICE));
+                ui.label(egui::RichText::new("BMS").monospace().size(8.8).color(ACCENT_ICE));
                 ui.add_space(4.0);
                 if hw.power.batt_ids.is_empty() {
-                    ui.label(egui::RichText::new("no battery groups").monospace().size(8.8).color(TEXT_DIM));
+                    ui.label(egui::RichText::new("no battery groups").monospace().size(8.6).color(TEXT_DIM));
                 } else {
                     for i in 0..hw.power.batt_ids.len().min(3) {
                         let col = if hw.power.batt_isolated[i] || hw.power.batt_short_fault[i] {
@@ -664,7 +877,7 @@ fn draw_power_radiation_fdir_strip(
                                 if hw.power.batt_bleed_active[i] { " BAL" } else { "" }
                             ))
                             .monospace()
-                            .size(8.8)
+                            .size(8.6)
                             .color(col),
                         );
                         ui.add_space(4.0);
@@ -672,7 +885,7 @@ fn draw_power_radiation_fdir_strip(
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("BUSES").monospace().size(9.0).color(ACCENT_ICE));
+                ui.label(egui::RichText::new("BUSES").monospace().size(8.8).color(ACCENT_ICE));
                 ui.add_space(8.0);
                 for i in 0..hw.buses.ids.len().min(4) {
                     let (ptag, pcol) = bus_proto_tag(hw.buses.protocol[i]);
@@ -686,132 +899,12 @@ fn draw_power_radiation_fdir_strip(
                             hw.buses.util_pct[i],
                         ))
                         .monospace()
-                        .size(8.6)
+                        .size(8.5)
                         .color(if hw.buses.error_frames[i] > 0 { ACCENT_WARN } else { pcol }),
                     );
                     ui.add_space(4.0);
                 }
             });
-        }
-
-        ui.add_space(2.0);
-        // --- Hazard-bordered FAULT INJ test-bench strip (5 px true 45-deg diagonal black/yellow) ---
-        let fi_resp = Frame::NONE
-            .fill(BG_PANEL)
-            .inner_margin(Margin::symmetric(8, 6))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    ui.label(
-                        egui::RichText::new("FAULT INJ")
-                            .monospace()
-                            .size(9.0)
-                            .color(HAZARD_YELLOW),
-                    );
-                    let mk = |kind: HardwareTargetKind, fault: PinFaultKind| PinFaultCommand {
-                        target_kind: kind,
-                        target_index: Some(0),
-                        target_id: None,
-                        fault,
-                    };
-                    let buttons: [(&str, PinFaultCommand); 9] = [
-                        ("PIN FRET", mk(HardwareTargetKind::Connector, PinFaultKind::ConnectorFretting)),
-                        ("SPI CS", mk(HardwareTargetKind::Bus, PinFaultKind::SpiCsConflict)),
-                        ("I2C COLL", mk(HardwareTargetKind::Bus, PinFaultKind::I2cAddrCollision)),
-                        ("RTD OPEN", mk(HardwareTargetKind::Transducer, PinFaultKind::RtdOpenSense)),
-                        ("CJC DRFT", mk(HardwareTargetKind::Transducer, PinFaultKind::CjcDrift { delta_k: 2.5 })),
-                        ("SEL LATCH", mk(HardwareTargetKind::PowerRail, PinFaultKind::SelLatchUp)),
-                        ("SET GLCH", mk(HardwareTargetKind::PowerRail, PinFaultKind::SetGlitch { mv: 45.0 })),
-                        ("CV CHAT", mk(HardwareTargetKind::CheckValve, PinFaultKind::CheckValveChatter)),
-                        ("HTR TRIP", mk(HardwareTargetKind::Valve, PinFaultKind::TraceHeaterTrip)),
-                    ];
-                    for (label, cmd) in buttons {
-                        if mini_btn(ui, label, false, (label.len() as f32) * 5.8 + 8.0, 15.0, opacity).clicked() {
-                            pending = Some(cmd);
-                        }
-                    }
-                });
-            });
-        crate::synoptics::paint_hazard_tape_border(ui.painter(), fi_resp.response.rect, 5.0);
-
-        ui.add_space(2.0);
-        // --- FDIR drawer (148 px viewport shows all 7 rules unclipped) ---
-        ui.horizontal(|ui| {
-            let toggle = if state.fdir_drawer_open { "v FDIR Rules / Event Log" } else { "> FDIR Rules / Event Log" };
-            if mini_btn(ui, toggle, state.fdir_drawer_open, 180.0, 16.0, opacity).clicked() {
-                state.fdir_drawer_open = !state.fdir_drawer_open;
-            }
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} rules  {} trips  queue {}",
-                    hw.fdir.ids.len(),
-                    hw.fdir.trip_count.iter().sum::<u32>(),
-                    hw.fdir.event_queue.len
-                ))
-                .monospace()
-                .size(10.0)
-                .color(TEXT_MID),
-            );
-        });
-        if state.fdir_drawer_open {
-            Frame::NONE
-                .fill(BG_PANEL)
-                .inner_margin(Margin::symmetric(5, 3))
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(210.0)
-                        .min_scrolled_height(172.0)
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 1.5;
-                            for i in 0..hw.fdir.ids.len() {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    let en = hw.fdir.enabled[i];
-                                    let inh = hw.fdir.inhibited[i];
-                                    let armed = hw.fdir.armed[i];
-                                    let active = hw.fdir.condition_active[i];
-                                    let col = if active {
-                                        ACCENT_ERR
-                                    } else if inh {
-                                        ACCENT_INHIB
-                                    } else if armed && en {
-                                        ACCENT_OK
-                                    } else {
-                                        ACCENT_WARN
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{:<28}  trips={}  {}",
-                                            hw.fdir.names[i],
-                                            hw.fdir.trip_count[i],
-                                            if active { "ACTIVE" } else if inh { "INHIB" } else if !en { "OFF" } else if armed { "ARMED" } else { "SAFE" }
-                                        ))
-                                        .monospace()
-                                        .size(8.8)
-                                        .color(col),
-                                    );
-                                    if mini_btn(ui, if en { "Dis" } else { "En" }, false, 28.0, 14.0, opacity).clicked() {
-                                        fdir_toggle = Some((i, !en, inh));
-                                    }
-                                    if mini_btn(ui, if inh { "Allow" } else { "Inhib" }, false, 40.0, 14.0, opacity).clicked() {
-                                        fdir_toggle = Some((i, en, !inh));
-                                    }
-                                });
-                            }
-                            if hw.fdir.event_queue.len > 0 {
-                                ui.label(egui::RichText::new("Recent FDIR events:").monospace().size(8.8).color(TEXT_DIM));
-                                for e in hw.fdir.event_queue.entries.iter().take(hw.fdir.event_queue.len as usize) {
-                                    let name = hw.fdir.names.get(e.rule_idx as usize).map(|s| s.as_str()).unwrap_or("?");
-                                    ui.label(
-                                        egui::RichText::new(format!("  #{name} -> {:?}", e.action))
-                                            .monospace()
-                                            .size(8.5)
-                                            .color(ACCENT_WARN),
-                                    );
-                                }
-                            }
-                        });
-                });
         }
     });
 

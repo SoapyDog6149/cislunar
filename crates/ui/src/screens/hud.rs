@@ -2364,6 +2364,45 @@ pub fn compute_navball_basis(
     }
 }
 
+/// Exact screen-space bounding rect of the bottom-center navball cluster (including `SRF/ORB/TGT`
+/// top switches, `PRO/HLD/RET/NRM/ANM/RD-/TGT` buttons, `RCS`/`RCAH`, and `HDG` readout).
+pub fn navball_cluster_rect(screen: Rect) -> Rect {
+    let cluster_w = 372.0_f32;
+    let cluster_h = 274.0_f32;
+    let bottom_pad = 8.0_f32;
+    let pos = Pos2::new(
+        screen.center().x - cluster_w * 0.5,
+        (screen.bottom() - cluster_h - bottom_pad).max(screen.top() + 60.0),
+    );
+    Rect::from_min_size(pos, Vec2::new(cluster_w, cluster_h))
+}
+
+/// Exact screen-space bounding rect of the bottom-left `PITCH / YAW / ROLL` control-input widget.
+pub fn control_input_rect(screen: Rect) -> Rect {
+    let w = 174.0_f32;
+    let h = 58.0_f32;
+    Rect::from_min_size(Pos2::new(screen.left() + 8.0, screen.bottom() - h - 8.0), Vec2::new(w, h))
+}
+
+/// Maximum safe bottom Y coordinate for a floating window at `[win_x, win_x + win_w]`:
+/// keeps every window >= 8 px clear of `screen.bottom()`, >= 8 px clear of the bottom-center
+/// navball cluster (`PRO/HLD/RET/NRM/ANM/RD-/TGT`), and clear of the bottom-left control bars.
+pub fn window_max_bottom_y(screen: Rect, win_x: f32, win_w: f32, avoid_navball: bool) -> f32 {
+    let mut limit = screen.bottom() - 8.0;
+    if avoid_navball {
+        let nb = navball_cluster_rect(screen);
+        let win_r = win_x + win_w;
+        if win_x < nb.right() + 8.0 && win_r > nb.left() - 8.0 {
+            limit = limit.min(nb.top() - 8.0);
+        }
+        let ctrl = control_input_rect(screen);
+        if win_x < ctrl.right() + 6.0 && win_r > ctrl.left() - 6.0 {
+            limit = limit.min(ctrl.top() - 8.0);
+        }
+    }
+    limit.max(screen.top() + 120.0)
+}
+
 fn draw_navball_cluster(
     ctx: &egui::Context,
     screen: Rect,
@@ -2375,13 +2414,10 @@ fn draw_navball_cluster(
     let ref_vel = flight.sim.reference_velocity_mci(flight.control.vel_frame);
     let basis = compute_navball_basis(telem.pos_mci, ref_vel, telem.quat_body_to_mci);
 
-    let cluster_w = 372.0_f32;
-    let cluster_h = 274.0_f32;
-    let bottom_pad = 8.0_f32;
-    let pos = Pos2::new(
-        screen.center().x - cluster_w * 0.5,
-        (screen.bottom() - cluster_h - bottom_pad).max(screen.top() + 60.0),
-    );
+    let nb_bounds = navball_cluster_rect(screen);
+    let cluster_w = nb_bounds.width();
+    let cluster_h = nb_bounds.height();
+    let pos = nb_bounds.min;
 
     let speed_mps = DVec3::from_array(ref_vel).length();
     let throttle = flight.effective_throttle();
@@ -3079,7 +3115,7 @@ fn saved_win_pos(
 }
 
 /// Compact KSP `zTheme` floating window with an **18 px** draggable title bar, collapse `[-]`/`[+]`,
-/// close `[x]`, `14.5 px` data rows, and strict screen-bounds clamping.
+/// close `[x]`, shrink-to-content sizing, and strict navball/screen-bounds clamping.
 #[allow(clippy::too_many_arguments)]
 fn ztheme_window(
     ctx: &egui::Context,
@@ -3093,17 +3129,54 @@ fn ztheme_window(
     opacity: f32,
     add_body: impl FnOnce(&mut Ui),
 ) -> Option<Rect> {
+    ztheme_window_compact(
+        ctx,
+        id_str,
+        title,
+        open,
+        collapsed,
+        None,
+        default_pos,
+        win_w,
+        screen,
+        opacity,
+        add_body,
+    )
+}
+
+/// Variant of `ztheme_window` with an optional `[C]` compact/expand toggle in the 18 px header.
+#[allow(clippy::too_many_arguments)]
+fn ztheme_window_compact(
+    ctx: &egui::Context,
+    id_str: &str,
+    title: &str,
+    open: &mut bool,
+    collapsed: &mut bool,
+    mut compact_toggle: Option<(bool, &mut bool)>,
+    default_pos: Pos2,
+    win_w: f32,
+    screen: Rect,
+    opacity: f32,
+    add_body: impl FnOnce(&mut Ui),
+) -> Option<Rect> {
     if !*open {
         return None;
     }
+    let max_bottom = window_max_bottom_y(screen, default_pos.x, win_w, true);
+    let max_body_h = (max_bottom - default_pos.y - 28.0).max(88.0);
+    let constrain_r = Rect::from_min_max(
+        Pos2::new(screen.left() + 4.0, screen.top() + 4.0),
+        Pos2::new(screen.right() - 4.0, max_bottom),
+    );
     let inner_resp = egui::Window::new(id_str)
         .id(egui::Id::new(("zwin", id_str)))
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
+        .default_size(Vec2::new(win_w, max_body_h.min(180.0)))
+        .auto_sized()
         .default_pos(default_pos)
-        .default_size(Vec2::new(win_w, 160.0))
-        .constrain_to(screen)
+        .constrain_to(constrain_r)
         .min_width(win_w)
         .max_width(win_w)
         .frame(
@@ -3117,7 +3190,7 @@ fn ztheme_window(
             ui.set_width(win_w);
             ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
 
-            // Compact 18 px zTheme header bar (10 px crisp title + tiny collapse & close buttons).
+            // Compact 18 px zTheme header bar (10 px crisp title + optional [C] compact + [-] collapse + [x] close).
             let hdr_h = 18.0_f32;
             let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(win_w, hdr_h), Sense::hover());
             let hp = ui.painter();
@@ -3134,7 +3207,7 @@ fn ztheme_window(
                 TEXT_HI,
             );
 
-            // Tiny collapse & close icon buttons on the right of the 18 px header
+            // Tiny compact, collapse & close icon buttons on the right of the 18 px header
             let close_r = Rect::from_min_size(
                 Pos2::new(hdr_rect.right() - 16.0, hdr_rect.top() + 2.0),
                 Vec2::new(14.0, 14.0),
@@ -3143,6 +3216,31 @@ fn ztheme_window(
                 Pos2::new(hdr_rect.right() - 32.0, hdr_rect.top() + 2.0),
                 Vec2::new(14.0, 14.0),
             );
+            if let Some((is_cmp, clicked_out)) = compact_toggle.as_mut() {
+                let cmp_r = Rect::from_min_size(
+                    Pos2::new(hdr_rect.right() - 48.0, hdr_rect.top() + 2.0),
+                    Vec2::new(14.0, 14.0),
+                );
+                let cmp_resp = ui.interact(cmp_r, ui.id().with((id_str, "cmp")), Sense::click());
+                let bg = if *is_cmp {
+                    ACCENT_ICE.gamma_multiply(0.28)
+                } else if cmp_resp.hovered() {
+                    Color32::from_rgb(0x4C, 0x50, 0x56)
+                } else {
+                    Color32::from_rgb(0x3B, 0x3E, 0x42)
+                };
+                hp.rect(
+                    cmp_r,
+                    CornerRadius::same(1),
+                    bg,
+                    Stroke::new(1.0_f32, if *is_cmp { ACCENT_ICE } else { ztheme_border() }),
+                    StrokeKind::Inside,
+                );
+                hp.text(cmp_r.center(), Align2::CENTER_CENTER, "C", FontId::monospace(9.0), TEXT_HI);
+                if cmp_resp.clicked() {
+                    **clicked_out = true;
+                }
+            }
             let col_resp = ui.interact(col_r, ui.id().with((id_str, "col")), Sense::click());
             let close_resp = ui.interact(close_r, ui.id().with((id_str, "cls")), Sense::click());
             for (r, resp, glyph) in [
@@ -3176,8 +3274,15 @@ fn ztheme_window(
                     .show(ui, |ui| {
                         ui.style_mut().interaction.selectable_labels = false;
                         ui.set_width(win_w - 12.0);
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 1.5);
-                        add_body(ui);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("zwin_scroll", id_str))
+                            .max_height(max_body_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.set_width(win_w - 12.0);
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 1.5);
+                                add_body(ui);
+                            });
                     });
             }
         });
@@ -3490,7 +3595,7 @@ fn draw_floating_windows(
     );
     persist_win(live_settings, "sim_perf", hud.win_sim_perf, hud.col_sim_perf, sp_rect, [win_w, 224.0], screen, &mut layout_dirty);
 
-    // 8. Orbit Info (compact KSP zTheme 18 px header, 14.5 px rows, persisted in OS config.toml)
+    // 8. Orbit Info (compact KSP zTheme 18 px header, collapsible ORBIT / LIMITS sections)
     let orb_w = 224.0_f32;
     let orb_h = 224.0_f32;
     let orb_pos = saved_win_pos(
@@ -3505,70 +3610,95 @@ fn draw_floating_windows(
         telem.vel_mci,
         sim::constants::MOON_RADIUS_M,
     );
-    let orb_rect = ztheme_window(
+    let mut orb_cmp_clicked = false;
+    let orb_is_cmp = hud.hmi.orbit_sec.is_compact();
+    let orb_rect = ztheme_window_compact(
         ctx,
         "orbit_info",
         "Orbit Info",
         &mut hud.win_orbit_info,
         &mut hud.col_orbit_info,
+        Some((orb_is_cmp, &mut orb_cmp_clicked)),
         orb_pos,
         orb_w,
         screen,
         opacity,
         |ui| {
-            kv_row(ui, "Orbital Speed", &format!("{:.1} m/s", elems.speed_mps), ACCENT_ICE);
-            kv_row(ui, "Apoapsis", &crate::map_view::fmt_map_alt(elems.apoapsis_alt_m), ACCENT_ICE);
-            kv_row(
+            let ap_s = crate::map_view::fmt_map_alt(elems.apoapsis_alt_m);
+            let pe_s = crate::map_view::fmt_map_alt(elems.periapsis_alt_m);
+            let orb_sum = format!("AP {ap_s}  PE {pe_s}");
+            if crate::synoptics::draw_collapsible_section_header(
                 ui,
-                "Periapsis",
-                &crate::map_view::fmt_map_alt(elems.periapsis_alt_m),
-                if elems.is_suborbital { ACCENT_WARN } else { ACCENT_OK },
-            );
-            kv_row(ui, "Orbital Period", &crate::map_view::fmt_period(elems.period_s), TEXT_HI);
-            kv_row(ui, "T_Ap", &crate::map_view::fmt_map_eta(elems.time_to_ap_s), TEXT_HI);
-            kv_row(ui, "T_Pe", &crate::map_view::fmt_map_eta(elems.time_to_pe_s), TEXT_HI);
-            let sma_str = if elems.sma_m.is_finite() {
-                format!("{:.2} km", elems.sma_m / 1_000.0)
-            } else {
-                "INF".to_owned()
-            };
-            kv_row(ui, "Semi-Major Axis", &sma_str, TEXT_HI);
-            kv_row(ui, "Inclination", &format!("{:.2}°", elems.inclination_deg), TEXT_HI);
-            kv_row(ui, "Eccentricity", &format!("{:.4}", elems.eccentricity), TEXT_HI);
-            kv_row(ui, "Long. Asc. Node", &format!("{:.2}°", elems.lan_deg), TEXT_MID);
-            kv_row(ui, "Arg. Periapsis", &format!("{:.2}°", elems.arg_pe_deg), TEXT_MID);
-            kv_row(ui, "True Anomaly", &format!("{:.2}°", elems.true_anomaly_deg), TEXT_MID);
-            ui.add_space(2.0);
-            crate::synoptics::draw_isa101_bar(
+                "ORBIT",
+                &orb_sum,
+                &mut hud.hmi.orbit_sec.orbit,
+                ACCENT_ICE,
+            ) {
+                kv_row(ui, "Orbital Speed", &format!("{:.1} m/s", elems.speed_mps), ACCENT_ICE);
+                kv_row(ui, "Apoapsis", &ap_s, ACCENT_ICE);
+                kv_row(
+                    ui,
+                    "Periapsis",
+                    &pe_s,
+                    if elems.is_suborbital { ACCENT_WARN } else { ACCENT_OK },
+                );
+                kv_row(ui, "Orbital Period", &crate::map_view::fmt_period(elems.period_s), TEXT_HI);
+                kv_row(ui, "T_Ap", &crate::map_view::fmt_map_eta(elems.time_to_ap_s), TEXT_HI);
+                kv_row(ui, "T_Pe", &crate::map_view::fmt_map_eta(elems.time_to_pe_s), TEXT_HI);
+                let sma_str = if elems.sma_m.is_finite() {
+                    format!("{:.2} km", elems.sma_m / 1_000.0)
+                } else {
+                    "INF".to_owned()
+                };
+                kv_row(ui, "Semi-Major Axis", &sma_str, TEXT_HI);
+                kv_row(ui, "Inclination", &format!("{:.2}°", elems.inclination_deg), TEXT_HI);
+                kv_row(ui, "Eccentricity", &format!("{:.4}", elems.eccentricity), TEXT_HI);
+                kv_row(ui, "Long. Asc. Node", &format!("{:.2}°", elems.lan_deg), TEXT_MID);
+                kv_row(ui, "Arg. Periapsis", &format!("{:.2}°", elems.arg_pe_deg), TEXT_MID);
+                kv_row(ui, "True Anomaly", &format!("{:.2}°", elems.true_anomaly_deg), TEXT_MID);
+            }
+            let lim_sum = format!("e {:.3}", elems.eccentricity);
+            if crate::synoptics::draw_collapsible_section_header(
                 ui,
-                "PERIAPSIS",
-                Some(elems.periapsis_alt_m / 1_000.0),
-                1,
-                "km",
-                -50.0,
-                300.0,
-                15.0,
-                250.0,
-                0.0,
-                300.0,
-                0,
-            );
-            crate::synoptics::draw_isa101_bar(
-                ui,
-                "ECCENTRICITY",
-                Some(elems.eccentricity),
-                3,
-                "",
-                0.0,
-                1.0,
-                0.0,
-                0.25,
-                0.0,
-                0.85,
-                0,
-            );
+                "LIMITS",
+                &lim_sum,
+                &mut hud.hmi.orbit_sec.limits,
+                if elems.is_suborbital { ACCENT_WARN } else { ACCENT_ICE },
+            ) {
+                crate::synoptics::draw_isa101_bar(
+                    ui,
+                    "PERIAPSIS",
+                    Some(elems.periapsis_alt_m / 1_000.0),
+                    1,
+                    "km",
+                    -50.0,
+                    300.0,
+                    15.0,
+                    250.0,
+                    0.0,
+                    300.0,
+                    0,
+                );
+                crate::synoptics::draw_isa101_bar(
+                    ui,
+                    "ECCENTRICITY",
+                    Some(elems.eccentricity),
+                    3,
+                    "",
+                    0.0,
+                    1.0,
+                    0.0,
+                    0.25,
+                    0.0,
+                    0.85,
+                    0,
+                );
+            }
         },
     );
+    if orb_cmp_clicked {
+        hud.hmi.orbit_sec.set_compact(!orb_is_cmp);
+    }
     persist_win(
         live_settings,
         "orbit_info",
@@ -3580,12 +3710,13 @@ fn draw_floating_windows(
         &mut layout_dirty,
     );
 
-    // Phase 5 Spacecraft Systems floating windows (208 px wide, 18 px header, non-overlapping at 1536x864)
+    // Phase 5 Spacecraft Systems floating windows (navball-safe bays at 1536x864 and 1920x1080)
     let sys_w = 208.0_f32;
     let sys_right_x = (screen.right() - sys_w - 10.0).max(screen.left() + 10.0);
+    let expanded_bay_w = if screen.width() >= 1800.0 { 680.0_f32 } else { 556.0_f32 };
 
-    // 9. Propellant & Cryo (Phase 14a.3 parametric PROP P&ID + preserved VENT/CHILL/SETTLE controls)
-    let prop_w = if hud.hmi.prop_vp.expanded { 720.0_f32 } else { 352.0_f32 };
+    // 9. Propellant & Cryo (Phase 14a.4 collapsible P&ID / TELEM / TRENDS / VALVES-FILL)
+    let prop_w = if hud.hmi.prop_vp.expanded { expanded_bay_w } else { 352.0_f32 };
     let pc_pos = saved_win_pos(
         live_settings,
         "prop_cryo",
@@ -3593,12 +3724,15 @@ fn draw_floating_windows(
         [prop_w, 480.0],
         screen,
     );
-    let pc_rect = ztheme_window(
+    let mut prop_cmp_clicked = false;
+    let prop_is_cmp = hud.hmi.prop_sec.is_compact();
+    let pc_rect = ztheme_window_compact(
         ctx,
         "prop_cryo",
         "Propellant & Cryo",
         &mut hud.win_prop_cryo,
         &mut hud.col_prop_cryo,
+        Some((prop_is_cmp, &mut prop_cmp_clicked)),
         pc_pos,
         prop_w,
         screen,
@@ -3608,71 +3742,83 @@ fn draw_floating_windows(
             let Some(sys) = flight.sim.vehicle_systems_mut() else {
                 return;
             };
-            ui.separator();
             let vent_on = sys.propulsion.lox.manual_vent;
             let chill_on = sys.propulsion.chilldown_active;
             let cooler_on = sys.propulsion.cryocooler_equipped && sys.propulsion.cryocooler_enabled;
             let reg_open = sys.propulsion.pressurization.regulator_valve.is_passing();
             let xfeed_on = sys.plumbing.crossfeed_open;
             let is_shift = sys.propulsion.equilibrium_mode == sim::systems::EquilibriumMode::Shifting;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                if ztheme_btn(ui, "VENT", vent_on, 46.0, 17.0, opacity).clicked() {
-                    sys.command_manual_vent(!vent_on);
-                }
-                if ztheme_btn(ui, "CHILL", chill_on, 46.0, 17.0, opacity).clicked() {
-                    sys.command_chilldown(!chill_on);
-                }
-                if ztheme_btn(ui, "SETTLE", sys.propulsion.settling_pulse_timer_s > 0.0, 48.0, 17.0, opacity).clicked() {
-                    sys.command_settling_pulse(8.0);
-                }
-                if ztheme_btn(ui, if is_shift { "SHFT" } else { "FROZ" }, is_shift, 44.0, 17.0, opacity)
-                    .on_hover_text("Toggle CEA Shifting vs Frozen nozzle equilibrium")
-                    .clicked()
-                {
-                    sys.propulsion.equilibrium_mode = if is_shift {
-                        sim::systems::EquilibriumMode::Frozen
-                    } else {
-                        sim::systems::EquilibriumMode::Shifting
-                    };
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.5;
-                if ztheme_btn(ui, "He", reg_open, 25.0, 17.0, opacity).clicked() {
-                    sys.set_he_regulator_valve(!reg_open);
-                }
-                if ztheme_btn(ui, "XF", xfeed_on, 25.0, 17.0, opacity)
-                    .on_hover_text("Toggle plumbing crossfeed valve")
-                    .clicked()
-                {
-                    sys.plumbing.set_crossfeed(!xfeed_on);
-                }
-                if ztheme_btn(ui, "CL", cooler_on, 25.0, 17.0, opacity)
-                    .on_hover_text("Toggle active cryocooler")
-                    .clicked()
-                {
-                    sys.set_cryocooler(!cooler_on);
-                }
-                for q in 0..4usize {
-                    let is_open = sys.propulsion.rcs_quad_valves[q].is_passing();
-                    if ztheme_btn(ui, &format!("Q{q}"), is_open, 25.0, 17.0, opacity).clicked() {
-                        sys.set_rcs_quad_valve(q, !is_open);
+            let q_open = sys.propulsion.rcs_quad_valves.iter().filter(|v| v.is_passing()).count();
+            let vf_sum = format!("He:{} Q:{}/4", if reg_open { "OPN" } else { "CLS" }, q_open);
+            if crate::synoptics::draw_collapsible_section_header(
+                ui,
+                "VALVES / FILL",
+                &vf_sum,
+                &mut hud.hmi.prop_sec.valves_fill,
+                ACCENT_ICE,
+            ) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    if ztheme_btn(ui, "VENT", vent_on, 46.0, 17.0, opacity).clicked() {
+                        sys.command_manual_vent(!vent_on);
                     }
-                }
-            });
-            {
-                let mut ox_v = sys.propulsion.ox_valve_throttle as f32;
-                if crate::synoptics::draw_sharp_slider(ui, "LOX FILL", &mut ox_v, 0.3, 1.0) {
-                    sys.propulsion.ox_valve_throttle = ox_v as f64;
-                }
-                let mut fu_v = sys.propulsion.fuel_valve_throttle as f32;
-                if crate::synoptics::draw_sharp_slider(ui, "CH4 FILL", &mut fu_v, 0.3, 1.0) {
-                    sys.propulsion.fuel_valve_throttle = fu_v as f64;
+                    if ztheme_btn(ui, "CHILL", chill_on, 46.0, 17.0, opacity).clicked() {
+                        sys.command_chilldown(!chill_on);
+                    }
+                    if ztheme_btn(ui, "SETTLE", sys.propulsion.settling_pulse_timer_s > 0.0, 48.0, 17.0, opacity).clicked() {
+                        sys.command_settling_pulse(8.0);
+                    }
+                    if ztheme_btn(ui, if is_shift { "SHFT" } else { "FROZ" }, is_shift, 44.0, 17.0, opacity)
+                        .on_hover_text("Toggle CEA Shifting vs Frozen nozzle equilibrium")
+                        .clicked()
+                    {
+                        sys.propulsion.equilibrium_mode = if is_shift {
+                            sim::systems::EquilibriumMode::Frozen
+                        } else {
+                            sim::systems::EquilibriumMode::Shifting
+                        };
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.5;
+                    if ztheme_btn(ui, "He", reg_open, 25.0, 17.0, opacity).clicked() {
+                        sys.set_he_regulator_valve(!reg_open);
+                    }
+                    if ztheme_btn(ui, "XF", xfeed_on, 25.0, 17.0, opacity)
+                        .on_hover_text("Toggle plumbing crossfeed valve")
+                        .clicked()
+                    {
+                        sys.plumbing.set_crossfeed(!xfeed_on);
+                    }
+                    if ztheme_btn(ui, "CL", cooler_on, 25.0, 17.0, opacity)
+                        .on_hover_text("Toggle active cryocooler")
+                        .clicked()
+                    {
+                        sys.set_cryocooler(!cooler_on);
+                    }
+                    for q in 0..4usize {
+                        let is_open = sys.propulsion.rcs_quad_valves[q].is_passing();
+                        if ztheme_btn(ui, &format!("Q{q}"), is_open, 25.0, 17.0, opacity).clicked() {
+                            sys.set_rcs_quad_valve(q, !is_open);
+                        }
+                    }
+                });
+                {
+                    let mut ox_v = sys.propulsion.ox_valve_throttle as f32;
+                    if crate::synoptics::draw_sharp_slider(ui, "LOX FILL", &mut ox_v, 0.3, 1.0) {
+                        sys.propulsion.ox_valve_throttle = ox_v as f64;
+                    }
+                    let mut fu_v = sys.propulsion.fuel_valve_throttle as f32;
+                    if crate::synoptics::draw_sharp_slider(ui, "CH4 FILL", &mut fu_v, 0.3, 1.0) {
+                        sys.propulsion.fuel_valve_throttle = fu_v as f64;
+                    }
                 }
             }
         },
     );
+    if prop_cmp_clicked {
+        hud.hmi.prop_sec.set_compact(!prop_is_cmp);
+    }
     persist_win(
         live_settings,
         "prop_cryo",
@@ -3684,21 +3830,25 @@ fn draw_floating_windows(
         &mut layout_dirty,
     );
 
-    // 10. EPS / Power (Phase 14a.3 parametric IEEE 315 SLD + preserved PDU breaker controls)
-    let eps_w = if hud.hmi.elec_vp.expanded { 720.0_f32 } else { 352.0_f32 };
+    // 10. EPS / Power (Phase 14a.4 collapsible SLD / TELEM / GUARDS / TRENDS / PDU)
+    let eps_w = if hud.hmi.elec_vp.expanded { expanded_bay_w } else { 352.0_f32 };
+    let eps_default_y = if hud.hmi.elec_vp.expanded { screen.top() + 134.0 } else { screen.top() + 40.0 };
     let eps_pos = saved_win_pos(
         live_settings,
         "eps_power",
-        Pos2::new((screen.right() - eps_w - 12.0).max(screen.left() + 8.0), screen.top() + 44.0),
+        Pos2::new((screen.right() - eps_w - 8.0).max(screen.left() + 8.0), eps_default_y),
         [eps_w, 420.0],
         screen,
     );
-    let eps_rect = ztheme_window(
+    let mut eps_cmp_clicked = false;
+    let eps_is_cmp = hud.hmi.eps_sec.is_compact();
+    let eps_rect = ztheme_window_compact(
         ctx,
         "eps_power",
         "EPS / Power",
         &mut hud.win_eps_power,
         &mut hud.col_eps_power,
+        Some((eps_is_cmp, &mut eps_cmp_clicked)),
         eps_pos,
         eps_w,
         screen,
@@ -3708,8 +3858,6 @@ fn draw_floating_windows(
             let Some(sys) = flight.sim.vehicle_systems_mut() else {
                 return;
             };
-            ui.separator();
-            ui.label(egui::RichText::new("PDU BREAKERS").font(FontId::monospace(8.5)).color(TEXT_DIM));
             let row1 = [
                 (sim::systems::PowerBranchId::Avionics, "AVN"),
                 (sim::systems::PowerBranchId::Comms, "COM"),
@@ -3721,50 +3869,87 @@ fn draw_floating_windows(
                 (sim::systems::PowerBranchId::Payload, "PLD"),
                 (sim::systems::PowerBranchId::BusTie, "TIE"),
             ];
-            let mut draw_breaker_row = |ui: &mut Ui, items: &[(sim::systems::PowerBranchId, &str)], bw: f32| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    for &(id, lbl) in items {
-                        let (closed, tripped) = sys
-                            .eps
-                            .breakers
-                            .get(&id)
-                            .map(|b| (b.closed, b.auto_shed || b.fuse != sim::systems::FuseState::Intact))
-                            .unwrap_or((false, false));
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(bw, 18.0), Sense::click());
-                        let p = ui.painter();
-                        let bg = if resp.hovered() { crate::theme::BG_CONTROL_HOVER } else { crate::theme::BG_CONTROL };
-                        let border = if tripped { crate::theme::WARN_RED } else if closed { crate::theme::NOM_GREEN } else { crate::theme::BORDER_HAIRLINE };
-                        p.rect_filled(rect, CornerRadius::same(2), bg);
-                        p.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0_f32, border), StrokeKind::Inside);
-                        // Crisp state glyph on left: solid green bar (closed), hollow rect (open), red X (tripped)
-                        let gr = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.center().y - 4.0), Vec2::new(6.0, 8.0));
-                        if tripped {
-                            p.rect_stroke(gr, CornerRadius::ZERO, Stroke::new(1.0_f32, crate::theme::WARN_RED), StrokeKind::Inside);
-                            p.line_segment([gr.left_top(), gr.right_bottom()], Stroke::new(1.1_f32, crate::theme::WARN_RED));
-                            p.line_segment([gr.right_top(), gr.left_bottom()], Stroke::new(1.1_f32, crate::theme::WARN_RED));
-                        } else if closed {
-                            p.rect_filled(gr, CornerRadius::ZERO, crate::theme::NOM_GREEN);
-                        } else {
-                            p.rect_stroke(gr, CornerRadius::ZERO, Stroke::new(1.0_f32, crate::theme::DIM_NEUTRAL), StrokeKind::Inside);
-                        }
-                        p.text(
-                            Pos2::new(gr.right() + 4.0, rect.center().y),
-                            Align2::LEFT_CENTER,
-                            lbl,
-                            FontId::monospace(8.5),
-                            if tripped { crate::theme::WARN_RED } else if closed { crate::theme::LABEL_WHITE } else { crate::theme::TEXT_SECONDARY },
-                        );
-                        if resp.clicked() {
-                            sys.set_breaker(id, !closed);
-                        }
-                    }
-                });
+            let closed_cnt = row1
+                .iter()
+                .chain(row2.iter())
+                .filter(|&&(id, _)| sys.eps.breakers.get(&id).map(|b| b.closed).unwrap_or(false))
+                .count();
+            let tripped_cnt = row1
+                .iter()
+                .chain(row2.iter())
+                .filter(|&&(id, _)| {
+                    sys.eps
+                        .breakers
+                        .get(&id)
+                        .map(|b| b.auto_shed || b.fuse != sim::systems::FuseState::Intact)
+                        .unwrap_or(false)
+                })
+                .count();
+            let pdu_sum = if tripped_cnt > 0 {
+                format!("{closed_cnt}/7 CLS  {tripped_cnt} TRIP")
+            } else {
+                format!("{closed_cnt}/7 CLS")
             };
-            draw_breaker_row(ui, &row1, 56.0);
-            draw_breaker_row(ui, &row2, 76.0);
+            let pdu_accent = if tripped_cnt > 0 { ACCENT_ERR } else { ACCENT_OK };
+            if crate::synoptics::draw_collapsible_section_header(
+                ui,
+                "PDU",
+                &pdu_sum,
+                &mut hud.hmi.eps_sec.pdu,
+                pdu_accent,
+            ) {
+                let avail = (ui.available_width() - 4.0).max(220.0);
+                let bw4 = ((avail - 9.0) / 4.0).clamp(54.0, 128.0);
+                let bw3 = ((avail - 6.0) / 3.0).clamp(72.0, 172.0);
+                let mut draw_breaker_row = |ui: &mut Ui, items: &[(sim::systems::PowerBranchId, &str)], bw: f32| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        for &(id, lbl) in items {
+                            let (closed, tripped) = sys
+                                .eps
+                                .breakers
+                                .get(&id)
+                                .map(|b| (b.closed, b.auto_shed || b.fuse != sim::systems::FuseState::Intact))
+                                .unwrap_or((false, false));
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(bw, 18.0), Sense::click());
+                            let p = ui.painter();
+                            let bg = if resp.hovered() { crate::theme::BG_CONTROL_HOVER } else { crate::theme::BG_CONTROL };
+                            let border = if tripped { crate::theme::WARN_RED } else if closed { crate::theme::NOM_GREEN } else { crate::theme::BORDER_HAIRLINE };
+                            p.rect_filled(rect, CornerRadius::same(2), bg);
+                            p.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0_f32, border), StrokeKind::Inside);
+                            let gr = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.center().y - 4.0), Vec2::new(6.0, 8.0));
+                            if tripped {
+                                p.rect_stroke(gr, CornerRadius::ZERO, Stroke::new(1.0_f32, crate::theme::WARN_RED), StrokeKind::Inside);
+                                p.line_segment([gr.left_top(), gr.right_bottom()], Stroke::new(1.1_f32, crate::theme::WARN_RED));
+                                p.line_segment([gr.right_top(), gr.left_bottom()], Stroke::new(1.1_f32, crate::theme::WARN_RED));
+                            } else if closed {
+                                p.rect_filled(gr, CornerRadius::ZERO, crate::theme::NOM_GREEN);
+                            } else {
+                                p.rect_stroke(gr, CornerRadius::ZERO, Stroke::new(1.0_f32, crate::theme::DIM_NEUTRAL), StrokeKind::Inside);
+                            }
+                            p.text(
+                                Pos2::new(gr.right() + 4.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                lbl,
+                                FontId::monospace(8.5),
+                                if tripped { crate::theme::WARN_RED } else if closed { crate::theme::LABEL_WHITE } else { crate::theme::TEXT_SECONDARY },
+                            );
+                            if resp.clicked() {
+                                sys.set_breaker(id, !closed);
+                            }
+                        }
+                    });
+                };
+                draw_breaker_row(ui, &row1, bw4);
+                ui.add_space(2.0);
+                draw_breaker_row(ui, &row2, bw3);
+                ui.add_space(4.0);
+            }
         },
     );
+    if eps_cmp_clicked {
+        hud.hmi.eps_sec.set_compact(!eps_is_cmp);
+    }
     persist_win(
         live_settings,
         "eps_power",
@@ -3859,22 +4044,27 @@ fn draw_floating_windows(
         &mut layout_dirty,
     );
 
-    // 12. Comms & Systems (Phase 14a.3 parametric COMM RF block + 45-deg hazard-walled Fault Test drawer)
-    let cm_w = if hud.hmi.comm_vp.expanded { 720.0_f32 } else { 352.0_f32 };
-    let cm_default_x = (screen.right() - cm_w - 12.0).max(screen.left() + 290.0);
+    // 12. Comms & Systems (Phase 14a.4 collapsible RF / LINK / TRENDS / FAULT INJ + 45-deg hazard border)
+    let cm_w = if hud.hmi.comm_vp.expanded { expanded_bay_w } else { 352.0_f32 };
+    let cm_default_x = (screen.right() - cm_w - 8.0).max(screen.left() + 8.0);
+    let cm_default_y = if hud.hmi.comm_vp.expanded { screen.top() + 134.0 } else { screen.top() + 40.0 };
     let cm_pos = saved_win_pos(
         live_settings,
         "comms_sys",
-        Pos2::new(cm_default_x, screen.top() + 44.0),
+        Pos2::new(cm_default_x, cm_default_y),
         [cm_w, 400.0],
         screen,
     );
-    let cm_rect = ztheme_window(
+    let mut cm_cmp_clicked = false;
+    hud.hmi.comm_sec.fault_inj = hud.comms_fault_drawer_open;
+    let cm_is_cmp = hud.hmi.comm_sec.is_compact();
+    let cm_rect = ztheme_window_compact(
         ctx,
         "comms_sys",
         "Comms & Systems",
         &mut hud.win_comms_sys,
         &mut hud.col_comms_sys,
+        Some((cm_is_cmp, &mut cm_cmp_clicked)),
         cm_pos,
         cm_w,
         screen,
@@ -3884,31 +4074,18 @@ fn draw_floating_windows(
             let Some(sys) = flight.sim.vehicle_systems_mut() else {
                 return;
             };
-            ui.add_space(3.0);
-            let fi_resp = Frame::NONE
-                .fill(crate::theme::BG_PANEL)
-                .inner_margin(Margin::symmetric(8, 6))
-                .show(ui, |ui| {
-                    let drawer_lbl = if hud.comms_fault_drawer_open {
-                        "v FAULT INJ [TEST BENCH]"
-                    } else {
-                        "> FAULT INJ [TEST BENCH]"
-                    };
-                    if ui
-                        .add(
-                            egui::Label::new(
-                                egui::RichText::new(drawer_lbl)
-                                    .font(FontId::monospace(8.8))
-                                    .color(crate::theme::HAZARD_YELLOW),
-                            )
-                            .sense(Sense::click()),
-                        )
-                        .clicked()
-                    {
-                        hud.comms_fault_drawer_open = !hud.comms_fault_drawer_open;
-                    }
-                    if hud.comms_fault_drawer_open {
-                        ui.add_space(2.0);
+            if crate::synoptics::draw_collapsible_section_header(
+                ui,
+                "FAULT INJ",
+                "TEST BENCH",
+                &mut hud.comms_fault_drawer_open,
+                crate::theme::HAZARD_YELLOW,
+            ) {
+                ui.add_space(2.0);
+                let fi_resp = Frame::NONE
+                    .fill(crate::theme::BG_PANEL)
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
                             if ztheme_btn(ui, "RCS Q0", false, 64.0, 16.0, opacity).clicked() {
@@ -3954,11 +4131,17 @@ fn draw_floating_windows(
                                 sys.inject_fault(sim::systems::FaultCommand::ClearAll);
                             }
                         });
-                    }
-                });
-            crate::synoptics::paint_hazard_tape_border(ui.painter(), fi_resp.response.rect, 5.0);
+                    });
+                crate::synoptics::paint_hazard_tape_border(ui.painter(), fi_resp.response.rect, 5.0);
+                ui.add_space(4.0);
+            }
+            hud.hmi.comm_sec.fault_inj = hud.comms_fault_drawer_open;
         },
     );
+    if cm_cmp_clicked {
+        hud.hmi.comm_sec.set_compact(!cm_is_cmp);
+        hud.comms_fault_drawer_open = hud.hmi.comm_sec.fault_inj;
+    }
     persist_win(
         live_settings,
         "comms_sys",
@@ -5374,6 +5557,139 @@ mod tests {
         assert!(
             !hud_prod.contains("Key::F5"),
             "Key::F5 must NOT be bound to Revert Flight in hud.rs"
+        );
+    }
+
+    #[test]
+    fn collapsible_sections_default_and_compact_toggle_roundtrip() {
+        let mut prop = crate::hmi_panels::PropSections::default();
+        assert!(prop.pid && prop.telem && prop.valves_fill && !prop.trends);
+        assert!(!prop.is_compact());
+        prop.set_compact(true);
+        assert!(prop.is_compact() && !prop.pid && prop.telem && !prop.valves_fill);
+        prop.set_compact(false);
+        assert_eq!(prop, crate::hmi_panels::PropSections::default());
+
+        let mut eps = crate::hmi_panels::EpsSections::default();
+        assert!(eps.sld && eps.telem && eps.guards && eps.pdu && !eps.trends);
+        eps.set_compact(true);
+        assert!(eps.is_compact() && !eps.sld && eps.telem);
+        eps.set_compact(false);
+        assert_eq!(eps, crate::hmi_panels::EpsSections::default());
+
+        let mut comm = crate::hmi_panels::CommSections::default();
+        assert!(comm.rf && comm.link && !comm.trends && !comm.fault_inj);
+        comm.set_compact(true);
+        assert!(comm.is_compact() && !comm.rf && comm.link);
+        comm.set_compact(false);
+        assert_eq!(comm, crate::hmi_panels::CommSections::default());
+
+        let mut orb = crate::hmi_panels::OrbitSections::default();
+        assert!(orb.orbit && orb.limits);
+        orb.set_compact(true);
+        assert!(orb.is_compact() && !orb.orbit && orb.limits);
+        orb.set_compact(false);
+        assert_eq!(orb, crate::hmi_panels::OrbitSections::default());
+
+        let mut bus = crate::avionics_schematic::BusSections::default();
+        assert!(bus.bus && bus.status && !bus.fault_inj && bus.fdir);
+        bus.set_compact(true);
+        assert!(bus.is_compact() && !bus.bus && bus.status && !bus.fault_inj && !bus.fdir);
+        bus.set_compact(false);
+        assert_eq!(bus, crate::avionics_schematic::BusSections::default());
+
+        let mut mn = crate::map_view::ManeuverSections::default();
+        assert!(mn.inputs && mn.burn);
+        mn.set_compact(true);
+        assert!(mn.is_compact() && !mn.inputs && mn.burn);
+        mn.set_compact(false);
+        assert_eq!(mn, crate::map_view::ManeuverSections::default());
+    }
+
+    #[test]
+    fn floating_windows_respect_navball_and_screen_bounds_at_125_dpi() {
+        for (sw, sh) in [(1536.0_f32, 864.0_f32), (1920.0_f32, 1080.0_f32)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(sw, sh));
+            let nb = navball_cluster_rect(screen);
+            let ctrl = control_input_rect(screen);
+
+            // 1. Centered BUS window (overlaps navball X-span) must clamp strictly above navball top - 8 px.
+            let bus_w = 768.0_f32;
+            let bus_x = (sw - bus_w) * 0.5;
+            let bus_max_y = window_max_bottom_y(screen, bus_x, bus_w, true);
+            assert!(
+                bus_max_y <= nb.top() - 7.5,
+                "Centered BUS bottom {bus_max_y:.1} must stay >= 8 px above navball top {:.1} at {sw}x{sh}",
+                nb.top()
+            );
+
+            // 2. Right-bay expanded EPS/COMM window (556 px at 1536, 680 px at 1920) clears navball X completely
+            //    and stays >= 8 px above screen bottom.
+            let bay_w = if sw >= 1800.0 { 680.0 } else { 556.0 };
+            let right_x = sw - bay_w - 8.0;
+            assert!(
+                right_x >= nb.right() + 6.0,
+                "Right-bay x={right_x:.1} must clear navball right {:.1} at {sw}x{sh}",
+                nb.right()
+            );
+            let right_max_y = window_max_bottom_y(screen, right_x, bay_w, true);
+            assert!(
+                right_max_y <= screen.bottom() - 7.5,
+                "Right-bay max_y={right_max_y:.1} must stay >= 8 px above screen bottom at {sw}x{sh}"
+            );
+
+            // 3. Left-bay PROP window must stay strictly above bottom-left PITCH/YAW/ROLL input widget.
+            let left_max_y = window_max_bottom_y(screen, 8.0, 352.0, true);
+            assert!(
+                left_max_y <= ctrl.top() - 7.5,
+                "Left-bay max_y={left_max_y:.1} must stay >= 8 px above control input top {:.1} at {sw}x{sh}",
+                ctrl.top()
+            );
+        }
+
+        // 4. Headless egui render check: a tall 900 px body inside centered ztheme_window_compact at 1536x864
+        //    must shrink/scroll strictly clear of navball_cluster_rect and screen bottom.
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1536.0, 864.0));
+        let nb = navball_cluster_rect(screen);
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        let mut rendered_rect: Option<Rect> = None;
+        for _ in 0..2 {
+            let mut open = true;
+            let mut collapsed = false;
+            let mut cmp = false;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                rendered_rect = ztheme_window_compact(
+                    ctx,
+                    "test_tall_centered",
+                    "Tall Window",
+                    &mut open,
+                    &mut collapsed,
+                    Some((false, &mut cmp)),
+                    Pos2::new(384.0, 140.0),
+                    768.0,
+                    screen,
+                    0.94,
+                    |ui| {
+                        ui.allocate_space(Vec2::new(740.0, 900.0));
+                    },
+                );
+            });
+        }
+        let r = rendered_rect.expect("rendered window rect");
+        assert!(
+            r.bottom() <= screen.bottom() - 6.0,
+            "Tall window bottom {:.1} clipped screen bottom {:.1}",
+            r.bottom(),
+            screen.bottom()
+        );
+        assert!(
+            !r.intersects(nb),
+            "Tall centered window {r:?} overlapped navball cluster {nb:?}"
         );
     }
 }

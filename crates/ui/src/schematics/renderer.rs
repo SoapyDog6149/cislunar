@@ -32,6 +32,7 @@ pub struct SchematicViewportState {
     pub pan: Vec2,
     pub auto_fitted: bool,
     pub active_layer: String,
+    pub last_layer: String,
     pub legend_open: bool,
     pub expanded: bool,
     pub last_view_size: Vec2,
@@ -46,6 +47,7 @@ impl Default for SchematicViewportState {
             pan: Vec2::ZERO,
             auto_fitted: false,
             active_layer: "ALL".to_owned(),
+            last_layer: "ALL".to_owned(),
             legend_open: false,
             expanded: false,
             last_view_size: Vec2::ZERO,
@@ -55,16 +57,64 @@ impl Default for SchematicViewportState {
     }
 }
 
+/// Minimum legible zoom floor inside narrow sidebar viewports so 25–39 node diagrams never shrink to unreadable specks.
+pub const MIN_LEGIBLE_SIDEBAR_ZOOM: f32 = 0.70;
+
 impl SchematicViewportState {
+    /// Compute visible diagram bounds (repacking vertically/horizontally when a non-ALL layer filter is active).
+    pub fn visible_bounds(&self, diagram: &CompiledDiagram) -> ([f32; 2], [f32; 2]) {
+        if self.active_layer == "ALL" {
+            return ([0.0, 0.0], diagram.canvas_size);
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let lyr_match = |l: &str| l == "ALL" || l == self.active_layer;
+        for sw in &diagram.swimlanes {
+            if lyr_match(&sw.layer) {
+                min_x = min_x.min(sw.rect[0]);
+                min_y = min_y.min(sw.rect[1]);
+                max_x = max_x.max(sw.rect[0] + sw.rect[2]);
+                max_y = max_y.max(sw.rect[1] + sw.rect[3]);
+            }
+        }
+        for nd in &diagram.nodes {
+            if lyr_match(&nd.def.layer) {
+                min_x = min_x.min(nd.rect[0]);
+                min_y = min_y.min(nd.rect[1] - 24.0); // room for compact cross-layer port stubs
+                max_x = max_x.max(nd.rect[2]);
+                max_y = max_y.max(nd.rect[3] + 18.0); // room for below-symbol labels
+            }
+        }
+        if !min_x.is_finite() || max_x <= min_x || max_y <= min_y {
+            return ([0.0, 0.0], diagram.canvas_size);
+        }
+        let pad = 14.0_f32;
+        ([min_x - pad, min_y - pad], [max_x + pad, max_y + pad])
+    }
+
     pub fn fit_to_canvas(&mut self, diagram: &CompiledDiagram, view_size: Vec2) {
-        let cw = diagram.canvas_size[0].max(100.0);
-        let ch = diagram.canvas_size[1].max(100.0);
+        let (bmin, bmax) = self.visible_bounds(diagram);
+        let cw = (bmax[0] - bmin[0]).max(80.0);
+        let ch = (bmax[1] - bmin[1]).max(60.0);
         let zx = (view_size.x - 10.0).max(40.0) / cw;
         let zy = (view_size.y - 10.0).max(40.0) / ch;
-        let z = zx.min(zy).clamp(0.32, 2.2);
+        let raw_z = zx.min(zy);
+        // Never shrink dense diagrams into postage-stamp specks in narrow sidebars;
+        // enforce a legible zoom floor and let the operator pan or click [FULL].
+        let min_z = if view_size.x < 460.0 && diagram.nodes.len() >= 16 {
+            MIN_LEGIBLE_SIDEBAR_ZOOM
+        } else {
+            0.42
+        };
+        let z = raw_z.clamp(min_z, 2.2);
         self.zoom = z;
-        self.pan = Vec2::new((view_size.x - cw * z) * 0.5, (view_size.y - ch * z) * 0.5);
+        let cx = 0.5 * (bmin[0] + bmax[0]);
+        let cy = 0.5 * (bmin[1] + bmax[1]);
+        self.pan = Vec2::new(view_size.x * 0.5 - cx * z, view_size.y * 0.5 - cy * z);
         self.auto_fitted = true;
+        self.last_layer = self.active_layer.clone();
     }
 }
 
@@ -177,7 +227,9 @@ pub struct SchematicCanvasResult {
     pub pending_control: Option<ResolvedControl>,
 }
 
-/// Draw title block + toolbar + interactive orthogonal vector schematic canvas.
+/// Draw crisp flight-deck toolbar + interactive orthogonal vector schematic canvas.
+/// Zero dev/file provenance strings (`schematics.toml`, `CUSTOM:`, `INHERIT:`, `AUTO-GEN`, `REV`, `| LIVE`)
+/// are rendered in the operational header; provenance & reload live inside the `[KEY]` popover/tooltip.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_schematic_canvas(
     ui: &mut Ui,
@@ -199,65 +251,62 @@ pub fn draw_schematic_canvas(
 
     let ppp = ui.ctx().pixels_per_point().max(1.0);
     let w = ui.available_width().max(220.0);
-
-    // 1. Compact Drawing Title Block (NASA-STD-3001 F.1 / aerospace drafting header)
-    let (hdr_r, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
-    let hp = ui.painter();
-    hp.rect_filled(hdr_r, CornerRadius::ZERO, BG_HEADER);
-    hp.rect_stroke(hdr_r, CornerRadius::ZERO, Stroke::new(1.0, BORDER_HAIRLINE), StrokeKind::Inside);
     let fsw_badge = sys.flight_computer.architecture_badge();
-    let mode_lbl = if is_replay { "REPLAY" } else { "LIVE" };
-    let title_str = format!(
-        "{}  REV {}  |  {}  |  {}  |  {}",
-        schematics.craft_id.to_ascii_uppercase(),
-        schematics.rev,
-        schematics.source.short_label(),
-        fsw_badge,
-        mode_lbl,
-    );
-    hp.text(
-        Pos2::new(hdr_r.left() + 6.0, hdr_r.center().y),
-        Align2::LEFT_CENTER,
-        title_str,
-        FontId::monospace(8.5),
-        TEXT_SECONDARY,
-    );
 
-    // 2. Compact interactive toolbar: [FIT] [-] [+] [KEY] [RLD] (+ optional layer chips)
+    // 1. Minimal flight-deck toolbar strip: [FIT] [-] [+] [KEY] ([FULL] when narrow/expandable) + domain layer chips
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
-        if sharp_button(ui, "FIT", false, ACT_CYAN, 30.0, 15.0).clicked() {
+        if sharp_button(ui, "FIT", false, ACT_CYAN, 28.0, 15.0).clicked() {
             vp.fit_to_canvas(diagram, Vec2::new(w, height));
         }
-        if sharp_button(ui, "-", false, TEXT_SECONDARY, 18.0, 15.0).clicked() {
-            vp.zoom = (vp.zoom - 0.14).clamp(0.32, 2.5);
+        if sharp_button(ui, "-", false, TEXT_SECONDARY, 17.0, 15.0).clicked() {
+            vp.zoom = (vp.zoom - 0.14).clamp(0.40, 2.5);
         }
-        if sharp_button(ui, "+", false, TEXT_SECONDARY, 18.0, 15.0).clicked() {
-            vp.zoom = (vp.zoom + 0.14).clamp(0.32, 2.5);
+        if sharp_button(ui, "+", false, TEXT_SECONDARY, 17.0, 15.0).clicked() {
+            vp.zoom = (vp.zoom + 0.14).clamp(0.40, 2.5);
         }
-        if sharp_button(ui, "KEY", vp.legend_open, ACT_CYAN, 30.0, 15.0).clicked() {
+        let key_resp = sharp_button(ui, "KEY", vp.legend_open, ACT_CYAN, 28.0, 15.0);
+        if key_resp.clicked() {
             vp.legend_open = !vp.legend_open;
         }
-        if sharp_button(ui, "RLD", false, TEXT_SECONDARY, 30.0, 15.0).clicked() {
-            reload_requested = true;
+        if key_resp.hovered() {
+            let tip = format!(
+                "{} | FSW {} | {} ({})",
+                schematics.craft_id.to_ascii_uppercase(),
+                fsw_badge,
+                schematics.source.short_label(),
+                schematics.rev
+            );
+            egui::show_tooltip_text(ui.ctx(), ui.layer_id(), ui.id().with(("sch_key_tip", domain.slug())), tip);
         }
-        if sharp_button(ui, "EXP", vp.expanded, ACT_CYAN, 30.0, 15.0).clicked() {
-            vp.expanded = !vp.expanded;
-            vp.auto_fitted = false;
+        if domain != SchematicDomain::Bus {
+            let full_lbl = if vp.expanded { "STD" } else { "FULL" };
+            if sharp_button(ui, full_lbl, vp.expanded, ACT_CYAN, 34.0, 15.0).clicked() {
+                vp.expanded = !vp.expanded;
+                vp.auto_fitted = false;
+            }
         }
         if show_layer_chips && !diagram.layers.is_empty() {
             ui.add_space(4.0);
             for lyr in &diagram.layers {
-                let lw = (lyr.len() as f32 * 5.6 + 10.0).max(28.0);
+                let lw = (lyr.len() as f32 * 5.6 + 10.0).max(26.0);
                 let active = vp.active_layer == *lyr;
                 if sharp_button(ui, lyr, active, ACT_CYAN, lw, 15.0).clicked() {
-                    vp.active_layer = lyr.clone();
+                    if vp.active_layer != *lyr {
+                        vp.active_layer = lyr.clone();
+                        vp.auto_fitted = false;
+                    }
                 }
             }
         }
+        if is_replay {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new("REPLAY").font(FontId::monospace(8.0)).color(CAUT_AMBER));
+            });
+        }
     });
 
-    // Optional inline symbol-legend popover
+    // Optional inline symbol-legend popover (also houses dev provenance & reload button out of the flight deck)
     if vp.legend_open {
         let lr = ui.available_rect_before_wrap();
         egui::Area::new(ui.id().with(("sch_legend", domain.slug())))
@@ -273,6 +322,9 @@ pub fn draw_schematic_canvas(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new("SYMBOL / STATE KEY").font(FontId::monospace(9.0)).color(ACT_CYAN));
+                            if sharp_button(ui, "RLD", false, TEXT_SECONDARY, 28.0, 14.0).clicked() {
+                                reload_requested = true;
+                            }
                             if sharp_button(ui, "X", false, TEXT_SECONDARY, 18.0, 14.0).clicked() {
                                 vp.legend_open = false;
                             }
@@ -282,14 +334,27 @@ pub fn draw_schematic_canvas(
                         ui.label(egui::RichText::new("LOX[CYN]  CH4[GRN]  GHe[SLT]  VENT[DASH]  SIG[DOT]").font(FontId::monospace(8.0)).color(TEXT_SECONDARY));
                         ui.label(egui::RichText::new("28V[STL]  12V[CYN]  5V[GRN]  3.3V[NEU]  PYRO[AMB]").font(FontId::monospace(8.0)).color(TEXT_SECONDARY));
                         ui.label(egui::RichText::new("HOP: jump cross  DOT: tee joint  XX: unpowered/invalid").font(FontId::monospace(8.0)).color(CAUT_AMBER));
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} · FSW {} · {} · {}",
+                                schematics.craft_id.to_ascii_uppercase(),
+                                fsw_badge,
+                                schematics.source.short_label(),
+                                schematics.rev,
+                            ))
+                            .font(FontId::monospace(7.8))
+                            .color(DIM_NEUTRAL),
+                        );
                     });
             });
     }
 
-    // 3. Allocate interactive canvas & auto-fit on first paint or viewport resize
+    // 2. Allocate interactive canvas & auto-fit on first paint, viewport resize, or layer change
     let (canvas_rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::click_and_drag());
     let cur_sz = canvas_rect.size();
     if !vp.auto_fitted
+        || vp.last_layer != vp.active_layer
         || (cur_sz.x - vp.last_view_size.x).abs() > 8.0
         || (cur_sz.y - vp.last_view_size.y).abs() > 8.0
     {
@@ -303,7 +368,7 @@ pub fn draw_schematic_canvas(
         let scroll = ui.ctx().input(|i| i.raw_scroll_delta.y);
         if scroll.abs() > 0.1 {
             let old_z = vp.zoom;
-            vp.zoom = (vp.zoom + scroll * 0.0014).clamp(0.32, 2.5);
+            vp.zoom = (vp.zoom + scroll * 0.0014).clamp(0.40, 2.5);
             if let Some(hp_pos) = ui.ctx().input(|i| i.pointer.hover_pos()) {
                 let rel = hp_pos - canvas_rect.min - vp.pan;
                 let ratio = vp.zoom / old_z.max(0.01);
@@ -364,33 +429,68 @@ pub fn draw_schematic_canvas(
     let layer_all = vp.active_layer == "ALL";
     let layer_match = |lyr: &str| layer_all || lyr == "ALL" || lyr == vp.active_layer;
 
-    // 4. Swimlanes
+    // 3. Swimlane background frames (title pills are painted AFTER edges so borders/wires never bisect letters)
     for sw in &diagram.swimlanes {
         if !layer_match(&sw.layer) && !layer_all {
             continue;
         }
         let r = Rect::from_min_max(to_screen([sw.rect[0], sw.rect[1]]), to_screen([sw.rect[0] + sw.rect[2], sw.rect[1] + sw.rect[3]]));
         p.rect_filled(r, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0x10, 0x16, 0x1F, 120));
-        p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, Color32::from_rgb(0x20, 0x2A, 0x38)), StrokeKind::Inside);
-        p.text(
-            Pos2::new(r.left() + 4.0, r.top() + 3.0),
-            Align2::LEFT_TOP,
-            &sw.label,
-            FontId::monospace((7.2 * vp.zoom).clamp(6.0, 9.5)),
-            DIM_NEUTRAL,
-        );
+        p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, Color32::from_rgb(0x24, 0x30, 0x40)), StrokeKind::Inside);
     }
 
-    // 5. Orthogonal edges with hop arcs & active-only flow chevrons
+    // 4. Orthogonal edges with hop arcs & active-only flow chevrons
+    //    When a non-ALL layer filter is active, replace long floating trunk drops from hidden nodes
+    //    with crisp 14 px labeled port stubs right at the visible destination node.
     for (ei, e) in diagram.edges.iter().enumerate() {
         let visible = layer_match(&e.def.layer);
+        if !visible {
+            continue;
+        }
         let en = if ei < 256 { edge_energized[ei] } else { true };
         let fl = if ei < 256 { edge_flow[ei] } else { false };
         let hl = e.from_node_idx.and_then(|u| diagram.nodes.get(u)).is_some_and(|n| cross_probe.is_highlighted(&n.def.id))
             && e.to_node_idx.and_then(|v| diagram.nodes.get(v)).is_some_and(|n| cross_probe.is_highlighted(&n.def.id));
-        if !visible {
-            continue;
+
+        if !layer_all {
+            let from_vis = e.from_node_idx.and_then(|u| diagram.nodes.get(u)).is_some_and(|n| layer_match(&n.def.layer));
+            let to_vis = e.to_node_idx.and_then(|v| diagram.nodes.get(v)).is_some_and(|n| layer_match(&n.def.layer));
+            if !from_vis && !to_vis {
+                continue;
+            }
+            if !from_vis && to_vis {
+                if let Some(last_seg) = e.segments.last() {
+                    let b = to_screen(last_seg.1);
+                    let a_full = to_screen(last_seg.0);
+                    let dir = (a_full - b).normalized();
+                    if dir.length_sq() > 0.25 {
+                        let stub_a = b + dir * (12.0 * vp.zoom).clamp(9.0, 18.0);
+                        let col = if hl {
+                            ACT_CYAN
+                        } else if !en {
+                            DIM_NEUTRAL.gamma_multiply(0.55)
+                        } else {
+                            crate::schematics::symbols::line_class_color(e.def.line_class)
+                        };
+                        p.line_segment([stub_a, b], Stroke::new(1.2, col));
+                        p.circle_filled(stub_a, (2.2 * vp.zoom).clamp(1.6, 3.2), col);
+                        if let Some(src) = e.from_node_idx.and_then(|u| diagram.nodes.get(u)) {
+                            let short_src = src.def.label.split_whitespace().next().unwrap_or(&src.def.id);
+                            let sg = p.layout_no_wrap(short_src.to_owned(), FontId::monospace((6.2 * vp.zoom).clamp(5.6, 8.2)), col);
+                            let mid_y = 0.5 * (stub_a.y + b.y);
+                            let sr = Align2::LEFT_CENTER.anchor_size(Pos2::new(stub_a.x + 4.0, mid_y), sg.size()).expand2(Vec2::new(2.0, 0.8));
+                            p.rect_filled(sr, CornerRadius::same(1), BG_VOID.gamma_multiply(0.92));
+                            p.galley(sr.center() - sg.size() * 0.5, sg, col);
+                        }
+                    }
+                }
+                continue;
+            }
+            if from_vis && !to_vis {
+                continue;
+            }
         }
+
         paint_edge(
             &p,
             &e.segments,
@@ -407,23 +507,30 @@ pub fn draw_schematic_canvas(
         );
     }
 
-    // 6. Explicit T-junction dots (only when incident to at least one visible edge)
+    // 5. Explicit T-junction dots (only when incident to at least one fully visible edge)
     for j in &diagram.junctions {
         if !layer_all {
             let incident = diagram.edges.iter().any(|e| {
-                layer_match(&e.def.layer)
-                    && e.segments.iter().any(|(a, b)| {
-                        let min_x = a[0].min(b[0]) - 1.0;
-                        let max_x = a[0].max(b[0]) + 1.0;
-                        let min_y = a[1].min(b[1]) - 1.0;
-                        let max_y = a[1].max(b[1]) + 1.0;
-                        let in_box = j.pos[0] >= min_x && j.pos[0] <= max_x && j.pos[1] >= min_y && j.pos[1] <= max_y;
-                        if !in_box {
-                            return false;
-                        }
-                        ((a[0] - b[0]).abs() < 0.5 && (j.pos[0] - a[0]).abs() < 1.0)
-                            || ((a[1] - b[1]).abs() < 0.5 && (j.pos[1] - a[1]).abs() < 1.0)
-                    })
+                if !layer_match(&e.def.layer) {
+                    return false;
+                }
+                let from_vis = e.from_node_idx.and_then(|u| diagram.nodes.get(u)).is_some_and(|n| layer_match(&n.def.layer));
+                let to_vis = e.to_node_idx.and_then(|v| diagram.nodes.get(v)).is_some_and(|n| layer_match(&n.def.layer));
+                if !from_vis || !to_vis {
+                    return false;
+                }
+                e.segments.iter().any(|(a, b)| {
+                    let min_x = a[0].min(b[0]) - 1.0;
+                    let max_x = a[0].max(b[0]) + 1.0;
+                    let min_y = a[1].min(b[1]) - 1.0;
+                    let max_y = a[1].max(b[1]) + 1.0;
+                    let in_box = j.pos[0] >= min_x && j.pos[0] <= max_x && j.pos[1] >= min_y && j.pos[1] <= max_y;
+                    if !in_box {
+                        return false;
+                    }
+                    ((a[0] - b[0]).abs() < 0.5 && (j.pos[0] - a[0]).abs() < 1.0)
+                        || ((a[1] - b[1]).abs() < 0.5 && (j.pos[1] - a[1]).abs() < 1.0)
+                })
             });
             if !incident {
                 continue;
@@ -432,6 +539,23 @@ pub fn draw_schematic_canvas(
         let c = to_screen(j.pos);
         let col = crate::schematics::symbols::line_class_color(j.line_class);
         p.circle_filled(c, (2.4 * vp.zoom).clamp(1.6, 3.8), col);
+    }
+
+    // 6. Swimlane header opaque padded pills (zero rectangle borders or wires bisecting title letters)
+    for sw in &diagram.swimlanes {
+        if !layer_match(&sw.layer) && !layer_all {
+            continue;
+        }
+        let r = Rect::from_min_max(to_screen([sw.rect[0], sw.rect[1]]), to_screen([sw.rect[0] + sw.rect[2], sw.rect[1] + sw.rect[3]]));
+        let fs = (7.2 * vp.zoom).clamp(6.4, 9.5);
+        let g = p.layout_no_wrap(sw.label.clone(), FontId::monospace(fs), TEXT_SECONDARY);
+        let pill_pos = Pos2::new(r.left() + 6.0, r.top());
+        let pill_r = Align2::LEFT_CENTER
+            .anchor_size(pill_pos, g.size())
+            .expand2(Vec2::new(4.0, 1.5));
+        p.rect_filled(pill_r, CornerRadius::same(1), BG_VOID);
+        p.rect_stroke(pill_r, CornerRadius::same(1), Stroke::new(0.8, Color32::from_rgb(0x24, 0x30, 0x40)), StrokeKind::Inside);
+        p.galley(pill_r.center() - g.size() * 0.5, g, TEXT_SECONDARY);
     }
 
     // 7. Symbols + click cross-probing + hover tooltip

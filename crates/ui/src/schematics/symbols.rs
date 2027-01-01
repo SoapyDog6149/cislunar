@@ -624,7 +624,7 @@ pub fn paint_symbol(p: &Painter, inp: &SymbolDrawInput<'_>) {
 
         SymbolKind::CheckValve => {
             let vert = inp.orient_deg == 90 || inp.orient_deg == 270;
-            let sz = r.height().min(r.width()) * 0.38;
+            let sz = r.height().min(r.width()) * 0.36;
             let col = if inp.state == SymbolState::Chatter { CAUT_AMBER } else { style.stroke };
             p.rect_filled(r, CornerRadius::ZERO, BG_VOID);
             if vert {
@@ -634,42 +634,45 @@ pub fn paint_symbol(p: &Painter, inp: &SymbolDrawInput<'_>) {
                 draw_tri_fill(p, [Pos2::new(c.x - sz, c.y - sz), Pos2::new(c.x - sz, c.y + sz), Pos2::new(c.x + sz * 0.7, c.y)], BG_PANEL, Stroke::new(1.1, col));
                 p.line_segment([Pos2::new(c.x + sz * 0.8, c.y - sz), Pos2::new(c.x + sz * 0.8, c.y + sz)], Stroke::new(1.4, col));
             }
-            let lg = p.layout_no_wrap(inp.label.to_owned(), FontId::monospace(fs_sm * 0.92), TEXT_SECONDARY);
-            let lr = Align2::LEFT_CENTER.anchor_size(Pos2::new(r.right() + 2.0 * z, c.y), lg.size()).expand2(Vec2::new(2.0 * z, 0.8 * z));
-            p.rect_filled(lr, CornerRadius::same(1), BG_VOID.gamma_multiply(0.86));
+            let lg = p.layout_no_wrap(inp.label.to_owned(), FontId::monospace(fs_sm * 0.90), TEXT_SECONDARY);
+            let lr = Align2::LEFT_CENTER.anchor_size(Pos2::new(r.right() + 5.5 * z, c.y), lg.size()).expand2(Vec2::new(2.5 * z, 1.2 * z));
+            p.rect_filled(lr, CornerRadius::same(1), BG_VOID.gamma_multiply(0.88));
             p.galley(lr.center() - lg.size() * 0.5, lg, TEXT_SECONDARY);
         }
 
         SymbolKind::PressureRegulator => {
             // ISA-5.1 bowtie + spring-loaded reducing diaphragm dome + live JT outlet temp
-            let sz = 8.0 * z;
+            let sz = 7.6 * z;
             draw_tri_fill(p, [Pos2::new(c.x - sz, c.y - sz * 0.7), Pos2::new(c.x - sz, c.y + sz * 0.7), c], BG_PANEL, Stroke::new(1.2, style.stroke));
             draw_tri_fill(p, [Pos2::new(c.x + sz, c.y - sz * 0.7), Pos2::new(c.x + sz, c.y + sz * 0.7), c], BG_PANEL, Stroke::new(1.2, style.stroke));
             let cap_c = Pos2::new(c.x, c.y - sz * 0.95);
             p.line_segment([c, cap_c], Stroke::new(1.0, style.stroke));
             // Diaphragm semicircle
-            p.circle_stroke(cap_c, 4.5 * z, Stroke::new(1.1, ACT_CYAN));
+            p.circle_stroke(cap_c, 4.2 * z, Stroke::new(1.1, ACT_CYAN));
             let pill_bg = BG_VOID.gamma_multiply(0.88);
-            let l1g = p.layout_no_wrap(inp.line1.to_owned(), FontId::monospace(fs_sm * 0.92), ACT_CYAN);
-            let l1r = Align2::CENTER_TOP.anchor_size(Pos2::new(c.x, r.bottom() + 4.0 * z), l1g.size()).expand2(Vec2::new(2.0 * z, 0.8 * z));
+            let l1g = p.layout_no_wrap(inp.line1.to_owned(), FontId::monospace(fs_sm * 0.90), ACT_CYAN);
+            let l1r = Align2::CENTER_TOP.anchor_size(Pos2::new(c.x, r.bottom() + 6.0 * z), l1g.size()).expand2(Vec2::new(2.5 * z, 1.2 * z));
             p.rect_filled(l1r, CornerRadius::same(1), pill_bg);
             p.galley(l1r.center() - l1g.size() * 0.5, l1g, ACT_CYAN);
-            let lg = p.layout_no_wrap(inp.label.to_owned(), FontId::monospace(fs_sm * 0.92), LABEL_WHITE);
-            let lr = Align2::LEFT_CENTER.anchor_size(Pos2::new(r.right() + 3.0 * z, c.y), lg.size()).expand2(Vec2::new(2.0 * z, 0.8 * z));
+            let lg = p.layout_no_wrap(inp.label.to_owned(), FontId::monospace(fs_sm * 0.90), LABEL_WHITE);
+            let lr = Align2::LEFT_CENTER.anchor_size(Pos2::new(r.right() + 6.0 * z, c.y), lg.size()).expand2(Vec2::new(2.5 * z, 1.2 * z));
             p.rect_filled(lr, CornerRadius::same(1), pill_bg);
             p.galley(lr.center() - lg.size() * 0.5, lg, LABEL_WHITE);
         }
 
         SymbolKind::ReliefValvePrv => {
             // Angled spring relief valve pointing up toward overboard vent
-            let sz = 7.5 * z;
+            let sz = 7.2 * z;
             draw_tri_fill(p, [Pos2::new(c.x - sz, c.y + sz), Pos2::new(c.x + sz, c.y + sz), c], if inp.state == SymbolState::ActiveFlow { CAUT_AMBER } else { BG_PANEL }, Stroke::new(1.1, style.stroke));
             draw_tri_fill(p, [Pos2::new(c.x - sz * 0.8, c.y - sz), Pos2::new(c.x + sz * 0.8, c.y - sz), c], BG_VOID, Stroke::new(1.1, style.stroke));
             // Tiny spring zigzag left side
             let sx = c.x - sz - 3.5 * z;
             p.line_segment([Pos2::new(sx, c.y - 4.0 * z), Pos2::new(sx + 2.5 * z, c.y - 1.5 * z)], Stroke::new(0.9, style.stroke));
             p.line_segment([Pos2::new(sx + 2.5 * z, c.y - 1.5 * z), Pos2::new(sx, c.y + 1.5 * z)], Stroke::new(0.9, style.stroke));
-            p.text(Pos2::new(r.right() + 2.0 * z, c.y), Align2::LEFT_CENTER, inp.label, FontId::monospace(fs_sm * 0.9), TEXT_SECONDARY);
+            let lg = p.layout_no_wrap(inp.label.to_owned(), FontId::monospace(fs_sm * 0.90), TEXT_SECONDARY);
+            let lr = Align2::LEFT_CENTER.anchor_size(Pos2::new(r.right() + 5.5 * z, c.y), lg.size()).expand2(Vec2::new(2.5 * z, 1.2 * z));
+            p.rect_filled(lr, CornerRadius::same(1), BG_VOID.gamma_multiply(0.88));
+            p.galley(lr.center() - lg.size() * 0.5, lg, TEXT_SECONDARY);
         }
 
         SymbolKind::BurstDisc => {
@@ -683,7 +686,10 @@ pub fn paint_symbol(p: &Painter, inp: &SymbolDrawInput<'_>) {
             } else {
                 draw_dashed_seg(p, Pos2::new(r.left() + 3.0 * z, c.y), Pos2::new(r.right() - 3.0 * z, c.y), Stroke::new(1.2, col), 2.5, 2.0);
             }
-            p.text(Pos2::new(r.left() - 3.0 * z, c.y), Align2::RIGHT_CENTER, inp.label, FontId::monospace(fs_sm * 0.9), col);
+            let lg = p.layout_no_wrap(inp.label.to_owned(), FontId::monospace(fs_sm * 0.90), col);
+            let lr = Align2::RIGHT_CENTER.anchor_size(Pos2::new(r.left() - 5.5 * z, c.y), lg.size()).expand2(Vec2::new(2.0 * z, 1.0 * z));
+            p.rect_filled(lr, CornerRadius::same(1), BG_VOID.gamma_multiply(0.88));
+            p.galley(lr.center() - lg.size() * 0.5, lg, col);
         }
 
         SymbolKind::Filter => {
@@ -698,7 +704,7 @@ pub fn paint_symbol(p: &Painter, inp: &SymbolDrawInput<'_>) {
                 p.line_segment([pts[i], pts[(i + 1) % 4]], Stroke::new(1.1, style.stroke));
             }
             draw_dashed_seg(p, Pos2::new(c.x - d + 2.0, c.y), Pos2::new(c.x + d - 2.0, c.y), Stroke::new(1.0, style.stroke), 2.0, 1.5);
-            p.text(Pos2::new(r.right() + 2.0 * z, c.y), Align2::LEFT_CENTER, inp.label, FontId::monospace(fs_sm * 0.88), TEXT_SECONDARY);
+            p.text(Pos2::new(r.right() + 4.0 * z, c.y), Align2::LEFT_CENTER, inp.label, FontId::monospace(fs_sm * 0.88), TEXT_SECONDARY);
         }
 
         SymbolKind::HeatExchanger => {
@@ -709,7 +715,7 @@ pub fn paint_symbol(p: &Painter, inp: &SymbolDrawInput<'_>) {
             p.line_segment([Pos2::new(c.x - rad * 0.65, c.y), Pos2::new(c.x - rad * 0.2, c.y - rad * 0.45)], Stroke::new(1.1, ACT_CYAN));
             p.line_segment([Pos2::new(c.x - rad * 0.2, c.y - rad * 0.45), Pos2::new(c.x + rad * 0.2, c.y + rad * 0.45)], Stroke::new(1.1, ACT_CYAN));
             p.line_segment([Pos2::new(c.x + rad * 0.2, c.y + rad * 0.45), Pos2::new(c.x + rad * 0.65, c.y)], Stroke::new(1.1, ACT_CYAN));
-            p.text(Pos2::new(c.x, r.top() - 2.0 * z), Align2::CENTER_BOTTOM, inp.label, FontId::monospace(fs_sm * 0.88), TEXT_SECONDARY);
+            p.text(Pos2::new(c.x, r.top() - 3.0 * z), Align2::CENTER_BOTTOM, inp.label, FontId::monospace(fs_sm * 0.88), TEXT_SECONDARY);
         }
 
         SymbolKind::RocketEngine => {
@@ -794,14 +800,17 @@ pub fn paint_symbol(p: &Painter, inp: &SymbolDrawInput<'_>) {
         }
 
         SymbolKind::InstrumentBubble => {
-            let rad = r.width().min(r.height()) * 0.48;
+            let rad = (r.width().min(r.height()) * 0.52).max(11.5 * z);
             p.circle_filled(c, rad, BG_PANEL);
-            p.circle_stroke(c, rad, Stroke::new(1.1, style.stroke));
-            // ISA-5.1 horizontal center bar distinguishing panel/FCC readable instrument
-            p.line_segment([Pos2::new(c.x - rad, c.y), Pos2::new(c.x + rad, c.y)], Stroke::new(0.8, style.stroke));
+            p.circle_stroke(c, rad, Stroke::new(1.0, style.stroke));
+            // ISA-5.1 horizontal center bar slightly inset so tag & value have crisp breathing room
+            p.line_segment(
+                [Pos2::new(c.x - rad + 2.0 * z, c.y), Pos2::new(c.x + rad - 2.0 * z, c.y)],
+                Stroke::new(0.7, style.stroke.gamma_multiply(0.8)),
+            );
             let tag = if inp.sub_tag.is_empty() { inp.label } else { inp.sub_tag };
-            p.text(Pos2::new(c.x, c.y - rad * 0.44), Align2::CENTER_CENTER, tag, FontId::monospace(fs_sm * 0.85), ACT_CYAN);
-            p.text(Pos2::new(c.x, c.y + rad * 0.44), Align2::CENTER_CENTER, inp.line1, FontId::monospace(fs_sm * 0.78), style.text);
+            p.text(Pos2::new(c.x, c.y - rad * 0.48), Align2::CENTER_CENTER, tag, FontId::monospace((fs_sm * 0.78).max(5.5)), ACT_CYAN);
+            p.text(Pos2::new(c.x, c.y + rad * 0.48), Align2::CENTER_CENTER, inp.line1, FontId::monospace((fs_sm * 0.72).max(5.2)), style.text);
         }
 
         SymbolKind::VentPort => {
