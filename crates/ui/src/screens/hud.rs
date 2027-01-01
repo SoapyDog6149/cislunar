@@ -1577,7 +1577,7 @@ fn draw_top_left_bar(
                             let half_w = (pop_w - 20.0) * 0.5;
                             if ztheme_btn(
                                 ui,
-                                if direct_on { "Direct Local ✓" } else { "Direct Local" },
+                                if direct_on { "Direct Local ACTV" } else { "Direct Local STBY" },
                                 direct_on,
                                 half_w,
                                 17.0,
@@ -3428,12 +3428,13 @@ fn draw_floating_windows(
     let sys_w = 208.0_f32;
     let sys_right_x = (screen.right() - sys_w - 10.0).max(screen.left() + 10.0);
 
-    // 9. Propellant & Cryo
+    // 9. Propellant & Cryo (Phase 14a PROP synoptic + preserved VENT/CHILL/SETTLE controls)
+    let prop_w = 276.0_f32;
     let pc_pos = saved_win_pos(
         live_settings,
         "prop_cryo",
         Pos2::new(screen.left() + 10.0, screen.top() + 46.0),
-        [sys_w, 300.0],
+        [prop_w, 420.0],
         screen,
     );
     let pc_rect = ztheme_window(
@@ -3443,151 +3444,14 @@ fn draw_floating_windows(
         &mut hud.win_prop_cryo,
         &mut hud.col_prop_cryo,
         pc_pos,
-        sys_w,
+        prop_w,
         screen,
         opacity,
         |ui| {
+            crate::hmi_panels::draw_prop_synoptic_pid(ui, flight, &hud.hmi);
             let Some(sys) = flight.sim.vehicle_systems_mut() else {
-                kv_row(ui, "Status", "DISABLED", TEXT_DIM);
                 return;
             };
-            let lox_tot = sys.propulsion.lox.total_prop_kg();
-            let lch4_tot = sys.propulsion.lch4.total_prop_kg();
-            let lox_init = sys.config.spec.initial_lox_total_kg().max(1.0);
-            let lch4_init = sys.config.spec.initial_lch4_total_kg().max(1.0);
-            let he_tot = sys.propulsion.pressurization.copv_he_kg;
-            let he_init = sys.config.spec.copv_he_initial_kg.max(0.01);
-            let rcs_kg = sys.propulsion.rcs_prop_kg;
-            let rcs_init = sys.config.spec.rcs_prop_initial_kg.max(0.01);
-
-            mini_bar(
-                ui,
-                (lox_tot / lox_init) as f32,
-                ACCENT_ICE,
-                &format!("LOX {lox_tot:5.1} kg  {:.0}K  {:.2}b", sys.propulsion.lox.temp_k, sys.propulsion.lox.pressure_bar),
-            );
-            mini_bar(
-                ui,
-                (lch4_tot / lch4_init) as f32,
-                ACCENT_OK,
-                &format!("CH4 {lch4_tot:5.1} kg  {:.0}K  {:.2}b", sys.propulsion.lch4.temp_k, sys.propulsion.lch4.pressure_bar),
-            );
-            mini_bar(
-                ui,
-                (he_tot / he_init) as f32,
-                TEXT_MID,
-                &format!("He COPV {he_tot:.2} kg  {:.0} bar", sys.propulsion.pressurization.copv_pressure_bar),
-            );
-            mini_bar(
-                ui,
-                (rcs_kg / rcs_init) as f32,
-                ACCENT_WARN,
-                &format!("{} RCS {rcs_kg:.2} / {rcs_init:.0} kg", sys.propulsion.rcs_species.label()),
-            );
-            let boil_kgh = (sys.propulsion.lox.boiloff_rate_kg_s
-                + sys.propulsion.lch4.boiloff_rate_kg_s)
-                * 3600.0;
-            kv_row(
-                ui,
-                "Boiloff / O:F",
-                &format!("{boil_kgh:.2} kg/h · {:.2}", sys.propulsion.live_of_ratio),
-                if boil_kgh > 0.2 { ACCENT_WARN } else { TEXT_HI },
-            );
-            let comb = &sys.propulsion.last_combustion;
-            kv_row(
-                ui,
-                "CEA Pc / Tc",
-                &format!("{:.1} bar · {:.0} K", sys.propulsion.chamber_pressure_bar, comb.t_chamber_k),
-                if comb.wall_heat_scale > 1.15 { ACCENT_ERR } else { ACCENT_ICE },
-            );
-            kv_row(
-                ui,
-                "Isp / c* / η",
-                &format!("{:.0}s · {:.0} · {:.0}%", comb.isp_s, comb.c_star_m_s, comb.eta_c_star * 100.0),
-                TEXT_HI,
-            );
-            kv_row(
-                ui,
-                "ṁ / RCS Isp",
-                &format!("{:.2} kg/s · {:.0}s", sys.propulsion.last_main_mdot_kg_s, sys.propulsion.rcs_live_isp_s),
-                TEXT_MID,
-            );
-            let prv_lbl = if sys.propulsion.any_prv_open() {
-                "VENTING"
-            } else {
-                "CLOSED"
-            };
-            kv_row(
-                ui,
-                "PRV / Igniters",
-                &format!("{prv_lbl} · {}/{}", sys.propulsion.igniters_remaining, sys.propulsion.igniters_max),
-                if sys.propulsion.any_prv_open() { ACCENT_WARN } else { ACCENT_OK },
-            );
-            kv_row(
-                ui,
-                "Feedline / Eng",
-                &format!("{:.0}K", sys.propulsion.feedline_temp_k),
-                if sys.propulsion.is_chilled() { ACCENT_OK } else { ACCENT_WARN },
-            );
-            let ign_cause = if sys.propulsion.ignition_failure_cause != sim::systems::IgnitionFailureCause::None {
-                sys.propulsion.ignition_failure_cause.label()
-            } else {
-                sys.propulsion.last_burn_reason.as_str()
-            };
-            kv_row(
-                ui,
-                "Ignition State",
-                sys.propulsion.ignition_state.label(),
-                if sys.propulsion.ignition_failure_cause != sim::systems::IgnitionFailureCause::None { ACCENT_WARN } else { ACCENT_ICE },
-            );
-            kv_row(
-                ui,
-                "Failure Cause",
-                ign_cause,
-                if sys.propulsion.ignition_failure_cause != sim::systems::IgnitionFailureCause::None { ACCENT_WARN } else { TEXT_MID },
-            );
-            kv_row(
-                ui,
-                "Slosh / Leaks",
-                &format!(
-                    "{:.0}% · {:.2} kg",
-                    sys.propulsion.slosh.energy_frac * 100.0,
-                    sys.plumbing.total_leaked_kg
-                ),
-                if sys.plumbing.total_leaked_kg > 1e-4 {
-                    ACCENT_ERR
-                } else if sys.propulsion.slosh.energy_frac > 0.35 {
-                    ACCENT_WARN
-                } else {
-                    TEXT_MID
-                },
-            );
-            kv_row(
-                ui,
-                "Strat / Ullage",
-                &format!(
-                    "Tu {:.0}K · ΔP {:+.2}b",
-                    sys.propulsion.lox.ullage_temp_k.max(sys.propulsion.lox.temp_k),
-                    sys.propulsion.lox.last_strat_mix_dp_bar
-                ),
-                TEXT_HI,
-            );
-            kv_row(
-                ui,
-                "Valve / Cav",
-                if sys.propulsion.cavitation_warning {
-                    "CAVITATION WARN"
-                } else {
-                    "RAMP NOMINAL"
-                },
-                if sys.propulsion.cavitation_warning { ACCENT_ERR } else { ACCENT_OK },
-            );
-            mini_bar(
-                ui,
-                sys.propulsion.ullage_settled as f32,
-                if sys.propulsion.ullage_settled > 0.35 { ACCENT_OK } else { ACCENT_ERR },
-                &format!("Ullage Settled {:3.0}%", sys.propulsion.ullage_settled * 100.0),
-            );
             ui.separator();
             let vent_on = sys.propulsion.lox.manual_vent;
             let chill_on = sys.propulsion.chilldown_active;
@@ -3662,17 +3526,18 @@ fn draw_floating_windows(
         hud.win_prop_cryo,
         hud.col_prop_cryo,
         pc_rect,
-        [sys_w, 368.0],
+        [prop_w, 480.0],
         screen,
         &mut layout_dirty,
     );
 
-    // 10. EPS / Power
+    // 10. EPS / Power (Phase 14a ELEC synoptic + preserved PDU breaker controls)
+    let eps_w = 276.0_f32;
     let eps_pos = saved_win_pos(
         live_settings,
         "eps_power",
-        Pos2::new(screen.left() + 10.0, screen.top() + 426.0),
-        [sys_w, 272.0],
+        Pos2::new(screen.left() + 10.0, screen.top() + 500.0),
+        [eps_w, 360.0],
         screen,
     );
     let eps_rect = ztheme_window(
@@ -3682,110 +3547,14 @@ fn draw_floating_windows(
         &mut hud.win_eps_power,
         &mut hud.col_eps_power,
         eps_pos,
-        sys_w,
+        eps_w,
         screen,
         opacity,
         |ui| {
+            crate::hmi_panels::draw_elec_synoptic_sld(ui, flight, &mut hud.hmi, telem.t_s);
             let Some(sys) = flight.sim.vehicle_systems_mut() else {
-                kv_row(ui, "Status", "DISABLED", TEXT_DIM);
                 return;
             };
-            let in_eclipse = sys.eps.eclipse_vis < 0.05;
-            kv_row(
-                ui,
-                "Solar / Eclipse",
-                &format!("{:.0} W · {}", sys.eps.solar_w, if in_eclipse { "UMBRA" } else { "SUN" }),
-                if in_eclipse { ACCENT_WARN } else { ACCENT_OK },
-            );
-            kv_row(ui, "Load / Net", &format!("{:.0} / {:+.0} W", sys.eps.total_load_w, sys.eps.net_w), if sys.eps.net_w >= 0.0 { ACCENT_OK } else { ACCENT_WARN });
-            let blown_fuses = sys.eps.breakers.values().filter(|b| b.fuse != sim::systems::FuseState::Intact).count();
-            let harness_loss_w: f64 = sys.eps.breakers.values().map(|b| b.harness_loss_w).sum();
-            let bus_tie_lbl = if sys.eps.bus_tie_closed { "TIE" } else { "SPLIT" };
-            kv_row(
-                ui,
-                "Bus A/B / Tie",
-                &format!(
-                    "{:.1}V / {:.1}V · {bus_tie_lbl}",
-                    if sys.eps.bus_a_online { sys.eps.bus_a_voltage_v } else { 0.0 },
-                    if sys.eps.bus_b_online { sys.eps.bus_b_voltage_v } else { 0.0 },
-                ),
-                if sys.eps.bus_a_online && sys.eps.bus_b_online { ACCENT_OK } else { ACCENT_WARN },
-            );
-            let rc_sag_v = -(sys.eps.battery.v_rc1_v + sys.eps.battery.v_rc2_v);
-            kv_row(
-                ui,
-                "2-RC Sag",
-                &format!("{rc_sag_v:+.2} V (R1/R2)"),
-                if rc_sag_v.abs() > 1.2 { ACCENT_WARN } else { ACCENT_ICE },
-            );
-            kv_row(
-                ui,
-                "Harness / Fuse",
-                &format!("{harness_loss_w:.1}W I²R · {blown_fuses} blown"),
-                if blown_fuses > 0 { ACCENT_ERR } else { TEXT_MID },
-            );
-            kv_row(
-                ui,
-                "Dust / Slew",
-                &format!(
-                    "{:.1}% · {:.0}%",
-                    sys.eps.dust_coating_frac * 100.0,
-                    sys.avionics.actuator_slew_scale * 100.0
-                ),
-                if sys.eps.dust_coating_frac > 0.05 || sys.avionics.actuator_slew_scale < 0.9 {
-                    ACCENT_WARN
-                } else {
-                    TEXT_MID
-                },
-            );
-            mini_bar(
-                ui,
-                sys.eps.battery.soc as f32,
-                if sys.eps.bus_blackout {
-                    ACCENT_ERR
-                } else if sys.eps.battery.soc < 0.25 {
-                    ACCENT_WARN
-                } else {
-                    ACCENT_OK
-                },
-                &format!(
-                    "BAT {:4.1}%  {:.1}V  {:.0}K",
-                    sys.eps.battery.soc * 100.0,
-                    sys.eps.battery.bus_voltage_v,
-                    sys.eps.battery.temp_k
-                ),
-            );
-            let eta_str = if let Some(tte) = sys.eps.time_to_empty_s {
-                format!("TTE {:.1}h", tte / 3600.0)
-            } else if let Some(ttf) = sys.eps.time_to_full_s {
-                format!("TTF {:.1}h", ttf / 3600.0)
-            } else {
-                "FLOAT".to_owned()
-            };
-            kv_row(ui, "Cycles / Time", &format!("{:.2} · {eta_str}", sys.eps.battery.equivalent_cycles), TEXT_MID);
-            kv_row(
-                ui,
-                "Strings / Bus",
-                &format!(
-                    "{}/{} · {}",
-                    sys.eps.battery.strings_active,
-                    sys.eps.battery.strings_total,
-                    if sys.eps.bus_blackout {
-                        "BLACKOUT"
-                    } else if sys.eps.load_shed_active {
-                        "LOAD SHED"
-                    } else {
-                        "NOMINAL"
-                    }
-                ),
-                if sys.eps.bus_blackout {
-                    ACCENT_ERR
-                } else if sys.eps.load_shed_active {
-                    ACCENT_WARN
-                } else {
-                    ACCENT_OK
-                },
-            );
             ui.separator();
             ui.label(egui::RichText::new("PDU BREAKERS").font(FontId::monospace(8.5)).color(TEXT_DIM));
             let row1 = [
@@ -3825,7 +3594,7 @@ fn draw_floating_windows(
         hud.win_eps_power,
         hud.col_eps_power,
         eps_rect,
-        [sys_w, 256.0],
+        [eps_w, 420.0],
         screen,
         &mut layout_dirty,
     );
@@ -3913,13 +3682,14 @@ fn draw_floating_windows(
         &mut layout_dirty,
     );
 
-    // 12. Comms & Systems (+ collapsed-by-default Fault Test drawer & Hardpoints toggle)
-    let cm_default_x = (screen.right() - 306.0 - sys_w - 22.0).max(screen.left() + 260.0);
+    // 12. Comms & Systems (Phase 14a COMM synoptic + preserved Fault Test drawer)
+    let cm_w = 276.0_f32;
+    let cm_default_x = (screen.right() - 306.0 - cm_w - 22.0).max(screen.left() + 290.0);
     let cm_pos = saved_win_pos(
         live_settings,
         "comms_sys",
         Pos2::new(cm_default_x, screen.top() + 118.0),
-        [sys_w, 340.0],
+        [cm_w, 360.0],
         screen,
     );
     let cm_rect = ztheme_window(
@@ -3929,153 +3699,19 @@ fn draw_floating_windows(
         &mut hud.win_comms_sys,
         &mut hud.col_comms_sys,
         cm_pos,
-        sys_w,
+        cm_w,
         screen,
         opacity,
         |ui| {
+            crate::hmi_panels::draw_comms_synoptic(ui, flight, &hud.hmi);
             let Some(sys) = flight.sim.vehicle_systems_mut() else {
-                kv_row(ui, "Status", "DISABLED", TEXT_DIM);
                 return;
             };
-            let (lk_lbl, lk_col) = match sys.comms.link_state {
-                sim::systems::LinkState::HgaLock => ("HGA LOCK", ACCENT_OK),
-                sim::systems::LinkState::OmniLock => ("OMNI LOCK", ACCENT_WARN),
-                sim::systems::LinkState::Occulted => ("OCCULTED", ACCENT_ERR),
-                sim::systems::LinkState::NoPower => ("NO POWER", TEXT_DIM),
-                sim::systems::LinkState::Standby => ("STANDBY", TEXT_MID),
-            };
-            kv_row(ui, "Earth Link", lk_lbl, lk_col);
-            let hga_mask = if sys.comms.hga_body_masked {
-                "BODY MASK"
-            } else if sys.comms.hga_gimbal_limited {
-                "GIMB LIM"
-            } else if sys.comms.hga_gimbal_jammed {
-                "JAMMED"
-            } else {
-                "TRACKING"
-            };
-            kv_row(
-                ui,
-                "HGA / Err",
-                &format!("{hga_mask} · {:.0}°", sys.comms.pointing_error_deg),
-                if hga_mask == "TRACKING" { ACCENT_OK } else { ACCENT_WARN },
-            );
-            kv_row(ui, "SNR / Rate", &format!("{:+.1}dB · {:.0}kbps", sys.comms.snr_db, sys.comms.downlink_kbps), TEXT_HI);
-            kv_row(ui, "RTT / Range", &format!("{:.2}s · {:.0}Mm", sys.comms.rtt_s, sys.comms.earth_range_m * 1e-6), TEXT_MID);
-            mini_bar(
-                ui,
-                (sys.ssr.used_mb() / sys.ssr.capacity_mb.max(1.0)) as f32,
-                ACCENT_ICE,
-                &format!("SSR {:.0} / {:.0} MB", sys.ssr.used_mb(), sys.ssr.capacity_mb),
-            );
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                let hga_on = sys.comms.antenna_mode == sim::systems::AntennaMode::Hga;
-                if ztheme_btn(ui, "HGA", hga_on, 46.0, 17.0, opacity).clicked() {
-                    sys.set_antenna_mode(sim::systems::AntennaMode::Hga);
-                }
-                if ztheme_btn(ui, "LGA", !hga_on, 46.0, 17.0, opacity).clicked() {
-                    sys.set_antenna_mode(sim::systems::AntennaMode::Lga);
-                }
-                let hi_tx = sys.comms.tx_mode == sim::systems::CommsTxMode::HighRateTx;
-                if ztheme_btn(ui, "HiTx", hi_tx, 46.0, 17.0, opacity).clicked() {
-                    sys.set_tx_mode(sim::systems::CommsTxMode::HighRateTx);
-                }
-                if ztheme_btn(ui, "LoTx", !hi_tx, 46.0, 17.0, opacity).clicked() {
-                    sys.set_tx_mode(sim::systems::CommsTxMode::LowRateTx);
-                }
-            });
-            ui.separator();
-            // Phase 6 FCC-A/B & Sensor Return / Blind summary
-            let fcc_active = sys.avionics.active_fcc_id().to_owned();
-            let fcc_cpu = sys
-                .avionics
-                .fcc_strings
-                .iter()
-                .find(|f| f.active_master)
-                .map(|f| f.cpu_load_pct)
-                .unwrap_or(0.0);
-            kv_row(ui, "Avionics FCC", &format!("{fcc_active} · {fcc_cpu:.0}% CPU"), ACCENT_ICE);
-            let rf_ok = sys.sensors.rangefinders.iter().any(|r| r.has_return);
-            let st_ok = sys.sensors.star_tracker.valid;
-            kv_row(
-                ui,
-                "LiDAR / StarT",
-                &format!(
-                    "{} · {}",
-                    if rf_ok { "LOCK" } else { "NO RET" },
-                    if st_ok { "LOCK" } else { "BLIND" }
-                ),
-                if rf_ok && st_ok { ACCENT_OK } else { ACCENT_WARN },
-            );
-            if !sys.avionics.reaction_wheels.is_empty() {
-                let max_sat = sys
-                    .avionics
-                    .reaction_wheels
-                    .iter()
-                    .map(|w| w.saturation_frac() * 100.0)
-                    .fold(0.0_f64, f64::max);
-                kv_row(
-                    ui,
-                    "RW Saturation",
-                    &format!("{} whl · {:.0}%", sys.avionics.reaction_wheels.len(), max_sat),
-                    if max_sat > 85.0 { ACCENT_WARN } else { ACCENT_ICE },
-                );
-            }
-            if !sys.avionics.deployables.is_empty() {
-                let dep_ok = sys.avionics.deployables.iter().filter(|d| d.deployed).count();
-                let dep_tot = sys.avionics.deployables.len();
-                kv_row(ui, "Deployables", &format!("{dep_ok}/{dep_tot} deployed"), TEXT_MID);
-            }
-            let pyro_rem = sys.avionics.pyro_bus.channels.iter().filter(|c| !c.fired).count();
-            let pyro_tot = sys.avionics.pyro_bus.channels.len();
-            kv_row(
-                ui,
-                "Pyro Bus",
-                &format!("{} · {pyro_rem}/{pyro_tot} chg", if sys.avionics.pyro_bus.armed { "ARMED" } else { "SAFE" }),
-                if sys.avionics.pyro_bus.armed { ACCENT_WARN } else { TEXT_MID },
-            );
-            ui.checkbox(&mut hud.show_hardpoint_gizmos, "Hardpoints & Gizmos (F8)");
-            ui.separator();
-            let mut active_cnt = 0usize;
-            for ev in sys.anomalies.iter().rev().filter(|e| e.active).take(3) {
-                let col = match ev.severity {
-                    sim::systems::AnomalySeverity::Warning => ACCENT_ERR,
-                    sim::systems::AnomalySeverity::Caution => ACCENT_WARN,
-                    sim::systems::AnomalySeverity::Info => ACCENT_ICE,
-                };
-                ui.label(
-                    egui::RichText::new(elide_text(&format!("• {}", ev.message), 32))
-                        .font(FontId::monospace(8.2))
-                        .color(col),
-                );
-                active_cnt += 1;
-            }
-            if active_cnt == 0 {
-                kv_row(ui, "Anomalies", "NONE ACTIVE", ACCENT_OK);
-            }
-            ui.separator();
-            let mut non_nom = 0usize;
-            for id in sim::systems::SubsystemId::ALL {
-                let st = sys.health.get(id);
-                if st != sim::systems::SubsystemHealth::Nominal {
-                    let col = match st {
-                        sim::systems::SubsystemHealth::Failed => ACCENT_ERR,
-                        sim::systems::SubsystemHealth::Degraded => ACCENT_WARN,
-                        _ => ACCENT_ICE,
-                    };
-                    kv_row(ui, id.short_label(), st.short_label(), col);
-                    non_nom += 1;
-                }
-            }
-            if non_nom == 0 {
-                kv_row(ui, "Subsystems", "ALL 15 NOMINAL", ACCENT_OK);
-            }
             ui.separator();
             let drawer_lbl = if hud.comms_fault_drawer_open {
-                "▾ Fault Test"
+                "v FAULT INJ [TEST BENCH]"
             } else {
-                "▸ Fault Test"
+                "> FAULT INJ [TEST BENCH]"
             };
             if ui
                 .button(egui::RichText::new(drawer_lbl).font(FontId::monospace(8.8)).color(TEXT_MID))
@@ -4138,7 +3774,7 @@ fn draw_floating_windows(
         hud.win_comms_sys,
         hud.col_comms_sys,
         cm_rect,
-        [sys_w, 340.0],
+        [cm_w, 400.0],
         screen,
         &mut layout_dirty,
     );
@@ -4492,9 +4128,9 @@ fn draw_floating_windows(
                     );
                     ui.horizontal(|ui| {
                         let lbl = if hud.yocto_console_open {
-                            &format!("▾ Serial Console ({} · {}@{})", sys.flight_computer.vm_cfg.serial_tty, sys.flight_computer.vm_cfg.active_user(), sys.flight_computer.vm_cfg.hostname)
+                            &format!("v Serial Console ({} · {}@{})", sys.flight_computer.vm_cfg.serial_tty, sys.flight_computer.vm_cfg.active_user(), sys.flight_computer.vm_cfg.hostname)
                         } else {
-                            &format!("▸ Serial Console ({} · {}@{})", sys.flight_computer.vm_cfg.serial_tty, sys.flight_computer.vm_cfg.active_user(), sys.flight_computer.vm_cfg.hostname)
+                            &format!("> Serial Console ({} · {}@{})", sys.flight_computer.vm_cfg.serial_tty, sys.flight_computer.vm_cfg.active_user(), sys.flight_computer.vm_cfg.hostname)
                         };
                         if ztheme_btn(ui, lbl, hud.yocto_console_open, 288.0, 17.0, opacity).clicked() {
                             hud.yocto_console_open = !hud.yocto_console_open;

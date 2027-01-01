@@ -1577,7 +1577,7 @@ pub fn draw_component_inspector(
                             });
 
                             ui.separator();
-                            // Geometry block
+                            // Geometry block (Phase 14a tabular LABEL | VALUE | UNIT | LIMIT | STAT)
                             let live_cg = flight
                                 .sim
                                 .vehicle_systems()
@@ -1587,31 +1587,63 @@ pub fn draw_component_inspector(
                                 + (comp.pos_body_m[1] - live_cg[1]).powi(2)
                                 + (comp.pos_body_m[2] - live_cg[2]).powi(2))
                             .sqrt();
-                            kv_row(ui, "Node", &comp.gltf_node, TEXT_MID);
-                            kv_row(
+                            crate::synoptics::draw_tabular_row(
                                 ui,
-                                "r_body",
-                                &format!(
-                                    "({:+.2},{:+.2},{:+.2}) m",
-                                    comp.pos_body_m[0], comp.pos_body_m[1], comp.pos_body_m[2]
-                                ),
+                                "NODE",
+                                Some(comp.gltf_node.as_str()),
+                                "",
+                                "",
+                                "GLTF",
+                                TEXT_MID,
+                            );
+                            let r_body = format!(
+                                "{:+.2},{:+.2},{:+.2}",
+                                comp.pos_body_m[0], comp.pos_body_m[1], comp.pos_body_m[2]
+                            );
+                            crate::synoptics::draw_tabular_row(
+                                ui,
+                                "R_BODY",
+                                Some(r_body.as_str()),
+                                "m",
+                                "",
+                                "NOM",
                                 TEXT_HI,
                             );
                             if let Some(dir) = comp.dir_body {
-                                kv_row(
+                                let d_body = format!("{:+.2},{:+.2},{:+.2}", dir[0], dir[1], dir[2]);
+                                crate::synoptics::draw_tabular_row(
                                     ui,
-                                    "dir",
-                                    &format!("({:+.2},{:+.2},{:+.2})", dir[0], dir[1], dir[2]),
+                                    "DIR",
+                                    Some(d_body.as_str()),
+                                    "",
+                                    "UNIT",
+                                    "NOM",
                                     ACCENT_ICE,
                                 );
                             }
-                            kv_row(
+                            let arm_s = format!("{arm:.2}");
+                            let mass_s = format!("{:.1}", comp.mass_kg);
+                            crate::synoptics::draw_tabular_row(
                                 ui,
-                                "|r-r_com| / m",
-                                &format!("{:.2} m / {:.1} kg", arm, comp.mass_kg),
+                                "|R-RCOM|",
+                                Some(arm_s.as_str()),
+                                "m",
+                                "",
+                                "NOM",
+                                TEXT_HI,
+                            );
+                            crate::synoptics::draw_tabular_row(
+                                ui,
+                                "MASS",
+                                Some(mass_s.as_str()),
+                                "kg",
+                                "",
+                                "NOM",
                                 TEXT_HI,
                             );
 
+                            ui.separator();
+                            draw_live_rigging_rows(ui, &pkg, flight, &[]);
                             ui.separator();
                             // Live type-specific telemetry & interactive controls
                             draw_category_telemetry(

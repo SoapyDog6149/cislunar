@@ -1304,9 +1304,9 @@ pub fn draw_maneuver_node_editor(
                     ui.add_space(3.0);
                     ui.horizontal(|ui| {
                         let lock_lbl = if map_state.rcah_node_locked {
-                            "RCAH Aligned ✓"
+                            "RCAH ALIGNED"
                         } else {
-                            "Align RCAH to Node"
+                            "ALIGN RCAH"
                         };
                         if mini_map_btn(ui, lock_lbl, map_state.rcah_node_locked, 156.0).clicked() {
                             map_state.rcah_node_locked = true;

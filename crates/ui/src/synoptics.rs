@@ -725,12 +725,44 @@ pub fn paint_alert_glyph(painter: &egui::Painter, center: Pos2, level: AlertLeve
     }
 }
 
-/// Format an optional sensor value, returning `"XX"` on `None` or non-finite (never `"0.0"`).
-pub fn format_or_xx(value: Option<f64>, decimals: usize) -> (String, bool) {
-    match value {
-        Some(v) if v.is_finite() => (format!("{v:.decimals$}"), true),
-        _ => ("XX".to_owned(), false),
+/// Zero-heap stack formatter for hot-path numeric labels (returns a view into `buf`).
+pub fn write_f64<'a>(buf: &'a mut [u8], value: f64, decimals: usize) -> &'a str {
+    use std::io::Write;
+    if !value.is_finite() {
+        let n = "XX".len().min(buf.len());
+        buf[..n].copy_from_slice(b"XX");
+        return std::str::from_utf8(&buf[..n]).unwrap_or("XX");
     }
+    let mut cur = std::io::Cursor::new(&mut *buf);
+    let _ = match decimals {
+        0 => write!(cur, "{value:.0}"),
+        1 => write!(cur, "{value:.1}"),
+        2 => write!(cur, "{value:.2}"),
+        3 => write!(cur, "{value:.3}"),
+        _ => write!(cur, "{value:.2}"),
+    };
+    let n = cur.position() as usize;
+    std::str::from_utf8(&buf[..n]).unwrap_or("XX")
+}
+
+/// Format an optional sensor value into a stack buffer; returns `"XX"` on invalid.
+pub fn write_or_xx<'a>(buf: &'a mut [u8], value: Option<f64>, decimals: usize) -> (&'a str, bool) {
+    match value {
+        Some(v) if v.is_finite() => (write_f64(buf, v, decimals), true),
+        _ => {
+            let n = "XX".len().min(buf.len());
+            buf[..n].copy_from_slice(b"XX");
+            (std::str::from_utf8(&buf[..n]).unwrap_or("XX"), false)
+        }
+    }
+}
+
+/// Format an optional sensor value, returning `"XX"` on `None` or non-finite (never `"0.0"`).
+/// Prefer [`write_or_xx`] in hot per-frame paths.
+pub fn format_or_xx(value: Option<f64>, decimals: usize) -> (String, bool) {
+    let mut buf = [0u8; 32];
+    let (s, ok) = write_or_xx(&mut buf, value, decimals);
+    (s.to_owned(), ok)
 }
 
 /// Draw an explicit amber `XX` invalid/stale/unpowered badge.

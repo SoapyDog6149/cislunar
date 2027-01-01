@@ -706,10 +706,20 @@ pub fn draw_prop_synoptic_pid(ui: &mut Ui, flight: &LiveFlightSession, hmi: &Hmi
     );
 
     ui.add_space(2.0);
-    draw_tabular_row(ui, "COPV HE P", Some(&format!("{:.1}", s4.copv_pressure_bar)), "bar", ">40", if s4.copv_pressure_bar > 40.0 { "NOM" } else { "LOW" }, if s4.copv_pressure_bar > 40.0 { NOM_GREEN } else { CAUT_AMBER });
-    draw_tabular_row(ui, "COPV HE T", Some(&format!("{:.1}", s4.copv_temp_k)), "K", "120..320", "NOM", TEXT_SECONDARY);
-    draw_tabular_row(ui, "REG JT T", Some(&format!("{:.1}", s4.copv_reg_outlet_temp_k)), "K", "NEG-JT", if s4.copv_reg_outlet_temp_k > s4.copv_temp_k { "WARM" } else { "NOM" }, ACT_CYAN);
-    draw_tabular_row(ui, "HE REM", Some(&format!("{:.2}", s4.copv_he_mass_kg)), "kg", ">0.5", if s4.copv_he_mass_kg > 0.5 { "NOM" } else { "CAUT" }, if s4.copv_he_mass_kg > 0.5 { NOM_GREEN } else { CAUT_AMBER });
+    {
+        let mut b0 = [0u8; 24];
+        let mut b1 = [0u8; 24];
+        let mut b2 = [0u8; 24];
+        let mut b3 = [0u8; 24];
+        let p_s = crate::synoptics::write_f64(&mut b0, s4.copv_pressure_bar, 1);
+        let t_s = crate::synoptics::write_f64(&mut b1, s4.copv_temp_k, 1);
+        let jt_s = crate::synoptics::write_f64(&mut b2, s4.copv_reg_outlet_temp_k, 1);
+        let he_s = crate::synoptics::write_f64(&mut b3, s4.copv_he_mass_kg, 2);
+        draw_tabular_row(ui, "COPV HE P", Some(p_s), "bar", ">40", if s4.copv_pressure_bar > 40.0 { "NOM" } else { "LOW" }, if s4.copv_pressure_bar > 40.0 { NOM_GREEN } else { CAUT_AMBER });
+        draw_tabular_row(ui, "COPV HE T", Some(t_s), "K", "120..320", "NOM", TEXT_SECONDARY);
+        draw_tabular_row(ui, "REG JT T", Some(jt_s), "K", "NEG-JT", if s4.copv_reg_outlet_temp_k > s4.copv_temp_k { "WARM" } else { "NOM" }, ACT_CYAN);
+        draw_tabular_row(ui, "HE REM", Some(he_s), "kg", ">0.5", if s4.copv_he_mass_kg > 0.5 { "NOM" } else { "CAUT" }, if s4.copv_he_mass_kg > 0.5 { NOM_GREEN } else { CAUT_AMBER });
+    }
     draw_tabular_row(
         ui,
         "VALVE CMD/SW",
@@ -730,7 +740,31 @@ pub fn draw_prop_synoptic_pid(ui: &mut Ui, flight: &LiveFlightSession, hmi: &Hmi
         Some(1.8),
         Some(1.2),
         w,
-        34.0,
+        30.0,
+    );
+    ui.add_space(2.0);
+    draw_sparkline(
+        ui,
+        "VR900 THRT T (30s)",
+        "K",
+        &hmi.trends.throat_t_k,
+        WARN_RED,
+        Some(1150.0),
+        Some(1450.0),
+        w,
+        28.0,
+    );
+    ui.add_space(2.0);
+    draw_sparkline(
+        ui,
+        "SLOSH W1 (30s)",
+        "rad/s",
+        &hmi.trends.slosh_w1,
+        ACT_CYAN,
+        None,
+        None,
+        w,
+        28.0,
     );
 }
 
@@ -858,33 +892,45 @@ pub fn draw_elec_synoptic_sld(
     ui.add_space(4.0);
     draw_isa101_bar(ui, "BUS V", Some(bus_v), 2, "VDC", 20.0, 32.0, 25.5, 29.8, 22.5, 31.0, hmi.trends.bus_v.trend_dir(0.05));
     draw_isa101_bar(ui, "BMS SOC", Some(soc_pct), 1, "%", 0.0, 100.0, 30.0, 98.0, 15.0, 100.0, hmi.trends.soc_pct.trend_dir(0.1));
-    draw_tabular_row(
-        ui,
-        "CELL MIN T",
-        Some(&format!("{min_cell_k:.1}")),
-        "K",
-        ">=273.2",
-        if min_cell_k < 273.15 { "COLD-SOAK" } else { "NOM" },
-        if min_cell_k < 273.15 { CAUT_AMBER } else { NOM_GREEN },
-    );
-    draw_tabular_row(
-        ui,
-        "PLTG CNT",
-        Some(&format!("{pltg_cnt}")),
-        "evt",
-        "0",
-        if pltg_cnt > 0 { "DEGR" } else { "NOM" },
-        if pltg_cnt > 0 { CAUT_AMBER } else { NOM_GREEN },
-    );
-    draw_tabular_row(
-        ui,
-        "GEN / LOAD",
-        Some(&format!("{gen_w:.0}/{load_w:.0}")),
-        "W",
-        "MPPT",
-        if gen_w >= load_w { "CHG" } else { "DISCH" },
-        if gen_w >= load_w { NOM_GREEN } else { TEXT_SECONDARY },
-    );
+    {
+        let mut b0 = [0u8; 24];
+        let mut b1 = [0u8; 24];
+        let mut b2 = [0u8; 32];
+        let t_s = crate::synoptics::write_f64(&mut b0, min_cell_k, 1);
+        let p_s = crate::synoptics::write_f64(&mut b1, pltg_cnt as f64, 0);
+        use std::io::Write;
+        let mut c = std::io::Cursor::new(&mut b2[..]);
+        let _ = write!(c, "{gen_w:.0}/{load_w:.0}");
+        let n = c.position() as usize;
+        let gl = std::str::from_utf8(&b2[..n]).unwrap_or("XX");
+        draw_tabular_row(
+            ui,
+            "CELL MIN T",
+            Some(t_s),
+            "K",
+            ">=273.2",
+            if min_cell_k < 273.15 { "COLD-SOAK" } else { "NOM" },
+            if min_cell_k < 273.15 { CAUT_AMBER } else { NOM_GREEN },
+        );
+        draw_tabular_row(
+            ui,
+            "PLTG CNT",
+            Some(p_s),
+            "evt",
+            "0",
+            if pltg_cnt > 0 { "DEGR" } else { "NOM" },
+            if pltg_cnt > 0 { CAUT_AMBER } else { NOM_GREEN },
+        );
+        draw_tabular_row(
+            ui,
+            "GEN / LOAD",
+            Some(gl),
+            "W",
+            "MPPT",
+            if gen_w >= load_w { "CHG" } else { "DISCH" },
+            if gen_w >= load_w { NOM_GREEN } else { TEXT_SECONDARY },
+        );
+    }
 
     // Hazard-tape guarded BMS cold-soak inhibit override (allows inducing/observing plating on Realistic preset)
     ui.add_space(3.0);
@@ -927,7 +973,9 @@ pub fn draw_elec_synoptic_sld(
     }
 
     ui.add_space(3.0);
-    draw_sparkline(ui, "BUS V (30s)", "VDC", &hmi.trends.bus_v, NOM_GREEN, Some(25.5), Some(22.5), w, 32.0);
+    draw_sparkline(ui, "BUS V (30s)", "VDC", &hmi.trends.bus_v, NOM_GREEN, Some(25.5), Some(22.5), w, 28.0);
+    ui.add_space(2.0);
+    draw_sparkline(ui, "BMS SOC (30s)", "%", &hmi.trends.soc_pct, ACT_CYAN, Some(30.0), Some(15.0), w, 28.0);
 }
 
 /// Quiet-dark COMM synoptic inside the existing comms_sys window.

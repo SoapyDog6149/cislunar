@@ -3280,9 +3280,9 @@ fn draw_situation_card(ui: &mut Ui, state: &mut MissionConfigState) {
 
             ui.add_space(6.0_f32);
             let toggle_label = if state.orbital_advanced_open {
-                "▾ Advanced Orbital Elements"
+                "v Advanced Orbital Elements"
             } else {
-                "▸ Advanced Orbital Elements"
+                "> Advanced Orbital Elements"
             };
             if ui
                 .selectable_label(
