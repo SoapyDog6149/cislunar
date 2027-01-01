@@ -1549,13 +1549,10 @@ fn stage4j_bms_cold_soak_charge_increments_plating_through_vbus_fswd() {
         fswd::FswDaemon,
         protocol::{decode_frame, encode_frame, MsgKind, VBusFrame, VBusStage4TelemFrame},
     };
-    let raw = include_str!("../../../../crafts/nova_c/mass_properties.toml");
-    let mp: crate::mass_properties::MassPropertiesFile = toml::from_str(raw).unwrap();
-    let mut cfg = VehicleSystemsConfig::default();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crafts/nova_c");
+    let pkg = crate::craft::CraftPackage::load_from_dir(&root).expect("load nova_c");
     // Standard preset allows charging current below 0 C so cold-soak lithium plating actually occurs
-    cfg.preset = RealismPreset::Standard;
-    cfg.mass_properties_file = mp;
-    let mut sys = VehicleSystemsState::new(cfg);
+    let mut sys = VehicleSystemsState::from_craft_package(&pkg, RealismPreset::Standard, true, true);
     sys.recompute_mass_ledger();
 
     // Force cold-soak (< 0 C) on thermal battery node & pack, partial SoC so solar surplus charges
@@ -1566,7 +1563,7 @@ fn stage4j_bms_cold_soak_charge_increments_plating_through_vbus_fswd() {
     sys.eps.battery.soc = 0.60;
 
     // Shed non-essential loads so solar array generates clean charging surplus (net_w > 0)
-    for br in [PowerBranchId::Heaters, PowerBranchId::Payload, PowerBranchId::Cryocooler] {
+    for br in [PowerBranchId::Heaters, PowerBranchId::Payload, PowerBranchId::Cryocooler, PowerBranchId::Comms, PowerBranchId::NavTrn] {
         if let Some(b) = sys.eps.breakers.get_mut(&br) { b.closed = false; }
     }
     let r = MOON_RADIUS_M + 100_000.0;
