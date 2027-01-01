@@ -1462,17 +1462,17 @@ pub fn draw_component_inspector(
 
     let default_pos = card_pos.unwrap_or_else(|| {
         Pos2::new(
-            (screen_rect.right() - 258.0).max(screen_rect.left() + 12.0),
-            (screen_rect.top() + 86.0).min(screen_rect.bottom() - 320.0),
+            (screen_rect.right() - 290.0).max(screen_rect.left() + 12.0),
+            (screen_rect.top() + 114.0).min(screen_rect.bottom() - 320.0),
         )
     });
     let clamped_pos = Pos2::new(
         default_pos
             .x
-            .clamp(screen_rect.left() + 6.0, (screen_rect.right() - 244.0).max(6.0)),
+            .clamp(screen_rect.left() + 6.0, (screen_rect.right() - 276.0).max(6.0)),
         default_pos
             .y
-            .clamp(screen_rect.top() + 34.0, (screen_rect.bottom() - 160.0).max(34.0)),
+            .clamp(screen_rect.top() + 144.0, (screen_rect.bottom() - 160.0).max(144.0)),
     );
 
     let (health, fault_opt) = component_health_and_fault(&comp, flight);
@@ -1490,12 +1490,12 @@ pub fn draw_component_inspector(
                 .stroke(Stroke::new(1.0, ztheme_border()))
                 .corner_radius(CornerRadius::same(2))
                 .show(ui, |ui| {
-                    ui.set_width(244.0);
+                    ui.set_width(276.0);
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
 
                     // 18 px zTheme header
                     let (hdr_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(244.0, 18.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(276.0, 18.0), Sense::hover());
                     ui.painter()
                         .rect_filled(hdr_rect, CornerRadius::same(1), ztheme_header(opacity));
                     ui.painter().line_segment(
@@ -1556,7 +1556,7 @@ pub fn draw_component_inspector(
                     Frame::NONE
                         .inner_margin(Margin::symmetric(6, 5))
                         .show(ui, |ui| {
-                            ui.set_width(232.0);
+                            ui.set_width(264.0);
                             // Identity & Health row
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -1736,27 +1736,44 @@ fn draw_live_rigging_rows(
         if !filter.is_empty() && !filter.iter().any(|f| hay.contains(&f.to_lowercase())) {
             continue;
         }
-        let (val, backlash, jammed) = if let Some(ref aid) = j.actuator_id {
+        let (val, unit, limit, jammed) = if let Some(ref aid) = j.actuator_id {
             if let Some(idx) = hw.actuators.ids.iter().position(|id| id == aid) {
                 let deg = hw.actuators.pos_rad[idx].to_degrees();
                 let bl = hw.actuators.backlash_play_rad[idx].to_degrees().abs();
                 let jam = (hw.actuators.fault_flags[idx] & FAULT_JAMMED_GEAR) != 0;
-                (format!("{deg:+.2}°"), format!("{bl:.3}°"), jam)
+                (format!("{deg:+.2}"), "deg", format!("BL {bl:.2}"), jam)
             } else {
-                (format!("{:.3}", j.home_value), "—".into(), false)
+                (format!("{:.2}", j.home_value), "deg", "HOME".into(), false)
             }
         } else if let Some(li) = j.leg_index {
             let stroke = legs.get(li).copied().unwrap_or(0.0);
-            (format!("{stroke:.4} m"), "—".into(), false)
+            (format!("{stroke:.3}"), "m", "0..0.35".into(), false)
         } else {
             continue;
         };
-        let label = if j.label.is_empty() { j.id.as_str() } else { j.label.as_str() };
-        kv_row(
+        let short_lbl: String = if let Some(li) = j.leg_index {
+            format!("LEG {li}")
+        } else if hay.contains("pitch") {
+            "TVC PITCH".into()
+        } else if hay.contains("yaw") {
+            "TVC YAW".into()
+        } else if hay.contains("louver") || hay.contains("radiator") {
+            "LOUVER".into()
+        } else if hay.contains("hga") && hay.contains("az") {
+            "HGA AZ".into()
+        } else if hay.contains("hga") && hay.contains("el") {
+            "HGA EL".into()
+        } else {
+            j.id.to_ascii_uppercase().chars().take(10).collect()
+        };
+        crate::synoptics::draw_tabular_row(
             ui,
-            label,
-            &format!("{val} · bl {backlash} · {}", if jammed { "JAM" } else { "OK" }),
-            if jammed { ACCENT_ERR } else { TEXT_HI },
+            &short_lbl,
+            Some(val.as_str()),
+            unit,
+            limit.as_str(),
+            if jammed { "JAM" } else { "NOM" },
+            if jammed { ACCENT_ERR } else { ACCENT_OK },
         );
         shown += 1;
         if shown >= 6 {
@@ -2505,23 +2522,7 @@ fn draw_category_telemetry(
         _ => {}
     }
 
-    // Phase 13: live rigging.toml joint state for engine bell / HGA / solar / legs.
-    let filter: &[&str] = match comp.category {
-        ComponentCategory::MainEngine => &["tvc", "gimbal", "bell", "engine"],
-        ComponentCategory::Antenna => &["hga", "antenna", "sada", "gimbal"],
-        ComponentCategory::SolarPanel => &["sada", "solar", "array"],
-        ComponentCategory::LandingGear => &["leg", "strut", "crush", "gear"],
-        _ => &[],
-    };
-    if matches!(
-        comp.category,
-        ComponentCategory::MainEngine
-            | ComponentCategory::Antenna
-            | ComponentCategory::SolarPanel
-            | ComponentCategory::LandingGear
-    ) {
-        draw_live_rigging_rows(ui, pkg, flight, filter);
-    }
+    // RIGGING is rendered once in the main card body above (avoiding duplicate section).
 }
 
 #[cfg(test)]

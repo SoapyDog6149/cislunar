@@ -80,7 +80,7 @@ fn rail_voltage_color(v_nom: f64) -> Color32 {
     } else if v_nom >= 4.2 {
         Color32::from_rgb(118, 212, 146) // 5 V rail (emerald)
     } else {
-        Color32::from_rgb(186, 152, 240) // 3.3 V / logic rail (violet)
+        Color32::from_rgb(0xA8, 0xB5, 0xC4) // 3.3 V / logic rail (neutral slate)
     }
 }
 
@@ -671,7 +671,7 @@ pub fn draw_avionics_schematic_window(
                     });
 
                     // Interactive Schematic Canvas
-                    let canvas_h = 286.0_f32.min((screen.height() - 260.0).max(180.0));
+                    let canvas_h = 232.0_f32.min((screen.height() - 340.0).max(180.0));
                     let (canvas_rect, canvas_resp) = ui.allocate_exact_size(Vec2::new(win_w, canvas_h), Sense::click_and_drag());
                     if canvas_resp.dragged() {
                         state.pan += canvas_resp.drag_delta();
@@ -732,21 +732,27 @@ pub fn draw_avionics_schematic_window(
 
                     let (nodes, edges) = build_schematic_layout(&hw);
 
-                    // Draw edges first (orthogonal Manhattan-style elbow connectors)
-                    for (src, dst, col, dashed) in &edges {
+                    // Draw orthogonal Manhattan bus backbones (staggered vertical trunks, dashed on unpowered/secondary drops)
+                    for (ei, (src, dst, col, dashed)) in edges.iter().enumerate() {
                         let a = to_screen(*src);
                         let b = to_screen(*dst);
-                        let mid_x = (a.x + b.x) * 0.5;
-                        let e_col = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), if *dashed { 115 } else { 155 });
-                        let stroke = Stroke::new((1.2 * state.zoom).clamp(0.8, 2.2), e_col);
+                        let gutter = (b.x - a.x).max(16.0);
+                        let lane = ((ei % 5) as f32 - 2.0) * (gutter * 0.08).min(5.0 * state.zoom);
+                        let mid_x = (a.x + gutter * 0.5 + lane).clamp(a.x + 4.0, (b.x - 4.0).max(a.x + 4.0));
+                        let e_col = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), if *dashed { 150 } else { 185 });
+                        let stroke = Stroke::new((1.25 * state.zoom).clamp(0.9, 2.2), e_col);
+                        let m1 = Pos2::new(mid_x, a.y);
+                        let m2 = Pos2::new(mid_x, b.y);
                         if *dashed {
-                            painter.line_segment([a, b], stroke);
+                            crate::synoptics::paint_dashed_line(&painter, a, m1, stroke, 4.0, 3.0);
+                            crate::synoptics::paint_dashed_line(&painter, m1, m2, stroke, 4.0, 3.0);
+                            crate::synoptics::paint_dashed_line(&painter, m2, b, stroke, 4.0, 3.0);
                         } else {
-                            let m1 = Pos2::new(mid_x, a.y);
-                            let m2 = Pos2::new(mid_x, b.y);
                             painter.line_segment([a, m1], stroke);
                             painter.line_segment([m1, m2], stroke);
                             painter.line_segment([m2, b], stroke);
+                            painter.circle_filled(a, 1.8 * state.zoom, e_col);
+                            painter.circle_filled(b, 1.8 * state.zoom, e_col);
                         }
                     }
 
@@ -854,7 +860,7 @@ pub fn draw_avionics_schematic_window(
                     Frame::new().inner_margin(Margin::symmetric(6, 3)).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new("Rails: 28V(amber) 12V(cyan) 5V(green) 3.3V(violet)  ·  Drag to pan, scroll to zoom, click any node to inspect / inject pin faults")
+                                egui::RichText::new("RAILS: 28V[AMB] 12V[CYN] 5V[GRN] 3.3V[NEU]  |  DRAG PAN  SCROLL ZOOM  CLICK NODE INSPECT")
                                     .monospace()
                                     .size(9.0)
                                     .color(TEXT_DIM),
@@ -1102,11 +1108,11 @@ fn draw_power_radiation_fdir_strip(
         });
 
         // --- Solar / BMS / Radiation row ---
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("SOLAR / BMS").monospace().size(11.5).color(ACCENT_ICE));
-            ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("SOLAR").monospace().size(9.5).color(ACCENT_ICE));
+            ui.add_space(4.0);
             if hw.power.pv_ids.is_empty() {
-                ui.label(egui::RichText::new("no PV strings").monospace().size(11.0).color(TEXT_DIM));
+                ui.label(egui::RichText::new("no PV strings").monospace().size(9.0).color(TEXT_DIM));
             } else {
                 for i in 0..hw.power.pv_ids.len().min(3) {
                     let bypass = hw.power.pv_bypass_active_mask[i];
@@ -1121,18 +1127,18 @@ fn draw_power_radiation_fdir_strip(
                             if bypass != 0 { format!(" BYP:{bypass:02b}") } else { String::new() }
                         ))
                         .monospace()
-                        .size(11.0)
+                        .size(9.0)
                         .color(col),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                 }
             }
         });
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("BMS").monospace().size(11.5).color(ACCENT_ICE));
-            ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("BMS").monospace().size(9.5).color(ACCENT_ICE));
+            ui.add_space(4.0);
             if hw.power.batt_ids.is_empty() {
-                ui.label(egui::RichText::new("no battery groups").monospace().size(11.0).color(TEXT_DIM));
+                ui.label(egui::RichText::new("no battery groups").monospace().size(9.0).color(TEXT_DIM));
             } else {
                 for i in 0..hw.power.batt_ids.len().min(3) {
                     let col = if hw.power.batt_isolated[i] || hw.power.batt_short_fault[i] {
@@ -1152,10 +1158,10 @@ fn draw_power_radiation_fdir_strip(
                             if hw.power.batt_bleed_active[i] { " BAL" } else { "" }
                         ))
                         .monospace()
-                        .size(11.0)
+                        .size(9.0)
                         .color(col),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                 }
             }
             ui.separator();
@@ -1191,8 +1197,8 @@ fn draw_power_radiation_fdir_strip(
         });
 
         // --- Bus stats ---
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("BUSES").monospace().size(11.5).color(ACCENT_ICE));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("BUSES").monospace().size(9.5).color(ACCENT_ICE));
             ui.add_space(8.0);
             for i in 0..hw.buses.ids.len().min(4) {
                 let (ptag, pcol) = bus_proto_tag(hw.buses.protocol[i]);
@@ -1272,7 +1278,7 @@ fn draw_power_radiation_fdir_strip(
         });
         if state.fdir_drawer_open {
             egui::ScrollArea::vertical()
-                .max_height(110.0)
+                .max_height(134.0)
                 .show(ui, |ui| {
                     for i in 0..hw.fdir.ids.len() {
                         ui.horizontal(|ui| {

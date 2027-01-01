@@ -869,8 +869,8 @@ pub fn show(
             let av_pos = saved_win_pos(
                 live_settings,
                 "avionics_schematic",
-                Pos2::new(rect.left() + 14.0, rect.top() + 106.0),
-                [740.0, 410.0],
+                Pos2::new(rect.left() + 298.0, rect.top() + 286.0),
+                [740.0, 460.0],
                 rect,
             );
             let av_rect = crate::avionics_schematic::draw_avionics_schematic_window(
@@ -3313,7 +3313,7 @@ fn draw_floating_windows(
 
     // 6. GNC Stats
     let gnc_w = 216.0_f32;
-    let gnc_pos = saved_win_pos(live_settings, "gnc_orbital", Pos2::new(screen.right() - gnc_w - 10.0, screen.top() + 354.0), [gnc_w, 118.0], screen);
+    let gnc_pos = saved_win_pos(live_settings, "gnc_orbital", Pos2::new(screen.right() - gnc_w - 10.0, screen.top() + 324.0), [gnc_w, 132.0], screen);
     let gnc_rect = ztheme_window(
         ctx, "gnc_orbital", "GNC Stats", &mut hud.win_gnc, &mut hud.col_gnc,
         gnc_pos, gnc_w, screen, opacity,
@@ -3331,7 +3331,7 @@ fn draw_floating_windows(
     // 7. Sim & Perf
     let (p50, p95) = flight.perf_p50_p95_ms();
     let (sp50, sp95) = flight.systems_perf_p50_p95_ms();
-    let sp_pos = saved_win_pos(live_settings, "sim_perf", Pos2::new(right_x, screen.top() + 480.0), [win_w, 224.0], screen);
+    let sp_pos = saved_win_pos(live_settings, "sim_perf", Pos2::new(right_x, screen.top() + 486.0), [win_w, 224.0], screen);
     let sp_rect = ztheme_window(
         ctx, "sim_perf", "Sim & Perf", &mut hud.win_sim_perf, &mut hud.col_sim_perf,
         sp_pos, win_w, screen, opacity,
@@ -3433,7 +3433,7 @@ fn draw_floating_windows(
     let pc_pos = saved_win_pos(
         live_settings,
         "prop_cryo",
-        Pos2::new(screen.left() + 10.0, screen.top() + 46.0),
+        Pos2::new(screen.left() + 8.0, screen.top() + 38.0),
         [prop_w, 420.0],
         screen,
     );
@@ -3536,8 +3536,8 @@ fn draw_floating_windows(
     let eps_pos = saved_win_pos(
         live_settings,
         "eps_power",
-        Pos2::new(screen.left() + 10.0, screen.top() + 500.0),
-        [eps_w, 360.0],
+        Pos2::new((screen.right() - eps_w - 12.0).max(screen.left() + 8.0), screen.top() + 44.0),
+        [eps_w, 340.0],
         screen,
     );
     let eps_rect = ztheme_window(
@@ -3684,12 +3684,12 @@ fn draw_floating_windows(
 
     // 12. Comms & Systems (Phase 14a COMM synoptic + preserved Fault Test drawer)
     let cm_w = 276.0_f32;
-    let cm_default_x = (screen.right() - 306.0 - cm_w - 22.0).max(screen.left() + 290.0);
+    let cm_default_x = (screen.right() - cm_w - 12.0).max(screen.left() + 290.0);
     let cm_pos = saved_win_pos(
         live_settings,
         "comms_sys",
-        Pos2::new(cm_default_x, screen.top() + 118.0),
-        [cm_w, 360.0],
+        Pos2::new(cm_default_x, screen.top() + 44.0),
+        [cm_w, 380.0],
         screen,
     );
     let cm_rect = ztheme_window(

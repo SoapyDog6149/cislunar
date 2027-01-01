@@ -256,7 +256,7 @@ pub fn draw_master_alert_bar_and_drawer(
 
     let bar_w = 436.0_f32.min(screen.width() - 24.0);
     let bar_x = screen.center().x - bar_w * 0.5;
-    let bar_y = screen.top() + 56.0;
+    let bar_y = screen.top() + 114.0;
 
     egui::Area::new(egui::Id::new("cislunar_master_cw_bar"))
         .order(egui::Order::Foreground)
@@ -566,19 +566,19 @@ pub fn draw_prop_synoptic_pid(ui: &mut Ui, flight: &LiveFlightSession, hmi: &Hmi
 
     // 1. Custom egui::Painter vector P&ID (hex-core stacked LOX/LCH4 + side-lobe GHe COPVs + VR900 + valves)
     let w = ui.available_width().max(220.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 108.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 114.0), Sense::hover());
     let ptr = ui.painter();
     ptr.rect_filled(rect, RADIUS, BG_VOID);
     ptr.rect_stroke(rect, RADIUS, Stroke::new(1.0_f32, BORDER_HAIRLINE), StrokeKind::Inside);
 
     let cx = rect.center().x;
     // Left side-lobe COPV (PORT) & Right side-lobe COPV (STBD)
-    let copv_l = Rect::from_center_size(Pos2::new(rect.left() + 34.0, rect.top() + 38.0), Vec2::new(42.0, 34.0));
-    let copv_r = Rect::from_center_size(Pos2::new(rect.right() - 34.0, rect.top() + 38.0), Vec2::new(42.0, 34.0));
+    let copv_l = Rect::from_center_size(Pos2::new(rect.left() + 28.0, rect.top() + 36.0), Vec2::new(40.0, 34.0));
+    let copv_r = Rect::from_center_size(Pos2::new(rect.right() - 28.0, rect.top() + 36.0), Vec2::new(40.0, 34.0));
     for (cr, tag) in [(copv_l, "HE-P"), (copv_r, "HE-S")] {
-        ptr.rect_filled(cr, RADIUS, BG_PANEL);
-        ptr.rect_stroke(cr, RADIUS, Stroke::new(1.0_f32, BORDER_STRONG), StrokeKind::Inside);
-        ptr.text(Pos2::new(cr.center().x, cr.top() + 10.0), Align2::CENTER_CENTER, tag, FontId::monospace(8.5), TEXT_SECONDARY);
+        ptr.rect_filled(cr, CornerRadius::same(3), BG_PANEL);
+        ptr.rect_stroke(cr, CornerRadius::same(3), Stroke::new(1.0_f32, BORDER_STRONG), StrokeKind::Inside);
+        ptr.text(Pos2::new(cr.center().x, cr.top() + 9.0), Align2::CENTER_CENTER, tag, FontId::monospace(8.0), ACT_CYAN);
         ptr.text(
             Pos2::new(cr.center().x, cr.bottom() - 10.0),
             Align2::CENTER_CENTER,
@@ -588,26 +588,25 @@ pub fn draw_prop_synoptic_pid(ui: &mut Ui, flight: &LiveFlightSession, hmi: &Hmi
         );
     }
 
-    // Hex-core stacked LOX (upper) & LCH4 (lower) tanks
-    let lox_r = Rect::from_center_size(Pos2::new(cx, rect.top() + 26.0), Vec2::new(72.0, 26.0));
-    let ch4_r = Rect::from_center_size(Pos2::new(cx, rect.top() + 60.0), Vec2::new(72.0, 26.0));
-    for (tr, frac, lbl, p_bar) in [
-        (lox_r, lox_frac, "LOX", p.lox.pressure_bar),
-        (ch4_r, lch4_frac, "LCH4", p.lch4.pressure_bar),
+    // Hex-core stacked LOX (upper) & LCH4 (lower) tanks with chamfered hex outline & liquid fill
+    let lox_r = Rect::from_center_size(Pos2::new(cx, rect.top() + 22.0), Vec2::new(82.0, 26.0));
+    let ch4_r = Rect::from_center_size(Pos2::new(cx, rect.top() + 56.0), Vec2::new(82.0, 26.0));
+    for (tr, frac, lbl, p_bar, fill_col) in [
+        (lox_r, lox_frac, "LOX", p.lox.pressure_bar, Color32::from_rgb(0x1B, 0x3A, 0x52)),
+        (ch4_r, lch4_frac, "LCH4", p.lch4.pressure_bar, Color32::from_rgb(0x22, 0x3B, 0x38)),
     ] {
-        ptr.rect_filled(tr, RADIUS, BG_PANEL);
+        ptr.rect_filled(tr, CornerRadius::same(2), BG_PANEL);
         let fill_h = (tr.height() - 2.0) * frac;
         if fill_h > 0.5 {
+            let fy = tr.bottom() - 1.0 - fill_h;
             ptr.rect_filled(
-                Rect::from_min_max(
-                    Pos2::new(tr.left() + 1.0, tr.bottom() - 1.0 - fill_h),
-                    Pos2::new(tr.right() - 1.0, tr.bottom() - 1.0),
-                ),
+                Rect::from_min_max(Pos2::new(tr.left() + 1.0, fy), Pos2::new(tr.right() - 1.0, tr.bottom() - 1.0)),
                 CornerRadius::ZERO,
-                Color32::from_rgb(0x1E, 0x35, 0x4A),
+                fill_col,
             );
+            ptr.line_segment([Pos2::new(tr.left() + 1.0, fy), Pos2::new(tr.right() - 1.0, fy)], Stroke::new(1.0, ACT_CYAN));
         }
-        ptr.rect_stroke(tr, RADIUS, Stroke::new(1.0_f32, BORDER_STRONG), StrokeKind::Inside);
+        ptr.rect_stroke(tr, CornerRadius::same(2), Stroke::new(1.0_f32, BORDER_STRONG), StrokeKind::Inside);
         ptr.text(
             tr.center(),
             Align2::CENTER_CENTER,
@@ -617,16 +616,38 @@ pub fn draw_prop_synoptic_pid(ui: &mut Ui, flight: &LiveFlightSession, hmi: &Hmi
         );
     }
 
-    // Pressurant & feedline paths + valve bowtie symbols (CMD vs SW)
+    // Orthogonal pressurant manifold (HE-P & HE-S -> REG bowtie -> LOX & LCH4 ullage)
     let reg_open = p.pressurization.regulator_valve.is_passing();
-    let reg_pos = Pos2::new(cx - 56.0, rect.top() + 38.0);
+    let reg_col = if reg_open { NOM_GREEN } else { DIM_NEUTRAL };
+    let reg_x = lox_r.left() - 20.0;
+    let reg_y = rect.top() + 36.0;
+    let reg_pos = Pos2::new(reg_x, reg_y);
     ptr.line_segment([copv_l.right_center(), reg_pos], Stroke::new(1.2_f32, ACT_CYAN));
-    ptr.line_segment([reg_pos, Pos2::new(lox_r.left(), lox_r.center().y)], Stroke::new(1.2_f32, if reg_open { NOM_GREEN } else { DIM_NEUTRAL }));
-    paint_valve_symbol(ptr, reg_pos, 9.0, reg_open, false);
+    // Orthogonal split to LOX and LCH4 ullage ports
+    ptr.line_segment([reg_pos, Pos2::new(reg_x, lox_r.center().y)], Stroke::new(1.2_f32, reg_col));
+    ptr.line_segment([Pos2::new(reg_x, lox_r.center().y), Pos2::new(lox_r.left(), lox_r.center().y)], Stroke::new(1.2_f32, reg_col));
+    ptr.line_segment([reg_pos, Pos2::new(reg_x, ch4_r.center().y)], Stroke::new(1.2_f32, reg_col));
+    ptr.line_segment([Pos2::new(reg_x, ch4_r.center().y), Pos2::new(ch4_r.left(), ch4_r.center().y)], Stroke::new(1.2_f32, reg_col));
+    paint_valve_symbol(ptr, reg_pos, 8.5, reg_open, false);
 
-    // VR900 engine nozzle symbol at bottom center
-    let eng_top = Pos2::new(cx, ch4_r.bottom() + 4.0);
-    let eng_bot = Pos2::new(cx, rect.bottom() - 6.0);
+    // Right side: HE-S tie manifold into LOX/LCH4 + chilldown RTD indicator
+    let r_bus_x = lox_r.right() + 14.0;
+    ptr.line_segment([copv_r.left_center(), Pos2::new(r_bus_x, copv_r.center().y)], Stroke::new(1.1_f32, ACT_CYAN));
+    ptr.line_segment([Pos2::new(r_bus_x, lox_r.center().y), Pos2::new(r_bus_x, ch4_r.center().y)], Stroke::new(1.1_f32, ACT_CYAN));
+    ptr.line_segment([Pos2::new(r_bus_x, lox_r.center().y), Pos2::new(lox_r.right(), lox_r.center().y)], Stroke::new(1.1_f32, ACT_CYAN));
+    ptr.line_segment([Pos2::new(r_bus_x, ch4_r.center().y), Pos2::new(ch4_r.right(), ch4_r.center().y)], Stroke::new(1.1_f32, ACT_CYAN));
+    let rtd_ok = s4.feedline_temp_k <= p.feedline_chilled_threshold_k;
+    let rtd_col = if rtd_ok { NOM_GREEN } else { CAUT_AMBER };
+    ptr.circle_filled(Pos2::new(r_bus_x, ch4_r.bottom() + 6.0), 3.0, rtd_col);
+    ptr.text(
+        Pos2::new(r_bus_x + 6.0, ch4_r.bottom() + 6.0),
+        Align2::LEFT_CENTER,
+        format!("RTD {:.0}K", s4.feedline_temp_k),
+        FontId::monospace(7.8),
+        rtd_col,
+    );
+
+    // VR900 engine feed valve (CMD vs SW) + convergent-divergent nozzle cone + thermal ring bar
     let v_feed_open = sys
         .hardware
         .valves
@@ -635,27 +656,46 @@ pub fn draw_prop_synoptic_pid(ui: &mut Ui, flight: &LiveFlightSession, hmi: &Hmi
         .map(|&v| v > 0.5)
         .unwrap_or(reg_open);
     let v_mismatch = sys.hardware.valves.valve_mismatch_active.iter().any(|&m| m);
-    ptr.line_segment([ch4_r.center_bottom(), eng_bot], Stroke::new(1.2_f32, if v_feed_open { NOM_GREEN } else { DIM_NEUTRAL }));
-    paint_valve_symbol(ptr, Pos2::new(cx, eng_top.y + 4.0), 9.0, v_feed_open, v_mismatch);
+    let valve_pos = Pos2::new(cx, ch4_r.bottom() + 11.0);
+    let noz_top_y = ch4_r.bottom() + 20.0;
+    let noz_bot_y = rect.bottom() - 6.0;
+    ptr.line_segment([ch4_r.center_bottom(), Pos2::new(cx, noz_top_y)], Stroke::new(1.3_f32, if v_feed_open { NOM_GREEN } else { DIM_NEUTRAL }));
+    paint_valve_symbol(ptr, valve_pos, 8.5, v_feed_open, v_mismatch);
+
     let th_col = match throat_t {
         Some(t) if t > 1450.0 => WARN_RED,
         Some(t) if t > 1100.0 => CAUT_AMBER,
         Some(_) => LABEL_WHITE,
         None => XX_AMBER,
     };
+    // Nozzle polygon
+    let noz_pts = vec![
+        Pos2::new(cx - 5.0, noz_top_y),
+        Pos2::new(cx + 5.0, noz_top_y),
+        Pos2::new(cx + 12.0, noz_bot_y),
+        Pos2::new(cx - 12.0, noz_bot_y),
+    ];
+    ptr.add(egui::Shape::convex_polygon(noz_pts, BG_PANEL, Stroke::new(1.2, th_col)));
+    // Thermal ring bar right of nozzle
+    let ring_r = Rect::from_min_size(Pos2::new(cx + 18.0, noz_top_y + 3.0), Vec2::new(42.0, 5.0));
+    ptr.rect_filled(ring_r, CornerRadius::ZERO, BG_PANEL);
+    let t_frac = throat_t.map(|t| ((t - 200.0) / 1400.0).clamp(0.0, 1.0) as f32).unwrap_or(0.0);
+    ptr.rect_filled(Rect::from_min_size(ring_r.min, Vec2::new(ring_r.width() * t_frac, ring_r.height())), CornerRadius::ZERO, th_col);
+    ptr.rect_stroke(ring_r, CornerRadius::ZERO, Stroke::new(0.8, BORDER_HAIRLINE), StrokeKind::Inside);
+
     let (th_str, _) = format_or_xx(throat_t, 0);
     ptr.text(
-        Pos2::new(cx + 42.0, rect.bottom() - 12.0),
+        Pos2::new(cx + 18.0, rect.bottom() - 8.0),
         Align2::LEFT_CENTER,
         format!("VR900 {th_str} K"),
-        FontId::monospace(8.5),
+        FontId::monospace(8.0),
         th_col,
     );
     ptr.text(
-        Pos2::new(rect.left() + 6.0, rect.bottom() - 12.0),
+        Pos2::new(rect.left() + 6.0, rect.bottom() - 8.0),
         Align2::LEFT_CENTER,
         format!("w1 {:.2} rad/s", sys.mass_ledger.slosh_omega_rad_s),
-        FontId::monospace(8.5),
+        FontId::monospace(8.0),
         TEXT_SECONDARY,
     );
 
@@ -740,7 +780,7 @@ pub fn draw_prop_synoptic_pid(ui: &mut Ui, flight: &LiveFlightSession, hmi: &Hmi
         Some(1.8),
         Some(1.2),
         w,
-        30.0,
+        24.0,
     );
     ui.add_space(2.0);
     draw_sparkline(
@@ -752,7 +792,7 @@ pub fn draw_prop_synoptic_pid(ui: &mut Ui, flight: &LiveFlightSession, hmi: &Hmi
         Some(1150.0),
         Some(1450.0),
         w,
-        28.0,
+        24.0,
     );
     ui.add_space(2.0);
     draw_sparkline(
@@ -764,7 +804,7 @@ pub fn draw_prop_synoptic_pid(ui: &mut Ui, flight: &LiveFlightSession, hmi: &Hmi
         None,
         None,
         w,
-        28.0,
+        24.0,
     );
 }
 
@@ -858,11 +898,14 @@ pub fn draw_elec_synoptic_sld(
         if cold_inhib { CAUT_AMBER } else if ovrd_active { INHIB_MAGENTA } else { NOM_GREEN },
     );
 
-    // 3 DC-DC rail drops
-    let n_rails = hw.power.rail_ids.len().min(3);
+    // DC-DC rail drops (12V, 5V, 3.3V, +15V) with amber XX + dashed drop when unpowered
+    let n_rails = hw.power.rail_ids.len().min(4);
+    let rail_avail = (rect.right() - 8.0 - (bms_r.right() + 6.0)).max(110.0);
+    let rail_gap = 4.0_f32;
+    let rail_w = ((rail_avail - rail_gap * (n_rails.saturating_sub(1) as f32)) / n_rails.max(1) as f32).clamp(28.0, 38.0);
     for i in 0..n_rails {
-        let rx = bms_r.right() + 8.0 + i as f32 * 40.0;
-        let rr = Rect::from_min_size(Pos2::new(rx, bus_y + 12.0), Vec2::new(36.0, 28.0));
+        let rx = bms_r.right() + 6.0 + i as f32 * (rail_w + rail_gap);
+        let rr = Rect::from_min_size(Pos2::new(rx, bus_y + 12.0), Vec2::new(rail_w, 28.0));
         let pgood = hw.power.rail_pgood[i];
         let v_out = hw.power.rail_v_out[i];
         if pgood {
@@ -972,10 +1015,10 @@ pub fn draw_elec_synoptic_sld(
         }
     }
 
-    ui.add_space(3.0);
-    draw_sparkline(ui, "BUS V (30s)", "VDC", &hmi.trends.bus_v, NOM_GREEN, Some(25.5), Some(22.5), w, 28.0);
     ui.add_space(2.0);
-    draw_sparkline(ui, "BMS SOC (30s)", "%", &hmi.trends.soc_pct, ACT_CYAN, Some(30.0), Some(15.0), w, 28.0);
+    draw_sparkline(ui, "BUS V (30s)", "VDC", &hmi.trends.bus_v, NOM_GREEN, Some(25.5), Some(22.5), w, 24.0);
+    ui.add_space(2.0);
+    draw_sparkline(ui, "BMS SOC (30s)", "%", &hmi.trends.soc_pct, ACT_CYAN, Some(30.0), Some(15.0), w, 24.0);
 }
 
 /// Quiet-dark COMM synoptic inside the existing comms_sys window.
@@ -987,7 +1030,98 @@ pub fn draw_comms_synoptic(ui: &mut Ui, flight: &LiveFlightSession, hmi: &HmiHud
     let dsn = &sys.comms.dsn;
     let s4 = &sys.stage4_telem;
     let link_live = !sys.comms.earth_occulted && dsn.link_margin_db > -20.0;
+    let hga_active = !sys.comms.hga_body_masked && !sys.comms.hga_gimbal_limited;
     let w = ui.available_width().max(210.0);
+
+    // 1. Quiet-dark vector RF link schematic (TX/RX -> HGA dish + 4x LGA omni -> DSN dish)
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 76.0), Sense::hover());
+    let ptr = ui.painter();
+    ptr.rect_filled(rect, RADIUS, BG_VOID);
+    ptr.rect_stroke(rect, RADIUS, Stroke::new(1.0_f32, BORDER_HAIRLINE), StrokeKind::Inside);
+
+    // Left: spacecraft RF TX/RX block
+    let tx_r = Rect::from_min_size(Pos2::new(rect.left() + 8.0, rect.center().y - 16.0), Vec2::new(42.0, 32.0));
+    ptr.rect_filled(tx_r, RADIUS, BG_PANEL);
+    ptr.rect_stroke(tx_r, RADIUS, Stroke::new(1.0_f32, BORDER_STRONG), StrokeKind::Inside);
+    ptr.text(Pos2::new(tx_r.center().x, tx_r.top() + 10.0), Align2::CENTER_CENTER, "RF", FontId::monospace(8.5), ACT_CYAN);
+    ptr.text(Pos2::new(tx_r.center().x, tx_r.bottom() - 9.0), Align2::CENTER_CENTER, "TX/RX", FontId::monospace(7.8), LABEL_WHITE);
+
+    // Mid-left: HGA dish (upper) & 4x LGA omni (lower)
+    let ant_x = tx_r.right() + 26.0;
+    let hga_y = rect.top() + 22.0;
+    let lga_y = rect.bottom() - 20.0;
+    let split_x = tx_r.right() + 10.0;
+    let hga_col = if link_live && hga_active { NOM_GREEN } else { DIM_NEUTRAL };
+    let lga_col = if link_live && !hga_active { NOM_GREEN } else if link_live { ACT_CYAN } else { DIM_NEUTRAL };
+
+    // Orthogonal routing from TX/RX to HGA & LGA
+    ptr.line_segment([tx_r.right_center(), Pos2::new(split_x, tx_r.center().y)], Stroke::new(1.2_f32, ACT_CYAN));
+    ptr.line_segment([Pos2::new(split_x, hga_y), Pos2::new(split_x, lga_y)], Stroke::new(1.1_f32, BORDER_STRONG));
+    if hga_active {
+        ptr.line_segment([Pos2::new(split_x, hga_y), Pos2::new(ant_x, hga_y)], Stroke::new(1.3_f32, hga_col));
+    } else {
+        paint_dashed_line(ptr, Pos2::new(split_x, hga_y), Pos2::new(ant_x, hga_y), Stroke::new(1.0_f32, DIM_NEUTRAL), 3.0, 2.5);
+    }
+    ptr.line_segment([Pos2::new(split_x, lga_y), Pos2::new(ant_x, lga_y)], Stroke::new(1.2_f32, lga_col));
+
+    // HGA parabolic dish symbol
+    let dish_pts = [
+        Pos2::new(ant_x + 2.0, hga_y - 10.0),
+        Pos2::new(ant_x + 7.0, hga_y - 5.0),
+        Pos2::new(ant_x + 8.0, hga_y),
+        Pos2::new(ant_x + 7.0, hga_y + 5.0),
+        Pos2::new(ant_x + 2.0, hga_y + 10.0),
+    ];
+    for seg in dish_pts.windows(2) {
+        ptr.line_segment([seg[0], seg[1]], Stroke::new(1.5_f32, hga_col));
+    }
+    ptr.line_segment([Pos2::new(ant_x + 8.0, hga_y), Pos2::new(ant_x + 14.0, hga_y)], Stroke::new(1.1_f32, hga_col));
+    ptr.circle_filled(Pos2::new(ant_x + 14.0, hga_y), 2.0, hga_col);
+    ptr.text(Pos2::new(ant_x + 19.0, hga_y - 7.0), Align2::LEFT_CENTER, "HGA", FontId::monospace(8.0), hga_col);
+
+    // 4x LGA omni stubs
+    for k in 0..4 {
+        let lx = ant_x + 3.0 + k as f32 * 5.0;
+        ptr.line_segment([Pos2::new(lx, lga_y + 5.0), Pos2::new(lx, lga_y - 5.0)], Stroke::new(1.1_f32, lga_col));
+        ptr.circle_filled(Pos2::new(lx, lga_y - 5.0), 1.4, lga_col);
+    }
+    ptr.text(Pos2::new(ant_x + 24.0, lga_y), Align2::LEFT_CENTER, "4xLGA", FontId::monospace(7.8), lga_col);
+
+    // Right: DSN ground station block + dish
+    let dsn_r = Rect::from_min_size(Pos2::new(rect.right() - 56.0, rect.center().y - 18.0), Vec2::new(48.0, 36.0));
+    ptr.rect_filled(dsn_r, RADIUS, BG_PANEL);
+    ptr.rect_stroke(dsn_r, RADIUS, Stroke::new(1.0_f32, if link_live { NOM_GREEN } else { XX_AMBER }), StrokeKind::Inside);
+    let sta_lbl = if dsn.active_station_id.is_empty() { "DSN" } else { dsn.active_station_id.as_str() };
+    ptr.text(Pos2::new(dsn_r.center().x, dsn_r.top() + 10.0), Align2::CENTER_CENTER, sta_lbl, FontId::monospace(8.2), LABEL_WHITE);
+    ptr.text(
+        Pos2::new(dsn_r.center().x, dsn_r.bottom() - 9.0),
+        Align2::CENTER_CENTER,
+        if link_live { "LOCK" } else { "LOS" },
+        FontId::monospace(8.0),
+        if link_live { NOM_GREEN } else { XX_AMBER },
+    );
+
+    // Propagation beam from active antenna to DSN
+    let beam_src = Pos2::new(ant_x + 44.0, if hga_active { hga_y } else { lga_y });
+    let beam_dst = Pos2::new(dsn_r.left() - 2.0, dsn_r.center().y);
+    let beam_mid_x = (beam_src.x + beam_dst.x) * 0.5;
+    if link_live {
+        ptr.line_segment([beam_src, Pos2::new(beam_mid_x, beam_src.y)], Stroke::new(1.2_f32, ACT_CYAN));
+        ptr.line_segment([Pos2::new(beam_mid_x, beam_src.y), Pos2::new(beam_mid_x, beam_dst.y)], Stroke::new(1.2_f32, ACT_CYAN));
+        ptr.line_segment([Pos2::new(beam_mid_x, beam_dst.y), beam_dst], Stroke::new(1.2_f32, ACT_CYAN));
+    } else {
+        paint_dashed_line(ptr, beam_src, Pos2::new(beam_mid_x, beam_src.y), Stroke::new(1.1_f32, XX_AMBER), 3.0, 2.5);
+        paint_dashed_line(ptr, Pos2::new(beam_mid_x, beam_src.y), Pos2::new(beam_mid_x, beam_dst.y), Stroke::new(1.1_f32, XX_AMBER), 3.0, 2.5);
+        paint_dashed_line(ptr, Pos2::new(beam_mid_x, beam_dst.y), beam_dst, Stroke::new(1.1_f32, XX_AMBER), 3.0, 2.5);
+    }
+    ptr.text(
+        Pos2::new(beam_mid_x, rect.top() + 10.0),
+        Align2::CENTER_CENTER,
+        format!("{} RHCP", sys.comms.band.short_code()),
+        FontId::monospace(7.8),
+        ACT_CYAN,
+    );
+    ui.add_space(4.0);
 
     draw_isa101_bar(
         ui,

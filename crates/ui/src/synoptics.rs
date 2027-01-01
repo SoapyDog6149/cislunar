@@ -1015,7 +1015,7 @@ pub fn draw_tabular_row(
     stat_col: Color32,
 ) {
     let w = ui.available_width().max(180.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 15.5), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 15.0), Sense::hover());
     let p = ui.painter();
     let cy = rect.center().y;
 
@@ -1024,13 +1024,20 @@ pub fn draw_tabular_row(
         None => ("XX", XX_AMBER),
     };
 
-    p.text(Pos2::new(rect.left(), cy), Align2::LEFT_CENTER, label, FontId::monospace(9.5), TEXT_SECONDARY);
-    p.text(Pos2::new(rect.left() + w * 0.56, cy), Align2::RIGHT_CENTER, val_text, FontId::monospace(9.5), val_col);
-    p.text(Pos2::new(rect.left() + w * 0.58, cy), Align2::LEFT_CENTER, unit, FontId::monospace(8.5), ACT_CYAN);
-    if !limit.is_empty() {
-        p.text(Pos2::new(rect.left() + w * 0.78, cy), Align2::RIGHT_CENTER, limit, FontId::monospace(8.5), DIM_NEUTRAL);
+    p.text(Pos2::new(rect.left(), cy), Align2::LEFT_CENTER, label, FontId::monospace(9.0), TEXT_SECONDARY);
+    if limit.is_empty() && unit.is_empty() {
+        p.text(Pos2::new(rect.left() + w * 0.78, cy), Align2::RIGHT_CENTER, val_text, FontId::monospace(9.0), val_col);
+    } else if limit.is_empty() {
+        p.text(Pos2::new(rect.left() + w * 0.68, cy), Align2::RIGHT_CENTER, val_text, FontId::monospace(9.0), val_col);
+        p.text(Pos2::new(rect.left() + w * 0.70, cy), Align2::LEFT_CENTER, unit, FontId::monospace(8.2), ACT_CYAN);
+    } else {
+        p.text(Pos2::new(rect.left() + w * 0.48, cy), Align2::RIGHT_CENTER, val_text, FontId::monospace(9.0), val_col);
+        if !unit.is_empty() {
+            p.text(Pos2::new(rect.left() + w * 0.50, cy), Align2::LEFT_CENTER, unit, FontId::monospace(8.2), ACT_CYAN);
+        }
+        p.text(Pos2::new(rect.left() + w * 0.80, cy), Align2::RIGHT_CENTER, limit, FontId::monospace(8.2), DIM_NEUTRAL);
     }
-    p.text(Pos2::new(rect.right(), cy), Align2::RIGHT_CENTER, stat, FontId::monospace(8.5), stat_col);
+    p.text(Pos2::new(rect.right(), cy), Align2::RIGHT_CENTER, stat, FontId::monospace(8.2), stat_col);
 }
 
 // ---------------------------------------------------------------------------

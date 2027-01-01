@@ -327,6 +327,13 @@ fn main() {
     }
     let mut flight = *loader.take_ready_flight().expect("live flight session");
     let mut viewport_tex: Option<egui::TextureHandle> = None;
+
+    // Step 48 ticks (24 s of simulated time) so rolling sparklines have real trend traces.
+    let mut seeded_hmi = ui::hmi_panels::HmiHudState::default();
+    for _ in 0..48 {
+        let _ = flight.sim.advance_sim_s(0.5);
+        ui::hmi_panels::update_hmi_telemetry_and_alerts(&flight, &mut seeded_hmi);
+    }
     flight.render_current_frame_now();
 
     // ── 01 Nominal quiet-dark Overview ──
@@ -336,6 +343,7 @@ fn main() {
         hud_state.win_craft_info = true;
         hud_state.win_sim_perf = true;
         hud_state.win_gnc = true;
+        hud_state.hmi.trends = seeded_hmi.trends.clone();
         hud_state.hmi.cw_drawer_open = false;
         run_egui_capture(
             &ctx,
@@ -359,30 +367,55 @@ fn main() {
         );
     }
 
-    // Inject multi-fault: drop 12V rail, force cold soak plating, open C&W drawer.
+    // Inject multi-fault:
+    // 1) SEL latch-up on rail_12v_act (logs SEL=1 & FDIR trip), then
+    // 2) ShortToGnd on rail_12v_act so rail_12v_act genuinely stays dropped (amber XX on BUS & ELEC)
+    //    while rail_3v3_fcc / Linux FSW remains alive (PGOOD).
+    // 3) BMS cold-soak lockout + plating count = 3.
     if let Some(sys) = flight.sim.vehicle_systems_mut() {
-        if let Some(idx) = find_rail_idx(sys, "12") {
-            let _ = sys.inject_hardware_fault(&PinFaultCommand::by_index(
-                HardwareTargetKind::PowerRail,
-                idx,
-                PinFaultKind::SelLatchUp,
-            ));
-        } else if !sys.hardware.power.rail_ids.is_empty() {
-            let _ = sys.inject_hardware_fault(&PinFaultCommand::by_index(
-                HardwareTargetKind::PowerRail,
-                0,
-                PinFaultKind::SelLatchUp,
-            ));
-        }
-        sys.eps.battery.temp_k = 266.0;
-        sys.eps.battery.cold_charge_lockout = true;
-        sys.eps.battery.plating_degradation_count = 3;
-        sys.eps.battery.cold_charge_inhibit_override = false;
-        for _ in 0..60 {
+        let r12_idx = find_rail_idx(sys, "12").unwrap_or(0);
+        let _ = sys.inject_hardware_fault(&PinFaultCommand::by_index(
+            HardwareTargetKind::PowerRail,
+            r12_idx,
+            PinFaultKind::SelLatchUp,
+        ));
+        for _ in 0..40 {
             let _ = sys
                 .hardware
                 .step(0.005, &sim::systems::hardware::HardwareStepInput::default());
         }
+        let _ = sys.inject_hardware_fault(&PinFaultCommand::by_index(
+            HardwareTargetKind::PowerRail,
+            r12_idx,
+            PinFaultKind::ShortToGnd,
+        ));
+        let _ = sys
+            .hardware
+            .step(0.005, &sim::systems::hardware::HardwareStepInput::default());
+        sys.eps.battery.temp_k = 266.0;
+        sys.eps.battery.cold_charge_lockout = true;
+        sys.eps.battery.plating_degradation_count = 3;
+        sys.eps.battery.cold_charge_inhibit_override = false;
+    }
+    // Step 12 more ticks (6 s) to capture post-fault trend movement while preserving rail_12v_act drop & cold-soak.
+    for _ in 0..12 {
+        let _ = flight.sim.advance_sim_s(0.5);
+        if let Some(sys) = flight.sim.vehicle_systems_mut() {
+            let r12_idx = find_rail_idx(sys, "12").unwrap_or(0);
+            let _ = sys.inject_hardware_fault(&PinFaultCommand::by_index(
+                HardwareTargetKind::PowerRail,
+                r12_idx,
+                PinFaultKind::ShortToGnd,
+            ));
+            let _ = sys
+                .hardware
+                .step(0.005, &sim::systems::hardware::HardwareStepInput::default());
+            sys.eps.battery.temp_k = 266.0;
+            sys.eps.battery.cold_charge_lockout = true;
+            sys.eps.battery.plating_degradation_count = 3;
+            sys.eps.battery.cold_charge_inhibit_override = false;
+        }
+        ui::hmi_panels::update_hmi_telemetry_and_alerts(&flight, &mut seeded_hmi);
     }
     // Force DESCENT INHIB banner: AGL in (0.5, 2500) and descending.
     flight.sim.last_telem.alt_agl_m = 1200.0;
@@ -390,62 +423,51 @@ fn main() {
     flight.sim.last_telem.v_vert_mps = -25.0;
     flight.render_current_frame_now();
 
-    // ── 02 Multi-fault Master C&W / ELEC / PROP view ──
+    // Non-overlapping defaults at 1536×864 logical (125% DPI).
+    live_settings.windows.insert(
+        "prop_cryo".into(),
+        ui::live_settings::FloatingWindowState {
+            open: true,
+            collapsed: false,
+            pos: Some([8.0, 38.0]),
+        },
+    );
+    live_settings.windows.insert(
+        "eps_power".into(),
+        ui::live_settings::FloatingWindowState {
+            open: true,
+            collapsed: false,
+            pos: Some([1248.0, 44.0]),
+        },
+    );
+    live_settings.windows.insert(
+        "avionics_schematic".into(),
+        ui::live_settings::FloatingWindowState {
+            open: true,
+            collapsed: false,
+            pos: Some([298.0, 286.0]),
+        },
+    );
+    live_settings.windows.insert(
+        "comms_sys".into(),
+        ui::live_settings::FloatingWindowState {
+            open: true,
+            collapsed: false,
+            pos: Some([1248.0, 44.0]),
+        },
+    );
+
+    // ── 02 Multi-fault Master C&W / ELEC / PROP / BUS view ──
     let multi_fault_rgba = {
         let mut hud_state = HudState::default();
         hud_state.windows_initialized = true;
         hud_state.win_prop_cryo = true;
         hud_state.win_eps_power = true;
         hud_state.win_avionics_schematic = true;
+        hud_state.hmi.trends = seeded_hmi.trends.clone();
         hud_state.hmi.cw_drawer_open = true;
         hud_state.hmi.cw_tab = ui::hmi_panels::CwDrawerTab::Alerts;
-        // Non-overlapping defaults at 1536×864 logical.
-        live_settings.windows.insert(
-            "prop_cryo".into(),
-            ui::live_settings::FloatingWindowState {
-                open: true,
-                collapsed: false,
-                pos: Some([8.0, 44.0]),
-            },
-        );
-        live_settings.windows.insert(
-            "eps_power".into(),
-            ui::live_settings::FloatingWindowState {
-                open: true,
-                collapsed: false,
-                pos: Some([8.0, 430.0]),
-            },
-        );
-        live_settings.windows.insert(
-            "avionics_schematic".into(),
-            ui::live_settings::FloatingWindowState {
-                open: true,
-                collapsed: false,
-                pos: Some([300.0, 44.0]),
-            },
-        );
-        // Seed alerts from live telem (DESCENT INHIB from forced kinematics).
         ui::hmi_panels::update_hmi_telemetry_and_alerts(&flight, &mut hud_state.hmi);
-        hud_state.hmi.alerts.assert_alert(
-            "rail_12v_act_drop",
-            ui::synoptics::AlertLevel::Warn,
-            "ELEC",
-            "RAIL 12V ACT DROP",
-            "BUS TIE",
-            "OPEN",
-            false,
-            false,
-        );
-        hud_state.hmi.alerts.assert_alert(
-            "bms_cold_soak",
-            ui::synoptics::AlertLevel::Caut,
-            "ELEC",
-            "BMS COLD-SOAK INHIB",
-            "BATT HTR",
-            "VERIFY ON",
-            false,
-            true,
-        );
 
         run_egui_capture(
             &ctx,
@@ -526,6 +548,7 @@ fn main() {
     ] {
         let mut hud_state = HudState::default();
         hud_state.windows_initialized = true;
+        hud_state.hmi.trends = seeded_hmi.trends.clone();
         open_fn(&mut hud_state);
         hud_state.hmi.cw_drawer_open = true;
         run_egui_capture(
@@ -548,6 +571,30 @@ fn main() {
                 );
             },
         );
+    }
+
+    // ── Side-by-side Before (b6ef08e) vs After (Phase 14a) Avionics & Bus Schematic ──
+    let before_path = out_dir.join("05_bus_avionics_BEFORE_b6ef08e_1080p.png");
+    let after_path = out_dir.join("05_bus_avionics_schematic_1080p.png");
+    if before_path.exists() && after_path.exists() {
+        if let (Ok(bef), Ok(aft)) = (image::open(&before_path), image::open(&after_path)) {
+            let bef_rgba = bef.to_rgba8();
+            let aft_rgba = aft.to_rgba8();
+            let half_w = phys_w / 2;
+            let bef_crop = image::imageops::resize(&bef_rgba, half_w, phys_h, image::imageops::FilterType::Lanczos3);
+            let aft_crop = image::imageops::resize(&aft_rgba, half_w, phys_h, image::imageops::FilterType::Lanczos3);
+            let mut comp = image::RgbaImage::new(phys_w, phys_h);
+            image::imageops::overlay(&mut comp, &bef_crop, 0, 0);
+            image::imageops::overlay(&mut comp, &aft_crop, half_w as i64, 0);
+            // 2 px center divider line
+            for y in 0..phys_h {
+                comp.put_pixel(half_w.saturating_sub(1), y, image::Rgba([0x56, 0xCC, 0xF2, 0xFF]));
+                comp.put_pixel(half_w, y, image::Rgba([0x56, 0xCC, 0xF2, 0xFF]));
+            }
+            let sbs_path = out_dir.join("05_bus_BEFORE_AFTER_side_by_side_1080p.png");
+            comp.save(&sbs_path).expect("save side-by-side");
+            eprintln!("[phase14a_ui_captures] saved {}", sbs_path.display());
+        }
     }
 
     // ── Component Inspector ──
