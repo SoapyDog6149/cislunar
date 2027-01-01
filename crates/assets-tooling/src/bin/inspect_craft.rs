@@ -14,6 +14,8 @@ fn main() {
     let mut diff_table = false;
     let mut audit_rcs_pv = false;
     let mut audit_geometry = false;
+    let mut validate_schematics_flag = false;
+    let mut dump_schematics_svg_dir: Option<PathBuf> = None;
     let mut min_tris = 4usize;
     let mut limit = 80usize;
 
@@ -49,6 +51,13 @@ fn main() {
             "--diff-table" => diff_table = true,
             "--audit-rcs-pv" => audit_rcs_pv = true,
             "--audit-geometry" => audit_geometry = true,
+            "--validate-schematics" => validate_schematics_flag = true,
+            "--dump-schematics-svg" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    dump_schematics_svg_dir = Some(PathBuf::from(p));
+                }
+            }
             "--min-tris" => {
                 i += 1;
                 if let Some(v) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
@@ -63,7 +72,7 @@ fn main() {
             }
             other => {
                 eprintln!("Unknown argument: {other}");
-                eprintln!("Usage: inspect_craft (--craft <id> | --gltf <path>) [--hardpoints <path>] [--systems <path>] [--dump-components] [--validate] [--diff-table] [--audit-rcs-pv]");
+                eprintln!("Usage: inspect_craft (--craft <id> | --gltf <path>) [--hardpoints <path>] [--systems <path>] [--dump-components] [--validate] [--diff-table] [--audit-rcs-pv] [--audit-geometry] [--validate-schematics] [--dump-schematics-svg <dir>]");
                 std::process::exit(2);
             }
         }
@@ -100,6 +109,52 @@ fn main() {
             }
         }
         craft_pkg = Some(pkg.clone());
+    }
+
+    if validate_schematics_flag || dump_schematics_svg_dir.is_some() {
+        let pkg = craft_pkg.as_ref().unwrap_or_else(|| {
+            eprintln!("--validate-schematics / --dump-schematics-svg requires --craft <id>");
+            std::process::exit(2);
+        });
+        let sch = sim::schematics::load_or_generate_for_craft(pkg).unwrap_or_else(|e| {
+            eprintln!("ERROR loading/generating schematics for '{}': {e}", pkg.manifest.id);
+            std::process::exit(1);
+        });
+        let report = sim::schematics::validate_schematics(pkg, &sch);
+        println!(
+            "\nSchematics Audit: craft={} rev={} source={} errors={} warnings={}",
+            report.craft_id,
+            sch.rev,
+            report.source,
+            report.errors.len(),
+            report.warnings.len()
+        );
+        for d in &report.domains {
+            println!(
+                "  [{:<4}] nodes={:<3} edges={:<3} hops={:<2} junc={:<2} overlaps={} dead_binds={} dangling={} diag={} clips={} orphans={} unhopped={}",
+                d.domain, d.nodes, d.edges, d.hops, d.junctions,
+                d.overlaps, d.dead_binds, d.dangling_ports, d.diagonal_edges, d.text_clips, d.orphans, d.unhopped_crossings
+            );
+        }
+        for w in &report.warnings {
+            println!("  WARN: {w}");
+        }
+        for e in &report.errors {
+            println!("  ERR:  {e}");
+        }
+        if let Some(ref out_dir) = dump_schematics_svg_dir {
+            let json_path = sim::schematics::dump_schematics_svg(pkg, &sch, out_dir).unwrap_or_else(|e| {
+                eprintln!("ERROR dumping schematic SVGs: {e}");
+                std::process::exit(1);
+            });
+            println!("  SVG + JSON audit written to {} ({})", out_dir.display(), json_path.display());
+        }
+        if !report.is_ok() {
+            std::process::exit(1);
+        }
+        if !dump_components && !validate && !diff_table && !audit_rcs_pv && !audit_geometry {
+            return;
+        }
     }
 
     let gltf_path = gltf_path.unwrap_or_else(|| {

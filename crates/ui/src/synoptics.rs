@@ -226,6 +226,21 @@ impl AlertStateMachine {
         }
     }
 
+    /// Recall (unsuppress) all suppressed alerts (ECAM RCL).
+    pub fn recall_suppressed(&mut self) {
+        for e in &mut self.entries[..self.len] {
+            e.suppressed = false;
+        }
+    }
+
+    /// Count active alerts currently suppressed by the operator.
+    pub fn suppressed_count(&self) -> usize {
+        self.entries[..self.len]
+            .iter()
+            .filter(|e| e.active && e.suppressed)
+            .count()
+    }
+
     pub fn active_counts(&self) -> (usize, usize, usize, usize) {
         let mut warn = 0;
         let mut caut = 0;
@@ -584,38 +599,44 @@ impl HazardGuardBank {
     }
 }
 
-/// Paint 45-degree black-and-yellow diagonal hazard-tape border around `rect` (NASA Appendix F).
+/// Paint true 45-degree black-and-yellow diagonal hazard-tape border around `rect` (NASA Appendix F).
+/// Uses global `(x + y)` stripe phase across all four border strips so corners miter seamlessly.
 pub fn paint_hazard_tape_border(painter: &egui::Painter, rect: Rect, thickness: f32) {
-    let t = thickness.max(2.0);
-    // Clip stripes along the 4 border edges using short diagonal segments
-    painter.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(t, BG_VOID), StrokeKind::Inside);
-    let pitch = 8.0_f32;
-    let mut x = rect.left();
-    while x < rect.right() {
-        let x2 = (x + 4.0).min(rect.right());
-        painter.line_segment(
-            [Pos2::new(x, rect.top() + 1.0), Pos2::new(x2, rect.top() + 1.0)],
-            Stroke::new(t.min(3.0), HAZARD_YELLOW),
-        );
-        painter.line_segment(
-            [Pos2::new(x, rect.bottom() - 1.0), Pos2::new(x2, rect.bottom() - 1.0)],
-            Stroke::new(t.min(3.0), HAZARD_YELLOW),
-        );
-        x += pitch;
+    let t = thickness.clamp(4.0, 8.0);
+    if rect.width() <= 2.0 * t || rect.height() <= 2.0 * t {
+        painter.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.0_f32, HAZARD_YELLOW), StrokeKind::Inside);
+        return;
     }
-    let mut y = rect.top();
-    while y < rect.bottom() {
-        let y2 = (y + 4.0).min(rect.bottom());
-        painter.line_segment(
-            [Pos2::new(rect.left() + 1.0, y), Pos2::new(rect.left() + 1.0, y2)],
-            Stroke::new(t.min(3.0), HAZARD_YELLOW),
-        );
-        painter.line_segment(
-            [Pos2::new(rect.right() - 1.0, y), Pos2::new(rect.right() - 1.0, y2)],
-            Stroke::new(t.min(3.0), HAZARD_YELLOW),
-        );
-        y += pitch;
+    let pitch = 10.0_f32;
+    let stripe_w = 5.0_f32;
+    let strips = [
+        Rect::from_min_max(rect.left_top(), Pos2::new(rect.right(), rect.top() + t)),
+        Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - t), rect.right_bottom()),
+        Rect::from_min_max(Pos2::new(rect.left(), rect.top() + t), Pos2::new(rect.left() + t, rect.bottom() - t)),
+        Rect::from_min_max(Pos2::new(rect.right() - t, rect.top() + t), Pos2::new(rect.right(), rect.bottom() - t)),
+    ];
+    // Global constant `c = x + y` defines parallel 45-degree stripes (`y = -x + c`).
+    let c_min = ((rect.left() + rect.top() - pitch) / pitch).floor() * pitch;
+    let c_max = rect.right() + rect.bottom() + pitch;
+    for strip in strips {
+        let cp = painter.with_clip_rect(strip);
+        cp.rect_filled(strip, CornerRadius::ZERO, BG_VOID);
+        let top = strip.top();
+        let bot = strip.bottom();
+        let mut c = c_min;
+        while c <= c_max {
+            let quad = vec![
+                Pos2::new(c - top, top),
+                Pos2::new(c + stripe_w - top, top),
+                Pos2::new(c + stripe_w - bot, bot),
+                Pos2::new(c - bot, bot),
+            ];
+            cp.add(egui::Shape::convex_polygon(quad, HAZARD_YELLOW, Stroke::NONE));
+            c += pitch;
+        }
     }
+    // Crisp 1 px hairline frame encapsulating the hazard band.
+    painter.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.0_f32, BG_VOID), StrokeKind::Inside);
 }
 
 /// Two-step NASA Appendix F hazard-guarded button with `CMD` vs `CONF` status pills.
@@ -636,7 +657,7 @@ pub fn draw_hazard_guarded_control(
 
     let frame_resp = egui::Frame::NONE
         .fill(BG_PANEL)
-        .inner_margin(egui::Margin::symmetric(6, 4))
+        .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
@@ -681,7 +702,7 @@ pub fn draw_hazard_guarded_control(
                 );
             }
         });
-    paint_hazard_tape_border(ui.painter(), frame_resp.response.rect, 2.5);
+    paint_hazard_tape_border(ui.painter(), frame_resp.response.rect, 5.0);
     confirmed
 }
 
@@ -1252,5 +1273,92 @@ mod tests {
         assert_eq!(ring.get(3), 14.0);
         assert_eq!(ring.min_max(), (11.0, 14.0));
         assert_eq!(ring.trend_dir(0.2), 1);
+    }
+
+    #[test]
+    fn hazard_tape_border_renders_true_45_degree_alternating_black_yellow_stripes() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(160.0, 64.0))),
+            ..Default::default()
+        };
+        let target = Rect::from_min_size(Pos2::ZERO, Vec2::new(160.0, 64.0));
+        let full = ctx.run(raw, |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            p.rect_filled(target, CornerRadius::ZERO, BG_PANEL);
+            paint_hazard_tape_border(&p, target, 6.0);
+        });
+        let prims = ctx.tessellate(full.shapes, 1.0);
+        let (w, h) = (160usize, 64usize);
+        let mut fb = vec![[0u8; 3]; w * h];
+        for prim in &prims {
+            let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive else { continue };
+            let clip = prim.clip_rect;
+            let cx0 = clip.min.x.floor().max(0.0) as i32;
+            let cy0 = clip.min.y.floor().max(0.0) as i32;
+            let cx1 = clip.max.x.ceil().min(w as f32) as i32;
+            let cy1 = clip.max.y.ceil().min(h as f32) as i32;
+            for tri in mesh.indices.chunks_exact(3) {
+                let (v0, v1, v2) = (
+                    &mesh.vertices[tri[0] as usize],
+                    &mesh.vertices[tri[1] as usize],
+                    &mesh.vertices[tri[2] as usize],
+                );
+                let (x0, y0) = (v0.pos.x, v0.pos.y);
+                let (x1, y1) = (v1.pos.x, v1.pos.y);
+                let (x2, y2) = (v2.pos.x, v2.pos.y);
+                let area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+                if area.abs() < 1e-6 { continue; }
+                let inv = 1.0 / area;
+                let bx0 = x0.min(x1).min(x2).floor().max(cx0 as f32) as i32;
+                let by0 = y0.min(y1).min(y2).floor().max(cy0 as f32) as i32;
+                let bx1 = x0.max(x1).max(x2).ceil().min(cx1 as f32) as i32;
+                let by1 = y0.max(y1).max(y2).ceil().min(cy1 as f32) as i32;
+                for py in by0..by1 {
+                    let fy = py as f32 + 0.5;
+                    for px in bx0..bx1 {
+                        let fx = px as f32 + 0.5;
+                        let w0 = ((x1 - fx) * (y2 - fy) - (x2 - fx) * (y1 - fy)) * inv;
+                        let w1 = ((x2 - fx) * (y0 - fy) - (x0 - fx) * (y2 - fy)) * inv;
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                            let alpha = v0.color.a() as f32 * w0
+                                + v1.color.a() as f32 * w1
+                                + v2.color.a() as f32 * w2;
+                            if alpha > 128.0 {
+                                let r = (v0.color.r() as f32 * w0 + v1.color.r() as f32 * w1 + v2.color.r() as f32 * w2).round() as u8;
+                                let g = (v0.color.g() as f32 * w0 + v1.color.g() as f32 * w1 + v2.color.g() as f32 * w2).round() as u8;
+                                let b = (v0.color.b() as f32 * w0 + v1.color.b() as f32 * w1 + v2.color.b() as f32 * w2).round() as u8;
+                                fb[py as usize * w + px as usize] = [r, g, b];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let is_yellow = |x: usize, y: usize| -> bool {
+            let c = fb[y * w + x];
+            c[0] > 180 && c[1] > 140 && c[2] < 100
+        };
+        let is_dark = |x: usize, y: usize| -> bool {
+            let c = fb[y * w + x];
+            c[0] < 30 && c[1] < 30 && c[2] < 35
+        };
+        // All 4 borders must contain both yellow and matte black pixels.
+        let top = (1..159).any(|x| is_yellow(x, 3)) && (1..159).any(|x| is_dark(x, 3));
+        let bot = (1..159).any(|x| is_yellow(x, 60)) && (1..159).any(|x| is_dark(x, 60));
+        let left = (6..58).any(|y| is_yellow(3, y)) && (6..58).any(|y| is_dark(3, y));
+        let right = (6..58).any(|y| is_yellow(156, y)) && (6..58).any(|y| is_dark(156, y));
+        assert!(top && bot && left && right, "borders missing black/yellow: t={top} b={bot} l={left} r={right}");
+        // Interior must have zero yellow bleed.
+        for y in 12..52 {
+            for x in 12..148 {
+                assert!(!is_yellow(x, y), "yellow bleed into interior at ({x},{y})");
+            }
+        }
+        // 45-degree polarity check on top strip: moving (x+2, y-2) stays along stripe; (x+5, y) flips.
+        let sample_x = (20..120).find(|&x| is_yellow(x, 4) && !is_yellow(x - 1, 4)).expect("stripe rising edge");
+        assert!(is_yellow(sample_x + 2, 2), "expected 45-deg stripe continuity at ({},2)", sample_x + 2);
+        assert!(!is_yellow(sample_x + 5, 4), "expected alternating black stripe 5 px right of ({sample_x},4)");
     }
 }

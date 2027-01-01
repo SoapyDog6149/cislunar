@@ -15,45 +15,44 @@ use sim::systems::{
 
 use crate::flight::LiveFlightSession;
 
-const TEXT_HI: Color32 = Color32::from_rgb(232, 234, 236);
-const TEXT_MID: Color32 = Color32::from_rgb(174, 178, 184);
-const TEXT_DIM: Color32 = Color32::from_rgb(122, 126, 132);
-const ACCENT_ICE: Color32 = Color32::from_rgb(156, 200, 232);
-const ACCENT_OK: Color32 = Color32::from_rgb(120, 204, 142);
-const ACCENT_WARN: Color32 = Color32::from_rgb(230, 174, 78);
-const ACCENT_ERR: Color32 = Color32::from_rgb(218, 92, 84);
+const TEXT_HI: Color32 = crate::theme::LABEL_WHITE;
+const TEXT_MID: Color32 = crate::theme::TEXT_SECONDARY;
+const TEXT_DIM: Color32 = crate::theme::DIM_NEUTRAL;
+const ACCENT_ICE: Color32 = crate::theme::ACT_CYAN;
+const ACCENT_OK: Color32 = crate::theme::NOM_GREEN;
+const ACCENT_WARN: Color32 = crate::theme::CAUT_AMBER;
+const ACCENT_ERR: Color32 = crate::theme::WARN_RED;
 
-fn ztheme_body(opacity: f32) -> Color32 {
-    let a = (opacity.clamp(0.55, 0.96) * 255.0).round() as u8;
-    Color32::from_rgba_unmultiplied(0x20, 0x22, 0x1F, a)
+fn ztheme_body(_opacity: f32) -> Color32 {
+    crate::theme::BG_VOID
 }
 
-fn ztheme_header(opacity: f32) -> Color32 {
-    let a = ((opacity + 0.04).clamp(0.65, 0.98) * 255.0).round() as u8;
-    Color32::from_rgba_unmultiplied(0x2B, 0x2D, 0x2A, a)
+fn ztheme_header(_opacity: f32) -> Color32 {
+    crate::theme::BG_HEADER
 }
 
 fn ztheme_border() -> Color32 {
-    Color32::from_rgb(0x4A, 0x4E, 0x54)
+    crate::theme::BORDER_HAIRLINE
 }
 
 fn ztheme_border_hi() -> Color32 {
-    Color32::from_rgb(0x6E, 0x73, 0x7B)
+    crate::theme::BORDER_STRONG
 }
 
-fn mini_btn(ui: &mut Ui, label: &str, active: bool, w: f32, h: f32, opacity: f32) -> egui::Response {
+fn mini_btn(ui: &mut Ui, label: &str, active: bool, w: f32, h: f32, _opacity: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
-    let a = (opacity.clamp(0.55, 0.98) * 252.0).round() as u8;
     let bg = if resp.is_pointer_button_down_on() {
-        Color32::from_rgba_unmultiplied(0x1C, 0x1E, 0x1D, 250)
+        crate::theme::BG_PANEL
     } else if active {
-        Color32::from_rgba_unmultiplied(0x2E, 0x53, 0x6B, a)
+        crate::theme::ACT_CYAN.gamma_multiply(0.22)
     } else if resp.hovered() {
-        Color32::from_rgba_unmultiplied(0x4C, 0x50, 0x56, a)
+        crate::theme::BG_CONTROL_HOVER
     } else {
-        Color32::from_rgba_unmultiplied(0x3B, 0x3E, 0x42, a)
+        crate::theme::BG_CONTROL
     };
     let border = if resp.is_pointer_button_down_on() || active {
+        crate::theme::ACT_CYAN
+    } else if resp.hovered() {
         ztheme_border_hi()
     } else {
         ztheme_border()
@@ -1659,7 +1658,7 @@ pub fn draw_component_inspector(
                             ui.add_space(3.0);
                             let fi_resp = Frame::NONE
                                 .fill(crate::theme::BG_PANEL)
-                                .inner_margin(Margin::symmetric(5, 4))
+                                .inner_margin(Margin::symmetric(8, 6))
                                 .show(ui, |ui| {
                                     let drawer_lbl = if *fault_open {
                                         "v FAULT INJ [TEST BENCH]"
@@ -1699,7 +1698,7 @@ pub fn draw_component_inspector(
                                         });
                                     }
                                 });
-                            crate::synoptics::paint_hazard_tape_border(ui.painter(), fi_resp.response.rect, 2.0);
+                            crate::synoptics::paint_hazard_tape_border(ui.painter(), fi_resp.response.rect, 5.0);
                         });
                 });
         });

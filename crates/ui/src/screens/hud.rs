@@ -518,7 +518,33 @@ pub fn show(
         } else {
             (flight.sim.state_mass_kg().max(100.0), 4_000.0, 345.0)
         };
-        let _ = crate::map_view::paint_map_overlay(
+        let sky = sim::ephemeris::lunar_sky(live_jd_utc);
+        let craft_lbl = flight
+            .craft_package
+            .as_ref()
+            .map(|p| p.manifest.display_name.to_ascii_uppercase())
+            .unwrap_or_else(|| "VEHICLE".to_owned());
+        let (dsn_sta, dsn_live, usable_prop_kg, earth_dir) = if let Some(sys) = flight.sim.vehicle_systems() {
+            let sta = if sys.comms.dsn.active_station_id.is_empty() {
+                "DSN"
+            } else {
+                sys.comms.dsn.active_station_id.as_str()
+            };
+            let live = !sys.comms.earth_occulted && sys.comms.dsn.link_margin_db > -20.0;
+            let prop = sys.propulsion.lox.liquid_kg + sys.propulsion.lch4.liquid_kg;
+            (sta, live, prop, Some(sys.comms.earth_dir_mci))
+        } else {
+            ("DSN", false, 150.0, Some(sky.earth_dir))
+        };
+        let env = crate::map_view::MapEnvContext {
+            craft_label: &craft_lbl,
+            earth_dir_mci: earth_dir,
+            sun_dir_mci: Some(sky.sun_dir),
+            dsn_station: dsn_sta,
+            dsn_link_live: dsn_live,
+            usable_prop_kg,
+        };
+        let _ = crate::map_view::paint_map_overlay_ex(
             ui,
             rect,
             &map_basis,
@@ -532,6 +558,7 @@ pub fn show(
             thrust_n,
             isp_s,
             &mut hud.map_view,
+            &env,
         );
     } else if hud.cockpit.active {
         flight.hide_exterior_mesh = true;
@@ -828,6 +855,48 @@ pub fn show(
         draw_rolling_altimeter(ctx, rect, scenario, flight, hud, opacity);
         draw_top_right_tools(ctx, rect, hud, opacity);
         crate::hmi_panels::draw_master_alert_bar_and_drawer(ctx, rect, flight, &mut hud.hmi, opacity);
+        // Handle one-shot C&W alert jump-to-node focus requests before laying out floating windows
+        if let Some((dom, node_id)) = hud.hmi.cross_probe.focus_request.take() {
+            match dom {
+                sim::schematics::SchematicDomain::Prop => {
+                    hud.win_prop_cryo = true;
+                    hud.col_prop_cryo = false;
+                    hud.hmi.prop_vp.auto_fitted = false;
+                }
+                sim::schematics::SchematicDomain::Elec => {
+                    hud.win_eps_power = true;
+                    hud.col_eps_power = false;
+                    hud.hmi.elec_vp.auto_fitted = false;
+                }
+                sim::schematics::SchematicDomain::Bus => {
+                    hud.win_avionics_schematic = true;
+                    hud.col_avionics_schematic = false;
+                    hud.hmi.bus_vp.auto_fitted = false;
+                }
+                sim::schematics::SchematicDomain::Comm => {
+                    hud.win_comms_sys = true;
+                    hud.col_comms_sys = false;
+                    hud.hmi.comm_vp.auto_fitted = false;
+                }
+            }
+            if let (Some(pkg), Some(sys)) = (flight.craft_package.as_ref(), flight.sim.vehicle_systems()) {
+                hud.hmi.schematics_cache.ensure_loaded(pkg, sys);
+                if let (Some(sch), Some(binds)) = (
+                    hud.hmi.schematics_cache.schematics.as_ref(),
+                    hud.hmi.schematics_cache.bindings(dom),
+                ) {
+                    let diag = sch.diagram(dom);
+                    if let Some(idx) = diag.find_node_idx(&node_id) {
+                        let hw_tgt = binds.nodes.get(idx).and_then(|b| b.hw_target);
+                        hud.hmi.cross_probe.select_node(diag, idx, hw_tgt);
+                    }
+                }
+            }
+        }
+        // Mirror clicked hardpoint-linked schematic node into Component Inspector once
+        if let Some(hp_id) = hud.hmi.cross_probe.selected_hardpoint_id.take() {
+            hud.selected_component_id = Some(hp_id);
+        }
         if hud.map_view.active {
             crate::map_view::draw_map_controls_bar(
                 ctx,
@@ -839,11 +908,17 @@ pub fn show(
                 live_jd_utc,
                 opacity,
             );
-            if crate::map_view::draw_maneuver_node_editor(
+            let usable_prop = flight
+                .sim
+                .vehicle_systems()
+                .map(|s| s.propulsion.lox.liquid_kg + s.propulsion.lch4.liquid_kg)
+                .unwrap_or(150.0);
+            if crate::map_view::draw_maneuver_node_editor_ex(
                 ctx,
                 rect,
                 &mut hud.map_view,
                 live_telem.t_s,
+                usable_prop,
                 opacity,
             ) {
                 flight.control.rcah_enabled = true;
@@ -869,15 +944,15 @@ pub fn show(
             let mut av_pos = saved_win_pos(
                 live_settings,
                 "avionics_schematic",
-                Pos2::new(rect.left() + 298.0, rect.top() + 292.0),
-                [740.0, 460.0],
+                Pos2::new((rect.center().x - 384.0).max(rect.left() + 368.0), rect.top() + 294.0),
+                [768.0, 460.0],
                 rect,
             );
             if hud.hmi.cw_drawer_open {
                 let min_y = if hud.hmi.cw_drawer_bottom_y > rect.top() + 120.0 {
                     hud.hmi.cw_drawer_bottom_y + 6.0
                 } else {
-                    rect.top() + 292.0
+                    rect.top() + 294.0
                 };
                 av_pos.y = av_pos.y.max(min_y);
             }
@@ -889,6 +964,9 @@ pub fn show(
                 &mut hud.col_avionics_schematic,
                 av_pos,
                 &mut hud.avionics_schematic,
+                &mut hud.hmi,
+                live_telem.t_s,
+                hud.replay.active,
                 opacity,
             );
             let mut av_dirty = false;
@@ -898,7 +976,7 @@ pub fn show(
                 hud.win_avionics_schematic,
                 hud.col_avionics_schematic,
                 av_rect,
-                [740.0, 410.0],
+                [768.0, 460.0],
                 rect,
                 &mut av_dirty,
             );
@@ -2848,10 +2926,11 @@ fn draw_control_input_bars(
     ctx: &egui::Context,
     screen: Rect,
     flight: &LiveFlightSession,
-    opacity: f32,
+    _opacity: f32,
 ) {
-    let w = 132.0_f32;
-    let h = 54.0_f32;
+    let w = 174.0_f32;
+    let h = 58.0_f32;
+    let ppp = ctx.pixels_per_point().max(1.0);
     let pos = Pos2::new(screen.left() + 10.0, (screen.bottom() - h - 8.0).max(screen.top() + 80.0));
     let cmd = flight.control.attitude_cmd;
     let omega = flight.effective_omega_body();
@@ -2866,43 +2945,66 @@ fn draw_control_input_bars(
         .interactable(false)
         .show(ctx, |ui| {
             Frame::new()
-                .fill(ztheme_body(opacity))
-                .stroke(Stroke::new(1.0_f32, ztheme_border()))
-                .corner_radius(CornerRadius::same(1))
-                .inner_margin(Margin::symmetric(5, 4))
+                .fill(crate::theme::BG_VOID)
+                .stroke(Stroke::new(1.0_f32, crate::theme::BORDER_HAIRLINE))
+                .corner_radius(crate::theme::RADIUS)
+                .inner_margin(Margin::symmetric(6, 4))
                 .show(ui, |ui| {
-                    ui.set_width(w - 10.0);
-                    ui.spacing_mut().item_spacing.y = 2.5;
+                    ui.set_width(w - 12.0);
+                    ui.spacing_mut().item_spacing.y = 3.0;
                     for (lbl, val) in vals {
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
                             ui.label(
                                 egui::RichText::new(format!("{lbl:<5}"))
                                     .font(FontId::monospace(8.5))
-                                    .color(TEXT_DIM),
+                                    .color(crate::theme::TEXT_SECONDARY),
                             );
-                            let (bar_r, _) = ui.allocate_exact_size(Vec2::new(78.0, 9.0), Sense::hover());
+                            let (bar_r, _) = ui.allocate_exact_size(Vec2::new(80.0, 10.0), Sense::hover());
                             let p = ui.painter();
-                            p.rect_filled(bar_r, CornerRadius::same(1), ztheme_recessed(opacity));
-                            let mid_x = bar_r.center().x;
+                            let br = crate::schematics::snap_rect(bar_r, ppp);
+                            p.rect_filled(br, CornerRadius::ZERO, crate::theme::BG_PANEL);
+                            p.rect_stroke(br, CornerRadius::ZERO, Stroke::new(1.0_f32, crate::theme::BORDER_HAIRLINE), StrokeKind::Inside);
+                            let mid_x = crate::schematics::snap(br.center().x, ppp);
+                            let db_off = br.width() * 0.05; // +/-10% deadband ticks around center
+                            for dx in [-db_off, db_off] {
+                                let tx = crate::schematics::snap(mid_x + dx, ppp);
+                                p.line_segment(
+                                    [Pos2::new(tx, br.top() + 1.0), Pos2::new(tx, br.bottom() - 1.0)],
+                                    Stroke::new(1.0_f32, crate::theme::BORDER_STRONG),
+                                );
+                            }
                             p.line_segment(
-                                [Pos2::new(mid_x, bar_r.top() + 1.0), Pos2::new(mid_x, bar_r.bottom() - 1.0)],
-                                Stroke::new(1.0_f32, ztheme_border_hi()),
+                                [Pos2::new(mid_x, br.top() + 1.0), Pos2::new(mid_x, br.bottom() - 1.0)],
+                                Stroke::new(1.0_f32, crate::theme::TEXT_SECONDARY),
                             );
                             let v = val.clamp(-1.0, 1.0);
                             if v.abs() > 0.01 {
-                                let x0 = mid_x.min(mid_x + v * (bar_r.width() * 0.48));
-                                let x1 = mid_x.max(mid_x + v * (bar_r.width() * 0.48));
+                                let x0 = mid_x.min(mid_x + v * (br.width() * 0.46));
+                                let x1 = mid_x.max(mid_x + v * (br.width() * 0.46));
+                                let fill_col = if v.abs() <= 0.10 {
+                                    crate::theme::DIM_NEUTRAL
+                                } else {
+                                    crate::theme::ACT_CYAN
+                                };
                                 p.rect_filled(
-                                    Rect::from_min_max(Pos2::new(x0, bar_r.top() + 1.5), Pos2::new(x1, bar_r.bottom() - 1.5)),
+                                    Rect::from_min_max(Pos2::new(x0, br.top() + 2.0), Pos2::new(x1, br.bottom() - 2.0)),
                                     CornerRadius::ZERO,
-                                    NAV_ORANGE,
+                                    fill_col,
                                 );
                             }
-                            let needle_x = mid_x + v * (bar_r.width() * 0.46);
+                            let needle_x = crate::schematics::snap(mid_x + v * (br.width() * 0.46), ppp);
                             p.line_segment(
-                                [Pos2::new(needle_x, bar_r.top()), Pos2::new(needle_x, bar_r.bottom())],
-                                Stroke::new(1.5_f32, Color32::WHITE),
+                                [Pos2::new(needle_x, br.top()), Pos2::new(needle_x, br.bottom())],
+                                Stroke::new(1.5_f32, crate::theme::LABEL_WHITE),
                             );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("{v:+.2}"))
+                                        .font(FontId::monospace(8.5))
+                                        .color(if v.abs() <= 0.10 { crate::theme::TEXT_SECONDARY } else { crate::theme::LABEL_WHITE }),
+                                );
+                            });
                         });
                     }
                 });
@@ -3436,6 +3538,35 @@ fn draw_floating_windows(
             kv_row(ui, "Long. Asc. Node", &format!("{:.2}°", elems.lan_deg), TEXT_MID);
             kv_row(ui, "Arg. Periapsis", &format!("{:.2}°", elems.arg_pe_deg), TEXT_MID);
             kv_row(ui, "True Anomaly", &format!("{:.2}°", elems.true_anomaly_deg), TEXT_MID);
+            ui.add_space(2.0);
+            crate::synoptics::draw_isa101_bar(
+                ui,
+                "PERIAPSIS",
+                Some(elems.periapsis_alt_m / 1_000.0),
+                1,
+                "km",
+                -50.0,
+                300.0,
+                15.0,
+                250.0,
+                0.0,
+                300.0,
+                0,
+            );
+            crate::synoptics::draw_isa101_bar(
+                ui,
+                "ECCENTRICITY",
+                Some(elems.eccentricity),
+                3,
+                "",
+                0.0,
+                1.0,
+                0.0,
+                0.25,
+                0.0,
+                0.85,
+                0,
+            );
         },
     );
     persist_win(
@@ -3453,13 +3584,13 @@ fn draw_floating_windows(
     let sys_w = 208.0_f32;
     let sys_right_x = (screen.right() - sys_w - 10.0).max(screen.left() + 10.0);
 
-    // 9. Propellant & Cryo (Phase 14a PROP synoptic + preserved VENT/CHILL/SETTLE controls)
-    let prop_w = 276.0_f32;
+    // 9. Propellant & Cryo (Phase 14a.3 parametric PROP P&ID + preserved VENT/CHILL/SETTLE controls)
+    let prop_w = if hud.hmi.prop_vp.expanded { 720.0_f32 } else { 352.0_f32 };
     let pc_pos = saved_win_pos(
         live_settings,
         "prop_cryo",
         Pos2::new(screen.left() + 8.0, screen.top() + 38.0),
-        [prop_w, 420.0],
+        [prop_w, 480.0],
         screen,
     );
     let pc_rect = ztheme_window(
@@ -3473,7 +3604,7 @@ fn draw_floating_windows(
         screen,
         opacity,
         |ui| {
-            crate::hmi_panels::draw_prop_synoptic_pid(ui, flight, &hud.hmi);
+            crate::hmi_panels::draw_prop_synoptic_pid(ui, flight, &mut hud.hmi, telem.t_s, hud.replay.active);
             let Some(sys) = flight.sim.vehicle_systems_mut() else {
                 return;
             };
@@ -3553,13 +3684,13 @@ fn draw_floating_windows(
         &mut layout_dirty,
     );
 
-    // 10. EPS / Power (Phase 14a ELEC synoptic + preserved PDU breaker controls)
-    let eps_w = 276.0_f32;
+    // 10. EPS / Power (Phase 14a.3 parametric IEEE 315 SLD + preserved PDU breaker controls)
+    let eps_w = if hud.hmi.elec_vp.expanded { 720.0_f32 } else { 352.0_f32 };
     let eps_pos = saved_win_pos(
         live_settings,
         "eps_power",
         Pos2::new((screen.right() - eps_w - 12.0).max(screen.left() + 8.0), screen.top() + 44.0),
-        [eps_w, 340.0],
+        [eps_w, 420.0],
         screen,
     );
     let eps_rect = ztheme_window(
@@ -3573,7 +3704,7 @@ fn draw_floating_windows(
         screen,
         opacity,
         |ui| {
-            crate::hmi_panels::draw_elec_synoptic_sld(ui, flight, &mut hud.hmi, telem.t_s);
+            crate::hmi_panels::draw_elec_synoptic_sld(ui, flight, &mut hud.hmi, telem.t_s, hud.replay.active);
             let Some(sys) = flight.sim.vehicle_systems_mut() else {
                 return;
             };
@@ -3728,14 +3859,14 @@ fn draw_floating_windows(
         &mut layout_dirty,
     );
 
-    // 12. Comms & Systems (Phase 14a COMM synoptic + preserved Fault Test drawer)
-    let cm_w = 276.0_f32;
+    // 12. Comms & Systems (Phase 14a.3 parametric COMM RF block + 45-deg hazard-walled Fault Test drawer)
+    let cm_w = if hud.hmi.comm_vp.expanded { 720.0_f32 } else { 352.0_f32 };
     let cm_default_x = (screen.right() - cm_w - 12.0).max(screen.left() + 290.0);
     let cm_pos = saved_win_pos(
         live_settings,
         "comms_sys",
         Pos2::new(cm_default_x, screen.top() + 44.0),
-        [cm_w, 380.0],
+        [cm_w, 400.0],
         screen,
     );
     let cm_rect = ztheme_window(
@@ -3749,69 +3880,83 @@ fn draw_floating_windows(
         screen,
         opacity,
         |ui| {
-            crate::hmi_panels::draw_comms_synoptic(ui, flight, &hud.hmi);
+            crate::hmi_panels::draw_comms_synoptic(ui, flight, &mut hud.hmi, telem.t_s, hud.replay.active);
             let Some(sys) = flight.sim.vehicle_systems_mut() else {
                 return;
             };
-            ui.separator();
-            let drawer_lbl = if hud.comms_fault_drawer_open {
-                "v FAULT INJ [TEST BENCH]"
-            } else {
-                "> FAULT INJ [TEST BENCH]"
-            };
-            if ui
-                .button(egui::RichText::new(drawer_lbl).font(FontId::monospace(8.8)).color(TEXT_MID))
-                .clicked()
-            {
-                hud.comms_fault_drawer_open = !hud.comms_fault_drawer_open;
-            }
-            if hud.comms_fault_drawer_open {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    if ztheme_btn(ui, "RCS Q0", false, 60.0, 16.0, opacity).clicked() {
-                        sys.inject_fault(sim::systems::FaultCommand::RcsQuadStuckOpen(0));
+            ui.add_space(3.0);
+            let fi_resp = Frame::NONE
+                .fill(crate::theme::BG_PANEL)
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    let drawer_lbl = if hud.comms_fault_drawer_open {
+                        "v FAULT INJ [TEST BENCH]"
+                    } else {
+                        "> FAULT INJ [TEST BENCH]"
+                    };
+                    if ui
+                        .add(
+                            egui::Label::new(
+                                egui::RichText::new(drawer_lbl)
+                                    .font(FontId::monospace(8.8))
+                                    .color(crate::theme::HAZARD_YELLOW),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .clicked()
+                    {
+                        hud.comms_fault_drawer_open = !hud.comms_fault_drawer_open;
                     }
-                    if ztheme_btn(ui, "Leak Q1", false, 60.0, 16.0, opacity).clicked() {
-                        sys.inject_fault(sim::systems::FaultCommand::LatchValveLeak(1));
-                    }
-                    if ztheme_btn(ui, "BatDrop", false, 62.0, 16.0, opacity).clicked() {
-                        sys.inject_fault(sim::systems::FaultCommand::BatteryStringDrop);
+                    if hud.comms_fault_drawer_open {
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            if ztheme_btn(ui, "RCS Q0", false, 64.0, 16.0, opacity).clicked() {
+                                sys.inject_fault(sim::systems::FaultCommand::RcsQuadStuckOpen(0));
+                            }
+                            if ztheme_btn(ui, "Leak Q1", false, 64.0, 16.0, opacity).clicked() {
+                                sys.inject_fault(sim::systems::FaultCommand::LatchValveLeak(1));
+                            }
+                            if ztheme_btn(ui, "BatDrop", false, 68.0, 16.0, opacity).clicked() {
+                                sys.inject_fault(sim::systems::FaultCommand::BatteryStringDrop);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            if ztheme_btn(ui, "RadDmg", false, 64.0, 16.0, opacity).clicked() {
+                                sys.inject_fault(sim::systems::FaultCommand::RadiatorDamage(0.45));
+                            }
+                            if ztheme_btn(ui, "PRV LOX", false, 64.0, 16.0, opacity).clicked() {
+                                sys.inject_fault(sim::systems::FaultCommand::StuckPrvOpen(sim::systems::ResourceId::Lox));
+                            }
+                            if ztheme_btn(ui, "HGA Jam", false, 68.0, 16.0, opacity).clicked() {
+                                sys.inject_fault(sim::systems::FaultCommand::HgaGimbalJam);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            if ztheme_btn(ui, "FCC SEU", false, 64.0, 16.0, opacity).clicked() {
+                                sys.inject_fault(sim::systems::FaultCommand::FccSeu);
+                            }
+                            if ztheme_btn(ui, "PipeLk", false, 64.0, 16.0, opacity).clicked() {
+                                sys.inject_fault(sim::systems::FaultCommand::PlumbingSegmentLeak(2));
+                            }
+                            if ztheme_btn(ui, "Microm", false, 68.0, 16.0, opacity).clicked() {
+                                sys.inject_fault(sim::systems::FaultCommand::MicrometeoroidHit);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            if ztheme_btn(ui, "TRN Out", false, 64.0, 16.0, opacity).clicked() {
+                                sys.inject_fault(sim::systems::FaultCommand::SensorDropout(sim::systems::SensorKind::AltimeterTrn));
+                            }
+                            if ztheme_btn(ui, "Clear All", false, 135.0, 16.0, opacity).clicked() {
+                                sys.inject_fault(sim::systems::FaultCommand::ClearAll);
+                            }
+                        });
                     }
                 });
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    if ztheme_btn(ui, "RadDmg", false, 60.0, 16.0, opacity).clicked() {
-                        sys.inject_fault(sim::systems::FaultCommand::RadiatorDamage(0.45));
-                    }
-                    if ztheme_btn(ui, "PRV LOX", false, 60.0, 16.0, opacity).clicked() {
-                        sys.inject_fault(sim::systems::FaultCommand::StuckPrvOpen(sim::systems::ResourceId::Lox));
-                    }
-                    if ztheme_btn(ui, "HGA Jam", false, 62.0, 16.0, opacity).clicked() {
-                        sys.inject_fault(sim::systems::FaultCommand::HgaGimbalJam);
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    if ztheme_btn(ui, "FCC SEU", false, 60.0, 16.0, opacity).clicked() {
-                        sys.inject_fault(sim::systems::FaultCommand::FccSeu);
-                    }
-                    if ztheme_btn(ui, "PipeLk", false, 60.0, 16.0, opacity).clicked() {
-                        sys.inject_fault(sim::systems::FaultCommand::PlumbingSegmentLeak(2));
-                    }
-                    if ztheme_btn(ui, "Microm", false, 62.0, 16.0, opacity).clicked() {
-                        sys.inject_fault(sim::systems::FaultCommand::MicrometeoroidHit);
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    if ztheme_btn(ui, "TRN Out", false, 60.0, 16.0, opacity).clicked() {
-                        sys.inject_fault(sim::systems::FaultCommand::SensorDropout(sim::systems::SensorKind::AltimeterTrn));
-                    }
-                    if ztheme_btn(ui, "Clear All", false, 125.0, 16.0, opacity).clicked() {
-                        sys.inject_fault(sim::systems::FaultCommand::ClearAll);
-                    }
-                });
-            }
+            crate::synoptics::paint_hazard_tape_border(ui.painter(), fi_resp.response.rect, 5.0);
         },
     );
     persist_win(

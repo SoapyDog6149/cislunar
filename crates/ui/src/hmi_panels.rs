@@ -7,18 +7,22 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, Sense, Stroke, StrokeKind,
     Ui, Vec2,
 };
+use sim::schematics::SchematicDomain;
 use sim::systems::ThermalNodeId;
 
 use crate::flight::LiveFlightSession;
+use crate::schematics::{
+    apply_schematic_control, draw_schematic_canvas, CrossProbeState, SchematicViewportState,
+    SchematicsCache,
+};
 use crate::synoptics::{
-    draw_hazard_guarded_control, draw_isa101_bar, draw_sparkline, draw_tabular_row, format_or_xx,
-    paint_alert_glyph, paint_dashed_line, paint_valve_symbol, sharp_button, AlertLevel,
-    AlertStateMachine, HazardGuardBank, PhaseInhibit, TelemetryTrends,
+    draw_hazard_guarded_control, draw_isa101_bar, draw_sparkline, draw_tabular_row,
+    paint_alert_glyph, sharp_button, AlertLevel, AlertStateMachine, HazardGuardBank, PhaseInhibit,
+    TelemetryTrends,
 };
 use crate::theme::{
-    body_bg, header_bg, panel_bg, ACT_CYAN, BG_PANEL, BG_VOID, BORDER_HAIRLINE, BORDER_STRONG,
-    CAUT_AMBER, DIM_NEUTRAL, INHIB_MAGENTA, LABEL_WHITE, NOM_GREEN, RADIUS, TEXT_SECONDARY,
-    WARN_RED, XX_AMBER,
+    ACT_CYAN, BG_PANEL, BG_VOID, BORDER_HAIRLINE, CAUT_AMBER, DIM_NEUTRAL, INHIB_MAGENTA,
+    LABEL_WHITE, NOM_GREEN, RADIUS, TEXT_SECONDARY, WARN_RED, XX_AMBER,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,7 +33,7 @@ pub enum CwDrawerTab {
     Proc,
 }
 
-/// Persistent UI-only state for Phase 14a C&W drawer, trends, and hazard guards.
+/// Persistent UI-only state for Phase 14a C&W drawer, trends, hazard guards, and parametric schematics.
 #[derive(Clone, Debug)]
 pub struct HmiHudState {
     pub alerts: AlertStateMachine,
@@ -38,7 +42,14 @@ pub struct HmiHudState {
     pub cw_drawer_open: bool,
     pub cw_drawer_bottom_y: f32,
     pub cw_tab: CwDrawerTab,
+    pub cw_emer_canc: bool,
     pub proc_manual_done: [bool; 5],
+    pub schematics_cache: SchematicsCache,
+    pub cross_probe: CrossProbeState,
+    pub prop_vp: SchematicViewportState,
+    pub elec_vp: SchematicViewportState,
+    pub bus_vp: SchematicViewportState,
+    pub comm_vp: SchematicViewportState,
 }
 
 impl Default for HmiHudState {
@@ -50,8 +61,36 @@ impl Default for HmiHudState {
             cw_drawer_open: false,
             cw_drawer_bottom_y: 0.0,
             cw_tab: CwDrawerTab::Alerts,
+            cw_emer_canc: false,
             proc_manual_done: [false; 5],
+            schematics_cache: SchematicsCache::default(),
+            cross_probe: CrossProbeState::default(),
+            prop_vp: SchematicViewportState::default(),
+            elec_vp: SchematicViewportState::default(),
+            bus_vp: SchematicViewportState::default(),
+            comm_vp: SchematicViewportState::default(),
         }
+    }
+}
+
+/// Map a C&W alert ID to its primary schematic domain and target node ID for one-click jump/frame.
+pub fn alert_focus_target(id: &str, action_subsys: &str) -> (SchematicDomain, &'static str) {
+    match id {
+        "rail_12v_act_drop" => (SchematicDomain::Elec, "rail_12v_act"),
+        "rail_pgood_loss" => (SchematicDomain::Elec, "bus_28v"),
+        "sspc_i2t_trip" => match action_subsys {
+            "SSPC_TVC" => (SchematicDomain::Elec, "sspc_tvc"),
+            "SSPC_RCS" => (SchematicDomain::Elec, "sspc_rcs"),
+            "SSPC_RF" => (SchematicDomain::Elec, "sspc_rf"),
+            _ => (SchematicDomain::Elec, "bus_28v"),
+        },
+        "bms_cold_soak" | "bms_plating" => (SchematicDomain::Elec, "bms_pack"),
+        "lox_ull_low" => (SchematicDomain::Prop, "lox_main"),
+        "vr900_thrt_hi" => (SchematicDomain::Prop, "vr900_engine"),
+        "i2c_sda_stuck" => (SchematicDomain::Bus, "i2c_housekeeping"),
+        "rf_link_loss" => (SchematicDomain::Comm, "dsn_station"),
+        "safe_mode_latch" => (SchematicDomain::Bus, "fcc_a"),
+        _ => (SchematicDomain::Bus, "fcc_a"),
     }
 }
 
@@ -435,16 +474,36 @@ pub fn draw_master_alert_bar_and_drawer(
                             if sharp_button(ui, "PROC", hmi.cw_tab == CwDrawerTab::Proc, NOM_GREEN, 54.0, 16.0).clicked() {
                                 hmi.cw_tab = CwDrawerTab::Proc;
                             }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let has_hidden = hmi.alerts.suppressed_count() > 0 || hmi.cw_emer_canc;
+                                if sharp_button(ui, "RCL", has_hidden, ACT_CYAN, 34.0, 16.0).clicked() {
+                                    hmi.alerts.recall_suppressed();
+                                    hmi.cw_emer_canc = false;
+                                }
+                                if sharp_button(ui, "EMER CANC", hmi.cw_emer_canc, CAUT_AMBER, 68.0, 16.0).clicked() {
+                                    hmi.cw_emer_canc = !hmi.cw_emer_canc;
+                                }
+                            });
                         });
                         ui.add_space(3.0);
 
                         match hmi.cw_tab {
                             CwDrawerTab::Alerts => {
                                 let mut suppress_id: Option<&'static str> = None;
-                                let mut shown = 0;
+                                let mut jump_req: Option<(SchematicDomain, &'static str)> = None;
+                                let mut total_visible = 0usize;
+                                let mut shown = 0usize;
                                 let text_bright = AlertStateMachine::text_flash_bright(now_s);
                                 for e in hmi.alerts.active_slice() {
                                     if !e.active || e.inhibited || e.suppressed {
+                                        continue;
+                                    }
+                                    if hmi.cw_emer_canc && e.level == AlertLevel::Caut {
+                                        continue;
+                                    }
+                                    total_visible += 1;
+                                    if shown >= 4 {
                                         continue;
                                     }
                                     shown += 1;
@@ -456,12 +515,21 @@ pub fn draw_master_alert_bar_and_drawer(
                                             let (bar_r, _) = ui.allocate_exact_size(Vec2::new(3.0, 13.0), Sense::hover());
                                             ui.painter().rect_filled(bar_r, CornerRadius::ZERO, col);
                                         }
-                                        ui.label(
-                                            egui::RichText::new(format!("[{}] {} : {}", e.level.code(), e.subsystem, e.title))
-                                                .font(FontId::monospace(9.5))
-                                                .strong()
-                                                .color(col),
+                                        let lbl_resp = ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!("[{}] {} : {}", e.level.code(), e.subsystem, e.title))
+                                                    .font(FontId::monospace(9.5))
+                                                    .strong()
+                                                    .color(col),
+                                            )
+                                            .sense(Sense::click()),
                                         );
+                                        if lbl_resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if lbl_resp.clicked() {
+                                            jump_req = Some(alert_focus_target(e.id, e.action_subsys));
+                                        }
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             if sharp_button(ui, "SUPP", false, DIM_NEUTRAL, 38.0, 14.0).clicked() {
                                                 suppress_id = Some(e.id);
@@ -478,14 +546,30 @@ pub fn draw_master_alert_bar_and_drawer(
                                             .color(act_col),
                                     );
                                 }
+                                if total_visible > 4 {
+                                    let rem = total_visible - 4;
+                                    ui.label(
+                                        egui::RichText::new(format!("   +{rem} MORE"))
+                                            .font(FontId::monospace(9.0))
+                                            .color(CAUT_AMBER),
+                                    );
+                                }
+                                if let Some((dom, nid)) = jump_req {
+                                    hmi.cross_probe.focus_request = Some((dom, nid.to_owned()));
+                                }
                                 if let Some(id) = suppress_id {
                                     hmi.alerts.toggle_suppress(id);
                                 }
-                                if shown == 0 {
+                                if total_visible == 0 {
+                                    let empty_msg = if hmi.cw_emer_canc {
+                                        "NO WARN (CAUT CANC - PRESS RCL)"
+                                    } else {
+                                        "NO ACTIVE ALERTS"
+                                    };
                                     ui.label(
-                                        egui::RichText::new("NO ACTIVE ALERTS")
+                                        egui::RichText::new(empty_msg)
                                             .font(FontId::monospace(9.0))
-                                            .color(DIM_NEUTRAL),
+                                            .color(if hmi.cw_emer_canc { CAUT_AMBER } else { DIM_NEUTRAL }),
                                     );
                                 }
                             }
@@ -568,8 +652,90 @@ pub fn draw_master_alert_bar_and_drawer(
     hmi.cw_drawer_bottom_y = area_resp.response.rect.bottom();
 }
 
-/// Custom vector P&ID inside the existing prop_cryo window.
-pub fn draw_prop_synoptic_pid(ui: &mut Ui, flight: &LiveFlightSession, hmi: &HmiHudState) {
+/// Load/cache the craft schematic and render one interactive domain viewport,
+/// applying any reload or guarded-control command back to `flight.sim`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_domain_canvas(
+    ui: &mut Ui,
+    flight: &mut LiveFlightSession,
+    hmi: &mut HmiHudState,
+    domain: SchematicDomain,
+    height: f32,
+    now_s: f64,
+    is_replay: bool,
+    show_layer_chips: bool,
+) {
+    let mut reload_req = false;
+    let mut pending_ctrl = None;
+    let throttle = flight.effective_throttle();
+    if let (Some(pkg), Some(sys)) = (flight.craft_package.as_ref(), flight.sim.vehicle_systems()) {
+        hmi.schematics_cache.ensure_loaded(pkg, sys);
+        if let (Some(sch), Some(bindings)) = (
+            hmi.schematics_cache.schematics.as_ref(),
+            hmi.schematics_cache.bindings(domain),
+        ) {
+            let vp = match domain {
+                SchematicDomain::Prop => &mut hmi.prop_vp,
+                SchematicDomain::Elec => &mut hmi.elec_vp,
+                SchematicDomain::Bus => &mut hmi.bus_vp,
+                SchematicDomain::Comm => &mut hmi.comm_vp,
+            };
+            let res = draw_schematic_canvas(
+                ui,
+                domain,
+                sch,
+                bindings,
+                sys,
+                vp,
+                &mut hmi.cross_probe,
+                height,
+                throttle,
+                now_s,
+                is_replay,
+                show_layer_chips,
+            );
+            reload_req = res.reload_requested;
+            pending_ctrl = res.pending_control;
+        } else if let Some(err) = hmi.schematics_cache.last_error.as_deref() {
+            ui.label(
+                egui::RichText::new(format!("SCHEMATIC ERR: {err}"))
+                    .font(FontId::monospace(8.5))
+                    .color(XX_AMBER),
+            );
+        }
+    } else {
+        draw_tabular_row(ui, "SCHEMATIC", None, "", "", "NO DATA", XX_AMBER);
+    }
+
+    if reload_req {
+        if let (Some(pkg), Some(sys)) = (flight.craft_package.as_ref(), flight.sim.vehicle_systems()) {
+            hmi.schematics_cache.reload(pkg, sys);
+        }
+    }
+    if pending_ctrl.is_some() {
+        if let Some(sys_mut) = flight.sim.vehicle_systems_mut() {
+            let res = crate::schematics::SchematicCanvasResult {
+                reload_requested: false,
+                pending_control: pending_ctrl,
+            };
+            apply_schematic_control(&res, sys_mut);
+        }
+    }
+}
+
+/// Parametric ISA-5.1 / ISO 14617 P&ID inside the existing `prop_cryo` window.
+pub fn draw_prop_synoptic_pid(
+    ui: &mut Ui,
+    flight: &mut LiveFlightSession,
+    hmi: &mut HmiHudState,
+    now_s: f64,
+    is_replay: bool,
+) {
+    let w = ui.available_width().max(220.0);
+    let canvas_h = if hmi.prop_vp.expanded { 384.0 } else { 208.0 };
+    let show_layers = hmi.prop_vp.expanded;
+    draw_domain_canvas(ui, flight, hmi, SchematicDomain::Prop, canvas_h, now_s, is_replay, show_layers);
+
     let Some(sys) = flight.sim.vehicle_systems() else {
         draw_tabular_row(ui, "PROP SYS", None, "", "", "NO DATA", XX_AMBER);
         return;
@@ -579,147 +745,10 @@ pub fn draw_prop_synoptic_pid(ui: &mut Ui, flight: &LiveFlightSession, hmi: &Hmi
     let s4 = &sys.stage4_telem;
     let throat_t_val = sys.thermal.temp_k(ThermalNodeId::Vr900Chamber);
     let throat_t = if throat_t_val.is_finite() && throat_t_val > 1.0 { Some(throat_t_val) } else { None };
-    let lox_frac = p.lox.fill_fraction().clamp(0.0, 1.0) as f32;
-    let lch4_frac = p.lch4.fill_fraction().clamp(0.0, 1.0) as f32;
-
-    // 1. Custom egui::Painter vector P&ID (hex-core stacked LOX/LCH4 + side-lobe GHe COPVs + VR900 + valves)
-    let w = ui.available_width().max(220.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 114.0), Sense::hover());
-    let ptr = ui.painter();
-    ptr.rect_filled(rect, RADIUS, BG_VOID);
-    ptr.rect_stroke(rect, RADIUS, Stroke::new(1.0_f32, BORDER_HAIRLINE), StrokeKind::Inside);
-
-    let cx = rect.center().x;
-    // Left side-lobe COPV (PORT) & Right side-lobe COPV (STBD)
-    let copv_l = Rect::from_center_size(Pos2::new(rect.left() + 28.0, rect.top() + 36.0), Vec2::new(40.0, 34.0));
-    let copv_r = Rect::from_center_size(Pos2::new(rect.right() - 28.0, rect.top() + 36.0), Vec2::new(40.0, 34.0));
-    for (cr, tag) in [(copv_l, "HE-P"), (copv_r, "HE-S")] {
-        ptr.rect_filled(cr, CornerRadius::same(3), BG_PANEL);
-        ptr.rect_stroke(cr, CornerRadius::same(3), Stroke::new(1.0_f32, BORDER_STRONG), StrokeKind::Inside);
-        ptr.text(Pos2::new(cr.center().x, cr.top() + 9.0), Align2::CENTER_CENTER, tag, FontId::monospace(8.0), ACT_CYAN);
-        ptr.text(
-            Pos2::new(cr.center().x, cr.bottom() - 10.0),
-            Align2::CENTER_CENTER,
-            format!("{:.0}b", s4.copv_pressure_bar),
-            FontId::monospace(8.5),
-            LABEL_WHITE,
-        );
-    }
-
-    // Hex-core stacked LOX (upper) & LCH4 (lower) tanks with chamfered hex outline & liquid fill
-    let lox_r = Rect::from_center_size(Pos2::new(cx, rect.top() + 22.0), Vec2::new(82.0, 26.0));
-    let ch4_r = Rect::from_center_size(Pos2::new(cx, rect.top() + 56.0), Vec2::new(82.0, 26.0));
-    for (tr, frac, lbl, p_bar, fill_col) in [
-        (lox_r, lox_frac, "LOX", p.lox.pressure_bar, Color32::from_rgb(0x1B, 0x3A, 0x52)),
-        (ch4_r, lch4_frac, "LCH4", p.lch4.pressure_bar, Color32::from_rgb(0x22, 0x3B, 0x38)),
-    ] {
-        ptr.rect_filled(tr, CornerRadius::same(2), BG_PANEL);
-        let fill_h = (tr.height() - 2.0) * frac;
-        if fill_h > 0.5 {
-            let fy = tr.bottom() - 1.0 - fill_h;
-            ptr.rect_filled(
-                Rect::from_min_max(Pos2::new(tr.left() + 1.0, fy), Pos2::new(tr.right() - 1.0, tr.bottom() - 1.0)),
-                CornerRadius::ZERO,
-                fill_col,
-            );
-            ptr.line_segment([Pos2::new(tr.left() + 1.0, fy), Pos2::new(tr.right() - 1.0, fy)], Stroke::new(1.0, ACT_CYAN));
-        }
-        ptr.rect_stroke(tr, CornerRadius::same(2), Stroke::new(1.0_f32, BORDER_STRONG), StrokeKind::Inside);
-        ptr.text(
-            tr.center(),
-            Align2::CENTER_CENTER,
-            format!("{lbl} {:.0}% {p_bar:.1}b", frac * 100.0),
-            FontId::monospace(8.5),
-            LABEL_WHITE,
-        );
-    }
-
-    // Orthogonal pressurant manifold (HE-P & HE-S -> REG bowtie -> LOX & LCH4 ullage)
-    let reg_open = p.pressurization.regulator_valve.is_passing();
-    let reg_col = if reg_open { NOM_GREEN } else { DIM_NEUTRAL };
-    let reg_x = lox_r.left() - 20.0;
-    let reg_y = rect.top() + 36.0;
-    let reg_pos = Pos2::new(reg_x, reg_y);
-    ptr.line_segment([copv_l.right_center(), reg_pos], Stroke::new(1.2_f32, ACT_CYAN));
-    // Orthogonal split to LOX and LCH4 ullage ports
-    ptr.line_segment([reg_pos, Pos2::new(reg_x, lox_r.center().y)], Stroke::new(1.2_f32, reg_col));
-    ptr.line_segment([Pos2::new(reg_x, lox_r.center().y), Pos2::new(lox_r.left(), lox_r.center().y)], Stroke::new(1.2_f32, reg_col));
-    ptr.line_segment([reg_pos, Pos2::new(reg_x, ch4_r.center().y)], Stroke::new(1.2_f32, reg_col));
-    ptr.line_segment([Pos2::new(reg_x, ch4_r.center().y), Pos2::new(ch4_r.left(), ch4_r.center().y)], Stroke::new(1.2_f32, reg_col));
-    paint_valve_symbol(ptr, reg_pos, 8.5, reg_open, false);
-
-    // Right side: HE-S tie manifold into LOX/LCH4 + chilldown RTD indicator
-    let r_bus_x = lox_r.right() + 14.0;
-    ptr.line_segment([copv_r.left_center(), Pos2::new(r_bus_x, copv_r.center().y)], Stroke::new(1.1_f32, ACT_CYAN));
-    ptr.line_segment([Pos2::new(r_bus_x, lox_r.center().y), Pos2::new(r_bus_x, ch4_r.center().y)], Stroke::new(1.1_f32, ACT_CYAN));
-    ptr.line_segment([Pos2::new(r_bus_x, lox_r.center().y), Pos2::new(lox_r.right(), lox_r.center().y)], Stroke::new(1.1_f32, ACT_CYAN));
-    ptr.line_segment([Pos2::new(r_bus_x, ch4_r.center().y), Pos2::new(ch4_r.right(), ch4_r.center().y)], Stroke::new(1.1_f32, ACT_CYAN));
-    let rtd_ok = s4.feedline_temp_k <= p.feedline_chilled_threshold_k;
-    let rtd_col = if rtd_ok { NOM_GREEN } else { CAUT_AMBER };
-    ptr.circle_filled(Pos2::new(r_bus_x, ch4_r.bottom() + 6.0), 3.0, rtd_col);
-    ptr.text(
-        Pos2::new(r_bus_x + 6.0, ch4_r.bottom() + 6.0),
-        Align2::LEFT_CENTER,
-        format!("RTD {:.0}K", s4.feedline_temp_k),
-        FontId::monospace(7.8),
-        rtd_col,
-    );
-
-    // VR900 engine feed valve (CMD vs SW) + convergent-divergent nozzle cone + thermal ring bar
-    let v_feed_open = sys
-        .hardware
-        .valves
-        .valve_cmd_open
-        .first()
-        .map(|&v| v > 0.5)
-        .unwrap_or(reg_open);
-    let v_mismatch = sys.hardware.valves.valve_mismatch_active.iter().any(|&m| m);
-    let valve_pos = Pos2::new(cx, ch4_r.bottom() + 11.0);
-    let noz_top_y = ch4_r.bottom() + 20.0;
-    let noz_bot_y = rect.bottom() - 6.0;
-    ptr.line_segment([ch4_r.center_bottom(), Pos2::new(cx, noz_top_y)], Stroke::new(1.3_f32, if v_feed_open { NOM_GREEN } else { DIM_NEUTRAL }));
-    paint_valve_symbol(ptr, valve_pos, 8.5, v_feed_open, v_mismatch);
-
-    let th_col = match throat_t {
-        Some(t) if t > 1450.0 => WARN_RED,
-        Some(t) if t > 1100.0 => CAUT_AMBER,
-        Some(_) => LABEL_WHITE,
-        None => XX_AMBER,
-    };
-    // Nozzle polygon
-    let noz_pts = vec![
-        Pos2::new(cx - 5.0, noz_top_y),
-        Pos2::new(cx + 5.0, noz_top_y),
-        Pos2::new(cx + 12.0, noz_bot_y),
-        Pos2::new(cx - 12.0, noz_bot_y),
-    ];
-    ptr.add(egui::Shape::convex_polygon(noz_pts, BG_PANEL, Stroke::new(1.2, th_col)));
-    // Thermal ring bar right of nozzle
-    let ring_r = Rect::from_min_size(Pos2::new(cx + 18.0, noz_top_y + 3.0), Vec2::new(42.0, 5.0));
-    ptr.rect_filled(ring_r, CornerRadius::ZERO, BG_PANEL);
-    let t_frac = throat_t.map(|t| ((t - 200.0) / 1400.0).clamp(0.0, 1.0) as f32).unwrap_or(0.0);
-    ptr.rect_filled(Rect::from_min_size(ring_r.min, Vec2::new(ring_r.width() * t_frac, ring_r.height())), CornerRadius::ZERO, th_col);
-    ptr.rect_stroke(ring_r, CornerRadius::ZERO, Stroke::new(0.8, BORDER_HAIRLINE), StrokeKind::Inside);
-
-    let (th_str, _) = format_or_xx(throat_t, 0);
-    ptr.text(
-        Pos2::new(cx + 18.0, rect.bottom() - 8.0),
-        Align2::LEFT_CENTER,
-        format!("VR900 {th_str} K"),
-        FontId::monospace(8.0),
-        th_col,
-    );
-    ptr.text(
-        Pos2::new(rect.left() + 6.0, rect.bottom() - 8.0),
-        Align2::LEFT_CENTER,
-        format!("w1 {:.2} rad/s", sys.mass_ledger.slosh_omega_rad_s),
-        FontId::monospace(8.0),
-        TEXT_SECONDARY,
-    );
 
     ui.add_space(4.0);
 
-    // 2. ISA-101 Operating-Range Bars + Stage 4j COPV / Negative-JT / Chilldown / VR900 registers
+    // ISA-101 Operating-Range Bars + Stage 4j COPV / Negative-JT / Chilldown / VR900 registers (all in K)
     draw_isa101_bar(
         ui,
         "LOX ULL P",
@@ -778,15 +807,6 @@ pub fn draw_prop_synoptic_pid(ui: &mut Ui, flight: &LiveFlightSession, hmi: &Hmi
         draw_tabular_row(ui, "REG JT T", Some(jt_s), "K", "NEG-JT", if s4.copv_reg_outlet_temp_k > s4.copv_temp_k { "WARM" } else { "NOM" }, ACT_CYAN);
         draw_tabular_row(ui, "HE REM", Some(he_s), "kg", ">0.5", if s4.copv_he_mass_kg > 0.5 { "NOM" } else { "CAUT" }, if s4.copv_he_mass_kg > 0.5 { NOM_GREEN } else { CAUT_AMBER });
     }
-    draw_tabular_row(
-        ui,
-        "VALVE CMD/SW",
-        Some(if v_feed_open { "OPEN" } else { "CLSD" }),
-        "",
-        "SW MATCH",
-        if v_mismatch { "MISMATCH" } else { "CONF" },
-        if v_mismatch { CAUT_AMBER } else { NOM_GREEN },
-    );
 
     ui.add_space(3.0);
     draw_sparkline(
@@ -826,13 +846,19 @@ pub fn draw_prop_synoptic_pid(ui: &mut Ui, flight: &LiveFlightSession, hmi: &Hmi
     );
 }
 
-/// Single-line vector diagram + Stage 4j BMS cold-soak / PLTG CNT + hazard-guarded override inside eps_power.
+/// Parametric IEEE 315 vertical SLD + Stage 4j BMS cold-soak / PLTG CNT + hazard-guarded override inside `eps_power`.
 pub fn draw_elec_synoptic_sld(
     ui: &mut Ui,
     flight: &mut LiveFlightSession,
     hmi: &mut HmiHudState,
     now_s: f64,
+    is_replay: bool,
 ) {
+    let w = ui.available_width().max(220.0);
+    let canvas_h = if hmi.elec_vp.expanded { 384.0 } else { 214.0 };
+    let show_layers = hmi.elec_vp.expanded;
+    draw_domain_canvas(ui, flight, hmi, SchematicDomain::Elec, canvas_h, now_s, is_replay, show_layers);
+
     let Some(sys) = flight.sim.vehicle_systems() else {
         draw_tabular_row(ui, "EPS SYS", None, "", "", "NO DATA", XX_AMBER);
         return;
@@ -849,106 +875,6 @@ pub fn draw_elec_synoptic_sld(
     let bus_v = batt.bus_voltage_v;
     let soc_pct = batt.soc * 100.0;
     let sel_cnt = hw.power.sel_event_count;
-
-    // 1. Single-line vector diagram: 3 solar arrays -> MPPT -> Main Bus -> BMS & DC-DC Rails
-    let w = ui.available_width().max(220.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 92.0), Sense::hover());
-    let ptr = ui.painter();
-    ptr.rect_filled(rect, RADIUS, BG_VOID);
-    ptr.rect_stroke(rect, RADIUS, Stroke::new(1.0_f32, BORDER_HAIRLINE), StrokeKind::Inside);
-
-    // 3 Solar Arrays across top
-    let sa_labels = ["SA-TOP +20", "SA-VNT-P", "SA-VNT-S"];
-    let bus_y = rect.top() + 44.0;
-    ptr.line_segment(
-        [Pos2::new(rect.left() + 14.0, bus_y), Pos2::new(rect.right() - 14.0, bus_y)],
-        Stroke::new(2.0_f32, if bus_v >= 24.0 { NOM_GREEN } else { WARN_RED }),
-    );
-    ptr.text(
-        Pos2::new(rect.left() + 16.0, bus_y - 8.0),
-        Align2::LEFT_CENTER,
-        format!("28V BUS {bus_v:.1} VDC"),
-        FontId::monospace(8.5),
-        LABEL_WHITE,
-    );
-
-    for (idx, lbl) in sa_labels.iter().enumerate() {
-        let sx = rect.left() + 42.0 + idx as f32 * ((w - 84.0) / 2.0);
-        let sr = Rect::from_center_size(Pos2::new(sx, rect.top() + 16.0), Vec2::new(62.0, 18.0));
-        let byp = hw.power.pv_bypass_active_mask.get(idx).copied().unwrap_or(0);
-        let p_w = hw.power.pv_power_w.get(idx).copied().unwrap_or(gen_w / 3.0);
-        ptr.rect_filled(sr, RADIUS, BG_PANEL);
-        ptr.rect_stroke(sr, RADIUS, Stroke::new(1.0_f32, if byp != 0 { CAUT_AMBER } else { BORDER_STRONG }), StrokeKind::Inside);
-        ptr.text(sr.center(), Align2::CENTER_CENTER, format!("{lbl} {:.0}W", p_w), FontId::monospace(7.8), LABEL_WHITE);
-        let p_top = Pos2::new(sx, sr.bottom());
-        let p_bus = Pos2::new(sx, bus_y);
-        if p_w > 1.0 {
-            ptr.line_segment([p_top, p_bus], Stroke::new(1.2_f32, NOM_GREEN));
-            ptr.circle_filled(p_bus, 2.5, NOM_GREEN);
-        } else {
-            paint_dashed_line(ptr, p_top, p_bus, Stroke::new(1.0_f32, DIM_NEUTRAL), 3.0, 3.0);
-        }
-    }
-
-    // Bottom row: Li-ion BMS + DC-DC rails (28V/12V/3.3V) with amber XX on unpowered rails
-    let bms_r = Rect::from_min_size(Pos2::new(rect.left() + 8.0, bus_y + 12.0), Vec2::new(92.0, 28.0));
-    ptr.line_segment([Pos2::new(bms_r.center().x, bus_y), Pos2::new(bms_r.center().x, bms_r.top())], Stroke::new(1.2_f32, ACT_CYAN));
-    ptr.circle_filled(Pos2::new(bms_r.center().x, bus_y), 2.5, ACT_CYAN);
-    ptr.rect_filled(bms_r, RADIUS, BG_PANEL);
-    ptr.rect_stroke(
-        bms_r,
-        RADIUS,
-        Stroke::new(1.0_f32, if cold_inhib || pltg_cnt > 0 { CAUT_AMBER } else { BORDER_STRONG }),
-        StrokeKind::Inside,
-    );
-    ptr.text(
-        Pos2::new(bms_r.center().x, bms_r.top() + 9.0),
-        Align2::CENTER_CENTER,
-        format!("BMS SOC {soc_pct:.0}%"),
-        FontId::monospace(8.5),
-        LABEL_WHITE,
-    );
-    ptr.text(
-        Pos2::new(bms_r.center().x, bms_r.bottom() - 8.0),
-        Align2::CENTER_CENTER,
-        if cold_inhib { "COLD INHIB" } else if ovrd_active { "OVRD ACTV" } else { "CHG NOM" },
-        FontId::monospace(8.0),
-        if cold_inhib { CAUT_AMBER } else if ovrd_active { INHIB_MAGENTA } else { NOM_GREEN },
-    );
-
-    // DC-DC rail drops (12V, 5V, 3.3V, +15V) with amber XX + dashed drop when unpowered
-    let n_rails = hw.power.rail_ids.len().min(4);
-    let rail_avail = (rect.right() - 8.0 - (bms_r.right() + 6.0)).max(110.0);
-    let rail_gap = 4.0_f32;
-    let rail_w = ((rail_avail - rail_gap * (n_rails.saturating_sub(1) as f32)) / n_rails.max(1) as f32).clamp(28.0, 38.0);
-    for i in 0..n_rails {
-        let rx = bms_r.right() + 6.0 + i as f32 * (rail_w + rail_gap);
-        let rr = Rect::from_min_size(Pos2::new(rx, bus_y + 12.0), Vec2::new(rail_w, 28.0));
-        let pgood = hw.power.rail_pgood[i];
-        let v_out = hw.power.rail_v_out[i];
-        if pgood {
-            ptr.line_segment([Pos2::new(rr.center().x, bus_y), Pos2::new(rr.center().x, rr.top())], Stroke::new(1.2_f32, NOM_GREEN));
-            ptr.circle_filled(Pos2::new(rr.center().x, bus_y), 2.5, NOM_GREEN);
-        } else {
-            paint_dashed_line(ptr, Pos2::new(rr.center().x, bus_y), Pos2::new(rr.center().x, rr.top()), Stroke::new(1.1_f32, XX_AMBER), 3.0, 2.5);
-        }
-        ptr.rect_filled(rr, RADIUS, BG_PANEL);
-        ptr.rect_stroke(rr, RADIUS, Stroke::new(1.0_f32, if pgood { BORDER_HAIRLINE } else { XX_AMBER }), StrokeKind::Inside);
-        ptr.text(
-            Pos2::new(rr.center().x, rr.top() + 9.0),
-            Align2::CENTER_CENTER,
-            format!("{:.0}V", hw.power.rail_v_out_nom[i]),
-            FontId::monospace(8.0),
-            TEXT_SECONDARY,
-        );
-        ptr.text(
-            Pos2::new(rr.center().x, rr.bottom() - 8.0),
-            Align2::CENTER_CENTER,
-            if pgood { format!("{v_out:.1}") } else { "XX".to_owned() },
-            FontId::monospace(8.5),
-            if pgood { LABEL_WHITE } else { XX_AMBER },
-        );
-    }
 
     ui.add_space(4.0);
     draw_isa101_bar(ui, "BUS V", Some(bus_v), 2, "VDC", 20.0, 32.0, 25.5, 29.8, 22.5, 31.0, hmi.trends.bus_v.trend_dir(0.05));
@@ -1039,8 +965,19 @@ pub fn draw_elec_synoptic_sld(
     draw_sparkline(ui, "BMS SOC (30s)", "%", &hmi.trends.soc_pct, ACT_CYAN, Some(30.0), Some(15.0), w, 24.0);
 }
 
-/// Quiet-dark COMM synoptic inside the existing comms_sys window.
-pub fn draw_comms_synoptic(ui: &mut Ui, flight: &LiveFlightSession, hmi: &HmiHudState) {
+/// Parametric RF link-block diagram inside the existing `comms_sys` window.
+pub fn draw_comms_synoptic(
+    ui: &mut Ui,
+    flight: &mut LiveFlightSession,
+    hmi: &mut HmiHudState,
+    now_s: f64,
+    is_replay: bool,
+) {
+    let w = ui.available_width().max(210.0);
+    let canvas_h = if hmi.comm_vp.expanded { 248.0 } else { 148.0 };
+    let show_layers = hmi.comm_vp.expanded;
+    draw_domain_canvas(ui, flight, hmi, SchematicDomain::Comm, canvas_h, now_s, is_replay, show_layers);
+
     let Some(sys) = flight.sim.vehicle_systems() else {
         draw_tabular_row(ui, "RF SYS", None, "", "", "NO DATA", XX_AMBER);
         return;
@@ -1048,97 +985,7 @@ pub fn draw_comms_synoptic(ui: &mut Ui, flight: &LiveFlightSession, hmi: &HmiHud
     let dsn = &sys.comms.dsn;
     let s4 = &sys.stage4_telem;
     let link_live = !sys.comms.earth_occulted && dsn.link_margin_db > -20.0;
-    let hga_active = !sys.comms.hga_body_masked && !sys.comms.hga_gimbal_limited;
-    let w = ui.available_width().max(210.0);
 
-    // 1. Quiet-dark vector RF link schematic (TX/RX -> HGA dish + 4x LGA omni -> DSN dish)
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 76.0), Sense::hover());
-    let ptr = ui.painter();
-    ptr.rect_filled(rect, RADIUS, BG_VOID);
-    ptr.rect_stroke(rect, RADIUS, Stroke::new(1.0_f32, BORDER_HAIRLINE), StrokeKind::Inside);
-
-    // Left: spacecraft RF TX/RX block
-    let tx_r = Rect::from_min_size(Pos2::new(rect.left() + 8.0, rect.center().y - 16.0), Vec2::new(42.0, 32.0));
-    ptr.rect_filled(tx_r, RADIUS, BG_PANEL);
-    ptr.rect_stroke(tx_r, RADIUS, Stroke::new(1.0_f32, BORDER_STRONG), StrokeKind::Inside);
-    ptr.text(Pos2::new(tx_r.center().x, tx_r.top() + 10.0), Align2::CENTER_CENTER, "RF", FontId::monospace(8.5), ACT_CYAN);
-    ptr.text(Pos2::new(tx_r.center().x, tx_r.bottom() - 9.0), Align2::CENTER_CENTER, "TX/RX", FontId::monospace(7.8), LABEL_WHITE);
-
-    // Mid-left: HGA dish (upper) & 4x LGA omni (lower)
-    let ant_x = tx_r.right() + 26.0;
-    let hga_y = rect.top() + 22.0;
-    let lga_y = rect.bottom() - 20.0;
-    let split_x = tx_r.right() + 10.0;
-    let hga_col = if link_live && hga_active { NOM_GREEN } else { DIM_NEUTRAL };
-    let lga_col = if link_live && !hga_active { NOM_GREEN } else if link_live { ACT_CYAN } else { DIM_NEUTRAL };
-
-    // Orthogonal routing from TX/RX to HGA & LGA
-    ptr.line_segment([tx_r.right_center(), Pos2::new(split_x, tx_r.center().y)], Stroke::new(1.2_f32, ACT_CYAN));
-    ptr.line_segment([Pos2::new(split_x, hga_y), Pos2::new(split_x, lga_y)], Stroke::new(1.1_f32, BORDER_STRONG));
-    if hga_active {
-        ptr.line_segment([Pos2::new(split_x, hga_y), Pos2::new(ant_x, hga_y)], Stroke::new(1.3_f32, hga_col));
-    } else {
-        paint_dashed_line(ptr, Pos2::new(split_x, hga_y), Pos2::new(ant_x, hga_y), Stroke::new(1.0_f32, DIM_NEUTRAL), 3.0, 2.5);
-    }
-    ptr.line_segment([Pos2::new(split_x, lga_y), Pos2::new(ant_x, lga_y)], Stroke::new(1.2_f32, lga_col));
-
-    // HGA parabolic dish symbol
-    let dish_pts = [
-        Pos2::new(ant_x + 2.0, hga_y - 10.0),
-        Pos2::new(ant_x + 7.0, hga_y - 5.0),
-        Pos2::new(ant_x + 8.0, hga_y),
-        Pos2::new(ant_x + 7.0, hga_y + 5.0),
-        Pos2::new(ant_x + 2.0, hga_y + 10.0),
-    ];
-    for seg in dish_pts.windows(2) {
-        ptr.line_segment([seg[0], seg[1]], Stroke::new(1.5_f32, hga_col));
-    }
-    ptr.line_segment([Pos2::new(ant_x + 8.0, hga_y), Pos2::new(ant_x + 14.0, hga_y)], Stroke::new(1.1_f32, hga_col));
-    ptr.circle_filled(Pos2::new(ant_x + 14.0, hga_y), 2.0, hga_col);
-    ptr.text(Pos2::new(ant_x + 19.0, hga_y - 7.0), Align2::LEFT_CENTER, "HGA", FontId::monospace(8.0), hga_col);
-
-    // 4x LGA omni stubs
-    for k in 0..4 {
-        let lx = ant_x + 3.0 + k as f32 * 5.0;
-        ptr.line_segment([Pos2::new(lx, lga_y + 5.0), Pos2::new(lx, lga_y - 5.0)], Stroke::new(1.1_f32, lga_col));
-        ptr.circle_filled(Pos2::new(lx, lga_y - 5.0), 1.4, lga_col);
-    }
-    ptr.text(Pos2::new(ant_x + 24.0, lga_y), Align2::LEFT_CENTER, "4xLGA", FontId::monospace(7.8), lga_col);
-
-    // Right: DSN ground station block + dish
-    let dsn_r = Rect::from_min_size(Pos2::new(rect.right() - 56.0, rect.center().y - 18.0), Vec2::new(48.0, 36.0));
-    ptr.rect_filled(dsn_r, RADIUS, BG_PANEL);
-    ptr.rect_stroke(dsn_r, RADIUS, Stroke::new(1.0_f32, if link_live { NOM_GREEN } else { XX_AMBER }), StrokeKind::Inside);
-    let sta_lbl = if dsn.active_station_id.is_empty() { "DSN" } else { dsn.active_station_id.as_str() };
-    ptr.text(Pos2::new(dsn_r.center().x, dsn_r.top() + 10.0), Align2::CENTER_CENTER, sta_lbl, FontId::monospace(8.2), LABEL_WHITE);
-    ptr.text(
-        Pos2::new(dsn_r.center().x, dsn_r.bottom() - 9.0),
-        Align2::CENTER_CENTER,
-        if link_live { "LOCK" } else { "LOS" },
-        FontId::monospace(8.0),
-        if link_live { NOM_GREEN } else { XX_AMBER },
-    );
-
-    // Propagation beam from active antenna to DSN
-    let beam_src = Pos2::new(ant_x + 44.0, if hga_active { hga_y } else { lga_y });
-    let beam_dst = Pos2::new(dsn_r.left() - 2.0, dsn_r.center().y);
-    let beam_mid_x = (beam_src.x + beam_dst.x) * 0.5;
-    if link_live {
-        ptr.line_segment([beam_src, Pos2::new(beam_mid_x, beam_src.y)], Stroke::new(1.2_f32, ACT_CYAN));
-        ptr.line_segment([Pos2::new(beam_mid_x, beam_src.y), Pos2::new(beam_mid_x, beam_dst.y)], Stroke::new(1.2_f32, ACT_CYAN));
-        ptr.line_segment([Pos2::new(beam_mid_x, beam_dst.y), beam_dst], Stroke::new(1.2_f32, ACT_CYAN));
-    } else {
-        paint_dashed_line(ptr, beam_src, Pos2::new(beam_mid_x, beam_src.y), Stroke::new(1.1_f32, XX_AMBER), 3.0, 2.5);
-        paint_dashed_line(ptr, Pos2::new(beam_mid_x, beam_src.y), Pos2::new(beam_mid_x, beam_dst.y), Stroke::new(1.1_f32, XX_AMBER), 3.0, 2.5);
-        paint_dashed_line(ptr, Pos2::new(beam_mid_x, beam_dst.y), beam_dst, Stroke::new(1.1_f32, XX_AMBER), 3.0, 2.5);
-    }
-    ptr.text(
-        Pos2::new(beam_mid_x, rect.top() + 10.0),
-        Align2::CENTER_CENTER,
-        format!("{} RHCP", sys.comms.band.short_code()),
-        FontId::monospace(7.8),
-        ACT_CYAN,
-    );
     ui.add_space(4.0);
 
     draw_isa101_bar(

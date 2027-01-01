@@ -14,6 +14,7 @@ pub mod cockpit;
 pub mod map_view;
 pub mod mock;
 pub mod replay_ui;
+pub mod schematics;
 pub mod screens;
 pub mod sensor_feed;
 pub mod hmi_panels;

@@ -1,0 +1,37 @@
+schema_version = 1
+
+[meta]
+craft_id = "nova_c_yocto"
+rev = "14A3-A"
+title = "Nova-C Yocto ARM64 Schematics"
+inherit = "nova_c"
+
+[bus]
+title = "NOVA-C YOCTO AVIONICS & BUS SCHEMATIC"
+canvas_size = [860.0, 440.0]
+
+[[bus.nodes]]
+id = "fcc_a"
+label = "YOCTO-ARM64"
+symbol = "fcc_host"
+grid_pos = [254.0, 24.0]
+size = [156.0, 56.0]
+bind = "bus.fcc.a"
+layer = "DATA"
+hardpoint_id = "fcc_avionics"
+
+[[bus.nodes]]
+id = "tsn_yocto_fswd"
+label = "TSN FSWD 100M"
+symbol = "bus_trunk"
+grid_pos = [24.0, 254.0]
+size = [812.0, 11.0]
+bind = "bus.bus.tsn_yocto_fswd"
+layer = "DATA"
+
+[[bus.edges]]
+id = "e_fcca_tsn"
+from = "fcc_a:south@0.08"
+to = "tsn_yocto_fswd:north@0.28"
+line_class = "data_tsn"
+layer = "DATA"
