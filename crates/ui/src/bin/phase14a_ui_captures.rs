@@ -384,6 +384,10 @@ fn main() {
                 .step(0.005, &sim::systems::hardware::HardwareStepInput::default());
         }
     }
+    // Force DESCENT INHIB banner: AGL in (0.5, 2500) and descending.
+    flight.sim.last_telem.alt_agl_m = 1200.0;
+    flight.sim.last_telem.hat_m = 1200.0;
+    flight.sim.last_telem.v_vert_mps = -25.0;
     flight.render_current_frame_now();
 
     // ── 02 Multi-fault Master C&W / ELEC / PROP view ──
@@ -395,11 +399,33 @@ fn main() {
         hud_state.win_avionics_schematic = true;
         hud_state.hmi.cw_drawer_open = true;
         hud_state.hmi.cw_tab = ui::hmi_panels::CwDrawerTab::Alerts;
-        // Seed alerts immediately for deterministic capture.
+        // Non-overlapping defaults at 1536×864 logical.
+        live_settings.windows.insert(
+            "prop_cryo".into(),
+            ui::live_settings::FloatingWindowState {
+                open: true,
+                collapsed: false,
+                pos: Some([8.0, 44.0]),
+            },
+        );
+        live_settings.windows.insert(
+            "eps_power".into(),
+            ui::live_settings::FloatingWindowState {
+                open: true,
+                collapsed: false,
+                pos: Some([8.0, 430.0]),
+            },
+        );
+        live_settings.windows.insert(
+            "avionics_schematic".into(),
+            ui::live_settings::FloatingWindowState {
+                open: true,
+                collapsed: false,
+                pos: Some([300.0, 44.0]),
+            },
+        );
+        // Seed alerts from live telem (DESCENT INHIB from forced kinematics).
         ui::hmi_panels::update_hmi_telemetry_and_alerts(&flight, &mut hud_state.hmi);
-        // Force descent inhibit banner for the capture.
-        hud_state.hmi.alerts.phase_inhibit = ui::synoptics::PhaseInhibit::DescentInhib;
-        hud_state.hmi.alerts.begin_tick(1.0, ui::synoptics::PhaseInhibit::DescentInhib);
         hud_state.hmi.alerts.assert_alert(
             "rail_12v_act_drop",
             ui::synoptics::AlertLevel::Warn,

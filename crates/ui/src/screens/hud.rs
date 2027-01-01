@@ -3661,10 +3661,10 @@ fn draw_floating_windows(
                 } else {
                     TEXT_HI
                 };
-                let dot = if n.heater_on { "●" } else { " " };
+                let ht = if n.heater_on { "HT" } else { "--" };
                 kv_row(
                     ui,
-                    &format!("{dot} {}", n.id.short_label()),
+                    &format!("{ht} {}", n.id.short_label()),
                     &format!("{:6.1}K {:+4.0}W", n.temp_k, n.net_q_w),
                     col,
                 );
