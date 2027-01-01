@@ -146,6 +146,8 @@ pub struct PressurantDef {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JetDampingDef {
     pub exit_body_m: [f64; 3],
+    #[serde(default)]
+    pub tvc_pivot_body_m: Option<[f64; 3]>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -188,8 +190,6 @@ pub struct MassPropertiesFile {
     pub include_jet_damping: bool,
     #[serde(default = "default_true")]
     pub include_housner_slosh: bool,
-    #[serde(default = "default_true")]
-    pub rolses_enabled_default: bool,
     #[serde(default)]
     pub components: Vec<MassComponentDef>,
     #[serde(default)]
@@ -209,7 +209,6 @@ impl Default for MassPropertiesFile {
             use_live_inertia: false,
             include_jet_damping: false,
             include_housner_slosh: false,
-            rolses_enabled_default: false,
             components: Vec::new(),
             tanks: Vec::new(),
             pressurant: Vec::new(),
@@ -374,8 +373,6 @@ pub struct LiveMassInput<'a> {
     /// Lateral slosh displacements per tank (lox, lch4) in body X/Y (m).
     pub slosh_disp_lox: [f64; 2],
     pub slosh_disp_lch4: [f64; 2],
-    pub rolses_enabled: bool,
-    pub rolses_deploy_frac: f64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -401,21 +398,11 @@ pub fn evaluate_live_mass(inp: LiveMassInput<'_>) -> LiveMassOutput {
     let mut my = 0.0;
     let mut mz = 0.0;
     for c in &f.components {
-        if c.optional_payload {
-            if c.payload_id == "rolses" && !inp.rolses_enabled {
-                continue;
-            }
-            if c.payload_id != "rolses" && c.optional_payload && c.mass_kg <= 0.0 {
-                continue;
-            }
+        if c.optional_payload && c.mass_kg <= 0.0 {
+            continue;
         }
         let m = c.mass_kg.max(0.0);
-        // Deployed ROLSES booms shift CG slightly outward
-        let mut cen = c.centroid_body_m;
-        if c.payload_id == "rolses" && inp.rolses_enabled {
-            cen[0] += 0.15 * inp.rolses_deploy_frac;
-            cen[1] -= 0.10 * inp.rolses_deploy_frac;
-        }
+        let cen = c.centroid_body_m;
         m_sum += m;
         mx += m * cen[0];
         my += m * cen[1];
@@ -514,23 +501,26 @@ pub fn evaluate_live_mass(inp: LiveMassInput<'_>) -> LiveMassOutput {
     // ---- assemble I_cg ----
     let mut inertia = InertiaTensor3::default();
     for c in &f.components {
-        if c.optional_payload && c.payload_id == "rolses" && !inp.rolses_enabled {
+        if c.optional_payload && c.mass_kg <= 0.0 {
             continue;
         }
-        let mut cen = c.centroid_body_m;
-        let mut i_local = c.i_local;
-        if c.payload_id == "rolses" && inp.rolses_enabled {
-            cen[0] += 0.15 * inp.rolses_deploy_frac;
-            cen[1] -= 0.10 * inp.rolses_deploy_frac;
-            // Deployed 2.5 m monopoles raise transverse inertia
-            i_local[0] += 4.5 * inp.rolses_deploy_frac;
-            i_local[1] += 4.5 * inp.rolses_deploy_frac;
-            i_local[2] += 0.8 * inp.rolses_deploy_frac;
-        }
+        let cen = c.centroid_body_m;
         let r = [cen[0] - cg[0], cen[1] - cg[1], cen[2] - cg[2]];
-        inertia.add_parallel_axis(c.mass_kg, r, i_local);
+        inertia.add_parallel_axis(c.mass_kg, r, c.i_local);
     }
-    // Liquid as rigid m0 at liquid CG + slosh m1 at displaced position (point masses)
+    // Solid right-circular cylinder local principal inertia about its own CG (axis along +Z).
+    // Including local column inertia makes liquid fill a true rigid subset (Steiner monotonicity).
+    let cyl_local_i = |m_kg: f64, r_m: f64, h_m: f64| -> [f64; 3] {
+        if m_kg <= 0.0 {
+            return [0.0; 3];
+        }
+        let r2 = r_m * r_m;
+        let h2 = h_m * h_m;
+        let i_trans = m_kg * (3.0 * r2 + h2) / 12.0;
+        let i_axial = 0.5 * m_kg * r2;
+        [i_trans, i_trans, i_axial]
+    };
+    // Liquid as cylindrical column (m0 rigid + m1 sloshing), each carrying its proportional local inertia
     if let Some(t) = lox_t {
         let h = housner_lox;
         let r0 = [
@@ -538,13 +528,15 @@ pub fn evaluate_live_mass(inp: LiveMassInput<'_>) -> LiveMassOutput {
             h.r_liquid_cg_body[1] - cg[1],
             h.r_liquid_cg_body[2] - cg[2],
         ];
-        point_mass_parallel(&mut inertia, h.m0_kg, r0);
+        let i0 = cyl_local_i(h.m0_kg, t.cylinder_radius_m, h.h_fill_m);
+        inertia.add_parallel_axis(h.m0_kg, r0, i0);
         let r1 = [
             h.r_liquid_cg_body[0] + inp.slosh_disp_lox[0] - cg[0],
             h.r_liquid_cg_body[1] + inp.slosh_disp_lox[1] - cg[1],
             h.r_liquid_cg_body[2] - cg[2],
         ];
-        point_mass_parallel(&mut inertia, h.m1_kg, r1);
+        let i1 = cyl_local_i(h.m1_kg, t.cylinder_radius_m, h.h_fill_m);
+        inertia.add_parallel_axis(h.m1_kg, r1, i1);
         // vapor + ullage He near top
         let top = [
             t.cylinder_center_body_m[0] - cg[0],
@@ -556,7 +548,6 @@ pub fn evaluate_live_mass(inp: LiveMassInput<'_>) -> LiveMassOutput {
             inp.lox_vapor_kg + inp.lox_ullage_he_kg,
             top,
         );
-        let _ = t;
     } else {
         point_mass_parallel(
             &mut inertia,
@@ -571,13 +562,15 @@ pub fn evaluate_live_mass(inp: LiveMassInput<'_>) -> LiveMassOutput {
             h.r_liquid_cg_body[1] - cg[1],
             h.r_liquid_cg_body[2] - cg[2],
         ];
-        point_mass_parallel(&mut inertia, h.m0_kg, r0);
+        let i0 = cyl_local_i(h.m0_kg, t.cylinder_radius_m, h.h_fill_m);
+        inertia.add_parallel_axis(h.m0_kg, r0, i0);
         let r1 = [
             h.r_liquid_cg_body[0] + inp.slosh_disp_lch4[0] - cg[0],
             h.r_liquid_cg_body[1] + inp.slosh_disp_lch4[1] - cg[1],
             h.r_liquid_cg_body[2] - cg[2],
         ];
-        point_mass_parallel(&mut inertia, h.m1_kg, r1);
+        let i1 = cyl_local_i(h.m1_kg, t.cylinder_radius_m, h.h_fill_m);
+        inertia.add_parallel_axis(h.m1_kg, r1, i1);
         let top = [
             t.cylinder_center_body_m[0] - cg[0],
             t.cylinder_center_body_m[1] - cg[1],
@@ -619,11 +612,12 @@ pub fn evaluate_live_mass(inp: LiveMassInput<'_>) -> LiveMassOutput {
     inertia.izz = inertia.izz.max(1.0);
     out.inertia = inertia;
 
-    // TVC trim to cancel CG offset moment about nozzle exit (small-angle)
+    // Exact TVC trim to align thrust vector from gimbal pivot through live CG
     if let Some(jd) = f.jet_damping.as_ref().filter(|j| j.enabled) {
-        let lever_z = (jd.exit_body_m[2] - cg[2]).abs().max(0.05);
-        out.tvc_trim_pitch_rad = ((cg[0] - jd.exit_body_m[0]) / lever_z).clamp(-0.08, 0.08);
-        out.tvc_trim_yaw_rad = ((cg[1] - jd.exit_body_m[1]) / lever_z).clamp(-0.08, 0.08);
+        let piv = jd.tvc_pivot_body_m.unwrap_or(jd.exit_body_m);
+        let dz = (cg[2] - piv[2]).max(0.05);
+        out.tvc_trim_pitch_rad = (cg[0] - piv[0]).atan2(dz);
+        out.tvc_trim_yaw_rad = (cg[1] - piv[1]).atan2(dz);
     }
 
     out
@@ -697,8 +691,6 @@ mod tests {
             a_eff_body: [0.0, 0.0, 1.62],
             slosh_disp_lox: [0.0, 0.0],
             slosh_disp_lch4: [0.0, 0.0],
-            rolses_enabled: true,
-            rolses_deploy_frac: 0.0,
         });
         let asym = evaluate_live_mass(LiveMassInput {
             file: &f,
@@ -713,12 +705,10 @@ mod tests {
             a_eff_body: [0.0, 0.0, 1.62],
             slosh_disp_lox: [0.0, 0.0],
             slosh_disp_lch4: [0.0, 0.0],
-            rolses_enabled: true,
-            rolses_deploy_frac: 0.0,
         });
         assert!(
-            (full.cg_body_m[1] - asym.cg_body_m[1]).abs() > 0.01,
-            "asymmetric LOX/LCH4 drain must shift CG Y (lox +Y tank): full={:?} asym={:?}",
+            (full.cg_body_m[2] - asym.cg_body_m[2]).abs() > 0.05,
+            "asymmetric LOX/LCH4 drain must shift CG Z (stacked hex-core tanks): full={:?} asym={:?}",
             full.cg_body_m,
             asym.cg_body_m
         );
@@ -786,41 +776,51 @@ mod tests {
     }
 
     #[test]
-    fn rolses_toggle_removes_mass() {
+    fn inertia_monotonicity_tvc_trim_and_slosh_w1_invariants() {
         let f = sample_file();
-        let on = evaluate_live_mass(LiveMassInput {
-            file: &f,
-            lox_liquid_kg: 0.0,
-            lox_vapor_kg: 0.0,
-            lox_ullage_he_kg: 0.0,
-            lch4_liquid_kg: 0.0,
-            lch4_vapor_kg: 0.0,
-            lch4_ullage_he_kg: 0.0,
-            copv_he_kg: 0.0,
-            rcs_prop_kg: 0.0,
-            a_eff_body: [0.0, 0.0, 1.62],
-            slosh_disp_lox: [0.0, 0.0],
-            slosh_disp_lch4: [0.0, 0.0],
-            rolses_enabled: true,
-            rolses_deploy_frac: 1.0,
-        });
-        let off = evaluate_live_mass(LiveMassInput {
-            file: &f,
-            lox_liquid_kg: 0.0,
-            lox_vapor_kg: 0.0,
-            lox_ullage_he_kg: 0.0,
-            lch4_liquid_kg: 0.0,
-            lch4_vapor_kg: 0.0,
-            lch4_ullage_he_kg: 0.0,
-            copv_he_kg: 0.0,
-            rcs_prop_kg: 0.0,
-            a_eff_body: [0.0, 0.0, 1.62],
-            slosh_disp_lox: [0.0, 0.0],
-            slosh_disp_lch4: [0.0, 0.0],
-            rolses_enabled: false,
-            rolses_deploy_frac: 0.0,
-        });
-        assert!((on.dry_kg - off.dry_kg - 8.0).abs() < 1e-6);
-        assert!(on.inertia.ixx > off.inertia.ixx + 1.0);
+        let eval = |lox: f64, lch4: f64| {
+            evaluate_live_mass(LiveMassInput {
+                file: &f,
+                lox_liquid_kg: lox,
+                lox_vapor_kg: 0.0,
+                lox_ullage_he_kg: 0.0,
+                lch4_liquid_kg: lch4,
+                lch4_vapor_kg: 0.0,
+                lch4_ullage_he_kg: 0.0,
+                copv_he_kg: 3.91,
+                rcs_prop_kg: 14.0,
+                a_eff_body: [0.0, 0.0, 1.62],
+                slosh_disp_lox: [0.0, 0.0],
+                slosh_disp_lch4: [0.0, 0.0],
+            })
+        };
+        let full = eval(746.0, 213.0);
+        let wet25 = eval(746.0 * 0.25, 213.0 * 0.25);
+        let dry = eval(0.0, 0.0);
+
+        // Steiner's theorem monotonicity for static rigid subsets: FULL >= 25% >= DRY on all 3 axes
+        assert!(full.inertia.ixx >= wet25.inertia.ixx && wet25.inertia.ixx >= dry.inertia.ixx,
+            "Ixx non-monotonic: full={} wet25={} dry={}", full.inertia.ixx, wet25.inertia.ixx, dry.inertia.ixx);
+        assert!(full.inertia.iyy >= wet25.inertia.iyy && wet25.inertia.iyy >= dry.inertia.iyy,
+            "Iyy non-monotonic: full={} wet25={} dry={}", full.inertia.iyy, wet25.inertia.iyy, dry.inertia.iyy);
+        assert!(full.inertia.izz >= wet25.inertia.izz && wet25.inertia.izz >= dry.inertia.izz,
+            "Izz non-monotonic: full={} wet25={} dry={}", full.inertia.izz, wet25.inertia.izz, dry.inertia.izz);
+        assert!(full.inertia.iyy - dry.inertia.iyy > 100.0,
+            "959 kg propellant must add substantial Iyy inertia, got delta={}", full.inertia.iyy - dry.inertia.iyy);
+
+        // Exact atan2 TVC trim about gimbal pivot
+        let piv = f.jet_damping.as_ref().unwrap().tvc_pivot_body_m.unwrap();
+        for s in [full, wet25, dry] {
+            let dz = s.cg_body_m[2] - piv[2];
+            let exp_p = (s.cg_body_m[0] - piv[0]).atan2(dz);
+            let exp_y = (s.cg_body_m[1] - piv[1]).atan2(dz);
+            assert!((s.tvc_trim_pitch_rad - exp_p).abs() < 1e-12);
+            assert!((s.tvc_trim_yaw_rad - exp_y).abs() < 1e-12);
+        }
+
+        // Fill-height slosh w1 dependence via tanh(1.84 * h / R)
+        assert!(full.housner_lox.omega_1_rad_s > wet25.housner_lox.omega_1_rad_s + 0.05,
+            "expected slosh w1(full) > w1(25%): full={} wet25={}",
+            full.housner_lox.omega_1_rad_s, wet25.housner_lox.omega_1_rad_s);
     }
 }

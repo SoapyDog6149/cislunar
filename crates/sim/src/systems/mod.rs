@@ -112,9 +112,6 @@ pub struct VehicleSystemsConfig {
     /// When `use_live_inertia` is false, MassLedger keeps the legacy diagonal lerp.
     #[serde(default)]
     pub mass_properties_file: crate::mass_properties::MassPropertiesFile,
-    /// Mission payload toggles (ROLSES etc.).
-    #[serde(default)]
-    pub rolses_enabled: bool,
 }
 
 impl Default for VehicleSystemsConfig {
@@ -125,7 +122,6 @@ impl Default for VehicleSystemsConfig {
             start_chilled: true,
             start_settled: true,
             mass_properties_file: crate::mass_properties::MassPropertiesFile::default(),
-            rolses_enabled: false,
         }
     }
 }
@@ -139,7 +135,6 @@ impl VehicleSystemsConfig {
             start_chilled: !is_orbit || !matches!(preset, RealismPreset::Realistic),
             start_settled: !is_orbit || !matches!(preset, RealismPreset::Realistic),
             mass_properties_file: crate::mass_properties::MassPropertiesFile::default(),
-            rolses_enabled: false,
         }
     }
 }
@@ -376,7 +371,6 @@ impl VehicleSystemsState {
             start_chilled,
             start_settled,
             mass_properties_file: pkg.mass_properties.clone(),
-            rolses_enabled: pkg.mass_properties.rolses_enabled_default,
         };
         let propulsion = PropulsionSystem::from_craft(pkg, start_chilled, start_settled);
         let eps = EpsState::from_craft(pkg);
@@ -482,13 +476,6 @@ impl VehicleSystemsState {
         let (dry, wet, cg, inertia_diag, inertia_offdiag, slosh_amp, slosh_w, trim_p, trim_y) =
             if live {
                 let mp = &self.config.mass_properties_file;
-                let deploy = self
-                    .avionics
-                    .deployables
-                    .iter()
-                    .find(|d| d.id == "dep_rolses" || d.id.contains("rolses"))
-                    .map(|d| d.deploy_progress)
-                    .unwrap_or(0.0);
                 let slosh_lox = [
                     self.propulsion.slosh.disp_m[0],
                     self.propulsion.slosh.disp_m[1],
@@ -509,8 +496,6 @@ impl VehicleSystemsState {
                         a_eff_body: [0.0, 0.0, 1.62],
                         slosh_disp_lox: slosh_lox,
                         slosh_disp_lch4: slosh_lch4,
-                        rolses_enabled: self.config.rolses_enabled,
-                        rolses_deploy_frac: deploy,
                     },
                 );
                 // Fold generic extra tanks as point masses into CG (inertia approx via parallel axis)
@@ -733,9 +718,9 @@ impl VehicleSystemsState {
         self.met_s += dt_s.max(0.0);
         self.last_jd_utc = inp.jd_utc;
         self.sensors.decay_pyroshock(dt_s);
-        // ROLSES / leg hold-down frangibolt: rising edge of deploy injects IMU pyroshock.
+        // Leg hold-down frangibolt: rising edge of deploy injects IMU pyroshock.
         for d in &self.avionics.deployables {
-            if (d.id.contains("rolses") || d.id.contains("leg_latch"))
+            if d.id.contains("leg_latch")
                 && d.deploying
                 && d.deploy_progress < 0.05
             {
@@ -1224,11 +1209,11 @@ impl VehicleSystemsState {
                 inertia,
             );
         }
-        // Facet-based SRP (tilted top PV + sides + hull + optional ROLSES); gated on live inertia.
+        // Facet-based SRP (bus-pure: tilted top PV + sides + hull); gated on live inertia.
         let mut srp_f = [0.0_f64; 3];
         let mut srp_tau = [0.0_f64; 3];
         if self.mass_ledger.live_inertia_active {
-            let facets = crate::stage4_addendum::nova_c_srp_facets(self.config.rolses_enabled);
+            let facets = crate::stage4_addendum::nova_c_srp_facets();
             let (f, tau) = crate::stage4_addendum::facet_srp_force_torque_n(
                 &facets,
                 sun_dir_body,
@@ -1238,7 +1223,7 @@ impl VehicleSystemsState {
             srp_tau = tau;
             // Stage 4 env/RF/NPSH/chug/dribble telem — gated off legacy (live_inertia only).
             let sun_elev = sun_dir_body[2].asin().to_degrees();
-            let (surf_v, esd) = crate::stage4_addendum::surface_charging_rolses(
+            let (surf_v, esd) = crate::stage4_addendum::lunar_surface_charging(
                 sun_elev,
                 false,
                 sun_elev.abs() < 5.0,

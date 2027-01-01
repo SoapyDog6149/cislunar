@@ -429,10 +429,6 @@ pub struct LiveSimLanderPose {
     pub bus_power_level: f32,
     /// Whether the exterior status beacon is enabled (false in parity/legacy shots).
     pub beacon_enabled: bool,
-    /// IM-1 ROLSES payload enabled (procedural housing + booms).
-    pub rolses_enabled: bool,
-    /// ROLSES boom deploy fraction 0..1 (post-landing).
-    pub rolses_deploy_frac: f32,
 }
 
 pub struct LookdevRequest<'a> {
@@ -1888,7 +1884,6 @@ pub struct LookdevSession {
     bell_gpu_mesh: Option<GpuMesh>,
     gimbal_collar_gpu_mesh: Option<GpuMesh>,
     tvc_struts_gpu_mesh: Option<GpuMesh>,
-    rolses_gpu_mesh: Option<GpuMesh>,
     cached_lander_split: Option<(Vec<crate::mesh::CpuMesh>, Vec<String>, Option<crate::mesh::CpuMesh>)>,
     cached_debris_meshes: Option<Vec<crate::lander::DebrisMeshGroup>>,
     craft_debris_groups: Vec<sim::craft::DebrisGroupDef>,
@@ -3104,7 +3099,6 @@ impl LookdevSession {
             bell_gpu_mesh: None,
             gimbal_collar_gpu_mesh: None,
             tvc_struts_gpu_mesh: None,
-            rolses_gpu_mesh: None,
             cached_lander_split: None,
             cached_debris_meshes: None,
             craft_debris_groups: init_debris_groups,
@@ -3274,7 +3268,6 @@ impl LookdevSession {
                 self.bell_gpu_mesh = None;
                 self.gimbal_collar_gpu_mesh = None;
                 self.tvc_struts_gpu_mesh = None;
-        self.rolses_gpu_mesh = None;
                 self.active_craft_id = pkg.manifest.id.clone();
             }
         }
@@ -6240,49 +6233,6 @@ impl LookdevSession {
                 };
                 let bg = material_bgs.get(&lander.primary_material).or_else(|| material_bgs.get("fallback")).expect("fallback").clone();
                 draws.push(DrawItem { mesh, bind_group: bg, role: DrawRole::Other });
-            }
-            // ROLSES IM-1 procedural housing + 4 spring-tape monopoles (gated by live pose).
-            if let Some(ref sp) = req.live_sim_pose {
-                if sp.rolses_enabled && !is_llo_parity {
-                    let rolses_cpu = plume::procedural_rolses_mesh(sp.rolses_deploy_frac);
-                    let mut verts = Vec::with_capacity(rolses_cpu.vertices.len());
-                    for v in &rolses_cpu.vertices {
-                        verts.push(Vertex {
-                            position: model_to_camera_relative_pad(v.position, east, north, up, lander_origin, eye_out),
-                            normal: model_normal_to_world(v.normal, east, north, up),
-                            uv: v.uv,
-                        });
-                    }
-                    let mesh = {
-                        let reused = self.rolses_gpu_mesh.as_ref().and_then(|gm| {
-                            if gm.index_count == rolses_cpu.indices.len() as u32
-                                && gm.update_vertices(queue, &verts)
-                            {
-                                Some(gm.clone())
-                            } else {
-                                None
-                            }
-                        });
-                        match reused {
-                            Some(m) => m,
-                            None => {
-                                let m = GpuMesh::upload_updatable(device, &verts, &rolses_cpu.indices);
-                                self.rolses_gpu_mesh = Some(m.clone());
-                                m
-                            }
-                        }
-                    };
-                    let bg = material_bgs
-                        .get(&lander.primary_material)
-                        .or_else(|| material_bgs.get("fallback"))
-                        .expect("fallback")
-                        .clone();
-                    draws.push(DrawItem {
-                        mesh,
-                        bind_group: bg,
-                        role: DrawRole::Other,
-                    });
-                }
             }
             timings.lander_ms = t_lander.elapsed().as_secs_f64() * 1000.0;
             if lookdev_profile() {

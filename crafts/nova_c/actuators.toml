@@ -84,19 +84,3 @@ encoder_bits = 10
 rail_id = "rail_12v_act"
 bus_id = "can_a"
 thermal_node = "outer_hull_mli"
-
-
-[[actuators]]
-id = "rolses_deploy"
-kind = "louver"
-r_w_20c_ohm = 8.0
-l_w_h = 0.004
-gear_ratio = 40.0
-gear_eff = 0.75
-limit_min_rad = 0.0
-limit_max_rad = 2.5
-i_nom_a = 0.4
-i2t_limit_a2s = 4.0
-sspc_id = "sspc_payload"
-bus_id = "can_a"
-thermal_node = "avionics_bay"

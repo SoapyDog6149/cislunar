@@ -31,7 +31,6 @@ fn mass_conservation_and_com_shift_across_burn_boiloff_prv_and_he_blowdown() {
         start_chilled: true,
         start_settled: true,
             mass_properties_file: Default::default(),
-            rolses_enabled: false,
     };
     let mut sys = VehicleSystemsState::new(cfg);
 
@@ -1475,7 +1474,6 @@ fn stage4_live_inertia_from_toml_shifts_offdiag() {
     let f: crate::mass_properties::MassPropertiesFile = toml::from_str(raw).unwrap();
     let mut cfg = VehicleSystemsConfig::default();
     cfg.mass_properties_file = f;
-    cfg.rolses_enabled = true;
     let mut sys = VehicleSystemsState::new(cfg);
     sys.recompute_mass_ledger();
     assert!(sys.mass_ledger.live_inertia_active);
@@ -1491,46 +1489,6 @@ fn stage4_live_inertia_from_toml_shifts_offdiag() {
         sys.mass_ledger.cg_body_m,
         sys.mass_ledger.inertia_offdiag
     );
-}
-
-#[test]
-fn stage4_rolses_toggle_clears_mass() {
-    let raw = include_str!("../../../../crafts/nova_c/mass_properties.toml");
-    let f: crate::mass_properties::MassPropertiesFile = toml::from_str(raw).unwrap();
-    let on = crate::mass_properties::evaluate_live_mass(crate::mass_properties::LiveMassInput {
-        file: &f,
-        lox_liquid_kg: 0.0,
-        lox_vapor_kg: 0.0,
-        lox_ullage_he_kg: 0.0,
-        lch4_liquid_kg: 0.0,
-        lch4_vapor_kg: 0.0,
-        lch4_ullage_he_kg: 0.0,
-        copv_he_kg: 0.0,
-        rcs_prop_kg: 0.0,
-        a_eff_body: [0.0, 0.0, 1.62],
-        slosh_disp_lox: [0.0, 0.0],
-        slosh_disp_lch4: [0.0, 0.0],
-        rolses_enabled: true,
-        rolses_deploy_frac: 1.0,
-    });
-    let off = crate::mass_properties::evaluate_live_mass(crate::mass_properties::LiveMassInput {
-        file: &f,
-        lox_liquid_kg: 0.0,
-        lox_vapor_kg: 0.0,
-        lox_ullage_he_kg: 0.0,
-        lch4_liquid_kg: 0.0,
-        lch4_vapor_kg: 0.0,
-        lch4_ullage_he_kg: 0.0,
-        copv_he_kg: 0.0,
-        rcs_prop_kg: 0.0,
-        a_eff_body: [0.0, 0.0, 1.62],
-        slosh_disp_lox: [0.0, 0.0],
-        slosh_disp_lch4: [0.0, 0.0],
-        rolses_enabled: false,
-        rolses_deploy_frac: 0.0,
-    });
-    assert!((on.dry_kg - off.dry_kg - 8.0).abs() < 1e-6);
-    assert!(on.inertia.ixx > off.inertia.ixx);
 }
 
 #[test]
@@ -1555,7 +1513,7 @@ fn stage4_cold_charge_lockout_below_0c() {
 fn stage4_print_live_mass_panel() {
     let raw = include_str!("../../../../crafts/nova_c/mass_properties.toml");
     let f: crate::mass_properties::MassPropertiesFile = toml::from_str(raw).unwrap();
-    for (label, lox, lch4, deploy, sx, sy) in [
+    for (label, lox, lch4, _deploy, sx, sy) in [
         ("FULL", 746.0, 213.0, 0.0, 0.0, 0.0),
         ("WET25", 186.5, 53.25, 0.0, 0.08, 0.02),
         ("DRY", 0.0, 0.0, 1.0, 0.0, 0.0),
@@ -1573,8 +1531,6 @@ fn stage4_print_live_mass_panel() {
             a_eff_body: [0.0, 0.0, 1.62],
             slosh_disp_lox: [sx, sy],
             slosh_disp_lch4: [sx * 0.6, -sy],
-            rolses_enabled: true,
-            rolses_deploy_frac: deploy,
         });
         println!(
             "PANEL {label} m={:.1} cg=({:.4},{:.4},{:.4}) I=[{:.1},{:.1},{:.1}] off=[{:.2},{:.2},{:.2}] trim_deg={:.3}/{:.3} w1={:.3}",

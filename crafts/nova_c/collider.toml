@@ -28,9 +28,9 @@ friction = 0.58
 [primitives.shape]
 kind = "capsule"
 # Tightened Z to cover gold MLI dome extents seen in collider overlay (dome ~model Y 227..340 px class).
-a_body_m = [0.0, 0.78, -0.22]
-b_body_m = [0.0, 0.78, 0.58]
-radius_m = 0.290
+a_body_m = [0.0, 0.80, -0.15]
+b_body_m = [0.0, 0.80, 0.65]
+radius_m = 0.275
 
 [[primitives]]
 part_id = "tank_lch4_port"
@@ -41,9 +41,9 @@ restitution = 0.06
 friction = 0.58
 [primitives.shape]
 kind = "capsule"
-a_body_m = [0.0, -0.72, -0.20]
-b_body_m = [0.0, -0.72, 0.40]
-radius_m = 0.285
+a_body_m = [0.0, -0.74, -0.14]
+b_body_m = [0.0, -0.74, 0.48]
+radius_m = 0.270
 
 # 3) Top tilted solar-array slab (OBB measured from model.gltf: 20.00 deg tilt around +X, normal=[0,-0.3420,0.9397])
 [[primitives]]
@@ -340,54 +340,3 @@ half_extents_m = [0.13, 0.12, 0.23]
 
 
 # ROLSES deployed monopole boom capsules (IM-1 payload; disabled when rolses_enabled=false in mass model)
-[[primitives]]
-part_id = "rolses_boom_0"
-category = "appendage"
-crush_threshold_mps = 0.4
-damage_threshold_mps = 0.9
-restitution = 0.05
-friction = 0.40
-[primitives.shape]
-kind = "capsule"
-a_body_m = [0.28, -0.62, 0.55]
-b_body_m = [2.05, -0.62, -1.20]
-radius_m = 0.012
-
-[[primitives]]
-part_id = "rolses_boom_1"
-category = "appendage"
-crush_threshold_mps = 0.4
-damage_threshold_mps = 0.9
-restitution = 0.05
-friction = 0.40
-[primitives.shape]
-kind = "capsule"
-a_body_m = [0.38, -0.52, 0.55]
-b_body_m = [0.38, -0.52, -1.95]
-radius_m = 0.012
-
-[[primitives]]
-part_id = "rolses_boom_2"
-category = "appendage"
-crush_threshold_mps = 0.4
-damage_threshold_mps = 0.9
-restitution = 0.05
-friction = 0.40
-[primitives.shape]
-kind = "capsule"
-a_body_m = [0.18, -0.52, 0.55]
-b_body_m = [-1.55, -0.52, -1.20]
-radius_m = 0.012
-
-[[primitives]]
-part_id = "rolses_boom_3"
-category = "appendage"
-crush_threshold_mps = 0.4
-damage_threshold_mps = 0.9
-restitution = 0.05
-friction = 0.40
-[primitives.shape]
-kind = "capsule"
-a_body_m = [0.28, -0.72, 0.45]
-b_body_m = [0.28, -2.45, -1.30]
-radius_m = 0.012

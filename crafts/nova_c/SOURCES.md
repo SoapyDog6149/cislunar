@@ -51,7 +51,11 @@ Last audited: 2026-12-31
   - **Wall thickness taper:** Structural throat/collar `~3.1 mm` tapering to thin radiative skirt/exit `~0.85 mm`, so post-MECO cooldown chills the thin exit much faster than the thicker upper throat.
 
 
-## ROLSES (Phase 13 Stage 4 verification)
+## ROLSES (Deferred — Bus-Pure Nova-C)
+
+> **Status (Stage 4h):** ROLSES geometry, booms, rigging, collider primitives, power/telemetry hooks, and mass entries have been removed so `Nova-C` remains strictly bus-pure. ROLSES is deferred for future mission-payload work with clean standalone metallic geometry.
+
+### Reference verification
 
 | Fact | Status | Source |
 |------|--------|--------|

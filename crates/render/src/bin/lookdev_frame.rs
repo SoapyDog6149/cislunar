@@ -404,8 +404,6 @@ fn build_preset(
             prv_vent_intensity: 0.0,
             bus_power_level: 1.0,
             beacon_enabled: false,
-            rolses_enabled: false,
-            rolses_deploy_frac: 0.0,
         });
     }
     (view, camera_override, live_sim_pose, epoch_jd)

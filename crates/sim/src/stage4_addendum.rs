@@ -17,8 +17,8 @@ pub struct SrpFacet {
     pub specularity: f64,
 }
 
-/// Default Nova-C facet set: tilted +20° top PV, two side panels, cylindrical hull proxy, optional ROLSES booms.
-pub fn nova_c_srp_facets(rolses_deployed: bool) -> [SrpFacet; 8] {
+/// Bus-pure Nova-C facet set: tilted +20° top PV, two side panels, cylindrical hull proxy (no ROLSES).
+pub fn nova_c_srp_facets() -> [SrpFacet; 4] {
     let tilt = 20.0_f64.to_radians();
     let (s, c) = (tilt.sin(), tilt.cos());
     // Top PV OBB normal ≈ rotate +Z by +20° about +X → (0, -s, c)
@@ -46,56 +46,12 @@ pub fn nova_c_srp_facets(rolses_deployed: bool) -> [SrpFacet; 8] {
         centroid_from_cg_m: [0.7, 0.0, 0.3],
         specularity: 0.08,
     };
-    let mut facets = [
+    let facets = [
         top,
         side_stbd,
         side_port,
         hull,
-        SrpFacet {
-            area_m2: 0.0,
-            normal_body: [1.0, 0.0, 0.0],
-            centroid_from_cg_m: [0.0; 3],
-            specularity: 0.0,
-        },
-        SrpFacet {
-            area_m2: 0.0,
-            normal_body: [1.0, 0.0, 0.0],
-            centroid_from_cg_m: [0.0; 3],
-            specularity: 0.0,
-        },
-        SrpFacet {
-            area_m2: 0.0,
-            normal_body: [1.0, 0.0, 0.0],
-            centroid_from_cg_m: [0.0; 3],
-            specularity: 0.0,
-        },
-        SrpFacet {
-            area_m2: 0.0,
-            normal_body: [1.0, 0.0, 0.0],
-            centroid_from_cg_m: [0.0; 3],
-            specularity: 0.0,
-        },
     ];
-    if rolses_deployed {
-        let boom_dirs = [
-            [0.55, -0.15, 0.82],
-            [0.75, -0.20, -0.10],
-            [-0.35, -0.15, 0.85],
-            [0.10, -0.95, 0.05],
-        ];
-        for (i, d) in boom_dirs.iter().enumerate() {
-            let n = {
-                let len = f64::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).max(1e-9);
-                [d[0] / len, d[1] / len, d[2] / len]
-            };
-            facets[4 + i] = SrpFacet {
-                area_m2: 0.045, // thin monopole projected
-                normal_body: n,
-                centroid_from_cg_m: [n[0] * 1.2, n[1] * 1.2, n[2] * 1.2 + 0.5],
-                specularity: 0.35,
-            };
-        }
-    }
     facets
 }
 
@@ -147,8 +103,8 @@ pub fn restrained_earthshine_scale(sun_elev_deg: f64, earth_phase: f64, earth_vi
     night * earth_phase.clamp(0.0, 1.0) * 0.35
 }
 
-/// Lightweight surface-potential model → ROLSES noise floor (V) and ESD clamp flag.
-pub fn surface_charging_rolses(
+/// Lightweight lunar surface-potential & ESD clamp model.
+pub fn lunar_surface_charging(
     sun_elev_deg: f64,
     in_magnetotail: bool,
     terminator_zone: bool,
@@ -342,7 +298,7 @@ mod tests {
 
     #[test]
     fn facet_srp_nonzero_with_tilted_pv() {
-        let facets = nova_c_srp_facets(true);
+        let facets = nova_c_srp_facets();
         let sun = [0.0, 0.2, 0.98];
         let (f, tau) = facet_srp_force_torque_n(&facets, sun, 4.56e-6);
         assert!(f[0].abs() + f[1].abs() + f[2].abs() > 1e-8);

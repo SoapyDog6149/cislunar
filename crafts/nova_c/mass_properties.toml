@@ -1,22 +1,19 @@
-# Nova-C instantaneous mass properties (Phase 13 Stage 4).
-# Body frame: +Z up, origin at craft.toml body_origin_y_m (= model Y 2.08 m → body Z 0).
+# Nova-C instantaneous mass properties (Phase 13 Stage 4h — bus-pure).
+# Body frame: +Z up, origin at craft.toml body_origin_y_m (= model Y 2.08 m -> body Z 0).
 # Engineering estimates marked [ASSUMED]; FCC/eoPortal totals marked [SOURCED].
 schema_version = 1
-use_live_inertia = true          # when false, MassLedger falls back to wet↔dry diagonal lerp (legacy)
+use_live_inertia = true          # when false, MassLedger falls back to wet<->dry diagonal lerp (legacy)
 include_jet_damping = true
 include_housner_slosh = true
-# Optional payload mass toggles (ROLSES included in dry when mission enables it)
-rolses_enabled_default = true    # IM-1 showcase; set false for bus-pure IM-3
 
-# Dry stack must sum ≈ craft.toml dry_mass_kg (675) + optional ROLSES (~8 kg instrument).
-# [SOURCED] total dry 675 kg (FCC SAT-LOA-20210423-00055 / eoPortal). Component split [ASSUMED].
+# Dry stack sums to craft.toml dry_mass_kg (775 kg bus-pure incl. 100 kg generic CLPS payload allocation).
+# [SOURCED] total dry (FCC SAT-LOA-20210423-00055 / eoPortal). Component split [ASSUMED].
 
 [[components]]
 id = "bus"
 label = "Primary hexagonal bus structure + MLI"
 mass_kg = 285.0
 centroid_body_m = [0.0, 0.031, 0.35]
-# Local principal inertia about component centroid (kg·m²) [ASSUMED hollow cylinder-ish]
 i_local = [95.0, 95.0, 55.0]
 source = "assumed"
 
@@ -38,7 +35,7 @@ source = "assumed"
 
 [[components]]
 id = "solar_arrays"
-label = "Top +20° PV OBB + side body panels"
+label = "Top +20 deg PV OBB + side body panels"
 mass_kg = 42.0
 centroid_body_m = [0.0, 0.028, 1.85]
 i_local = [18.0, 22.0, 28.0]
@@ -70,34 +67,23 @@ source = "assumed"
 
 [[components]]
 id = "payload_deck"
-label = "Generic CLPS payload accommodation (excl. ROLSES)"
+label = "Generic CLPS payload accommodation"
 mass_kg = 100.0
 centroid_body_m = [0.0, 0.031, 1.55]
 i_local = [14.0, 14.0, 10.0]
 source = "sourced_fcc_payload_allocation"
 
-[[components]]
-id = "rolses"
-label = "ROLSES LF radio / photoelectron sheath instrument + 4 stacer monopoles"
-mass_kg = 8.0
-centroid_body_m = [0.28, -0.62, 0.55]
-i_local = [0.35, 0.55, 0.40]
-source = "assumed_im1_clps"
-optional_payload = true
-payload_id = "rolses"
-
-# Live propellant tank geometry for fill-height CG (cylinder + hemispherical domes).
+# Live propellant tank geometry for fill-height CG & Housner slosh (cylinder + oblate domes).
+# Volumes match systems.toml (LOX 0.845 m^3, LCH4 0.655 m^3); centerline matches hardpoints.toml.
 [[tanks]]
 id = "lox"
 resource = "lox"
-# Aligned with collider tank_lox_stbd (+Y lobe)
 cylinder_axis_body = [0.0, 0.0, 1.0]
-cylinder_center_body_m = [0.0, 0.78, 0.175]
-cylinder_radius_m = 0.285
-cylinder_half_height_m = 0.275
-dome_height_m = 0.285
+cylinder_center_body_m = [0.0, 0.031, 0.360]
+cylinder_radius_m = 0.55
+cylinder_half_height_m = 0.28
+dome_height_m = 0.25
 density_liquid_kg_m3 = 1141.0
-# Housner/Dodge first-mode baffle damping [ASSUMED PMD]
 zeta_baffle = 0.12
 pmd_retention = 0.85
 
@@ -105,10 +91,10 @@ pmd_retention = 0.85
 id = "lch4"
 resource = "lch4"
 cylinder_axis_body = [0.0, 0.0, 1.0]
-cylinder_center_body_m = [0.0, -0.72, 0.09]
-cylinder_radius_m = 0.280
-cylinder_half_height_m = 0.150
-dome_height_m = 0.280
+cylinder_center_body_m = [0.0, 0.031, 1.340]
+cylinder_radius_m = 0.50
+cylinder_half_height_m = 0.27
+dome_height_m = 0.22
 density_liquid_kg_m3 = 422.0
 zeta_baffle = 0.12
 pmd_retention = 0.85
@@ -125,9 +111,10 @@ mass_kg_initial = 14.0
 centroid_body_m = [0.0, 0.0, 1.10]
 i_local = [1.2, 1.2, 0.7]
 
-# VR900 nozzle exit plane for jet-damping torque (body frame)
+# VR900 nozzle exit plane (jet damping) & TVC gimbal pivot (matches rigging.toml [0, 1.055, 0.031] model -> [0, -0.031, -1.025] body)
 [jet_damping]
 exit_body_m = [0.0, -0.031, -1.869]
+tvc_pivot_body_m = [0.0, -0.031, -1.025]
 enabled = true
 
 [slosh]

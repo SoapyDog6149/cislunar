@@ -545,7 +545,7 @@ fn quat_rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
 }
 
 impl SensorsState {
-    /// Brief high-g damped pyroshock into IMU (leg / ROLSES hold-down frangibolt).
+    /// Brief high-g damped pyroshock into IMU (leg hold-down frangibolt).
     pub fn inject_pyroshock(&mut self, peak_g: f64) {
         self.imu.pyroshock_g = self.imu.pyroshock_g.max(peak_g.max(0.0));
     }

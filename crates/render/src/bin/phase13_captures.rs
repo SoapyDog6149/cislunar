@@ -362,8 +362,6 @@ fn main() {
             prv_vent_intensity: 0.0,
             bus_power_level: 1.0,
             beacon_enabled: false,
-            rolses_enabled: false,
-            rolses_deploy_frac: 0.0,
         };
         // Enable BSC5 stars on sunlit surface view; keep identical auto_ev/bloom/exposure on both halves.
         unsafe {
@@ -653,8 +651,6 @@ if !only_stage4 {
             prv_vent_intensity: 0.0,
             bus_power_level: 1.0,
             beacon_enabled: false,
-            rolses_enabled: false,
-            rolses_deploy_frac: 0.0,
         };
         session.nac_patches.set_enabled(false);
         let _rgba = render_rgb(
@@ -788,8 +784,6 @@ if !only_stage4 {
             prv_vent_intensity: 1.0,
             bus_power_level: 1.0,
             beacon_enabled: false,
-            rolses_enabled: false,
-            rolses_deploy_frac: 0.0,
         };
         session.nac_patches.set_enabled(false);
         let _rgba = render_rgb(
@@ -892,8 +886,6 @@ NDL lidar_trn (c337, upper bus) does NOT emit vapor
                 prv_vent_intensity: 0.0,
                 bus_power_level: 1.0,
                 beacon_enabled: false,
-            rolses_enabled: false,
-            rolses_deploy_frac: 0.0,
             };
             let strip = render_rgb(
                 &mut session,
@@ -943,8 +935,6 @@ NDL lidar_trn (c337, upper bus) does NOT emit vapor
                 prv_vent_intensity: 0.0,
                 bus_power_level: 1.0,
                 beacon_enabled: false,
-            rolses_enabled: false,
-            rolses_deploy_frac: 0.0,
             };
             let cell = render_rgb(
                 &mut session,
@@ -996,8 +986,6 @@ NDL lidar_trn (c337, upper bus) does NOT emit vapor
                 prv_vent_intensity: 0.0,
                 bus_power_level: 1.0,
                 beacon_enabled: false,
-                rolses_enabled: false,
-                rolses_deploy_frac: 0.0,
             };
             let strip = render_rgb(
                 &mut session,
@@ -1061,8 +1049,6 @@ NDL lidar_trn (c337, upper bus) does NOT emit vapor
                 prv_vent_intensity: 0.0,
                 bus_power_level: 1.0,
                 beacon_enabled: false,
-            rolses_enabled: false,
-            rolses_deploy_frac: 0.0,
             };
             let cell = render_rgb(
                 &mut session,
@@ -1221,8 +1207,6 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
                     prv_vent_intensity: 0.0,
                     bus_power_level: 1.0,
                     beacon_enabled: false,
-                    rolses_enabled: false,
-                    rolses_deploy_frac: 0.0,
                 };
                 let cell = render_rgb(
                     &mut session,
@@ -1260,8 +1244,6 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
                 prv_vent_intensity: 0.0,
                 bus_power_level: 1.0,
                 beacon_enabled: false,
-            rolses_enabled: false,
-            rolses_deploy_frac: 0.0,
             };
             let mut dark_pose = pose;
             dark_pose.sun_dir = Some((-up * 0.85 - east * 0.52).normalize().as_vec3());
@@ -1358,8 +1340,6 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
             prv_vent_intensity: 0.0,
             bus_power_level: 1.0,
             beacon_enabled: false,
-            rolses_enabled: true,
-            rolses_deploy_frac: 1.0,
         };
         let _ = render_rgb(
             &mut session,
@@ -1511,7 +1491,7 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
     }
 
 
-    // ── Stage 4) ROLSES real mesh stowed vs deployed + CG/inertia debug inputs ──
+    // ── Stage 4) Bus-pure CG/inertia/slosh debug inputs + backdrop ──
     {
         use sim::mass_properties::{evaluate_live_mass, LiveMassInput};
         let lat = 7.50_f64;
@@ -1520,21 +1500,10 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
         let r_moon = moon_radius_m() + base_surf_h;
         let craft = up * (r_moon + 0.05);
         let body_north_rh = up.cross(east).normalize();
-        // Camera faces the +east/+north bay where ROLSES housing + 4-boom fan live.
         let eye = craft + east * 5.2 + up * 3.6 + north * 1.8;
         let target = craft + east * 0.55 + north * 0.35 + up * 2.50;
         let sun_dir = (east * 0.55 + up * 0.50 - north * 0.35).normalize().as_vec3();
-        let pose = LookdevCameraPose {
-            eye,
-            target,
-            up: Some(up),
-            z_near: 0.10,
-            fovy_deg: 42.0,
-            sun_dir: Some(sun_dir),
-            ambient: Some(0.011),
-            exposure: Some(2.32),
-        };
-        let mut live = LiveSimLanderPose {
+        let live = LiveSimLanderPose {
             lander_origin_mci: craft.to_array(),
             body_east_mci: east.to_array(),
             body_north_mci: body_north_rh.to_array(),
@@ -1554,29 +1523,10 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
             prv_vent_intensity: 0.0,
             bus_power_level: 1.0,
             beacon_enabled: false,
-            rolses_enabled: true,
-            rolses_deploy_frac: 0.0,
         };
-        let stowed = render_rgb(
-            &mut session, &assets, w, h, pose, LookdevView::LanderPad, Some(live.clone()), None,
-        );
-        live.rolses_deploy_frac = 1.0;
-        let deployed = render_rgb(
-            &mut session, &assets, w, h, pose, LookdevView::LanderPad, Some(live.clone()), None,
-        );
-        let mut left = stowed.clone();
-        let mut right = deployed.clone();
-        draw_label_banner(&mut left, w, h, &["ROLSES STOWED", "housing below HGA c462", "booms retracted"]);
-        draw_label_banner(&mut right, w, h, &["ROLSES DEPLOYED", "4 x 2.5 m spring-tape monopoles", "clear of legs / HGA / PRV"]);
-        write_side_by_side(
-            &out_dir.join("nova_c_rolses_stowed_vs_deployed_1080p.png"),
-            w, h, &left, &right,
-        );
-        println!("wrote nova_c_rolses_stowed_vs_deployed_1080p.png");
-
         // Emit live mass panel numbers for Pillow CG debug (Full / 25% Wet / Dry)
         let mp = &pkg.mass_properties;
-        let mk = |lox: f64, lch4: f64, deploy: f32, sx: f64, sy: f64| {
+        let mk = |lox: f64, lch4: f64, sx: f64, sy: f64| {
             evaluate_live_mass(LiveMassInput {
                 file: mp,
                 lox_liquid_kg: lox,
@@ -1590,14 +1540,12 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
                 a_eff_body: [0.0, 0.0, 1.62],
                 slosh_disp_lox: [sx, sy],
                 slosh_disp_lch4: [sx * 0.6, -sy],
-                rolses_enabled: true,
-                rolses_deploy_frac: deploy as f64,
             })
         };
         // Honest sample fills: FULL uses ~959 kg methalox (not full FCC 1115 kg).
-        let full = mk(746.0, 213.0, 0.0, 0.0, 0.0);
-        let wet25 = mk(186.5, 53.25, 0.0, 0.08, 0.02);
-        let dry = mk(0.0, 0.0, 1.0, 0.0, 0.0);
+        let full = mk(746.0, 213.0, 0.0, 0.0);
+        let wet25 = mk(186.5, 53.25, 0.08, 0.02);
+        let dry = mk(0.0, 0.0, 0.0, 0.0);
         let panel = format!(
             "FULL m={:.1} cg=({:.4},{:.4},{:.4}) I=[{:.1},{:.1},{:.1}] off=[{:.2},{:.2},{:.2}] trim_deg={:.3}/{:.3} w1={:.3}\nWET25 m={:.1} cg=({:.4},{:.4},{:.4}) I=[{:.1},{:.1},{:.1}] off=[{:.2},{:.2},{:.2}] trim_deg={:.3}/{:.3} w1={:.3}\nDRY m={:.1} cg=({:.4},{:.4},{:.4}) I=[{:.1},{:.1},{:.1}] off=[{:.2},{:.2},{:.2}] trim_deg={:.3}/{:.3} w1={:.3}\n",
             full.mass_kg, full.cg_body_m[0], full.cg_body_m[1], full.cg_body_m[2],
@@ -1614,7 +1562,7 @@ Nova-C HGA is FIXED body-mounted (no gimbal) · apollo_lm_block2 uses a compact 
             dry.tvc_trim_pitch_rad.to_degrees(), dry.tvc_trim_yaw_rad.to_degrees(), dry.housner_lox.omega_1_rad_s,
         );
         std::fs::write(out_dir.join("nova_c_cg_inertia_slosh_debug.txt"), &panel).ok();
-        // Backdrop for Pillow 3-panel (lander with ROLSES deployed)
+        // Bus-pure lander backdrop (centered for all 3 Pillow panels)
         let _ = render_rgb(
             &mut session, &assets, w, h,
             LookdevCameraPose {

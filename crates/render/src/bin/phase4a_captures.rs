@@ -84,8 +84,6 @@ fn main() {
             prv_vent_intensity: 0.0,
             bus_power_level: 1.0,
             beacon_enabled: false,
-            rolses_enabled: false,
-            rolses_deploy_frac: 0.0,
         }
     };
 

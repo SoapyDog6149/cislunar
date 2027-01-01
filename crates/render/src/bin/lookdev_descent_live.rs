@@ -567,8 +567,6 @@ fn build_live_pose_and_camera(
         prv_vent_intensity: 0.0,
         bus_power_level: 1.0,
         beacon_enabled: false,
-            rolses_enabled: false,
-            rolses_deploy_frac: 0.0,
     };
 
     // Local ENU frame at live lander position
