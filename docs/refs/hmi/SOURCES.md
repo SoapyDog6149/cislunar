@@ -33,3 +33,15 @@ All PDF binaries in `docs/refs/hmi/*.pdf` are excluded from git via `.gitignore`
 
 - **ANSI/ISA-101.01-2015 & EEMUA Publication 201:** Full normative texts are paywalled standards (ISA / EEMUA). Principles are sourced from the verified public 2023 High-Performance HMI technical white paper (`ISA101-High-Performance-HMI-Whitepaper-2023.pdf`).
 - **NASA NTRS direct PDF downloads (`ntrs.nasa.gov/api/citations/...`) & DTIC (`apps.dtic.mil`)**: During this session (2027-01-01), `ntrs.nasa.gov` and `apps.dtic.mil` timed out from the box network, preventing direct download of NTRS-hosted `NASA/SP-2010-3407/REV1` (25.3 MB), Orion `eProc` NTRS `20140011761`, Boeing/NASA NTRS `20180003389`, and `MIL-STD-1787` DTIC PDFs. Primary NASA requirements are nonetheless covered directly by the downloaded official `NASA-STD-3001-Vol2-RevD.pdf` (which includes the complete **Appendix F Display Standard**, pp. 385–392), `NASA-HIDP-SP-2014-3705.pdf`, `Lockheed-Orion-CEV-Controls-2008-EAAP.pdf`, `FAA-AC-25-11B.pdf`, `MIL-STD-1472H.pdf`, and `ECSS-E-ST-10-11C.pdf`.
+
+## 4. Vendored Cockpit Typography (`crates/ui/assets/fonts/`)
+
+Embedded directly via `include_bytes!` in `crates/ui/src/theme.rs` for self-contained `--offline` Cargo builds (zero runtime file I/O, zero new crate dependencies). Source: https://github.com/polarsys/b612 (License: **SIL Open Font License 1.1**, vendored in `crates/ui/assets/fonts/OFL.txt`).
+
+| File | Role | Size (bytes) | Download Date | SHA-256 |
+|---|---|---:|---|---|
+| `B612-Regular.ttf` | Proportional cockpit headers, annunciators, action lines | 153,192 | 2027-01-01 | `139dce659100a83bf95b48474696e448bee95631ef84fd3d0437ced2bf33cf73` |
+| `B612-Bold.ttf` | Window titles, active annunciator emphasis | 100,932 | 2027-01-01 | `91749541ac7b2c328b58832b7e2c4df809d7e2ba38d62a3a5aa3f8e38b271814` |
+| `B612Mono-Regular.ttf` | Tabular telemetry values, registers, units, timestamps | 140,292 | 2027-01-01 | `b98cb96cc8a6206dae08c063d60902df7e6d40f86139ebdb97256704253c9c69` |
+| `B612Mono-Bold.ttf` | Primary numeric readouts, amber `XX`, master badges | 139,456 | 2027-01-01 | `b467b1d19fdabed42be51d87e38c86645ceeff2f828f294775188d00d1fd68ca` |
+| `OFL.txt` | SIL Open Font License 1.1 notice | 4,470 | 2027-01-01 | `a815f65bc72d90494b01842d3171f7cb0f9f935e023d9cc260904d221ef1064a` |

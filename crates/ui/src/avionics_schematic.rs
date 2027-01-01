@@ -19,14 +19,14 @@ use sim::systems::hardware::{
 
 use crate::flight::LiveFlightSession;
 
-const TEXT_HI: Color32 = Color32::from_rgb(232, 234, 236);
-const TEXT_MID: Color32 = Color32::from_rgb(204, 210, 218);
-const TEXT_DIM: Color32 = Color32::from_rgb(168, 174, 184);
-const ACCENT_ICE: Color32 = Color32::from_rgb(156, 200, 232);
-const ACCENT_OK: Color32 = Color32::from_rgb(120, 204, 142);
-const ACCENT_WARN: Color32 = Color32::from_rgb(230, 174, 78);
-const ACCENT_ERR: Color32 = Color32::from_rgb(218, 92, 84);
-const ACCENT_VIOLET: Color32 = Color32::from_rgb(184, 154, 236);
+const TEXT_HI: Color32 = crate::theme::LABEL_WHITE;
+const TEXT_MID: Color32 = crate::theme::TEXT_SECONDARY;
+const TEXT_DIM: Color32 = crate::theme::DIM_NEUTRAL;
+const ACCENT_ICE: Color32 = crate::theme::ACT_CYAN;
+const ACCENT_OK: Color32 = crate::theme::NOM_GREEN;
+const ACCENT_WARN: Color32 = crate::theme::CAUT_AMBER;
+const ACCENT_ERR: Color32 = crate::theme::WARN_RED;
+const ACCENT_INHIB: Color32 = crate::theme::INHIB_MAGENTA;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectedHardwareNode {
@@ -215,27 +215,40 @@ fn build_schematic_layout(hw: &HardwareGraphState) -> (Vec<NodeBox>, Vec<(Pos2, 
         let therm = hw.power.rail_thermal_tripped[i];
         let short_g = hw.power.rail_short_to_gnd[i];
         let faulted = !pgood || therm || short_g;
+        let unpowered = !pgood || v_out < 0.25 * v_nom;
         let badge = if short_g {
             Some(("SHORT", ACCENT_ERR))
         } else if therm {
             Some(("THERM", ACCENT_ERR))
-        } else if !pgood {
-            Some(("NO PG", ACCENT_ERR))
+        } else if unpowered {
+            Some(("XX", crate::theme::XX_AMBER))
         } else {
             Some(("PGOOD", ACCENT_OK))
         };
-        let accent = rail_voltage_color(v_nom);
+        let accent = if unpowered { crate::theme::XX_AMBER } else { rail_voltage_color(v_nom) };
         nodes.push(NodeBox {
             kind: HardwareTargetKind::PowerRail,
             index: i,
             id: hw.power.rail_ids[i].clone(),
             title: short_id(&hw.power.rail_ids[i], 15),
-            line1: format!("{v_out:.2}V / {i_out:.2}A"),
-            line2: format!("Nom {v_nom:.1}V · {:.0}K", hw.power.rail_temp_k[i]),
+            line1: if unpowered {
+                "XX VDC / XX A".to_owned()
+            } else {
+                format!("{v_out:.2} VDC / {i_out:.2} A")
+            },
+            line2: if unpowered {
+                format!("NO DATA · NOM {v_nom:.1}V")
+            } else {
+                format!("NOM {v_nom:.1}V · {:.0} K", hw.power.rail_temp_k[i])
+            },
             badge,
             accent,
             faulted,
-            bar_frac: Some(((v_out / v_nom.max(0.1)).clamp(0.0, 1.0) as f32, accent, 0.0)),
+            bar_frac: if unpowered {
+                None
+            } else {
+                Some(((v_out / v_nom.max(0.1)).clamp(0.0, 1.0) as f32, accent, 0.0))
+            },
             world_rect: r,
         });
         y0 += node_h + gap_y;
@@ -279,7 +292,13 @@ fn build_schematic_layout(hw: &HardwareGraphState) -> (Vec<NodeBox>, Vec<(Pos2, 
             && matches!(hw.buses.protocol[i], BusProtocol::Can | BusProtocol::CanFd);
         let parity = hw.buses.rs422_parity_fault[i];
         let faulted = bus_off || sda || no_term || parity || !hw.buses.bus_healthy[i];
-        let badge = if bus_off {
+        let ridx = hw.buses.rail_idx[i];
+        let rail_dead = ridx >= 0
+            && (ridx as usize) < hw.power.rail_pgood.len()
+            && !hw.power.rail_pgood[ridx as usize];
+        let badge = if rail_dead {
+            Some(("XX", crate::theme::XX_AMBER))
+        } else if bus_off {
             Some(("BUS-OFF", ACCENT_ERR))
         } else if sda {
             Some(("SDA-STUCK", ACCENT_ERR))
@@ -296,19 +315,35 @@ fn build_schematic_layout(hw: &HardwareGraphState) -> (Vec<NodeBox>, Vec<(Pos2, 
             index: i,
             id: hw.buses.ids[i].clone(),
             title: short_id(&hw.buses.ids[i], 14),
-            line1: format!("{util:.1}% · {tx} tx"),
-            line2: if err > 0 { format!("{err} err · TEC {}", hw.buses.tec[i]) } else { format!("{:.0} kbps", hw.buses.bitrate_bps[i] as f64 / 1000.0) },
+            line1: if rail_dead {
+                "XX NO DATA".to_owned()
+            } else {
+                format!("{util:.1}% · {tx} TX")
+            },
+            line2: if rail_dead {
+                "UNPWR RAIL".to_owned()
+            } else {
+                format!("TEC {} REC {} E{}", hw.buses.tec[i], hw.buses.rec[i], err)
+            },
             badge,
-            accent: if faulted { ACCENT_ERR } else { pcol },
-            faulted,
-            bar_frac: Some(((util / 100.0).clamp(0.06, 1.0) as f32, if faulted { ACCENT_ERR } else { pcol }, anim_phase)),
+            accent: if rail_dead { crate::theme::XX_AMBER } else if faulted { ACCENT_ERR } else { pcol },
+            faulted: faulted || rail_dead,
+            bar_frac: if rail_dead {
+                None
+            } else {
+                Some(((util / 100.0).clamp(0.06, 1.0) as f32, if faulted { ACCENT_ERR } else { pcol }, anim_phase))
+            },
             world_rect: r,
         });
-        let ridx = hw.buses.rail_idx[i];
         if ridx >= 0 && (ridx as usize) < rail_rects.len() {
             let src = rail_rects[ridx as usize].right_center();
             let dst = r.left_center();
-            edges.push((src, dst, rail_voltage_color(hw.power.rail_v_out_nom[ridx as usize]), false));
+            let edge_col = if rail_dead {
+                crate::theme::XX_AMBER
+            } else {
+                rail_voltage_color(hw.power.rail_v_out_nom[ridx as usize])
+            };
+            edges.push((src, dst, edge_col, rail_dead));
         }
         y1 += node_h + gap_y;
     }
@@ -439,8 +474,8 @@ fn build_schematic_layout(hw: &HardwareGraphState) -> (Vec<NodeBox>, Vec<(Pos2, 
             title: short_id(&hw.rf_pyro.bank_ids[i], 14),
             line1: format!("{v:.1}V · {e:.2}J"),
             line2: if armed { "ARMED" } else { "SAFE" }.into(),
-            badge: Some((if armed { "ARM" } else { "PYRO" }, if armed { ACCENT_WARN } else { ACCENT_VIOLET })),
-            accent: ACCENT_VIOLET,
+            badge: Some((if armed { "ARM" } else { "PYRO" }, if armed { ACCENT_WARN } else { ACCENT_ICE })),
+            accent: ACCENT_ICE,
             faulted: false,
             bar_frac: None,
             world_rect: r,
@@ -469,7 +504,7 @@ fn build_schematic_layout(hw: &HardwareGraphState) -> (Vec<NodeBox>, Vec<(Pos2, 
             line1: format!("{:.2} ohm", hw.rf_pyro.init_bw_live_ohm[i]),
             line2: format!("Req {:.2} J", hw.rf_pyro.init_fire_energy_req_j[i]),
             badge: Some((ctag, if faulted { ACCENT_ERR } else { ACCENT_OK })),
-            accent: if faulted { ACCENT_ERR } else { ACCENT_VIOLET },
+            accent: if faulted { ACCENT_ERR } else { ACCENT_ICE },
             faulted,
             bar_frac: None,
             world_rect: r,
@@ -649,13 +684,13 @@ pub fn draw_avionics_schematic_window(
                     }
 
                     let painter = ui.painter_at(canvas_rect);
-                    painter.rect_filled(canvas_rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(18, 20, 22, 238));
+                    painter.rect_filled(canvas_rect, CornerRadius::ZERO, crate::theme::BG_VOID);
 
                     // Subtle schematic grid
                     let grid_step = (24.0 * state.zoom).max(12.0);
                     let gx0 = canvas_rect.left() + (state.pan.x.rem_euclid(grid_step));
                     let gy0 = canvas_rect.top() + (state.pan.y.rem_euclid(grid_step));
-                    let grid_col = Color32::from_rgba_unmultiplied(46, 50, 56, 70);
+                    let grid_col = Color32::from_rgba_unmultiplied(22, 30, 43, 140);
                     let mut gx = gx0;
                     while gx < canvas_rect.right() {
                         painter.line_segment([Pos2::new(gx, canvas_rect.top()), Pos2::new(gx, canvas_rect.bottom())], Stroke::new(1.0, grid_col));
@@ -944,7 +979,7 @@ pub fn draw_hardware_pin_inspector(
                             }
                             HardwareTargetKind::PyroBank if sel.index < hw.rf_pyro.bank_ids.len() => {
                                 let i = sel.index;
-                                kv_row(ui, "V_cap / E", &format!("{:.2} V · {:.3} J", hw.rf_pyro.bank_v_cap_v[i], hw.rf_pyro.bank_energy_j[i]), ACCENT_VIOLET);
+                                kv_row(ui, "V_cap / E", &format!("{:.2} V · {:.3} J", hw.rf_pyro.bank_v_cap_v[i], hw.rf_pyro.bank_energy_j[i]), ACCENT_ICE);
                                 kv_row(ui, "Status", if hw.rf_pyro.bank_armed[i] { "ARMED" } else { "SAFE" }, ACCENT_WARN);
                             }
                             HardwareTargetKind::PyroInitiator if sel.index < hw.rf_pyro.init_ids.len() => {
@@ -1032,6 +1067,40 @@ fn draw_power_radiation_fdir_strip(
 
     Frame::new().inner_margin(Margin::symmetric(6, 4)).show(ui, |ui| {
         ui.set_width(win_w - 2.0);
+        // --- Stage 4j Avionics / Pyroshock / Radiation / FSW Badge row ---
+        ui.horizontal(|ui| {
+            let (fsw_badge, pyro_g, pyro_cnt) = if let Some(sys) = flight.sim.vehicle_systems() {
+                (
+                    sys.flight_computer.architecture_badge().to_owned(),
+                    sys.sensors.imu.pyroshock_g,
+                    sys.sensors.imu.pyroshock_event_count,
+                )
+            } else {
+                ("NO FSW".to_owned(), 0.0, 0)
+            };
+            ui.label(egui::RichText::new("FSW").monospace().size(9.5).color(TEXT_DIM));
+            ui.label(egui::RichText::new(fsw_badge).monospace().size(9.5).color(ACCENT_ICE));
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("PYRO PK").monospace().size(9.5).color(TEXT_DIM));
+            ui.label(
+                egui::RichText::new(format!("{pyro_g:.1} g  EVT CNT {pyro_cnt}"))
+                    .monospace()
+                    .size(9.5)
+                    .color(if pyro_cnt > 0 { ACCENT_WARN } else { TEXT_HI }),
+            );
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("RAD").monospace().size(9.5).color(TEXT_DIM));
+            ui.label(
+                egui::RichText::new(format!(
+                    "TID {:.3} krad  SET {}  SEL {}",
+                    hw.power.tid_krad, hw.power.set_event_count, hw.power.sel_event_count
+                ))
+                .monospace()
+                .size(9.5)
+                .color(if hw.power.sel_event_count > 0 { ACCENT_ERR } else if hw.power.set_event_count > 0 { ACCENT_WARN } else { TEXT_HI }),
+            );
+        });
+
         // --- Solar / BMS / Radiation row ---
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("SOLAR / BMS").monospace().size(11.5).color(ACCENT_ICE));
@@ -1144,33 +1213,44 @@ fn draw_power_radiation_fdir_strip(
             }
         });
 
-        // --- Global fault toggles ---
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            ui.label(egui::RichText::new("FAULTS").monospace().size(11.5).color(ACCENT_WARN));
-            let mk = |kind: HardwareTargetKind, fault: PinFaultKind| PinFaultCommand {
-                target_kind: kind,
-                target_index: Some(0),
-                target_id: None,
-                fault,
-            };
-            let buttons: [(&str, PinFaultCommand); 9] = [
-                ("Fretting Pin", mk(HardwareTargetKind::Connector, PinFaultKind::ConnectorFretting)),
-                ("SPI CS Conflict", mk(HardwareTargetKind::Bus, PinFaultKind::SpiCsConflict)),
-                ("I2C Addr Collision", mk(HardwareTargetKind::Bus, PinFaultKind::I2cAddrCollision)),
-                ("RTD Open Sense", mk(HardwareTargetKind::Transducer, PinFaultKind::RtdOpenSense)),
-                ("CJC Drift", mk(HardwareTargetKind::Transducer, PinFaultKind::CjcDrift { delta_k: 2.5 })),
-                ("SEL Latch-Up", mk(HardwareTargetKind::PowerRail, PinFaultKind::SelLatchUp)),
-                ("SET Glitch", mk(HardwareTargetKind::PowerRail, PinFaultKind::SetGlitch { mv: 45.0 })),
-                ("Check-Valve Chatter", mk(HardwareTargetKind::CheckValve, PinFaultKind::CheckValveChatter)),
-                ("Trace-Heater Freeze", mk(HardwareTargetKind::Valve, PinFaultKind::TraceHeaterTrip)),
-            ];
-            for (label, cmd) in buttons {
-                if mini_btn(ui, label, false, (label.len() as f32) * 6.2 + 10.0, 15.0, opacity).clicked() {
-                    pending = Some(cmd);
-                }
-            }
-        });
+        // --- Hazard-bordered FAULT INJ test-bench strip ---
+        let fi_resp = Frame::NONE
+            .fill(crate::theme::BG_PANEL)
+            .inner_margin(Margin::symmetric(5, 3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.label(
+                        egui::RichText::new("FAULT INJ")
+                            .monospace()
+                            .size(9.5)
+                            .color(crate::theme::HAZARD_YELLOW),
+                    );
+                    let mk = |kind: HardwareTargetKind, fault: PinFaultKind| PinFaultCommand {
+                        target_kind: kind,
+                        target_index: Some(0),
+                        target_id: None,
+                        fault,
+                    };
+                    let buttons: [(&str, PinFaultCommand); 9] = [
+                        ("PIN FRET", mk(HardwareTargetKind::Connector, PinFaultKind::ConnectorFretting)),
+                        ("SPI CS", mk(HardwareTargetKind::Bus, PinFaultKind::SpiCsConflict)),
+                        ("I2C COLL", mk(HardwareTargetKind::Bus, PinFaultKind::I2cAddrCollision)),
+                        ("RTD OPEN", mk(HardwareTargetKind::Transducer, PinFaultKind::RtdOpenSense)),
+                        ("CJC DRFT", mk(HardwareTargetKind::Transducer, PinFaultKind::CjcDrift { delta_k: 2.5 })),
+                        ("SEL LATCH", mk(HardwareTargetKind::PowerRail, PinFaultKind::SelLatchUp)),
+                        ("SET GLCH", mk(HardwareTargetKind::PowerRail, PinFaultKind::SetGlitch { mv: 45.0 })),
+                        ("CV CHAT", mk(HardwareTargetKind::CheckValve, PinFaultKind::CheckValveChatter)),
+                        ("HTR TRIP", mk(HardwareTargetKind::Valve, PinFaultKind::TraceHeaterTrip)),
+                    ];
+                    for (label, cmd) in buttons {
+                        if mini_btn(ui, label, false, (label.len() as f32) * 5.8 + 8.0, 15.0, opacity).clicked() {
+                            pending = Some(cmd);
+                        }
+                    }
+                });
+            });
+        crate::synoptics::paint_hazard_tape_border(ui.painter(), fi_resp.response.rect, 2.0);
 
         // --- FDIR drawer ---
         ui.horizontal(|ui| {
@@ -1204,7 +1284,7 @@ fn draw_power_radiation_fdir_strip(
                             let col = if active {
                                 ACCENT_ERR
                             } else if inh {
-                                TEXT_DIM
+                                ACCENT_INHIB
                             } else if armed && en {
                                 ACCENT_OK
                             } else {

@@ -16,6 +16,8 @@ pub mod mock;
 pub mod replay_ui;
 pub mod screens;
 pub mod sensor_feed;
+pub mod hmi_panels;
+pub mod synoptics;
 pub mod theme;
 pub mod voice_loop;
 

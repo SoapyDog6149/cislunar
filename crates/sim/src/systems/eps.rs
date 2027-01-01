@@ -189,6 +189,9 @@ pub struct BatteryPack {
     /// Cumulative BMS cold-soak lithium-plating degradation event counter.
     #[serde(default)]
     pub plating_degradation_count: u32,
+    /// Operator-guarded override allowing charge below 0 C on Realistic preset (default false).
+    #[serde(default)]
+    pub cold_charge_inhibit_override: bool,
 }
 
 fn default_r1_ohm() -> f64 { 0.045 }
@@ -222,6 +225,7 @@ impl BatteryPack {
             v_rc2_v: 0.0,
             cell_group_imbalance_v: [0.004, -0.003, 0.002, -0.003],
             plating_degradation_count: 0,
+            cold_charge_inhibit_override: false,
         };
         b.update_electrical_model_dt(0.0, 0.0);
         b
@@ -909,7 +913,7 @@ impl EpsState {
             let max_chg_w = cap_wh * self.battery.max_charge_c;
             let max_dis_w = cap_wh * self.battery.max_discharge_c;
             let mut d_wh = if net_w >= 0.0 {
-                if self.battery.cold_charge_lockout && matches!(preset, RealismPreset::Realistic) {
+                if self.battery.cold_charge_lockout && !self.battery.cold_charge_inhibit_override && matches!(preset, RealismPreset::Realistic) {
                     0.0
                 } else {
                     net_w.min(max_chg_w) * self.battery.coulombic_eff * (dt_s / 3_600.0)

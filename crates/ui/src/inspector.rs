@@ -1623,44 +1623,51 @@ pub fn draw_component_inspector(
                                 opacity,
                             );
 
-                            // Collapsed-by-default Fault Injection drawer
-                            ui.add_space(2.0);
-                            ui.separator();
-                            let drawer_lbl = if *fault_open {
-                                "▾ Fault Injection"
-                            } else {
-                                "▸ Fault Injection"
-                            };
-                            if ui
-                                .add(
-                                    egui::Label::new(
-                                        egui::RichText::new(drawer_lbl)
-                                            .monospace()
-                                            .size(9.5)
-                                            .color(ACCENT_WARN),
-                                    )
-                                    .sense(Sense::click()),
-                                )
-                                .clicked()
-                            {
-                                *fault_open = !*fault_open;
-                            }
-                            if *fault_open {
-                                ui.horizontal(|ui| {
-                                    if let Some((cmd, lbl)) = fault_opt {
-                                        if mini_btn(ui, lbl, false, 134.0, 17.0, opacity).clicked() {
-                                            if let Some(sys) = flight.sim.vehicle_systems_mut() {
-                                                sys.inject_fault(cmd);
-                                            }
-                                        }
+                            // Hazard-walled FAULT INJ test-bench zone (segregated from flight controls)
+                            ui.add_space(3.0);
+                            let fi_resp = Frame::NONE
+                                .fill(crate::theme::BG_PANEL)
+                                .inner_margin(Margin::symmetric(5, 4))
+                                .show(ui, |ui| {
+                                    let drawer_lbl = if *fault_open {
+                                        "v FAULT INJ [TEST BENCH]"
+                                    } else {
+                                        "> FAULT INJ [TEST BENCH]"
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Label::new(
+                                                egui::RichText::new(drawer_lbl)
+                                                    .monospace()
+                                                    .size(9.0)
+                                                    .color(crate::theme::HAZARD_YELLOW),
+                                            )
+                                            .sense(Sense::click()),
+                                        )
+                                        .clicked()
+                                    {
+                                        *fault_open = !*fault_open;
                                     }
-                                    if mini_btn(ui, "Repair", false, 78.0, 17.0, opacity).clicked() {
-                                        if let Some(sys) = flight.sim.vehicle_systems_mut() {
-                                            sys.inject_fault(FaultCommand::ClearAll);
-                                        }
+                                    if *fault_open {
+                                        ui.add_space(2.0);
+                                        ui.horizontal(|ui| {
+                                            if let Some((cmd, lbl)) = fault_opt {
+                                                let btn_lbl = format!("INJECT: {lbl}");
+                                                if mini_btn(ui, &btn_lbl, false, 142.0, 17.0, opacity).clicked() {
+                                                    if let Some(sys) = flight.sim.vehicle_systems_mut() {
+                                                        sys.inject_fault(cmd);
+                                                    }
+                                                }
+                                            }
+                                            if mini_btn(ui, "CLR ALL", false, 64.0, 17.0, opacity).clicked() {
+                                                if let Some(sys) = flight.sim.vehicle_systems_mut() {
+                                                    sys.inject_fault(FaultCommand::ClearAll);
+                                                }
+                                            }
+                                        });
                                     }
                                 });
-                            }
+                            crate::synoptics::paint_hazard_tape_border(ui.painter(), fi_resp.response.rect, 2.0);
                         });
                 });
         });

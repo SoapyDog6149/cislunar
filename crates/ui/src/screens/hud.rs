@@ -117,6 +117,7 @@ pub struct HudState {
     pub replay: crate::replay_ui::ReplayUiState,
     /// Phase 11: Interactive Avionics & Bus Schematic + Pin-Level Fault Inspector.
     pub avionics_schematic: crate::avionics_schematic::AvionicsSchematicState,
+    pub hmi: crate::hmi_panels::HmiHudState,
     /// Phase 6/7: 3D `Hardpoints & Gizmos` debug overlay (defaults `false` on fresh launch; toggle `F8`).
     pub show_hardpoint_gizmos: bool,
     /// Phase 7: `F6` 3D Force / Torque / CoM vectors overlay.
@@ -191,6 +192,7 @@ impl Default for HudState {
             cockpit: crate::cockpit::VirtualCockpitState::default(),
             replay: crate::replay_ui::ReplayUiState::default(),
             avionics_schematic: crate::avionics_schematic::AvionicsSchematicState::default(),
+            hmi: crate::hmi_panels::HmiHudState::default(),
             show_hardpoint_gizmos: false,
             show_force_torque_vectors: false,
             show_thermal_overlay: false,
@@ -211,13 +213,13 @@ impl Default for HudState {
 }
 
 // Authentic KSP zTheme matte dark charcoal palette (#20221f..#353736, #4a4e54 border, #3b3e42 flat buttons)
-const TEXT_HI: Color32 = Color32::from_rgb(232, 234, 236);
-const TEXT_MID: Color32 = Color32::from_rgb(174, 178, 184);
-const TEXT_DIM: Color32 = Color32::from_rgb(122, 126, 132);
-const ACCENT_ICE: Color32 = Color32::from_rgb(156, 200, 232);
-const ACCENT_OK: Color32 = Color32::from_rgb(120, 204, 142);
-const ACCENT_WARN: Color32 = Color32::from_rgb(230, 174, 78);
-const ACCENT_ERR: Color32 = Color32::from_rgb(218, 92, 84);
+const TEXT_HI: Color32 = crate::theme::LABEL_WHITE;
+const TEXT_MID: Color32 = crate::theme::TEXT_SECONDARY;
+const TEXT_DIM: Color32 = crate::theme::DIM_NEUTRAL;
+const ACCENT_ICE: Color32 = crate::theme::ACT_CYAN;
+const ACCENT_OK: Color32 = crate::theme::NOM_GREEN;
+const ACCENT_WARN: Color32 = crate::theme::CAUT_AMBER;
+const ACCENT_ERR: Color32 = crate::theme::WARN_RED;
 const NAV_SKY: Color32 = Color32::from_rgb(56, 114, 158);
 const NAV_NADIR: Color32 = Color32::from_rgb(14, 16, 18);
 const NAV_LADDER_NADIR: Color32 = Color32::from_rgb(112, 156, 190);
@@ -227,29 +229,23 @@ const NORMAL_MAGENTA: Color32 = Color32::from_rgb(206, 86, 224);
 const RADIAL_CYAN: Color32 = Color32::from_rgb(76, 204, 232);
 
 fn ztheme_body(opacity: f32) -> Color32 {
-    let eff = opacity.clamp(0.55, 0.96);
-    let a = (eff * 255.0).round() as u8;
-    Color32::from_rgba_unmultiplied(0x20, 0x22, 0x1F, a)
+    crate::theme::body_bg(opacity)
 }
 
 fn ztheme_header(opacity: f32) -> Color32 {
-    let eff = (opacity + 0.04).clamp(0.65, 0.98);
-    let a = (eff * 255.0).round() as u8;
-    Color32::from_rgba_unmultiplied(0x2B, 0x2D, 0x2A, a)
+    crate::theme::header_bg(opacity)
 }
 
 fn ztheme_recessed(opacity: f32) -> Color32 {
-    let eff = (opacity + 0.05).clamp(0.70, 0.98);
-    let a = (eff * 255.0).round() as u8;
-    Color32::from_rgba_unmultiplied(0x18, 0x1A, 0x17, a)
+    crate::theme::panel_bg(opacity)
 }
 
 fn ztheme_border() -> Color32 {
-    Color32::from_rgb(0x4A, 0x4E, 0x54)
+    crate::theme::BORDER_HAIRLINE
 }
 
 fn ztheme_border_hi() -> Color32 {
-    Color32::from_rgb(0x6E, 0x73, 0x7B)
+    crate::theme::BORDER_STRONG
 }
 
 fn ztheme_btn(ui: &mut Ui, label: &str, active: bool, w: f32, h: f32, opacity: f32) -> egui::Response {
@@ -827,9 +823,11 @@ pub fn show(
     }
 
     if flight.show_hud {
+        crate::hmi_panels::update_hmi_telemetry_and_alerts(flight, &mut hud.hmi);
         draw_top_left_bar(ctx, rect, flight, hud, live_settings, opacity);
         draw_rolling_altimeter(ctx, rect, scenario, flight, hud, opacity);
         draw_top_right_tools(ctx, rect, hud, opacity);
+        crate::hmi_panels::draw_master_alert_bar_and_drawer(ctx, rect, flight, &mut hud.hmi, opacity);
         if hud.map_view.active {
             crate::map_view::draw_map_controls_bar(
                 ctx,
@@ -3212,8 +3210,20 @@ fn draw_floating_windows(
     let ci_pos = saved_win_pos(live_settings, "craft_info", Pos2::new(right_x, screen.top() + 44.0), [win_w, 148.0], screen);
     let ci_rect = ztheme_window(
         ctx, "craft_info", "Craft Info", &mut hud.win_craft_info, &mut hud.col_craft_info,
-        ci_pos, win_w, screen, opacity,
+        ci_pos, win_w.max(220.0), screen, opacity,
         |ui| {
+            crate::synoptics::draw_sparkline(
+                ui,
+                "CG_Z DRIFT (30s)",
+                "m",
+                &hud.hmi.trends.cg_z_m,
+                crate::theme::ACT_CYAN,
+                None,
+                None,
+                ui.available_width(),
+                28.0,
+            );
+            ui.add_space(2.0);
             kv_row(ui, "Vehicle", &elide_text(&vehicle.display_name, 14), ACCENT_ICE);
             let wet_v = wet_kg_opt.unwrap_or(dv.wet_kg);
             let dry_v = dry_kg_opt.unwrap_or(dv.dry_kg);
