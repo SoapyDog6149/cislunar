@@ -1,34 +1,39 @@
+# Apollo Block II Command Module actuators (12x SECS hypergolic RCS solenoids & ELS relays).
+# Post-SM-separation CM carries no gimbaled main engine.
 schema_version = 1
 
 [[actuators]]
-id = "dps_gimbal_p"
-kind = "tvc_ema"
-k_e_v_s_rad = 0.11
-k_t_nm_a = 0.11
-r_w_20c_ohm = 1.4
-l_w_h = 0.0035
-gear_ratio = 80.0
-gear_eff = 0.84
-backlash_rad = 0.0018
-stiction_nm = 0.08
-inertia_kg_m2 = 0.012
-limit_min_rad = -0.105
-limit_max_rad = 0.105
-i_nom_a = 4.0
-i2t_limit_a2s = 24.0
-encoder_kind = "resolver"
-encoder_bits = 12
-sspc_id = "sspc_dps_gimbal"
-bus_id = "mil1553b_a"
-thermal_node = "vr900_chamber"
+id = "cm_rcs_sol_a"
+kind = "rcs_solenoid"
+r_w_20c_ohm = 11.5
+l_w_h = 0.018
+hold_duty = 0.38
+pull_in_s = 0.012
+i_nom_a = 2.4
+sspc_id = "sspc_rcs_sys_a"
+bus_id = "cmc_bus_a"
+thermal_node = "rcs_quad_0"
 
 [[actuators]]
-id = "lm_rcs_sol_0"
+id = "cm_rcs_sol_b"
 kind = "rcs_solenoid"
-r_w_20c_ohm = 10.0
-l_w_h = 0.016
-hold_duty = 0.35
-pull_in_s = 0.015
-i_nom_a = 2.0
-bus_id = "mil1553b_a"
+r_w_20c_ohm = 11.5
+l_w_h = 0.018
+hold_duty = 0.38
+pull_in_s = 0.012
+i_nom_a = 2.4
+sspc_id = "sspc_rcs_sys_b"
+bus_id = "cmc_bus_b"
 thermal_node = "rcs_quad_0"
+
+[[actuators]]
+id = "cm_els_latch"
+kind = "latch"
+r_w_20c_ohm = 9.0
+l_w_h = 0.014
+hold_duty = 0.25
+pull_in_s = 0.020
+i_nom_a = 1.8
+sspc_id = "sspc_els_pyro"
+bus_id = "cmc_bus_a"
+thermal_node = "avionics_bay"

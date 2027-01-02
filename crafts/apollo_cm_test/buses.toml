@@ -1,50 +1,51 @@
+# Apollo Block II Command Module avionics data buses, harnesses & analog monitor lines.
 schema_version = 1
 
 [[buses]]
-id = "mil1553b_a"
+id = "cmc_bus_a"
 protocol = "mil_std1553_b"
 bitrate_bps = 1000000
-redundant_partner = "mil1553b_b"
+redundant_partner = "cmc_bus_b"
 rt_count = 8
-rail_id = "rail_5v_agc"
-nodes = ["bc_agc", "rt1_imu", "rt2_dps", "rt3_rcs", "rt4_eps", "rt5_radar", "rt6_dsky", "bm_telem"]
+rail_id = "rail_5v_cmc"
+nodes = ["bc_cmc", "rt1_imu", "rt2_rcs_a", "rt3_els", "rt4_eps", "rt5_usb", "rt6_dsky", "bm_pcm"]
 
 [[buses]]
-id = "mil1553b_b"
+id = "cmc_bus_b"
 protocol = "mil_std1553_b"
 bitrate_bps = 1000000
-redundant_partner = "mil1553b_a"
+redundant_partner = "cmc_bus_a"
 rt_count = 8
-rail_id = "rail_5v_agc"
-nodes = ["bc_agc", "rt1_imu", "rt2_dps", "rt3_rcs", "rt4_eps", "rt5_radar", "rt6_dsky", "bm_telem"]
+rail_id = "rail_5v_cmc"
+nodes = ["bc_cmc", "rt1_imu", "rt2_rcs_b", "rt3_els", "rt4_eps", "rt5_usb", "rt6_dsky", "bm_pcm"]
 
 [[buses]]
 id = "rs422_dsky"
 protocol = "rs422"
 bitrate_bps = 115200
-rail_id = "rail_5v_agc"
-nodes = ["bc_agc", "dsky_panel"]
+rail_id = "rail_5v_cmc"
+nodes = ["bc_cmc", "dsky_main"]
 
 [[buses]]
-id = "i2c_lm_hk"
+id = "i2c_cm_hk"
 protocol = "i2c"
 bitrate_bps = 100000
-rail_id = "rail_5v_agc"
-nodes = ["bc_agc", "lm_temp_mux"]
+rail_id = "rail_5v_cmc"
+nodes = ["bc_cmc", "avcoat_tc_mux"]
 
 [[harnesses]]
-id = "harn_lm_28v"
-awg = 10
-length_m = 3.2
-connector_r_ohm = 0.008
-source_id = "lm_batt_a"
-sink_id = "lm_eps_bus"
+id = "harn_cm_28v_a"
+awg = 8
+length_m = 2.8
+connector_r_ohm = 0.006
+source_id = "cm_entry_batt_a"
+sink_id = "cm_main_bus_a"
 thermal_node = "battery_pack"
 
 [[analog_lines]]
-id = "an_dps_throttle"
+id = "an_ems_g_sense"
 kind = "v0_to10"
-nominal_val = 4.5
-shield_factor = 0.82
-source_id = "bc_agc"
-sink_id = "dps_throttle_act"
+nominal_val = 2.5
+shield_factor = 0.88
+source_id = "ems_accel"
+sink_id = "bc_cmc"

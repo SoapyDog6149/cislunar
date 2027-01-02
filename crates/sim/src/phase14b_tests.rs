@@ -470,3 +470,147 @@ fn nova_c_unshielded_earth_entry_breakup() {
     assert!(broke_up && thermal.structural_failed, "Unshielded Nova-C must break up in Earth entry");
     assert!(debris.active_count() >= 8);
 }
+
+#[test]
+fn pdi_sim_step_200hz_earth_proximity_end_to_end() {
+    use crate::pdi_sim::{EarthProximitySimState, PdiDescentSim, PdiPhase};
+    use crate::systems::{LinkState, VehicleSystemsConfig};
+    use crate::terrain_eval::{AnalyticHeightProvider, TerrainEval};
+
+    let crafts_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crafts");
+    let pkg = CraftPackage::load_from_dir(&crafts_root.join("apollo_cm_test"))
+        .expect("load apollo_cm_test");
+
+    let te = TerrainEval::new(AnalyticHeightProvider { base_height_m: -1760.0 }, 7.5, -58.9, 8);
+    let mut sim = PdiDescentSim::new(7.5, -58.9, te, Vec::new());
+    sim.enable_vehicle_systems(VehicleSystemsConfig::default());
+    assert!(
+        sim.earth_proximity.is_none(),
+        "earth_proximity must default to None for bit-exact lunar parity"
+    );
+
+    // Phase A: Inner Van Allen belt transit (L ~ 1.55 R_E) -> TID rises, Earth IR/albedo applied,
+    // and exosphere vacuum backpressure equals exact F_vac (P_a = 0).
+    let belt_state = CislunarState {
+        primary: PrimaryBody::Earth,
+        pos_m: [1.55 * WGS84_A_M, 0.0, 0.0],
+        vel_mps: [0.0, 7_200.0, 0.0],
+        jd_utc: DEFAULT_EPOCH_JD_UTC,
+        t_s: 0.0,
+    };
+    sim.enable_earth_proximity_from_craft(belt_state, &pkg, AerothermalConfig::apollo_cm());
+    let tid0 = sim.vehicle_systems().unwrap().hardware.power.tid_krad;
+    let hull_t0 = sim.vehicle_systems().unwrap().thermal.nodes[0].temp_k;
+    for _ in 0..400 {
+        let _ = sim.step_200hz();
+    }
+    let tid1 = sim.vehicle_systems().unwrap().hardware.power.tid_krad;
+    let hull_t1 = sim.vehicle_systems().unwrap().thermal.nodes[0].temp_k;
+    let ep_a = sim.earth_proximity().unwrap();
+    assert!(tid1 > tid0, "step_200hz must accumulate Van Allen TID: {tid0} -> {tid1}");
+    assert!(ep_a.last_earth_ir_albedo_applied, "Earth IR/albedo must couple into thermal model");
+    assert!(hull_t1 >= hull_t0, "Earth IR/albedo should warm/sustain outer hull node");
+    assert!(
+        !ep_a.last_backpressure.flow_separation_warn && ep_a.last_backpressure.pe_over_pa.is_infinite(),
+        "Exosphere vacuum must preserve exact vacuum nozzle thrust (P_a = 0)"
+    );
+
+    // Phase B: High-energy lunar return peak heating (60 km, 10.6 km/s, -6.2 deg)
+    // -> US76 drag, Sutton-Graves heating, Avcoat ablation, and COMM LinkState::PlasmaBlackout.
+    let r_entry = WGS84_A_M + 60_000.0;
+    let v_entry = 10_600.0;
+    let gamma = -6.2_f64.to_radians();
+    {
+        let ep = sim.earth_proximity_mut().unwrap();
+        ep.cislunar.pos_m = [r_entry, 0.0, 0.0];
+        ep.cislunar.vel_mps = [v_entry * gamma.sin(), v_entry * gamma.cos(), 0.0];
+        ep.aerothermal = AerothermalState::new(&ep.aerothermal_cfg);
+        ep.surface_contact_active = false;
+    }
+    let mut saw_comms_blackout = false;
+    for _ in 0..600 {
+        let _ = sim.step_200hz();
+        if sim.vehicle_systems().unwrap().comms.link_state == LinkState::PlasmaBlackout {
+            saw_comms_blackout = true;
+        }
+    }
+    let (peak_q_b_mw, ablated_b_kg) = {
+        let ep_b = sim.earth_proximity().unwrap();
+        assert!(ep_b.last_atmo.q_dyn_pa > 5_000.0, "US76 q_dyn expected > 5 kPa");
+        assert!(ep_b.aerothermal.peak_q_w_m2 > 1.0e6, "Sutton-Graves peak_q expected > 1 MW/m²");
+        assert!(
+            ep_b.aerothermal.ablator_remaining_kg < ep_b.aerothermal_cfg.ablator_initial_kg,
+            "Avcoat must ablate inside step_200hz"
+        );
+        assert!(saw_comms_blackout, "step_200hz must set comms LinkState::PlasmaBlackout");
+        assert!(!ep_b.aerothermal.structural_failed, "Apollo CM Avcoat must survive entry");
+        (
+            ep_b.aerothermal.peak_q_w_m2 * 1e-6,
+            ep_b.aerothermal_cfg.ablator_initial_kg - ep_b.aerothermal.ablator_remaining_kg,
+        )
+    };
+
+    // Phase C: Subsonic chute deployment & buoyant Pacific ocean splashdown driven directly by step_200hz.
+    let r_chute = WGS84_A_M + 7_700.0;
+    let mut ep_c = EarthProximitySimState::new(
+        CislunarState {
+            primary: PrimaryBody::Earth,
+            pos_m: [r_chute, 0.0, 0.0],
+            vel_mps: [-110.0, 465.1 + 25.0, 0.0], // ~25 m/s horizontal airspeed + Earth rotation
+            jd_utc: DEFAULT_EPOCH_JD_UTC,
+            t_s: 0.0,
+        },
+        AerothermalConfig::apollo_cm(),
+        sim.earth_proximity().unwrap().aero_lut.clone(),
+        pkg.collider.clone(),
+        5_560.0,
+    );
+    ep_c.terrain_h_m_override = Some(-4_800.0); // Pacific ocean patch
+    sim.enable_earth_proximity(ep_c);
+
+    let mut max_pyroshock = 0.0_f64;
+    let mut saw_apex_debris = false;
+    let mut ocean_settle_ticks = 0usize;
+    for _ in 0..80_000 {
+        let _telem = sim.step_200hz();
+        let ep = sim.earth_proximity().unwrap();
+        max_pyroshock = max_pyroshock.max(ep.recovery.pyroshock_g);
+        if ep.debris.active_count() > 0 {
+            saw_apex_debris = true;
+        }
+        if ep.surface_contact_active && ep.surface_contact.on_ocean {
+            ocean_settle_ticks += 1;
+            if ocean_settle_ticks >= 1_200 {
+                break;
+            }
+        }
+    }
+    let ep_end = sim.earth_proximity().unwrap();
+    assert!(!sim.any_non_finite, "step_200hz must stay strictly finite through splashdown");
+    assert!(ep_end.recovery.apex_cover_jettisoned && max_pyroshock > 10.0, "Apex cover sep + pyroshock");
+    assert!(saw_apex_debris, "Apex cover jettison must spawn active fragment in DebrisPool");
+    assert!(ep_end.recovery.drogue_deployed && ep_end.recovery.mains_deployed, "Drogues & mains must deploy");
+    assert_eq!(ep_end.recovery.stage, RecoveryStage::Splashdown);
+    assert!(ep_end.surface_contact.on_ocean && !ep_end.surface_contact.crush_or_breakup);
+    assert!(
+        ep_end.surface_contact.vel_enu_mps[2].abs() < 2.5,
+        "Expected settled buoyant splashdown, vz={}",
+        ep_end.surface_contact.vel_enu_mps[2]
+    );
+    assert_eq!(sim.phase, PdiPhase::LandedRest);
+    assert!(
+        ep_end.last_backpressure.flow_separation_warn && ep_end.last_backpressure.thrust_n < 4_000.0,
+        "Sea-level ambient pressure must reduce nozzle thrust & flag overexpansion"
+    );
+    println!(
+        "[STEP_200HZ_EARTH_E2E] tid_delta={:.6}krad peak_q={:.2}MW/m2 ablated={:.2}kg pyroshock={:.1}g splash_vz={:.2}m/s sl_thrust={:.0}N step_us={:.2}",
+        tid1 - tid0,
+        peak_q_b_mw,
+        ablated_b_kg,
+        max_pyroshock,
+        ep_end.surface_contact.vel_enu_mps[2],
+        ep_end.last_backpressure.thrust_n,
+        ep_end.last_step_us,
+    );
+}
+

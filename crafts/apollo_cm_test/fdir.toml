@@ -1,28 +1,29 @@
+# Apollo Block II Command Module FDIR protection rules.
 schema_version = 1
 
 [[rules]]
-id = "lm_fdir_bus_droop"
-name = "LM 28V Bus Droop Load-Shed"
+id = "cm_fdir_bus_droop"
+name = "CM 28V Entry Bus Tie Load-Shed"
 severity = "warning"
 debounce_s = 0.06
 cooldown_s = 2.0
 condition = "bus_voltage_droop"
-threshold = 24.0
+threshold = 24.5
 action = "bus_tie_load_shed"
 
 [[rules]]
-id = "lm_fdir_sel_cycle"
-name = "LM Avionics Rail Power-Cycle"
+id = "cm_fdir_sel_cycle"
+name = "CMC Avionics Rail Power-Cycle"
 severity = "critical"
 debounce_s = 0.025
 cooldown_s = 1.0
 condition = "sel_high_current"
-threshold = 5.0
+threshold = 5.5
 action = "power_cycle_branch"
 
 [[rules]]
-id = "lm_fdir_overtemp"
-name = "LM Regulator Over-Temp Cut"
+id = "cm_fdir_overtemp"
+name = "CM Lower Equipment Bay Over-Temp Cut"
 severity = "warning"
 debounce_s = 0.05
 cooldown_s = 2.0

@@ -1,710 +1,447 @@
+# Apollo Block II Command Module systems specification (post-SM separation entry configuration).
+# Cross-checked against NASA JSC-26098, Apollo Operations Handbook (SM2A-03-Block II),
+# and KSP-RO ROCapsules (commit 547e47b2).
+# Note: Service Module SPS engine, SM fuel cells, and SM steerable HGA are jettisoned prior to EI.
 schema_version = 1
+solar_panels = []
+reaction_wheels = []
 
 [engine]
-id = "vr900_engine"
-name = "VR900 Methalox"
-hardpoint_id = "vr900_engine"
-max_thrust_n = 4000.0
-isp_s = 335.0
-throttle_min = 0.40
+id = "cm_secs"
+name = "CM SECS Axial RCS Pair (2x 411 N SE-8)"
+hardpoint_id = "cm_secs_manif"
+max_thrust_n = 822.0
+isp_s = 290.0
+throttle_min = 0.05
 throttle_max = 1.00
-nominal_of_ratio = 3.5
-igniters_initial = 12
-pivot_body_m = [0.000, 0.025, -1.170]
-exit_body_m = [0.000, 0.025, -1.870]
-gimbal_limit_deg = 8.0
-gimbal_slew_deg_s = 18.0
-mixture_id = "lox_lch4"
-nozzle_expansion_ratio = 80.0
-nominal_pc_bar = 45.0
-chamber_l_star_tau_s = 0.035
-igniter_type = "spark"
-ignition_delay_s = 0.12
-min_ullage_settled = 0.55
-chilldown_req_k = 145.0
-hard_start_risk = 0.15
-restart_cooldown_s = 1.2
+nominal_of_ratio = 1.77
+igniters_initial = 0
+pivot_body_m = [0.000, -0.450, -0.480]
+exit_body_m = [0.000, -0.450, -0.580]
+gimbal_limit_deg = 0.0
+gimbal_slew_deg_s = 0.0
+mixture_id = "mmh_n2o4"
+nozzle_expansion_ratio = 40.0
+nominal_pc_bar = 19.65
+chamber_l_star_tau_s = 0.015
+igniter_type = "hypergolic"
+ignition_delay_s = 0.05
+min_ullage_settled = 0.0
+chilldown_req_k = 270.0
+hard_start_risk = 0.0
+restart_cooldown_s = 0.0
 
 [rcs_propulsion]
-species = "GHe"
-regulator_bar = 12.0
-nozzle_expansion_ratio = 50.0
+species = "MMH/NTO"
+regulator_bar = 19.65
+nozzle_expansion_ratio = 40.0
 
-# Reconciled to constants.rs: 940 kg dry + 960 kg methalox (O/F 3.5) + 4.0 kg pressurant He + 14.0 kg GHe RCS = 1918.0 kg wet.
+# Hypergolic CM RCS propellant budget: System A (30.2 kg N2O4 + 17.1 kg MMH = 47.3 kg)
+# + System B redundant pair (47.3 kg) = 94.6 kg total, plus 1.10 kg He pressurant.
 [[tanks]]
-id = "lox_main"
-hardpoint_id = "tank_lox"
-resource = "Lox"
+id = "n2o4_sys_a"
+hardpoint_id = "tank_n2o4_sys_a"
+resource = "N2O4"
 role = "main_ox"
-initial_mass_kg = 746.6666666666666
-initial_vapor_kg = 0.38
-initial_ullage_he_kg = 0.050
-residual_fraction = 0.015
-volume_m3 = 0.720
-initial_temp_k = 92.0
-prv_crack_bar = 4.20
-prv_reseat_bar = 3.85
+initial_mass_kg = 30.2
+initial_vapor_kg = 0.02
+initial_ullage_he_kg = 0.01
+residual_fraction = 0.02
+volume_m3 = 0.025
+initial_temp_k = 294.0
+prv_crack_bar = 24.0
+prv_reseat_bar = 22.5
 vent_dir_body = [1.0, 0.0, 0.0]
 
 [[tanks]]
-id = "lch4_main"
-hardpoint_id = "tank_lch4"
-resource = "Lch4"
+id = "mmh_sys_a"
+hardpoint_id = "tank_mmh_sys_a"
+resource = "Mmh"
 role = "main_fuel"
-initial_mass_kg = 213.33333333333334
-initial_vapor_kg = 0.14
-initial_ullage_he_kg = 0.040
-residual_fraction = 0.015
-volume_m3 = 0.575
-initial_temp_k = 113.0
-prv_crack_bar = 4.20
-prv_reseat_bar = 3.85
+initial_mass_kg = 17.1
+initial_vapor_kg = 0.02
+initial_ullage_he_kg = 0.01
+residual_fraction = 0.02
+volume_m3 = 0.024
+initial_temp_k = 294.0
+prv_crack_bar = 24.0
+prv_reseat_bar = 22.5
 vent_dir_body = [-1.0, 0.0, 0.0]
 
 [[tanks]]
-id = "copv_he"
-hardpoint_id = "copv_he"
+id = "he_rcs_copv"
+hardpoint_id = "tank_he_copv"
 resource = "Helium"
 role = "pressurant"
-initial_mass_kg = 3.91
-volume_m3 = 0.085
-initial_temp_k = 280.0
+initial_mass_kg = 1.10
+volume_m3 = 0.018
+initial_temp_k = 294.0
 
 [[tanks]]
-id = "rcs_he"
-hardpoint_id = "tank_rcs_he"
-resource = "GHe"
+id = "rcs_sys_b"
+hardpoint_id = "tank_rcs_sys_b"
+resource = "Mmh"
 role = "rcs"
-initial_mass_kg = 14.0
-volume_m3 = 0.280
-initial_temp_k = 280.0
+initial_mass_kg = 47.3
+volume_m3 = 0.049
+initial_temp_k = 294.0
 
-# --- Fluid Plumbing Graph ---
+# --- Hypergolic RCS Plumbing Graph ---
 [[plumbing]]
-id = "he_reg_lox"
-from_node = "copv_he"
-to_node = "lox_main"
+id = "he_reg_n2o4_a"
+from_node = "he_rcs_copv"
+to_node = "n2o4_sys_a"
 kind = "regulator"
 resource = "Helium"
 initially_open = true
-flow_resistance_bar_per_kg_s = 1.50
+flow_resistance_bar_per_kg_s = 1.10
 nominal_pressure_drop_bar = 0.15
-regulated_bar = 3.20
+regulated_bar = 19.65
 
 [[plumbing]]
-id = "he_reg_lch4"
-from_node = "copv_he"
-to_node = "lch4_main"
+id = "he_reg_mmh_a"
+from_node = "he_rcs_copv"
+to_node = "mmh_sys_a"
 kind = "regulator"
 resource = "Helium"
 initially_open = true
-flow_resistance_bar_per_kg_s = 1.50
+flow_resistance_bar_per_kg_s = 1.10
 nominal_pressure_drop_bar = 0.15
-regulated_bar = 3.20
+regulated_bar = 19.65
 
 [[plumbing]]
-id = "lox_feed_chk"
-from_node = "lox_main"
-to_node = "lox_manifold"
+id = "n2o4_feed_chk"
+from_node = "n2o4_sys_a"
+to_node = "cm_secs"
 kind = "check_valve"
-resource = "Lox"
+resource = "N2O4"
 initially_open = true
-flow_resistance_bar_per_kg_s = 0.18
-nominal_pressure_drop_bar = 0.08
-
-[[plumbing]]
-id = "lox_feed_flt"
-from_node = "lox_manifold"
-to_node = "vr900_engine"
-kind = "filter"
-resource = "Lox"
-initially_open = true
-flow_resistance_bar_per_kg_s = 0.22
+flow_resistance_bar_per_kg_s = 0.25
 nominal_pressure_drop_bar = 0.12
 
 [[plumbing]]
-id = "lch4_feed_chk"
-from_node = "lch4_main"
-to_node = "lch4_manifold"
+id = "mmh_feed_chk"
+from_node = "mmh_sys_a"
+to_node = "cm_secs"
 kind = "check_valve"
-resource = "Lch4"
+resource = "Mmh"
 initially_open = true
-flow_resistance_bar_per_kg_s = 0.20
-nominal_pressure_drop_bar = 0.08
+flow_resistance_bar_per_kg_s = 0.25
+nominal_pressure_drop_bar = 0.12
 
 [[plumbing]]
-id = "lch4_feed_hx"
-from_node = "lch4_manifold"
-to_node = "vr900_engine"
-kind = "heat_exchanger"
-resource = "Lch4"
-initially_open = true
-flow_resistance_bar_per_kg_s = 0.26
-nominal_pressure_drop_bar = 0.16
-
-[[plumbing]]
-id = "he_purge_eng"
-from_node = "copv_he"
-to_node = "vr900_engine"
-kind = "purge"
-resource = "Helium"
-initially_open = false
-flow_resistance_bar_per_kg_s = 4.00
-regulated_bar = 2.80
-
-[[plumbing]]
-id = "rcs_xfeed"
-from_node = "rcs_manifold_a"
-to_node = "rcs_manifold_b"
-kind = "crossfeed"
-resource = "GHe"
-initially_open = false
-flow_resistance_bar_per_kg_s = 0.80
-
-[[plumbing]]
-id = "rcs_latch_q0"
-from_node = "rcs_he"
-to_node = "rcs_q0"
+id = "rcs_iso_bay0"
+from_node = "rcs_sys_b"
+to_node = "cm_rcs_bay_0"
 kind = "latch_valve"
-resource = "GHe"
+resource = "Mmh"
 initially_open = true
-flow_resistance_bar_per_kg_s = 0.35
+flow_resistance_bar_per_kg_s = 0.30
 
 [[plumbing]]
-id = "rcs_latch_q1"
-from_node = "rcs_he"
-to_node = "rcs_q1"
+id = "rcs_iso_bay1"
+from_node = "rcs_sys_b"
+to_node = "cm_rcs_bay_1"
 kind = "latch_valve"
-resource = "GHe"
+resource = "Mmh"
 initially_open = true
-flow_resistance_bar_per_kg_s = 0.35
+flow_resistance_bar_per_kg_s = 0.30
 
 [[plumbing]]
-id = "rcs_latch_q2"
-from_node = "rcs_he"
-to_node = "rcs_q2"
+id = "rcs_iso_bay2"
+from_node = "rcs_sys_b"
+to_node = "cm_rcs_bay_2"
 kind = "latch_valve"
-resource = "GHe"
+resource = "Mmh"
 initially_open = true
-flow_resistance_bar_per_kg_s = 0.35
+flow_resistance_bar_per_kg_s = 0.30
 
 [[plumbing]]
-id = "rcs_latch_q3"
-from_node = "rcs_he"
-to_node = "rcs_q3"
+id = "rcs_iso_bay3"
+from_node = "rcs_sys_b"
+to_node = "cm_rcs_bay_3"
 kind = "latch_valve"
-resource = "GHe"
+resource = "Mmh"
 initially_open = true
-flow_resistance_bar_per_kg_s = 0.35
+flow_resistance_bar_per_kg_s = 0.30
 
 [[plumbing]]
-id = "lox_prv_vent"
-from_node = "lox_main"
-to_node = "vent_prv_stbd"
+id = "rcs_prv_stbd"
+from_node = "n2o4_sys_a"
+to_node = "cm_vent_stbd"
 kind = "prv_vent"
-resource = "Lox"
+resource = "N2O4"
 initially_open = false
-flow_resistance_bar_per_kg_s = 0.60
+flow_resistance_bar_per_kg_s = 0.55
 
 [[plumbing]]
-id = "lch4_prv_vent"
-from_node = "lch4_main"
-to_node = "vent_prv_port"
+id = "rcs_prv_port"
+from_node = "mmh_sys_a"
+to_node = "cm_vent_port"
 kind = "prv_vent"
-resource = "Lch4"
+resource = "Mmh"
 initially_open = false
-flow_resistance_bar_per_kg_s = 0.60
+flow_resistance_bar_per_kg_s = 0.55
 
-# --- 16 Strictly Outward-Only Cold-Gas GHe RCS Nozzles (0 mesh hits across 12° cone) ---
-# Culled inward/sibling-pod impinging nozzles: Q0_PX, Q1_PX, Q2_MX, Q3_MX (hit bus), Q0_PY, Q1_MY, Q2_PY, Q3_MY (hit sibling pod).
+# --- 12x Rocketdyne SE-8 Hypergolic CM RCS Thrusters (411 N / 93 lbf each, Isp 290 s) ---
+# System A (Bays 0 & 1): Roll +/-, Pitch +/-, Yaw +/-
 [[rcs_thrusters]]
-id = "Q0_MX"
+id = "A_ROLL_POS"
 quad_index = 0
-hardpoint_id = "rcs_q0"
-pos_body_m = [1.120, 0.417, 1.666]
-thrust_dir_body = [-1.0, 0.0, 0.0]
-max_thrust_n = 4.45
-isp_s = 165.0
+hardpoint_id = "cm_rcs_bay_0"
+pos_body_m = [1.580, 0.910, -0.300]
+thrust_dir_body = [0.000, 1.000, 0.000]
+max_thrust_n = 411.0
+isp_s = 290.0
 
 [[rcs_thrusters]]
-id = "Q0_MY"
+id = "A_PITCH_UP"
 quad_index = 0
-hardpoint_id = "rcs_q0"
-pos_body_m = [1.120, 0.417, 1.666]
-thrust_dir_body = [0.0, -1.0, 0.0]
-max_thrust_n = 4.45
-isp_s = 165.0
+hardpoint_id = "cm_rcs_bay_0"
+pos_body_m = [1.580, 0.910, -0.300]
+thrust_dir_body = [0.000, 0.000, 1.000]
+max_thrust_n = 411.0
+isp_s = 290.0
 
 [[rcs_thrusters]]
-id = "Q0_PZ"
+id = "A_YAW_STBD"
 quad_index = 0
-hardpoint_id = "rcs_q0"
-pos_body_m = [1.120, 0.417, 1.666]
-thrust_dir_body = [-0.1736, -0.0500, 0.9835]
-max_thrust_n = 4.45
-isp_s = 165.0
+hardpoint_id = "cm_rcs_bay_0"
+pos_body_m = [1.580, 0.910, -0.300]
+thrust_dir_body = [1.000, 0.000, 0.000]
+max_thrust_n = 411.0
+isp_s = 290.0
 
 [[rcs_thrusters]]
-id = "Q0_MZ"
-quad_index = 0
-hardpoint_id = "rcs_q0"
-pos_body_m = [1.120, 0.417, 1.666]
-thrust_dir_body = [0.0, 0.0, -1.0]
-max_thrust_n = 4.45
-isp_s = 165.0
-
-[[rcs_thrusters]]
-id = "Q1_MX"
+id = "A_ROLL_NEG"
 quad_index = 1
-hardpoint_id = "rcs_q1"
-pos_body_m = [1.113, -0.380, 1.666]
-thrust_dir_body = [-1.0, 0.0, 0.0]
-max_thrust_n = 4.45
-isp_s = 165.0
+hardpoint_id = "cm_rcs_bay_1"
+pos_body_m = [1.580, -0.910, -0.300]
+thrust_dir_body = [0.000, -1.000, 0.000]
+max_thrust_n = 411.0
+isp_s = 290.0
 
 [[rcs_thrusters]]
-id = "Q1_PY"
+id = "A_PITCH_DN"
 quad_index = 1
-hardpoint_id = "rcs_q1"
-pos_body_m = [1.113, -0.380, 1.666]
-thrust_dir_body = [0.0, 1.0, 0.0]
-max_thrust_n = 4.45
-isp_s = 165.0
+hardpoint_id = "cm_rcs_bay_1"
+pos_body_m = [1.580, -0.910, -0.300]
+thrust_dir_body = [0.000, 0.000, -1.000]
+max_thrust_n = 411.0
+isp_s = 290.0
 
 [[rcs_thrusters]]
-id = "Q1_PZ"
+id = "A_YAW_PORT"
 quad_index = 1
-hardpoint_id = "rcs_q1"
-pos_body_m = [1.113, -0.380, 1.666]
-thrust_dir_body = [-0.1736, 0.0500, 0.9835]
-max_thrust_n = 4.45
-isp_s = 165.0
+hardpoint_id = "cm_rcs_bay_1"
+pos_body_m = [1.580, -0.910, -0.300]
+thrust_dir_body = [-1.000, 0.000, 0.000]
+max_thrust_n = 411.0
+isp_s = 290.0
 
+# System B (Bays 2 & 3): Redundant Roll +/-, Pitch +/-, Yaw +/-
 [[rcs_thrusters]]
-id = "Q1_MZ"
-quad_index = 1
-hardpoint_id = "rcs_q1"
-pos_body_m = [1.113, -0.380, 1.666]
-thrust_dir_body = [0.0, 0.0, -1.0]
-max_thrust_n = 4.45
-isp_s = 165.0
-
-[[rcs_thrusters]]
-id = "Q2_PX"
+id = "B_ROLL_POS"
 quad_index = 2
-hardpoint_id = "rcs_q2"
-pos_body_m = [-1.113, 0.443, 1.666]
-thrust_dir_body = [1.0, 0.0, 0.0]
-max_thrust_n = 4.45
-isp_s = 165.0
+hardpoint_id = "cm_rcs_bay_2"
+pos_body_m = [-1.580, 0.910, -0.300]
+thrust_dir_body = [0.000, -1.000, 0.000]
+max_thrust_n = 411.0
+isp_s = 290.0
 
 [[rcs_thrusters]]
-id = "Q2_MY"
+id = "B_PITCH_UP"
 quad_index = 2
-hardpoint_id = "rcs_q2"
-pos_body_m = [-1.113, 0.443, 1.666]
-thrust_dir_body = [0.0, -1.0, 0.0]
-max_thrust_n = 4.45
-isp_s = 165.0
+hardpoint_id = "cm_rcs_bay_2"
+pos_body_m = [-1.580, 0.910, -0.300]
+thrust_dir_body = [0.000, 0.000, 1.000]
+max_thrust_n = 411.0
+isp_s = 290.0
 
 [[rcs_thrusters]]
-id = "Q2_PZ"
+id = "B_YAW_STBD"
 quad_index = 2
-hardpoint_id = "rcs_q2"
-pos_body_m = [-1.113, 0.443, 1.666]
-thrust_dir_body = [0.1736, -0.0500, 0.9835]
-max_thrust_n = 4.45
-isp_s = 165.0
+hardpoint_id = "cm_rcs_bay_2"
+pos_body_m = [-1.580, 0.910, -0.300]
+thrust_dir_body = [1.000, 0.000, 0.000]
+max_thrust_n = 411.0
+isp_s = 290.0
 
 [[rcs_thrusters]]
-id = "Q2_MZ"
-quad_index = 2
-hardpoint_id = "rcs_q2"
-pos_body_m = [-1.113, 0.443, 1.666]
-thrust_dir_body = [0.0, 0.0, -1.0]
-max_thrust_n = 4.45
-isp_s = 165.0
-
-[[rcs_thrusters]]
-id = "Q3_PX"
+id = "B_ROLL_NEG"
 quad_index = 3
-hardpoint_id = "rcs_q3"
-pos_body_m = [-1.120, -0.354, 1.666]
-thrust_dir_body = [1.0, 0.0, 0.0]
-max_thrust_n = 4.45
-isp_s = 165.0
+hardpoint_id = "cm_rcs_bay_3"
+pos_body_m = [-1.580, -0.910, -0.300]
+thrust_dir_body = [0.000, 1.000, 0.000]
+max_thrust_n = 411.0
+isp_s = 290.0
 
 [[rcs_thrusters]]
-id = "Q3_PY"
+id = "B_PITCH_DN"
 quad_index = 3
-hardpoint_id = "rcs_q3"
-pos_body_m = [-1.120, -0.354, 1.666]
-thrust_dir_body = [0.0, 1.0, 0.0]
-max_thrust_n = 4.45
-isp_s = 165.0
+hardpoint_id = "cm_rcs_bay_3"
+pos_body_m = [-1.580, -0.910, -0.300]
+thrust_dir_body = [0.000, 0.000, -1.000]
+max_thrust_n = 411.0
+isp_s = 290.0
 
 [[rcs_thrusters]]
-id = "Q3_PZ"
+id = "B_YAW_PORT"
 quad_index = 3
-hardpoint_id = "rcs_q3"
-pos_body_m = [-1.120, -0.354, 1.666]
-thrust_dir_body = [0.1736, 0.0500, 0.9835]
-max_thrust_n = 4.45
-isp_s = 165.0
+hardpoint_id = "cm_rcs_bay_3"
+pos_body_m = [-1.580, -0.910, -0.300]
+thrust_dir_body = [-1.000, 0.000, 0.000]
+max_thrust_n = 411.0
+isp_s = 290.0
 
-[[rcs_thrusters]]
-id = "Q3_MZ"
-quad_index = 3
-hardpoint_id = "rcs_q3"
-pos_body_m = [-1.120, -0.354, 1.666]
-thrust_dir_body = [0.0, 0.0, -1.0]
-max_thrust_n = 4.45
-isp_s = 165.0
+# Post-SM-separation CM has no solar panels and no landing gear (SM fuel cells jettisoned prior to EI).
 
-# --- Body-Mounted Solar Panels (areas & normals from model.gltf) ---
-[[solar_panels]]
-id = "sp_top"
-hardpoint_id = "sp_top"
-area_m2 = 2.147
-efficiency = 0.295
-pos_body_m = [0.000, 0.028, 2.053]
-normal_body = [0.000, -0.3278, 0.9447]
-self_shadow_factor = 0.98
-sun_tracking = false
-
-[[solar_panels]]
-id = "sp_stbd"
-hardpoint_id = "sp_stbd"
-area_m2 = 1.053
-efficiency = 0.295
-pos_body_m = [0.585, -0.307, 0.286]
-normal_body = [0.8660, -0.5000, 0.0000]
-self_shadow_factor = 0.94
-sun_tracking = false
-
-[[solar_panels]]
-id = "sp_port"
-hardpoint_id = "sp_port"
-area_m2 = 1.052
-efficiency = 0.295
-pos_body_m = [-0.585, -0.306, 0.286]
-normal_body = [-0.8660, -0.5000, 0.0000]
-self_shadow_factor = 0.94
-sun_tracking = false
-
+# 3x 40 Ah 28 V Eagle-Picher Silver-Zinc Entry Batteries (3,360 Wh total)
 [battery]
-nominal_wh = 1200.0
+nominal_wh = 3360.0
 strings = 3
-min_bus_v = 22.0
+min_bus_v = 24.0
 nominal_bus_v = 28.0
 
 [cryocooler]
 equipped = false
-cooling_w = 18.0
-power_w = 120.0
+cooling_w = 0.0
+power_w = 0.0
 
-# --- Per-Face Attitude-Coupled MLI & Radiator Network ---
+# --- Thermal Protection System & Evaporator Surfaces ---
 [[thermal_faces]]
-id = "mli_dorsal_upper"
-hardpoint_id = "mli_dorsal_upper"
+id = "aft_avcoat_tps"
+hardpoint_id = "aft_avcoat_tps"
 surface_kind = "mli"
-area_m2 = 1.913
-alpha_solar = 0.14
-eps_ir = 0.06
-heat_cap_j_k = 12000.0
-normal_body = [0.000, 1.000, 0.000]
-initial_temp_k = 265.0
-bus_conductance_w_k = 0.18
-
-[[thermal_faces]]
-id = "mli_ventral_upper"
-hardpoint_id = "mli_ventral_upper"
-surface_kind = "mli"
-area_m2 = 1.913
-alpha_solar = 0.14
-eps_ir = 0.06
-heat_cap_j_k = 12000.0
-normal_body = [0.000, -1.000, 0.000]
-initial_temp_k = 265.0
-bus_conductance_w_k = 0.18
-
-[[thermal_faces]]
-id = "mli_stbd_dorsal"
-hardpoint_id = "mli_stbd_dorsal"
-surface_kind = "mli"
-area_m2 = 1.620
-alpha_solar = 0.14
-eps_ir = 0.06
-heat_cap_j_k = 11000.0
-normal_body = [0.8660, 0.5000, 0.0000]
-initial_temp_k = 265.0
-bus_conductance_w_k = 0.16
-
-[[thermal_faces]]
-id = "mli_stbd_ventral"
-hardpoint_id = "mli_stbd_ventral"
-surface_kind = "mli"
-area_m2 = 1.620
-alpha_solar = 0.14
-eps_ir = 0.06
-heat_cap_j_k = 11000.0
-normal_body = [0.8660, -0.5000, 0.0000]
-initial_temp_k = 265.0
-bus_conductance_w_k = 0.16
-
-[[thermal_faces]]
-id = "mli_port_dorsal"
-hardpoint_id = "mli_port_dorsal"
-surface_kind = "mli"
-area_m2 = 1.620
-alpha_solar = 0.14
-eps_ir = 0.06
-heat_cap_j_k = 11000.0
-normal_body = [-0.8660, 0.5000, 0.0000]
-initial_temp_k = 265.0
-bus_conductance_w_k = 0.16
-
-[[thermal_faces]]
-id = "mli_port_ventral"
-hardpoint_id = "mli_port_ventral"
-surface_kind = "mli"
-area_m2 = 1.620
-alpha_solar = 0.14
-eps_ir = 0.06
-heat_cap_j_k = 11000.0
-normal_body = [-0.8660, -0.5000, 0.0000]
-initial_temp_k = 265.0
-bus_conductance_w_k = 0.16
-
-[[thermal_faces]]
-id = "rad_bus"
-hardpoint_id = "rad_bus"
-surface_kind = "radiator"
-area_m2 = 0.141
-alpha_solar = 0.18
-eps_ir = 0.86
-heat_cap_j_k = 4500.0
-normal_body = [0.8660, 0.5000, 0.0000]
-initial_temp_k = 282.0
-bus_conductance_w_k = 0.70
-
-[[thermal_faces]]
-id = "rad_wing_stbd"
-hardpoint_id = "rad_wing_stbd"
-surface_kind = "radiator"
-area_m2 = 0.396
-alpha_solar = 0.18
-eps_ir = 0.86
-heat_cap_j_k = 6500.0
-normal_body = [1.000, 0.000, 0.000]
+area_m2 = 12.02
+alpha_solar = 0.38
+eps_ir = 0.85
+heat_cap_j_k = 420000.0
+normal_body = [0.000, 0.000, -1.000]
 initial_temp_k = 280.0
-bus_conductance_w_k = 0.85
+bus_conductance_w_k = 0.12
 
 [[thermal_faces]]
-id = "rad_wing_port"
-hardpoint_id = "rad_wing_port"
-surface_kind = "radiator"
-area_m2 = 0.396
-alpha_solar = 0.18
-eps_ir = 0.86
-heat_cap_j_k = 6500.0
-normal_body = [-1.000, 0.000, 0.000]
-initial_temp_k = 280.0
-bus_conductance_w_k = 0.85
+id = "tps_cone_dorsal"
+hardpoint_id = "tps_cone_dorsal"
+surface_kind = "mli"
+area_m2 = 8.40
+alpha_solar = 0.24
+eps_ir = 0.42
+heat_cap_j_k = 85000.0
+normal_body = [0.000, 0.840, 0.540]
+initial_temp_k = 278.0
+bus_conductance_w_k = 0.15
 
+[[thermal_faces]]
+id = "tps_cone_ventral"
+hardpoint_id = "tps_cone_ventral"
+surface_kind = "mli"
+area_m2 = 8.40
+alpha_solar = 0.24
+eps_ir = 0.42
+heat_cap_j_k = 85000.0
+normal_body = [0.000, -0.840, 0.540]
+initial_temp_k = 278.0
+bus_conductance_w_k = 0.15
+
+[[thermal_faces]]
+id = "cm_evap_rad"
+hardpoint_id = "cm_evap_rad"
+surface_kind = "radiator"
+area_m2 = 0.65
+alpha_solar = 0.20
+eps_ir = 0.88
+heat_cap_j_k = 9000.0
+normal_body = [0.800, 0.230, 0.550]
+initial_temp_k = 288.0
+bus_conductance_w_k = 1.20
+
+# --- Unified S-Band Transponder (Flush CM Scimitar Omnis) & VHF Recovery ---
 [comms]
-hga_hardpoint_id = "hga_dish"
-lga_hardpoint_id = "lga_omni"
-hga_pos_body_m = [0.303, -0.754, 1.335]
-hga_boresight_body = [0.170, -0.970, 0.170]
-dish_diameter_m = 0.35
-hga_gain_dbi = 27.5
-lga_gain_dbi = 3.0
-beamwidth_3db_deg = 3.5
-gimbal_max_cone_deg = 55.0
-gimbal_slew_deg_s = 12.0
-ssr_capacity_mb = 8192.0
+hga_hardpoint_id = "usb_omni_a"
+lga_hardpoint_id = "vhf_recovery"
+hga_pos_body_m = [1.460, 0.000, 0.200]
+hga_boresight_body = [0.840, 0.000, 0.540]
+dish_diameter_m = 0.22
+hga_gain_dbi = 3.5
+lga_gain_dbi = 1.5
+beamwidth_3db_deg = 90.0
+gimbal_max_cone_deg = 0.0
+gimbal_slew_deg_s = 0.0
+ssr_capacity_mb = 256.0
 
-# --- Sensors & Cameras ---
+# --- Block II IMU, Barometric Altimeter & Optical Sensors ---
 [[sensors]]
-id = "lidar_trn"
-hardpoint_id = "lidar_trn"
-kind = "lidar"
-pos_body_m = [1.015, -0.125, 1.576]
-boresight_body = [0.000, 0.000, -1.000]
-fov_deg = 6.0
-max_range_m = 5000.0
-power_w = 42.0
-data_rate_kbps = 120.0
-
-[[sensors]]
-id = "radar_alt"
-hardpoint_id = "radar_alt"
-kind = "radar"
-pos_body_m = [-1.015, -0.121, 1.576]
-boresight_body = [0.000, 0.000, -1.000]
-fov_deg = 12.0
-max_range_m = 25000.0
-power_w = 23.0
-data_rate_kbps = 16.0
-
-[[sensors]]
-id = "cam_hazard"
-hardpoint_id = "cam_hazard"
-kind = "optical_camera"
-pos_body_m = [0.140, 0.879, 1.458]
-boresight_body = [0.000, 0.340, -0.940]
-fov_deg = 52.0
-max_range_m = 40000.0
-sun_keepout_deg = 18.0
-power_w = 8.0
-data_rate_kbps = 320.0
-
-[[sensors]]
-id = "cam_scalpss"
-hardpoint_id = "cam_scalpss"
-kind = "optical_camera"
-pos_body_m = [0.662, -0.170, 1.338]
-boresight_body = [0.350, -0.200, -0.915]
-fov_deg = 60.0
-max_range_m = 1000.0
-sun_keepout_deg = 18.0
-power_w = 6.0
-data_rate_kbps = 480.0
-
-[[sensors]]
-id = "st_a"
-hardpoint_id = "st_a"
-kind = "star_tracker"
-pos_body_m = [0.626, 0.440, 1.333]
-boresight_body = [0.866, 0.500, 0.000]
-fov_deg = 18.0
-sun_keepout_deg = 28.0
-limb_keepout_deg = 18.0
-power_w = 6.0
-
-[[sensors]]
-id = "st_b"
-hardpoint_id = "st_b"
-kind = "star_tracker"
-pos_body_m = [-0.514, 0.490, 1.276]
-boresight_body = [-0.866, 0.500, 0.000]
-fov_deg = 18.0
-sun_keepout_deg = 28.0
-limb_keepout_deg = 18.0
-power_w = 6.0
-
-[[sensors]]
-id = "imu_nav"
-hardpoint_id = "imu_nav"
+id = "imu_block2"
+hardpoint_id = "imu_block2"
 kind = "imu"
-pos_body_m = [0.180, 0.210, 1.460]
+pos_body_m = [0.000, 0.220, -0.180]
 boresight_body = [0.000, 0.000, 1.000]
-gyro_bias_deg_h = 0.015
-power_w = 12.0
+gyro_bias_deg_h = 0.05
+power_w = 65.0
+
+[[sensors]]
+id = "baro_els"
+hardpoint_id = "baro_els"
+kind = "radar"
+pos_body_m = [0.350, 0.200, 0.720]
+boresight_body = [0.000, 0.000, -1.000]
+fov_deg = 90.0
+max_range_m = 30000.0
+power_w = 8.0
+data_rate_kbps = 2.0
+
+[[sensors]]
+id = "cam_sextant"
+hardpoint_id = "cm_sextant"
+kind = "optical_camera"
+pos_body_m = [0.000, 1.500, 0.150]
+boresight_body = [0.000, 0.840, 0.540]
+fov_deg = 60.0
+max_range_m = 400000.0
+sun_keepout_deg = 22.0
+power_w = 18.0
+data_rate_kbps = 64.0
+
+[[sensors]]
+id = "cam_window_fwd"
+hardpoint_id = "cm_window_fwd"
+kind = "optical_camera"
+pos_body_m = [0.500, 1.180, 0.450]
+boresight_body = [0.320, 0.760, 0.560]
+fov_deg = 72.0
+max_range_m = 400000.0
+sun_keepout_deg = 25.0
+power_w = 4.0
+data_rate_kbps = 64.0
 
 [avionics]
-fcc_hardpoint_id = "fcc_avionics"
+fcc_hardpoint_id = "cmc_avionics"
 fcc_strings = 2
-base_power_w = 80.0
-payload_default_w = 15.0
-
-reaction_wheels = []
+base_power_w = 240.0
+payload_default_w = 45.0
 
 [[deployables]]
-id = "dep_hga_cover"
-name = "HGA Gimbal Launch Lock"
-hardpoint_id = "hga_dish"
-initially_deployed = true
-deploy_time_s = 6.0
-motor_power_w = 12.0
+id = "dep_apex_cover"
+name = "Forward Heat Shield / Apex Cover Jettison"
+hardpoint_id = "apex_cover_bay"
+initially_deployed = false
+deploy_time_s = 0.25
+motor_power_w = 28.0
 
 [[deployables]]
-id = "dep_rad_louvers"
-name = "Radiator Thermal Louvers"
-hardpoint_id = "rad_bus"
-initially_deployed = true
-deploy_time_s = 4.0
-motor_power_w = 8.0
+id = "dep_drogues"
+name = "2x Mortar Drogue Chutes"
+hardpoint_id = "apex_cover_bay"
+initially_deployed = false
+deploy_time_s = 1.5
+motor_power_w = 24.0
 
 [[deployables]]
-id = "dep_leg_latches"
-name = "Landing Gear Down-Locks"
-hardpoint_id = "leg_0"
-initially_deployed = true
-deploy_time_s = 2.0
-motor_power_w = 16.0
-
-# --- 6 Hexagonal Landing Gear Legs (matched to sim::constants::FOOTPADS_BODY_M) ---
-[[landing_legs]]
-id = "leg_0"
-hardpoint_id = "leg_0"
-footpad_body_m = [2.0125, 0.0319, -1.920]
-root_hinge_body_m = [0.740, 0.031, -0.780]
-probe_radius_m = 0.16
-yield_force_n = 6500.0
-max_stroke_m = 0.25
-
-[[landing_legs]]
-id = "leg_1"
-hardpoint_id = "leg_1"
-footpad_body_m = [1.0058, 1.7745, -1.920]
-root_hinge_body_m = [0.370, 0.672, -0.780]
-probe_radius_m = 0.16
-yield_force_n = 6500.0
-max_stroke_m = 0.25
-
-[[landing_legs]]
-id = "leg_2"
-hardpoint_id = "leg_2"
-footpad_body_m = [-1.0067, 1.7739, -1.920]
-root_hinge_body_m = [-0.370, 0.672, -0.780]
-probe_radius_m = 0.16
-yield_force_n = 6500.0
-max_stroke_m = 0.25
-
-[[landing_legs]]
-id = "leg_3"
-hardpoint_id = "leg_3"
-footpad_body_m = [-2.0125, 0.0308, -1.920]
-root_hinge_body_m = [-0.740, 0.031, -0.780]
-probe_radius_m = 0.16
-yield_force_n = 6500.0
-max_stroke_m = 0.25
-
-[[landing_legs]]
-id = "leg_4"
-hardpoint_id = "leg_4"
-footpad_body_m = [-1.0058, -1.7118, -1.920]
-root_hinge_body_m = [-0.370, -0.610, -0.780]
-probe_radius_m = 0.16
-yield_force_n = 6500.0
-max_stroke_m = 0.25
-
-[[landing_legs]]
-id = "leg_5"
-hardpoint_id = "leg_5"
-footpad_body_m = [1.0067, -1.7112, -1.920]
-root_hinge_body_m = [0.370, -0.610, -0.780]
-probe_radius_m = 0.16
-yield_force_n = 6500.0
-max_stroke_m = 0.25
-
-[nozzle_thermal]
-# Radiatively cooled Columbium (Nb) alloy diverging extension (ablative chamber + radiative bell).
-wall_material = "Columbium_C-103_radiative"
-density_kg_m3 = 8850.0
-thickness_m = 0.0011
-k_base_w_mk = 37.0
-k_slope_w_mk2 = 0.018
-cp_base_j_kgk = 285.0
-cp_slope_j_kgk2 = 0.055
-emissivity_base = 0.78
-emissivity_slope = 0.00010
-regen_end_frac = 0.0
-regen_htc_w_m2k = 0.0
-regen_coolant_k = 295.0
-throat_radius_m = 0.065
-exit_radius_m = 0.56
-bell_length_m = 1.12
-t_gas_k = 3050.0
+id = "dep_mains"
+name = "3x Ring-Sail Main Chutes"
+hardpoint_id = "apex_cover_bay"
+initially_deployed = false
+deploy_time_s = 8.5
+motor_power_w = 24.0

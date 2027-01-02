@@ -140,3 +140,27 @@ Clean-room WGSL implementation inspired by `blackrack` v3 architecture (zero ups
 | Reentry plasma & wake VFX | Conformal bow-shock mesh + wake ribbon + 2,048 instanced sparks pool | **≤ 16.00** |
 | Volumetric explosion VFX pool | 64× blast buffers + 3D noise slice + soot/shock/ember instanced buffers | **≤ 16.00** |
 | **Total Earth Environment Stack** | | **~268.65 MiB** (**≪ 1,024 MiB** cap; **~755 MiB** headroom) |
+
+## 11. Runtime Tick Wiring & Physics Reconciliation (Slice 14b.1a)
+
+- **Main Tick Loop (`crates/sim/src/pdi_sim.rs`):** `PdiDescentSim` carries an opt-in
+  `pub earth_proximity: Option<EarthProximitySimState>` (default `None`, keeping all lunar PDI/descent
+  benchmarks 100% bit-exact). When `Some(ep)` with `ep.active == true`, `PdiDescentSim::step_200hz()`
+  dispatches directly into `step_earth_proximity_200hz()` (`0` heap allocations, `p95 < 1.0 ms`), executing
+  `earth_env.rs` (`WGS84` + `J2–J4`, `US76` + thermosphere, Earth rotation), `aero.rs` (`AeroLut` /
+  collider fallback, Sutton–Graves + radiative heating, `Avcoat` ablation, `LinkState::PlasmaBlackout`),
+  `entry_recovery.rs` (bank modulation, apex-cover pyroshock, `2×` drogues, `3×` mains), `DebrisPool`
+  (`64` slots), Van Allen `TID`/`SET`/`SEL`, nozzle backpressure (`P_a = 0` exact in lunar vacuum), and
+  `8×` sub-stepped Earth ocean/land contact.
+- **12-Node Thermal Earth IR/Albedo Coupling (`crates/sim/src/systems/thermal.rs`):** Opt-in zero-alloc
+  `ThermalState::apply_earth_ir_albedo_flux(alt_m, sun_cos, dt_s)` applies altitude-scaled Earth IR
+  (`237 W/m² × view_factor`) and Earth albedo (`0.30 × 1,361 W/m² × view_factor × max(0, cos θ_sun)`) to
+  node 0 (`OuterHullMli`) strictly during Earth-proximity ticks (never called in lunar mode).
+- **Earth Solid Land vs. Lunar Regolith Contact:** `earth_env::step_earth_surface_contact` models firm
+  terrestrial ground (`k_n = 2.6×10⁵ × (m / 5560) N/m`, `c_n = 4.2×10⁴`, Coulomb `μ = 0.65`, hard-floor
+  anti-tunneling) distinct from soft lunar Bekker–Wong regolith sinkage (`φ = 32°–45°` in `contact.rs`).
+- **`nova_c` Frontal Area Reconciliation:** `AerothermalConfig::nova_c_unshielded().tps_area_m2 = 4.20 m²`
+  is the hexagonal core bus cross-section (`OD ≈ 2.31 m`) for aerothermal heating/breakup, whereas
+  `crafts/nova_c/aero_lut.toml` `S_ref = 14.91 m²` (`c_ref = 4.36 m`) is the full deployed 3D glTF mesh
+  envelope (including 6 deployed landing legs, solar arrays, HGA dish, and radiator wings).
+

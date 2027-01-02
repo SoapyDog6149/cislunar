@@ -1,41 +1,93 @@
+# Apollo Block II Command Module Unified S-Band (USB) RF, VHF recovery, and ELS pyro trains.
 schema_version = 1
 
 [[rf_amps]]
-id = "twta_sband_lm"
+id = "twta_usb_cm"
 kind = "twta"
 p_rf_max_w = 20.0
 backoff_db = 1.5
-pae_max = 0.48
-rail_id = "rail_12v_lm"
+pae_max = 0.46
+rail_id = "rail_14v_cm"
 thermal_node = "avionics_bay"
 
 [[lnas]]
-id = "lna_sband_lm"
-nf_ref_db = 1.9
+id = "lna_usb_cm"
+nf_ref_db = 2.1
 gain_db = 24.0
 thermal_node = "avionics_bay"
 
 [[waveguides]]
-id = "wg_lm_steerable"
-loss_db_per_m = 0.25
-length_m = 2.2
+id = "coax_usb_omni"
+loss_db_per_m = 0.28
+length_m = 2.4
 
 [[rf_switches]]
-id = "rf_sw_sband"
-insertion_loss_db = 0.40
+id = "rf_sw_usb"
+insertion_loss_db = 0.42
 default_antenna = 1
 
 [[pyro_banks]]
-id = "lm_ed_batt_a"
+id = "cm_pyro_batt_a"
 string_id = 0
-capacitance_f = 0.0068
+capacitance_f = 0.0082
 v_charge_target_v = 28.0
-r_charge_ohm = 18.0
-r_discharge_ohm = 1.0
+r_charge_ohm = 15.0
+r_discharge_ohm = 0.9
+safe_plug_removed = true
+
+[[pyro_banks]]
+id = "cm_pyro_batt_b"
+string_id = 1
+capacitance_f = 0.0082
+v_charge_target_v = 28.0
+r_charge_ohm = 15.0
+r_discharge_ohm = 0.9
 safe_plug_removed = true
 
 [[pyro_initiators]]
-id = "pyro_stage_sep_a"
-bank_id = "lm_ed_batt_a"
+id = "pyro_sm_sep_a"
+bank_id = "cm_pyro_batt_a"
+bridgewire_nom_ohm = 1.00
+fire_energy_req_j = 0.32
+
+[[pyro_initiators]]
+id = "pyro_apex_sep_a"
+bank_id = "cm_pyro_batt_a"
 bridgewire_nom_ohm = 1.00
 fire_energy_req_j = 0.30
+
+[[pyro_initiators]]
+id = "pyro_drogue_m1"
+bank_id = "cm_pyro_batt_a"
+bridgewire_nom_ohm = 1.00
+fire_energy_req_j = 0.35
+
+[[pyro_initiators]]
+id = "pyro_drogue_m2"
+bank_id = "cm_pyro_batt_b"
+bridgewire_nom_ohm = 1.00
+fire_energy_req_j = 0.35
+
+[[pyro_initiators]]
+id = "pyro_main_chute"
+bank_id = "cm_pyro_batt_a"
+bridgewire_nom_ohm = 1.00
+fire_energy_req_j = 0.35
+
+[[pyro_initiators]]
+id = "pyro_reef_cut"
+bank_id = "cm_pyro_batt_b"
+bridgewire_nom_ohm = 1.00
+fire_energy_req_j = 0.25
+
+[[pyro_initiators]]
+id = "pyro_main_rel"
+bank_id = "cm_pyro_batt_b"
+bridgewire_nom_ohm = 1.00
+fire_energy_req_j = 0.30
+
+[[pyro_initiators]]
+id = "pyro_upright"
+bank_id = "cm_pyro_batt_b"
+bridgewire_nom_ohm = 1.00
+fire_energy_req_j = 0.28

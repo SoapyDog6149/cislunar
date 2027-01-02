@@ -1,56 +1,56 @@
+# Apollo Block II Command Module hypergolic RCS fluid valves, regulators, relief & PMDs.
 schema_version = 1
 
 [[valves]]
-id = "lv_dps_ox"
+id = "lv_rcs_iso_a"
 kind = "solenoid_latch"
 coil_r_20c_ohm = 14.0
 pull_in_a = 1.6
 hold_a = 0.0
-ramp_rate_per_s = 30.0
+ramp_rate_per_s = 32.0
 initially_open = true
-bus_id = "mil1553b_a"
-thermal_node = "lox_tank"
+bus_id = "cmc_bus_a"
+thermal_node = "rcs_quad_0"
 
 [[valves]]
-id = "tv_dps_throttle"
-kind = "proportional_stepper"
-coil_r_20c_ohm = 8.0
-pull_in_a = 2.2
-hold_a = 0.7
-ramp_rate_per_s = 10.0
-initially_open = false
-rail_id = "rail_12v_lm"
-bus_id = "mil1553b_a"
-thermal_node = "vr900_chamber"
+id = "lv_rcs_iso_b"
+kind = "solenoid_latch"
+coil_r_20c_ohm = 14.0
+pull_in_a = 1.6
+hold_a = 0.0
+ramp_rate_per_s = 32.0
+initially_open = true
+bus_id = "cmc_bus_b"
+thermal_node = "rcs_quad_0"
 
 [[regulators]]
-id = "reg_lm_he"
-p_set_bar = 17.0
-droop_bar_per_kg_s = 0.9
-lockup_bar = 0.35
-seat_creep_bar_s = 0.0004
-water_hammer_gain_bar_s_kg = 2.2
+id = "reg_rcs_he_a"
+p_set_bar = 19.65
+droop_bar_per_kg_s = 0.85
+lockup_bar = 0.30
+seat_creep_bar_s = 0.0003
+water_hammer_gain_bar_s_kg = 1.8
 
 [[burst_discs]]
-id = "bd_lm_dps"
-burst_p_bar = 25.0
-line_id = "dps_ullage"
+id = "bd_rcs_he"
+burst_p_bar = 28.0
+line_id = "rcs_he_ullage"
 
 [[check_valves]]
-id = "cv_lm_he"
-crack_dp_bar = 0.20
+id = "cv_rcs_he"
+crack_dp_bar = 0.22
 
 [[prvs]]
-id = "prv_lm_ox"
-crack_bar = 20.0
-reseat_bar = 18.8
+id = "prv_rcs_manif"
+crack_bar = 24.0
+reseat_bar = 22.5
 
 [[filters]]
-id = "flt_dps_ox"
-clean_k_bar_per_kg2s2 = 0.10
+id = "flt_rcs_n2o4"
+clean_k_bar_per_kg2s2 = 0.12
 clog_rate_per_kg = 0.0002
 
 [[pmds]]
-id = "pmd_dps_ox"
-bubble_point_bar = 0.050
-tank_id = "n2o4"
+id = "pmd_rcs_mmh"
+bubble_point_bar = 0.055
+tank_id = "mmh_sys_a"

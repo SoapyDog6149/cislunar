@@ -632,6 +632,26 @@ impl ThermalState {
             self.prev_hull_hot = hull_hot;
         }
     }
+
+    /// Opt-in Earth-proximity infrared (~237 W/m²) and albedo (~0.30 * 1361 W/m²)
+    /// radiative heating coupled into `OuterHullMli` (node 0).
+    /// Never invoked in lunar mode (preserves bit-exact lunar parity). Zero heap allocations.
+    pub fn apply_earth_ir_albedo_flux(&mut self, alt_m: f64, sun_cos: f64, dt_s: f64) {
+        if dt_s <= 0.0 || self.nodes.is_empty() {
+            return;
+        }
+        let r_e = crate::earth_env::WGS84_A_M;
+        let ratio = r_e / (r_e + alt_m.max(0.0));
+        let view_factor = (ratio * ratio).clamp(0.0, 1.0);
+        let earth_ir_w_m2 = 237.0 * view_factor;
+        let earth_albedo_w_m2 = 0.30 * SOLAR_FLUX_W_M2 * view_factor * sun_cos.clamp(0.0, 1.0);
+        // Representative outer shell area (m²) with MLI/coating eps=0.82, alpha=0.34.
+        let q_abs_w = 12.0 * (0.82 * earth_ir_w_m2 + 0.34 * earth_albedo_w_m2);
+        let hull = &mut self.nodes[0];
+        hull.net_q_w += q_abs_w;
+        let d_t = (q_abs_w * dt_s) / hull.heat_cap_j_k.max(1.0);
+        hull.temp_k = (hull.temp_k + d_t).clamp(60.0, 440.0);
+    }
 }
 
 fn quat_rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {

@@ -28,8 +28,21 @@ use crate::frames::{
 };
 use crate::gravity::GravityModel;
 use crate::orbit::propagate_kepler;
+use crate::aero::{
+    fallback_aero_from_collider, step_aerothermal, AeroCoeffs, AeroConfigState, AeroLut,
+    AerothermalConfig, AerothermalState,
+};
+use crate::collider::CraftColliderSpec;
+use crate::earth_env::{
+    earth_atmo_rel_vel_eci, ecef_to_geodetic, eci_to_ecef, nozzle_thrust_with_backpressure,
+    sample_earth_atmosphere, sample_van_allen_belts, step_cislunar_rk4, step_earth_surface_contact,
+    sun_pos_eci, AnalyticEarthTerrain, AtmoSample, CislunarState, DebrisPool,
+    EarthSurfaceContactState, EarthTerrainProvider, NozzleBackpressureResult, PrimaryBody,
+    VanAllenSample,
+};
+use crate::entry_recovery::{step_entry_recovery, EntryRecoveryState, RecoveryStage};
 use crate::systems::{
-    RealismPreset, VehicleSystemsConfig, VehicleSystemsExtInput, VehicleSystemsInput,
+    LinkState, RealismPreset, VehicleSystemsConfig, VehicleSystemsExtInput, VehicleSystemsInput,
     VehicleSystemsState,
 };
 use crate::terrain_eval::{TerrainEval, TileHeightProvider};
@@ -341,6 +354,125 @@ impl Default for ManualControlInput {
     }
 }
 
+/// Opt-in Earth-proximity physics state wired into `PdiDescentSim::step_200hz`.
+///
+/// Default on `PdiDescentSim` is `None`, keeping all existing lunar descent benchmarks
+/// 100% bit-exact. When `Some(ep)` with `ep.active == true`, every 200 Hz tick steps:
+/// - WGS84 + `J2–J4` Earth–Moon–Sun `f64` n-body dynamics + SOI handover (`earth_env.rs`)
+/// - US Standard Atmosphere 1976 + thermosphere (`F10.7`) + rotating wind-relative velocity
+/// - Per-craft `AeroLut` lookup or collider fallback (`aero.rs`), Sutton–Graves/radiative heating,
+///   optional `Avcoat` pyrolysis/ablation, and RF plasma blackout (`LinkState::PlasmaBlackout`)
+/// - Entry bank guidance, apex-cover pyroshock jettison, `2×` drogues, `3×` main chutes (`entry_recovery.rs`)
+/// - Sub-stepped (`8×`) Earth ocean buoyancy/slamming vs. solid-land contact (`earth_env.rs`)
+/// - 64-slot fixed-capacity zero-alloc `DebrisPool`
+/// - Van Allen dipole `L`-shell radiation -> `HardwareGraphState` `TID`/`SET`/`SEL`
+/// - Earth IR/albedo radiative heating -> 12-node `ThermalState`
+/// - Nozzle ambient backpressure (`P_a = 0` exact in lunar vacuum)
+///
+/// Zero heap allocations occur inside `step_earth_proximity_200hz`.
+#[derive(Clone, Debug)]
+pub struct EarthProximitySimState {
+    pub active: bool,
+    pub cislunar: CislunarState,
+    pub aero_lut: Option<AeroLut>,
+    pub collider_fallback: CraftColliderSpec,
+    pub aero_cfg_state: AeroConfigState,
+    pub aerothermal_cfg: AerothermalConfig,
+    pub aerothermal: AerothermalState,
+    pub recovery: EntryRecoveryState,
+    pub debris: DebrisPool,
+    pub surface_contact: EarthSurfaceContactState,
+    pub surface_contact_active: bool,
+    pub last_atmo: AtmoSample,
+    pub last_van_allen: VanAllenSample,
+    pub last_aero_coeffs: AeroCoeffs,
+    pub last_backpressure: NozzleBackpressureResult,
+    pub last_earth_ir_albedo_applied: bool,
+    pub f107: f64,
+    pub trim_alpha_rad: f64,
+    pub mass_kg: f64,
+    pub s_ref_m2: f64,
+    pub char_len_m: f64,
+    pub righting_bags_active: bool,
+    pub breakup_vel_mps: f64,
+    pub terrain_h_m_override: Option<f64>,
+    pub terrain_slope_normal_enu: [f64; 3],
+    pub engine_throttle_cmd: f64,
+    pub last_step_us: f64,
+    pub soi_handovers: u32,
+    pub breakup_debris_spawned: bool,
+}
+
+impl EarthProximitySimState {
+    /// Construct an active Earth-proximity physics state for either `apollo_cm_test`
+    /// (`has_heatshield = true`) or bus-pure `nova_c` (`has_heatshield = false`),
+    /// optionally preloading a baked `AeroLut` and `CraftColliderSpec` once at setup.
+    pub fn new(
+        cislunar: CislunarState,
+        aerothermal_cfg: AerothermalConfig,
+        aero_lut: Option<AeroLut>,
+        collider_fallback: CraftColliderSpec,
+        mass_kg: f64,
+    ) -> Self {
+        let s_ref_m2 = aero_lut
+            .as_ref()
+            .map(|l| l.s_ref_m2 as f64)
+            .unwrap_or(aerothermal_cfg.tps_area_m2.max(1.0));
+        let char_len_m = aero_lut
+            .as_ref()
+            .map(|l| l.c_ref_m as f64)
+            .unwrap_or(if aerothermal_cfg.has_heatshield { 3.93 } else { 2.40 });
+        let trim_alpha_rad = if aerothermal_cfg.has_heatshield {
+            22.0_f64.to_radians()
+        } else {
+            0.0
+        };
+        let aerothermal = AerothermalState::new(&aerothermal_cfg);
+        let mut surface_contact = EarthSurfaceContactState::apollo_cm_water(10.0, 0.0, 0.0);
+        surface_contact.mass_kg = mass_kg;
+        if !aerothermal_cfg.has_heatshield {
+            surface_contact.radius_m = 1.25;
+            surface_contact.volume_m3 = 4.2;
+        }
+        Self {
+            active: true,
+            cislunar,
+            aero_lut,
+            collider_fallback,
+            aero_cfg_state: AeroConfigState::Clean,
+            aerothermal_cfg,
+            aerothermal,
+            recovery: EntryRecoveryState::new(),
+            debris: DebrisPool::new(),
+            surface_contact,
+            surface_contact_active: false,
+            last_atmo: AtmoSample::default(),
+            last_van_allen: VanAllenSample::default(),
+            last_aero_coeffs: AeroCoeffs::default(),
+            last_backpressure: NozzleBackpressureResult {
+                thrust_n: 0.0,
+                isp_eff_s: 0.0,
+                pe_over_pa: f64::INFINITY,
+                flow_separation_warn: false,
+            },
+            last_earth_ir_albedo_applied: false,
+            f107: 140.0,
+            trim_alpha_rad,
+            mass_kg,
+            s_ref_m2,
+            char_len_m,
+            righting_bags_active: false,
+            breakup_vel_mps: 18.0,
+            terrain_h_m_override: None,
+            terrain_slope_normal_enu: [0.0, 0.0, 1.0],
+            engine_throttle_cmd: 0.0,
+            last_step_us: 0.0,
+            soi_handovers: 0,
+            breakup_debris_spawned: false,
+        }
+    }
+}
+
 /// Closed-loop 6-DOF PDI -> Touchdown -> Post-Landing Rest simulator.
 pub struct PdiDescentSim<P: TileHeightProvider> {
     pub site_lat_deg: f64,
@@ -390,6 +522,9 @@ pub struct PdiDescentSim<P: TileHeightProvider> {
     manual_gimbal_state: GimbalAngles,
     /// Opt-in spacecraft systems graph (`None` preserves bit-identical legacy benchmarks).
     systems: Option<VehicleSystemsState>,
+    /// Opt-in Phase 14b Earth-proximity / TLI / TEI / entry / recovery physics state.
+    /// Default `None` so all lunar runs remain 100% bit-exact.
+    pub earth_proximity: Option<EarthProximitySimState>,
     last_systems_step_ms: f64,
     last_parasitic_force_body_n: [f64; 3],
     last_parasitic_torque_body_nm: [f64; 3],
@@ -540,6 +675,7 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             rcah_prev_key: (RcahHoldMode::Hold, VelRefFrame::Surface, true),
             manual_gimbal_state: GimbalAngles::default(),
             systems: None,
+            earth_proximity: None,
             last_systems_step_ms: 0.0,
             last_parasitic_force_body_n: [0.0; 3],
             last_parasitic_torque_body_nm: [0.0; 3],
@@ -740,6 +876,13 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
 
     /// Advance the closed-loop 6-DOF physics by one 200 Hz tick (`dt = 5 ms`).
     pub fn step_200hz(&mut self) -> PdiTelemetry {
+        if self
+            .earth_proximity
+            .as_ref()
+            .is_some_and(|ep| ep.active)
+        {
+            return self.step_earth_proximity_200hz();
+        }
         match self.phase {
             PdiPhase::Orbit
             | PdiPhase::PdiBraking
@@ -748,6 +891,367 @@ impl<P: TileHeightProvider> PdiDescentSim<P> {
             PdiPhase::TouchdownSettle | PdiPhase::LandedRest => self.step_contact_200hz(),
             PdiPhase::Crashed => self.step_crashed_200hz(),
         }
+    }
+
+    /// Enable opt-in Earth-proximity physics (`earth_env`, `aero`, `entry_recovery`, `DebrisPool`,
+    /// Van Allen radiation, Earth IR/albedo, nozzle backpressure, and ocean/land contact).
+    /// Leaving `earth_proximity == None` preserves 100% bit-exact lunar benchmarks.
+    pub fn enable_earth_proximity(&mut self, state: EarthProximitySimState) {
+        self.epoch_jd_utc = state.cislunar.jd_utc - state.cislunar.t_s / 86_400.0;
+        self.state.t_s = state.cislunar.t_s;
+        self.earth_proximity = Some(state);
+    }
+
+    /// Convenience setup helper that loads `aero_lut.toml` (if present) and `collider.toml`
+    /// once from a `CraftPackage` before entering the zero-alloc 200 Hz loop.
+    pub fn enable_earth_proximity_from_craft(
+        &mut self,
+        cislunar: CislunarState,
+        pkg: &crate::craft::CraftPackage,
+        aerothermal_cfg: AerothermalConfig,
+    ) {
+        let lut_path = pkg.dir.join("aero_lut.toml");
+        let aero_lut = std::fs::read_to_string(&lut_path)
+            .ok()
+            .and_then(|raw| toml::from_str::<AeroLut>(&raw).ok());
+        let mass_kg = self
+            .systems
+            .as_ref()
+            .map(|s| s.mass_ledger.total_wet_kg)
+            .unwrap_or_else(|| {
+                if aerothermal_cfg.has_heatshield {
+                    5_560.0
+                } else {
+                    1_908.0
+                }
+            });
+        let st = EarthProximitySimState::new(
+            cislunar,
+            aerothermal_cfg,
+            aero_lut,
+            pkg.collider.clone(),
+            mass_kg,
+        );
+        self.enable_earth_proximity(st);
+    }
+
+    pub fn earth_proximity(&self) -> Option<&EarthProximitySimState> {
+        self.earth_proximity.as_ref()
+    }
+
+    pub fn earth_proximity_mut(&mut self) -> Option<&mut EarthProximitySimState> {
+        self.earth_proximity.as_mut()
+    }
+
+    /// Zero-allocation 200 Hz Earth-proximity physics step wired directly into `step_200hz`.
+    fn step_earth_proximity_200hz(&mut self) -> PdiTelemetry {
+        let t0 = std::time::Instant::now();
+        let dt = PHYSICS_DT_S;
+        let throttle_cmd = if self.manual_input.active {
+            self.manual_input.throttle.clamp(0.0, 1.0)
+        } else {
+            self.earth_proximity
+                .as_ref()
+                .map(|ep| ep.engine_throttle_cmd.clamp(0.0, 1.0))
+                .unwrap_or(0.0)
+        };
+
+        let ep = self
+            .earth_proximity
+            .as_mut()
+            .expect("earth_proximity checked Some");
+
+        let (r_eci, v_eci) = ep.cislunar.pos_vel_eci();
+        let r_ecef = eci_to_ecef(r_eci, ep.cislunar.jd_utc);
+        let (lat_rad, lon_rad, alt_m) = ecef_to_geodetic(r_ecef);
+        let terrain_h_m = ep
+            .terrain_h_m_override
+            .unwrap_or_else(|| AnalyticEarthTerrain.height_m(lat_rad, lon_rad));
+        let surface_z_m = terrain_h_m.max(0.0);
+        let alt_agl_m = (alt_m - surface_z_m).max(0.0);
+
+        let r_norm = norm3(r_eci).max(1.0);
+        let r_hat = [r_eci[0] / r_norm, r_eci[1] / r_norm, r_eci[2] / r_norm];
+        let v_rel = earth_atmo_rel_vel_eci(r_eci, v_eci);
+        let speed = norm3(v_rel);
+        let v_vert = dot3(v_rel, r_hat);
+        let v_horiz_vec = [
+            v_rel[0] - r_hat[0] * v_vert,
+            v_rel[1] - r_hat[1] * v_vert,
+            v_rel[2] - r_hat[2] * v_vert,
+        ];
+        let v_horiz = norm3(v_horiz_vec);
+
+        // 1. US Standard Atmosphere 1976 + thermosphere (zero in lunar SOI / > 1,000 km)
+        let in_earth_atmo = ep.cislunar.primary == PrimaryBody::Earth && alt_m < 1_000_000.0;
+        let atmo = if in_earth_atmo {
+            sample_earth_atmosphere(alt_m.max(0.0), speed, ep.char_len_m, ep.f107)
+        } else {
+            AtmoSample {
+                alt_m,
+                rho_kg_m3: 0.0,
+                pressure_pa: 0.0,
+                temp_k: 2.7,
+                speed_of_sound_mps: 300.0,
+                mean_free_path_m: 1e12,
+                mach: 0.0,
+                q_dyn_pa: 0.0,
+                knudsen: 1e12,
+            }
+        };
+        ep.last_atmo = atmo;
+
+        // 2. Van Allen radiation belts (dipole L-shell -> HardwareGraphState TID/SET/SEL)
+        let va = sample_van_allen_belts(r_ecef);
+        ep.last_van_allen = va;
+
+        // 3. Per-craft aerodynamics (`AeroLut` or on-the-spot collider fallback)
+        let coeffs = if in_earth_atmo && atmo.rho_kg_m3 > 0.0 {
+            if let Some(ref lut) = ep.aero_lut {
+                lut.lookup_with_knudsen(ep.aero_cfg_state, &atmo, ep.trim_alpha_rad, 0.0)
+            } else {
+                fallback_aero_from_collider(
+                    &ep.collider_fallback,
+                    atmo.mach,
+                    ep.trim_alpha_rad,
+                    0.0,
+                    atmo.knudsen,
+                )
+            }
+        } else {
+            AeroCoeffs::default()
+        };
+        ep.last_aero_coeffs = coeffs;
+
+        // 4. Aerothermal heating, optional Avcoat ablation, and RF plasma blackout
+        step_aerothermal(&ep.aerothermal_cfg, &mut ep.aerothermal, &atmo, speed, dt);
+
+        // Unshielded vehicle structural/thermal breakup spawns pooled zero-alloc fragments
+        if !ep.aerothermal_cfg.has_heatshield
+            && ep.aerothermal.structural_failed
+            && !ep.breakup_debris_spawned
+        {
+            ep.breakup_debris_spawned = true;
+            for k in 0..8usize {
+                let ang = (k as f64) * core::f64::consts::TAU / 8.0;
+                let dv = [14.0 * ang.cos(), 14.0 * ang.sin(), 6.0 * ((k % 3) as f64 - 1.0)];
+                ep.debris.spawn(
+                    200 + k as u16,
+                    r_eci,
+                    [v_eci[0] + dv[0], v_eci[1] + dv[1], v_eci[2] + dv[2]],
+                    18.0 + (k as f64) * 3.5,
+                    0.32,
+                    1.25,
+                    ep.aerothermal.skin_temp_k.max(1_150.0),
+                    45.0,
+                    true,
+                );
+            }
+        }
+
+        // Effective mass reduced by ablated TPS mass
+        let ablated_kg =
+            (ep.aerothermal_cfg.ablator_initial_kg - ep.aerothermal.ablator_remaining_kg).max(0.0);
+        let mass_now = (ep.mass_kg - ablated_kg).max(250.0);
+
+        // 5. Entry recovery state machine (bank modulation, apex-cover pyroshock, drogues, mains)
+        let f_drag_body = atmo.q_dyn_pa * ep.s_ref_m2 * coeffs.cd;
+        let f_lift_body = atmo.q_dyn_pa * ep.s_ref_m2 * coeffs.cl;
+        let aero_g = (f_drag_body * f_drag_body + f_lift_body * f_lift_body).sqrt()
+            / (mass_now * G0_M_S2);
+        let fpa_rad = (v_vert / speed.max(1e-6)).clamp(-1.0, 1.0).asin();
+        let (chute_drag_n, bank_lift_cos) =
+            if ep.aerothermal_cfg.has_heatshield && in_earth_atmo && !ep.surface_contact_active {
+                let res = step_entry_recovery(
+                    &mut ep.recovery,
+                    &atmo,
+                    fpa_rad,
+                    aero_g,
+                    mass_now,
+                    r_eci,
+                    v_eci,
+                    &mut ep.debris,
+                    ep.cislunar.t_s,
+                    dt,
+                );
+                if ep.recovery.apex_cover_jettisoned {
+                    ep.aero_cfg_state = AeroConfigState::ApexOff;
+                }
+                res
+            } else {
+                (0.0, 1.0)
+            };
+
+        // 6. Nozzle ambient backpressure (strictly P_a = 0.0 in lunar vacuum)
+        let p_ambient_pa = if in_earth_atmo { atmo.pressure_pa } else { 0.0 };
+        let bp = if let Some(ref sys) = self.systems {
+            let f_vac = sys.propulsion.main_max_thrust_n.max(VR900_MAX_THRUST_N);
+            sys.propulsion
+                .vr900_thrust_with_ambient_pressure(f_vac, VR900_ISP_S, p_ambient_pa)
+        } else {
+            nozzle_thrust_with_backpressure(
+                VR900_MAX_THRUST_N,
+                VR900_ISP_S,
+                p_ambient_pa,
+                core::f64::consts::PI * 0.208 * 0.208,
+                2_200.0,
+            )
+        };
+        ep.last_backpressure = bp;
+
+        // 7. Couple Van Allen radiation, Earth IR/albedo, and RF plasma blackout into VehicleSystemsState
+        ep.last_earth_ir_albedo_applied = false;
+        if let Some(ref mut sys) = self.systems {
+            sys.hardware.apply_van_allen_radiation(va, dt);
+            if ep.cislunar.primary == PrimaryBody::Earth && alt_m < 100_000_000.0 {
+                let r_sun = sun_pos_eci(ep.cislunar.jd_utc);
+                let sun_n = norm3(r_sun).max(1.0);
+                let sun_cos = dot3(r_hat, [r_sun[0] / sun_n, r_sun[1] / sun_n, r_sun[2] / sun_n]);
+                sys.thermal.apply_earth_ir_albedo_flux(alt_m, sun_cos, dt);
+                ep.last_earth_ir_albedo_applied = true;
+            }
+            if ep.aerothermal.plasma_blackout {
+                sys.comms.link_state = LinkState::PlasmaBlackout;
+            } else if sys.comms.link_state == LinkState::PlasmaBlackout {
+                sys.comms.link_state = LinkState::OmniLock;
+            }
+        }
+
+        // 8. Step fixed-capacity zero-alloc debris pool
+        if ep.debris.active_count() > 0 {
+            ep.debris.step_earth_eci(dt);
+        }
+
+        // 9. Advance flight RK4 OR sub-stepped Earth ocean/land surface contact
+        let mut out_alt_agl = alt_agl_m;
+        let mut out_v_vert = v_vert;
+        let mut out_v_horiz = v_horiz;
+        let out_tilt_deg;
+        let mut out_max_load_n = 0.0;
+        let mut out_contacts = 0usize;
+
+        if ep.cislunar.primary == PrimaryBody::Earth
+            && (ep.surface_contact_active || alt_agl_m <= 10.0)
+        {
+            if !ep.surface_contact_active {
+                ep.surface_contact_active = true;
+                ep.surface_contact.pos_enu_m = [0.0, 0.0, alt_m];
+                ep.surface_contact.vel_enu_mps = [v_horiz, 0.0, v_vert];
+                ep.surface_contact.mass_kg = mass_now;
+            }
+            step_earth_surface_contact(
+                &mut ep.surface_contact,
+                terrain_h_m,
+                lat_rad,
+                ep.terrain_slope_normal_enu,
+                ep.righting_bags_active,
+                dt,
+                ep.breakup_vel_mps,
+            );
+            if ep.surface_contact.on_ocean {
+                ep.recovery.stage = RecoveryStage::Splashdown;
+                out_contacts = 1;
+            } else if ep.surface_contact.on_land {
+                out_contacts = 1;
+            }
+            ep.cislunar.t_s += dt;
+            ep.cislunar.jd_utc += dt / 86_400.0;
+            out_alt_agl = (ep.surface_contact.pos_enu_m[2] - surface_z_m).max(0.0);
+            out_v_vert = ep.surface_contact.vel_enu_mps[2];
+            out_v_horiz = (ep.surface_contact.vel_enu_mps[0].powi(2)
+                + ep.surface_contact.vel_enu_mps[1].powi(2))
+            .sqrt();
+            out_tilt_deg = ep.surface_contact.tilt_deg();
+            out_max_load_n = ep.surface_contact.peak_impact_g * mass_now * G0_M_S2;
+            self.phase = if ep.surface_contact.crush_or_breakup {
+                PdiPhase::Crashed
+            } else if ep.surface_contact.on_ocean || ep.surface_contact.on_land {
+                PdiPhase::LandedRest
+            } else {
+                PdiPhase::TerminalDescent
+            };
+        } else {
+            let mut accel_ext = [0.0; 3];
+            if in_earth_atmo && speed > 1e-3 {
+                let inv_v = 1.0 / speed;
+                let v_hat = [v_rel[0] * inv_v, v_rel[1] * inv_v, v_rel[2] * inv_v];
+                let a_drag = (f_drag_body + chute_drag_n) / mass_now;
+                accel_ext[0] -= a_drag * v_hat[0];
+                accel_ext[1] -= a_drag * v_hat[1];
+                accel_ext[2] -= a_drag * v_hat[2];
+
+                // Lifting direction lies in vertical plane perpendicular to v_rel, rolled by bank angle
+                let rv = dot3(r_hat, v_hat);
+                let l_raw = [
+                    r_hat[0] - rv * v_hat[0],
+                    r_hat[1] - rv * v_hat[1],
+                    r_hat[2] - rv * v_hat[2],
+                ];
+                let l_n = norm3(l_raw);
+                if l_n > 1e-6 && f_lift_body.abs() > 0.0 {
+                    let a_lift = (f_lift_body * bank_lift_cos) / mass_now;
+                    accel_ext[0] += a_lift * (l_raw[0] / l_n);
+                    accel_ext[1] += a_lift * (l_raw[1] / l_n);
+                    accel_ext[2] += a_lift * (l_raw[2] / l_n);
+                }
+            }
+            if throttle_cmd > 1e-4 && bp.thrust_n > 0.0 {
+                let v_mag = norm3(ep.cislunar.vel_mps).max(1e-6);
+                let a_thr = (throttle_cmd * bp.thrust_n) / mass_now;
+                accel_ext[0] += a_thr * (ep.cislunar.vel_mps[0] / v_mag);
+                accel_ext[1] += a_thr * (ep.cislunar.vel_mps[1] / v_mag);
+                accel_ext[2] += a_thr * (ep.cislunar.vel_mps[2] / v_mag);
+            }
+            if step_cislunar_rk4(&mut ep.cislunar, dt, accel_ext).is_some() {
+                ep.soi_handovers += 1;
+            }
+            out_tilt_deg = ep.recovery.bank_angle_rad.abs().to_degrees();
+            self.phase = if ep.aerothermal.structural_failed {
+                PdiPhase::Crashed
+            } else if ep.cislunar.primary == PrimaryBody::Earth && alt_m <= 140_000.0 {
+                PdiPhase::TerminalDescent
+            } else {
+                PdiPhase::Orbit
+            };
+        }
+
+        let pos = ep.cislunar.pos_m;
+        let vel = ep.cislunar.vel_mps;
+        if !(pos[0].is_finite()
+            && pos[1].is_finite()
+            && pos[2].is_finite()
+            && vel[0].is_finite()
+            && vel[1].is_finite()
+            && vel[2].is_finite())
+        {
+            self.any_non_finite = true;
+        }
+        ep.last_step_us = t0.elapsed().as_secs_f64() * 1e6;
+
+        self.state.t_s = ep.cislunar.t_s;
+        self.state.position_mci = Position(Vec3::new(pos[0], pos[1], pos[2]));
+        self.state.velocity_mci = Velocity(Vec3::new(vel[0], vel[1], vel[2]));
+        let q = self.state.attitude;
+        let telem = PdiTelemetry {
+            t_s: self.state.t_s,
+            phase: self.phase,
+            alt_agl_m: out_alt_agl,
+            hat_m: out_alt_agl,
+            v_vert_mps: out_v_vert,
+            v_horiz_mps: out_v_horiz,
+            range_to_site_m: 0.0,
+            throttle: throttle_cmd,
+            main_prop_kg: self.state.main_prop_kg,
+            tilt_deg: out_tilt_deg,
+            pos_mci: pos,
+            vel_mci: vel,
+            quat_body_to_mci: [q.w, q.x, q.y, q.z],
+            rcs_firing: 0,
+            max_leg_load_n: out_max_load_n,
+            footpad_contacts: out_contacts,
+        };
+        self.last_telem = telem;
+        telem
     }
 
     /// Configure opt-in manual / RCAH flight-control inputs (real 6-DOF physics).

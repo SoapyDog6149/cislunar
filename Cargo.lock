@@ -2973,7 +2973,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "sim",
- "toml",
  "wgpu",
  "winit",
  "zstd",

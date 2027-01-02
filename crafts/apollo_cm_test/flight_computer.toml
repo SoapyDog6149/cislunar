@@ -1,7 +1,7 @@
 schema_version = 1
-backend = "yaagc"
-name = "Apollo Guidance Computer Block II (yaAGC IPC)"
-fsw_entry_file = "luminary_channels.toml"
+backend = "native_autopilot"
+name = "Apollo Block II CMC (Colossus 249 Native Host)"
+fsw_entry_file = "README.md"
 
 [virtual_bus]
 packet_rate_hz = 100.0
@@ -14,23 +14,23 @@ label = "VEHICLE DESTROYED"
 match_phase = "crashed"
 
 [[situations]]
-label = "SURFACE REST"
+label = "SPLASHDOWN / REST"
 match_phase = "landed"
 
 [[situations]]
-label = "TOUCHDOWN SETTLE"
+label = "CHUTE DESCENT"
 match_phase = "touchdown"
 
 [[situations]]
-label = "TERMINAL DESCENT"
+label = "ATMOSPHERIC ENTRY"
 match_phase = "terminal"
 
 [[situations]]
-label = "APPROACH"
+label = "ENTRY INTERFACE"
 match_phase = "approach"
 
 [[situations]]
-label = "POWERED BRAKING"
+label = "TEI / MIDCOURSE"
 match_phase = "pdi_braking"
 
 [[situations]]

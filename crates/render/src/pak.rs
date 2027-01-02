@@ -590,7 +590,16 @@ pub fn open_paks_from_spec(spec: &str) -> Vec<Arc<TilePakReader>> {
                 Ok(rd) => {
                     let mut dir_paks: Vec<PathBuf> = rd
                         .filter_map(|e| e.ok().map(|e| e.path()))
-                        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pak")))
+                        .filter(|p| {
+                            p.is_file()
+                                && p.extension()
+                                    .and_then(|s| s.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("pak"))
+                                && !p
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .is_some_and(|n| n.to_ascii_lowercase().starts_with("earth"))
+                        })
                         .collect();
                     dir_paks.sort();
                     paths.extend(dir_paks);

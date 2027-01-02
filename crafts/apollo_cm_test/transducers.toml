@@ -1,33 +1,59 @@
+# Apollo Block II Command Module instrumentation transducers (RCS helium, Avcoat soakback,
+# Lower Equipment Bay avionics, silver-zinc entry batteries, and 28V main entry bus).
 schema_version = 1
 
 [[transducers]]
-id = "pt100_lm_ox"
+id = "tc_avcoat_sb"
 kind = "pt100"
-source = "lox_temp_k"
+source = "feedline_temp_k"
 excitation_a = 0.002
-dissipation_mw_k = 1.5
+dissipation_mw_k = 1.2
 range_min = 200.0
+range_max = 650.0
+adc_id = "adc_cm_pcm"
+bus_id = "cmc_bus_a"
+rail_id = "rail_5v_cmc"
+
+[[transducers]]
+id = "pt100_cm_leb"
+kind = "pt100"
+source = "avionics_temp_k"
+excitation_a = 0.002
+dissipation_mw_k = 1.2
+range_min = 240.0
+range_max = 360.0
+adc_id = "adc_cm_pcm"
+bus_id = "cmc_bus_a"
+rail_id = "rail_5v_cmc"
+
+[[transducers]]
+id = "pt100_cm_batt"
+kind = "pt100"
+source = "battery_temp_k"
+excitation_a = 0.002
+dissipation_mw_k = 1.2
+range_min = 250.0
 range_max = 350.0
-adc_id = "adc_lm_pcm"
-bus_id = "mil1553b_a"
-rail_id = "rail_5v_agc"
+adc_id = "adc_cm_pcm"
+bus_id = "cmc_bus_b"
+rail_id = "rail_5v_cmc"
 
 [[transducers]]
-id = "sg_dps_pc"
+id = "sg_rcs_he_p"
 kind = "strain_gauge_p"
-source = "chamber_pressure_bar"
+source = "copv_pressure_bar"
 range_min = 0.0
-range_max = 40.0
-adc_id = "adc_lm_pcm"
-bus_id = "mil1553b_a"
-rail_id = "rail_5v_agc"
+range_max = 320.0
+adc_id = "adc_cm_pcm"
+bus_id = "cmc_bus_a"
+rail_id = "rail_5v_cmc"
 
 [[transducers]]
-id = "vmon_lm_28v"
+id = "vmon_cm_28v"
 kind = "strain_gauge_p"
 source = "bus_voltage_v"
 range_min = 0.0
 range_max = 36.0
-adc_id = "adc_lm_pcm"
-bus_id = "mil1553b_a"
-rail_id = "rail_5v_agc"
+adc_id = "adc_cm_pcm"
+bus_id = "cmc_bus_a"
+rail_id = "rail_5v_cmc"
