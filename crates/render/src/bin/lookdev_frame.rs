@@ -409,6 +409,149 @@ fn build_preset(
     (view, camera_override, live_sim_pose, epoch_jd)
 }
 
+fn earth_prox_preset(mode: &str) -> Option<render::earth_volumetrics::EarthProximityCamera> {
+    use glam::{DVec3, Vec3};
+    use render::earth_volumetrics::{lat_lon_to_ecef_dir, EarthProximityCamera};
+
+    match mode {
+        "earth_leo_clouds" => {
+            let lat = 24.5_f64;
+            let lon = -75.0_f64;
+            let up = lat_lon_to_ecef_dir(lat.to_radians(), lon.to_radians());
+            let target_dir = lat_lon_to_ecef_dir(35.5_f64.to_radians(), (-76.5_f64).to_radians());
+            let sun_dir = lat_lon_to_ecef_dir(32.0_f64.to_radians(), (-55.0_f64).to_radians());
+            Some(EarthProximityCamera {
+                label: "01_earth_leo_volumetric_clouds",
+                lat_deg: lat,
+                lon_deg: lon,
+                alt_m: 520_000.0,
+                target_ecef_dir: target_dir,
+                target_alt_m: -120_000.0,
+                up_hint: Some(up),
+                sun_dir_ecef: Vec3::new(sun_dir.x as f32, sun_dir.y as f32, sun_dir.z as f32).normalize(),
+                fovy_deg: 54.0,
+                z_near: 250.0,
+                coverage_bias: 0.08,
+                density_scale: 1.0,
+                sun_scale: 3.1,
+                ev_scale: 1.0,
+                manual_exposure: 1.48,
+                bloom_enabled: true,
+                bloom_strength: 0.04,
+                night_boost: 0.0,
+                ksc_active: false,
+                ksc_local_cumulus_boost: 0.0,
+                cloud_alt_bias_m: 0.0,
+                max_march_len_m: 200_000.0,
+                warmup_frames: 24,
+                anim_time_s: 0.0,
+            })
+        }
+        "earth_night_terminator" => {
+            let lat = 38.5_f64;
+            let lon = 14.5_f64;
+            let up = lat_lon_to_ecef_dir(lat.to_radians(), lon.to_radians());
+            let target_dir = lat_lon_to_ecef_dir(48.5_f64.to_radians(), (-1.0_f64).to_radians());
+            let sun_dir = lat_lon_to_ecef_dir(6.0_f64.to_radians(), (-102.0_f64).to_radians());
+            Some(EarthProximityCamera {
+                label: "02_earth_night_terminator_citylights",
+                lat_deg: lat,
+                lon_deg: lon,
+                alt_m: 680_000.0,
+                target_ecef_dir: target_dir,
+                target_alt_m: -90_000.0,
+                up_hint: Some(up),
+                sun_dir_ecef: Vec3::new(sun_dir.x as f32, sun_dir.y as f32, sun_dir.z as f32).normalize(),
+                fovy_deg: 54.0,
+                z_near: 300.0,
+                coverage_bias: 0.02,
+                density_scale: 0.95,
+                sun_scale: 3.1,
+                ev_scale: 1.0,
+                manual_exposure: 1.55,
+                bloom_enabled: true,
+                bloom_strength: 0.05,
+                night_boost: 0.56,
+                ksc_active: false,
+                ksc_local_cumulus_boost: 0.0,
+                cloud_alt_bias_m: 0.0,
+                max_march_len_m: 190_000.0,
+                warmup_frames: 24,
+                anim_time_s: 0.0,
+            })
+        }
+        "earth_ksc_clouds" => {
+            let lat = 28.34_f64;
+            let lon = -80.74_f64;
+            let up = lat_lon_to_ecef_dir(lat.to_radians(), lon.to_radians());
+            let east = DVec3::new(-up.y, up.x, 0.0).normalize();
+            let north = up.cross(east).normalize();
+            let target_dir = lat_lon_to_ecef_dir(28.66_f64.to_radians(), (-80.52_f64).to_radians());
+            let sun_d = (up * 0.46 + east * 0.70 - north * 0.54).normalize();
+            Some(EarthProximityCamera {
+                label: "03_earth_ksc_low_alt_and_cloud_traversal",
+                lat_deg: lat,
+                lon_deg: lon,
+                alt_m: 3_800.0,
+                target_ecef_dir: target_dir,
+                target_alt_m: 900.0,
+                up_hint: Some(up),
+                sun_dir_ecef: Vec3::new(sun_d.x as f32, sun_d.y as f32, sun_d.z as f32).normalize(),
+                fovy_deg: 52.0,
+                z_near: 10.0,
+                coverage_bias: 0.04,
+                density_scale: 1.15,
+                sun_scale: 3.1,
+                ev_scale: 1.0,
+                manual_exposure: 1.32,
+                bloom_enabled: true,
+                bloom_strength: 0.04,
+                night_boost: 0.0,
+                ksc_active: true,
+                ksc_local_cumulus_boost: 1.0,
+                cloud_alt_bias_m: 0.0,
+                max_march_len_m: 95_000.0,
+                warmup_frames: 24,
+                anim_time_s: 0.0,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn run_earth_prox_capture(out: &std::path::Path, assets: &std::path::Path, mode: &str, w: u32, h: u32) -> bool {
+    let Some(mut cam) = earth_prox_preset(mode) else {
+        return false;
+    };
+    if let Ok(wf) = std::env::var("NOVA_CLOUD_WARMUP") {
+        if let Ok(n) = wf.parse::<u32>() {
+            cam.warmup_frames = n.max(1);
+        }
+    }
+    let ctx = render::GpuContext::init(
+        GraphicsBackend::VulkanDebugOnly,
+        TierSelection::Manual,
+        QualityTier::Medium,
+    )
+    .expect("init Vulkan GpuContext for earth_prox");
+    let mut er = render::earth_volumetrics::EarthProximityRenderer::new(
+        std::sync::Arc::new(ctx.device),
+        std::sync::Arc::new(ctx.queue),
+        assets,
+        w,
+        h,
+    )
+    .expect("init EarthProximityRenderer");
+    let (rgba, telem) = er.render_capture(&cam).expect("render earth_prox capture");
+    if let Some(parent) = out.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    image::save_buffer(out, &rgba, w, h, image::ColorType::Rgba8).expect("save earth_prox PNG");
+    telem.print_stdout();
+    println!("ok view={mode:?} size={w}x{h} -> {}", out.display());
+    true
+}
+
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let mut manual_tier = std::env::var("NOVA_LOOKDEV_TIER")
@@ -446,6 +589,23 @@ fn main() {
                 args_vec.push(raw_args[i].clone());
                 i += 1;
             }
+        }
+    }
+
+    if args_vec.first().map(|s| s.as_str()) != Some("--batch") {
+        let mode_peek = args_vec.get(2).map(|s| s.as_str()).unwrap_or("");
+        if earth_prox_preset(mode_peek).is_some() {
+            let out = args_vec
+                .first()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("target/earth_prox.png"));
+            let assets = args_vec
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("assets"));
+            let (w, h) = parse_size_env();
+            run_earth_prox_capture(&out, &assets, mode_peek, w, h);
+            return;
         }
     }
 

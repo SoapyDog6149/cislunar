@@ -846,7 +846,7 @@ fn upload_mips_rgba(
 
 /// Optional `EBCK` pre-packed BC7/BC5 mipchain uploader (used when GPU supports `TEXTURE_COMPRESSION_BC`
 /// and 4K `.bc7` drop-ins were packed via `pack_earth_maps --format bc`).
-fn try_upload_ebck(
+pub(crate) fn try_upload_ebck(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     label: &str,

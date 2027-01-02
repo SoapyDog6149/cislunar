@@ -240,12 +240,14 @@ dependencies = [
 name = "assets-tooling"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "gltf",
  "image",
  "render",
  "serde",
  "serde_json",
  "sim",
+ "tiff",
  "toml",
  "zstd",
 ]

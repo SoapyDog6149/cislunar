@@ -49,23 +49,36 @@ Fetched via `git sparse-checkout set --no-cone` from commit `547e47b2bef49a413dd
   - `12×` CM RCS thrusters at `0.411 kN` (`411 N` each)
   - SM Block II reference mass: `2,303.60 kg` dry (`node_stack_top = 1.1215`, `node_stack_bottom = -1.3274` before `rescaleFactor`)
 
-## 3. Existing Public-Domain Earth Sources (from `assets/earth/MANIFEST.toml`)
+## 3. Public-Domain Earth Datasets (`assets/earth/` Reused + Phase 14b.1b Real Downloads)
 
-Already staged and compressed into `assets/earth/` (`82.67 MiB` total GPU VRAM):
+### 3a. Reused `assets/earth/` Maps (Kept Read-Only, `82.67 MiB` + `1.33 MiB` runtime cirrus)
 
-| Source ID | License | Resolution | Bytes | SHA-256 |
+| File | Format / Dimensions | Bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| `assets/earth/albedo_8k.bc7` | `Bc7RgbaUnormSrgb` `8192×4096` | `44,739,324` | `ab680920bca9bf362aa48a70face44efbfb905f2e68a46eb507add3da9e557b1` |
+| `assets/earth/clouds_8k.bc4` | `Bc4RUnorm` `8192×4096` | `22,369,668` | `300d59ce9deb611498a92bc1ccc2013bb67d424dfed9de3608f38adf22ac22b9` |
+| `assets/earth/earth_clouds_8192x4096.png` | PNG `8192×4096` (weather-map source) | `10,200,668` | `ff4c304cbc756c5fcf904d15b242bc04cd29a161691085376773998a0e8b7dcc` |
+| `assets/earth/land_normal_4k.bc5` | `Bc5RgUnorm` `4096×2048` | `11,184,904` | `5f219cf6fda3511224a0d4f7c58df7c24c9c5511909d99fe0a66b55a8d7a953e` |
+| `assets/earth/land_water_mask_4k.bc4` | `Bc4RUnorm` `4096×2048` | `5,592,456` | `c8fb88008cf1bf4b6f236915d94b77fcaea047bab90e63fa20623fe385f16086` |
+| `assets/earth/nightlights_2k.bc4` | `Bc4RUnorm` `2048×1024` | `1,398,120` | `4a2c75e2908ff1b4113030bf9c65fcf0b14f8c5746bb92e330a02759ace71925` |
+| `assets/earth/MANIFEST.toml` | Manifest | `5,262` | `9499a75a2ef570707e6b035cb33da0e09ae6d69436160479bd618a0b030ed8dc` |
+
+### 3b. Phase 14b.1b Downloaded Raw Sources (Gitignored under `docs/refs/earth/upstream/earth_real/`, Downloaded `2027-01-02`)
+
+| File | URL | License | Bytes | SHA-256 |
 | --- | --- | --- | ---: | --- |
-| `nasa_bmng_jan_topo_bathy_21600` (NASA BMNG Jan 2004 Topo+Bathy) | Public Domain (NASA EO) | `21600×10800` → `albedo_8k.bc7` | `29,698,041` | `5dbb5f101c3336f260506dcd574aaba4d5e9af2ff8533161367098affea86408` |
-| `nasa_bmng_jan_base_21600` (NASA BMNG Jan 2004 Base mask ref) | Public Domain (NASA EO) | `21600×10800` → `land_water_mask_4k.bc4` | `23,716,627` | `c2f2c80a352518cfea23d462dad6f6e778375ddd74bbec5786bcfc85cc49c61d` |
-| `nasa_gebco_08_topography_21600` (NASA EO / GEBCO_08 elev) | Public Domain (NASA EO / GEBCO) | `21600×10800` → `land_normal_4k.bc5` | `14,107,764` | `aeecb1d0ae367f836e95f5fec8edcacf37df423f07f9ecaa1739debab8985b58` |
-| `nasa_blue_marble_clouds_8192` (NASA Blue Marble Clouds) | Public Domain (NASA EO) | `8192×4096` → `clouds_8k.bc4` | `10,200,668` | `ff4c304cbc756c5fcf904d15b242bc04cd29a161691085376773998a0e8b7dcc` |
-| `nasa_black_marble_2016` (NASA Black Marble 2016 VIIRS DNB) | Public Domain (NASA EO) | `13500×6750` → `nightlights_2k.bc4` | `8,162,792` | `230aac448ae68c358be433dd518888cccb3a85ccf66f7b44326441c324ad6725` |
+| `ETOPO_2022_v1_60s_N90W180_surface.tif` | `https://www.ngdc.noaa.gov/mgg/global/relief/ETOPO2022/data/60s/60s_surface_elev_gtif/ETOPO_2022_v1_60s_N90W180_surface.tif` | Public Domain (NOAA NCEI) | `465,969,062` | `9d27d4b8ea8e76977e2988bca667d7c8fa68b927355feffcddd6b4875a7fd08e` |
+| `N28W081.hgt.gz` | `https://elevation-tiles-prod.s3.amazonaws.com/skadi/N28/N28W081.hgt.gz` | Public Domain / Open Data (USGS 3DEP / Mapzen Skadi) | `1,135,302` | `87025feb0452b08d6c8872dc346074dda6b43d7ca1aea1feffbb03a971777d7c` |
+| `N39W106.hgt.gz` | `https://elevation-tiles-prod.s3.amazonaws.com/skadi/N39/N39W106.hgt.gz` | Public Domain / Open Data (USGS 3DEP / Mapzen Skadi) | `13,932,588` | `a8c649da9b6ed73e87c920f73e6af6bc52e63d94df211ac088aa7fa9c776cfd4` |
+| `N39W107.hgt.gz` | `https://elevation-tiles-prod.s3.amazonaws.com/skadi/N39/N39W107.hgt.gz` | Public Domain / Open Data (USGS 3DEP / Mapzen Skadi) | `14,975,803` | `170b0eb67caad0ef383db684da47a68d0eab24c756fc866f5437fb59089e7548` |
+| `world.topo.bathy.200401.3x21600x10800.jpg` | `https://assets.science.nasa.gov/content/dam/science/esd/eo/images/bmng/bmng-topography-bathymetry/january/world.topo.bathy.200401.3x21600x10800.jpg` | Public Domain (NASA EO) | `29,698,041` | `5dbb5f101c3336f260506dcd574aaba4d5e9af2ff8533161367098affea86408` |
+| `BlackMarble_2016_3km.jpg` | `https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/144000/144898/BlackMarble_2016_3km.jpg` | Public Domain (NASA EO) | `8,106,233` | `230aac448ae68c358be433dd518888cccb3a85ccf66f7b44326441c324ad6725` |
 
 ## 4. License & Usage Classification Summary
 
 - **Local Asset Conversion Permitted (with attribution):**
   - `KSP-RO/ROCapsules` Apollo BDB `.mu` / `.dds` subset (`CC-BY-SA`) → convert locally to `crafts/apollo_cm_test/model/model.gltf` + PNG PBR; document exact provenance in `crafts/apollo_cm_test/SOURCES.md`.
-  - NASA Earth Observatory BMNG / GEBCO_08 / Blue Marble Clouds / Black Marble 2016 (`Public Domain`).
+  - NASA Earth Observatory BMNG / GEBCO_08 / Blue Marble Clouds / Black Marble 2016, NOAA NCEI ETOPO 2022, and Mapzen Skadi / USGS 3DEP SRTM (`Public Domain`).
 - **Clean-Room Reference Only (Zero Code / Shader / Texture / Audio Reuse):**
   - `blackrack` True Volumetric Clouds v3 (`All rights reserved` + NVIDIA STBN + Epidemic Sounds)
   - `Firefly` v1.0.6 (`All Rights Reserved` assets + `GPL-3.0` code/configs)
@@ -73,17 +86,22 @@ Already staged and compressed into `assets/earth/` (`82.67 MiB` total GPU VRAM):
   - `RSSVE-Configs` (no license header; numeric atmospheric/ocean reference cross-check only)
   - `IshiakiZ/ksp-volumetric-explosions` (`CC BY 4.0` — still reimplemented clean-room in WGSL/Rust so zero Unity bundle/shader binaries enter the repository)
 
-## 5. Built `assets/paks/earth_tiles.pak` Archive (Stage 5, Gitignored)
+## 5. Built `assets/paks/earth_tiles.pak` Archive (Phase 14b.1b Real DEM + 8K Maps, Gitignored)
 
 Built reproducibly via `./target/release/pack_earth_tiles --out assets/paks/earth_tiles.pak`:
 
 | Artifact | Format | Tiles | Bytes | SHA-256 |
 | --- | --- | ---: | ---: | --- |
-| `assets/paks/earth_tiles.pak` | `NVPK v1` (delta-R16 planar height) | `9` | `246,023` | `8324f4956342d154cf0911cdc8186bf2942e64bfc7b22064b8244bcd939338b9` |
+| `assets/paks/earth_tiles.pak` | `NVPK v1` (`delta-R16` height pyramids + `BC4` 8K strip pyramids + `BC7` regional `EBCK` + `R8` mask) | `738` | `53,862,528` (`51.37 MiB`) | `738090bb83fd0762a63a0f4a0735777e1acc91c8f3aa6cfac6f65a493b2540c8` |
 
-- **6 global L0 cube faces** + **3 regional `264×264` terrain patches:**
-  1. `ksc_lc39a` — Cape Canaveral / KSC `LC-39A` (`28.608° N, -80.604° E`)
-  2. `pacific_splashdown` — Apollo 11 Pacific splashdown (`13.3° N, -169.1° E`, bathymetry `~−4,800 m`)
-  3. `rocky_mountains` — Rugged continental mountain patch (`39.6° N, -106.0° E`) for land collision verification
-- Synthetic procedural fallback (`AnalyticEarthTerrain`) retained when `earth_tiles.pak` is absent in `--offline` tests.
+- **Contents & Real DEM Elevation Stats (exact-zero quantization: `35,200 → 0.0 m`, `0.3125 m/step`):**
+  1. **Global ETOPO 2022 `L0..=L3` cube pyramid (`510` tiles, `264×264` w/ 4-texel overlap border):** `min = -10,752.1 m`, `max = +8,157.4 m`, `mean = -1,897.1 m`, `water = 66.0%` (ice-surface DEM).
+  2. **`ksc_lc39a` (`face=10`, `L6..=L9`, `85` tiles, real `N28W081.hgt.gz` + `20,368` voids filled from ETOPO):** center `(28.608°, -80.604°) ± 0.38°`, `min = -49.0 m`, `max = +30.6 m`, `mean = -10.5 m`, `water = 66.2%` (`N28W081` tile raw `min = -272.0 m`, `max = +144.0 m`).
+  3. **`pacific_splash` (`face=11`, `L6..=L8`, `21` tiles, real ETOPO 2022):** center `(13.3°, -169.1°) ± 2.0°`, `min = -6,172.8 m`, `max = -1,294.3 m`, `mean = -5,200.6 m`, `water = 100.0%`.
+  4. **`rocky_mountains` (`face=12`, `L6..=L9`, `85` tiles, stitched `N39W106`+`N39W107`):** center `(39.6°, -106.0°) ± 0.40°`, `min = +2,239.0 m`, `max = +4,346.3 m`, `mean = +3,180.0 m`, `water = 0.0%`.
+  5. **Global `8192×4096` BC4 Black Marble 2016 nightlights (`face=20`, `17` entries: 4× `8192×1024` mip-0 strips + mips `1..=13`):** masked to ETOPO `elev > 0` w/ 1-px port dilation; RGB warm-excess filter scrubs moonlit blue land/ice relief (`202,409` lit px = `0.603%` of Earth).
+  6. **Global `8192×4096` BC4 sharp ETOPO 2022 land/water mask (`face=21`, `17` entries):** `land = 34.08%`, `ocean = 65.92%`.
+  7. **Regional `1024×1024` BC7 `EBCK` mipchains & KSC water mask:** KSC `(0,22,0,0)` (BMNG base fused with SRTM water/elevation + subtle landmark concrete pads at documented LC-39A `(28.608389, -80.604333)`, LC-39B `(28.627222, -80.620833)`, VAB `(28.5861, -80.6514)`), KSC `R8` mask `(1,22,0,0)` (`land = 32.5%`, `lagoon = 10.8%`, `atlantic = 56.7%`), Rockies `(0,23,0,0)`.
+- Explicit `--synthetic-fallback` retained strictly for opt-in stub unit tests; never used for captures `01`–`03`.
+
 

@@ -49,5 +49,7 @@ phase14b_rtx3060_bench/
 *.mu
 *.dds
 *.mbm
+*.hgt
+*.hgt.gz
 __pycache__/
 *.pyc
