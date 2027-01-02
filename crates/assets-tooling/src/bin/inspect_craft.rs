@@ -14,6 +14,7 @@ fn main() {
     let mut diff_table = false;
     let mut audit_rcs_pv = false;
     let mut audit_geometry = false;
+    let mut bake_aero = false;
     let mut validate_schematics_flag = false;
     let mut dump_schematics_svg_dir: Option<PathBuf> = None;
     let mut min_tris = 4usize;
@@ -51,6 +52,7 @@ fn main() {
             "--diff-table" => diff_table = true,
             "--audit-rcs-pv" => audit_rcs_pv = true,
             "--audit-geometry" => audit_geometry = true,
+            "--bake-aero" => bake_aero = true,
             "--validate-schematics" => validate_schematics_flag = true,
             "--dump-schematics-svg" => {
                 i += 1;
@@ -379,6 +381,129 @@ fn main() {
                 println!("{:<22} | exit_y=0.211 throat_y=0.805 DMLS | exit_y={:.3} finish={}          | 0.000 m",
                     "vr900_bell", eb.exit_center_model[1], eb.manufacturing_finish);
             }
+        }
+    }
+
+    if bake_aero {
+        let pkg = craft_pkg.as_ref().unwrap_or_else(|| {
+            eprintln!("--bake-aero requires --craft <id>");
+            std::process::exit(2);
+        });
+        let doc = gltf::Gltf::open(&pkg.model_abs).unwrap_or_else(|e| {
+            eprintln!("ERROR opening glTF {}: {e}", pkg.model_abs.display());
+            std::process::exit(1);
+        });
+        let base_dir = pkg.model_abs.parent();
+        let buffers = gltf::import_buffers(&doc.document, base_dir, doc.blob).unwrap_or_else(|e| {
+            eprintln!("ERROR reading glTF buffers {}: {e}", pkg.model_abs.display());
+            std::process::exit(1);
+        });
+        let doc = doc.document;
+        let body_origin_y = pkg.manifest.body_origin_y_m;
+        let mut tris: Vec<sim::aero::BodyTri> = Vec::new();
+        let discarded = &analysis.discarded_nodes;
+        fn mul_mat4_pt(m: [[f32; 4]; 4], p: [f32; 3]) -> [f64; 3] {
+            [
+                (m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0]) as f64,
+                (m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1]) as f64,
+                (m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2]) as f64,
+            ]
+        }
+        fn mul_mat4(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+            let mut out = [[0.0_f32; 4]; 4];
+            for c in 0..4 {
+                for r in 0..4 {
+                    out[c][r] = a[0][r] * b[c][0]
+                        + a[1][r] * b[c][1]
+                        + a[2][r] * b[c][2]
+                        + a[3][r] * b[c][3];
+                }
+            }
+            out
+        }
+        fn collect_node(
+            node: gltf::Node<'_>,
+            parent_m: [[f32; 4]; 4],
+            buffers: &[gltf::buffer::Data],
+            discarded: &[String],
+            body_origin_y: f64,
+            tris: &mut Vec<sim::aero::BodyTri>,
+        ) {
+            if let Some(name) = node.name() {
+                if discarded.iter().any(|d| d == name) {
+                    return;
+                }
+            }
+            let world_m = mul_mat4(parent_m, node.transform().matrix());
+            if let Some(mesh) = node.mesh() {
+                for prim in mesh.primitives() {
+                    let reader = prim.reader(|b| Some(&buffers[b.index()]));
+                    let Some(pos_it) = reader.read_positions() else { continue };
+                    let pos: Vec<[f64; 3]> = pos_it
+                        .map(|p| {
+                            let wp = mul_mat4_pt(world_m, p);
+                            sim::craft::model_to_body_point(wp, body_origin_y)
+                        })
+                        .collect();
+                    let indices: Vec<usize> = match reader.read_indices() {
+                        Some(idx) => idx.into_u32().map(|i| i as usize).collect(),
+                        None => (0..pos.len()).collect(),
+                    };
+                    for c in indices.chunks_exact(3) {
+                        if let Some(t) = sim::aero::BodyTri::from_verts(pos[c[0]], pos[c[1]], pos[c[2]]) {
+                            tris.push(t);
+                        }
+                    }
+                }
+            }
+            for child in node.children() {
+                collect_node(child, world_m, buffers, discarded, body_origin_y, tris);
+            }
+        }
+        let id_m = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
+            for node in scene.nodes() {
+                collect_node(node, id_m, &buffers, discarded, body_origin_y, &mut tris);
+            }
+        }
+        // Craft-calibrated CG offset and nose radius
+        let (cg_body, r_n, s_ref_opt) = if pkg.manifest.id == "apollo_cm_test" {
+            ([0.0, 0.196, -0.54], 4.69, Some(12.02))
+        } else {
+            ([0.0, 0.0, pkg.manifest.z_dry_m], 0.72, None)
+        };
+        let lut = sim::aero::bake_aero_lut_from_mesh(&pkg.manifest.id, &tris, cg_body, r_n, s_ref_opt);
+        let out_path = pkg.dir.join("aero_lut.toml");
+        let serialized = toml::to_string(&lut).unwrap_or_else(|e| {
+            eprintln!("ERROR serializing AeroLut: {e}");
+            std::process::exit(1);
+        });
+        std::fs::write(&out_path, serialized).unwrap_or_else(|e| {
+            eprintln!("ERROR writing {}: {e}", out_path.display());
+            std::process::exit(1);
+        });
+        println!(
+            "\n=== BAKED AERO LUT: {} ({} tris, voxel={}³, S_ref={:.2} m², c_ref={:.2} m, wave_CD_pk={:.3}) -> {} ===",
+            pkg.manifest.id,
+            tris.len(),
+            lut.voxel_res,
+            lut.s_ref_m2,
+            lut.c_ref_m,
+            lut.sears_haack_wave_cd_peak,
+            out_path.display()
+        );
+        for &m in &[0.3, 1.0, 2.0, 10.0, 25.0] {
+            let c0 = lut.lookup(sim::aero::AeroConfigState::Clean, m, 0.0, 0.0);
+            let c22 = lut.lookup(sim::aero::AeroConfigState::Clean, m, 22.0_f64.to_radians(), 0.0);
+            println!(
+                "  M={m:4.1} | a=0°: CD={:.3} CL={:.3} Cm={:+.3} | a=22°: CD={:.3} CL={:.3} L/D={:+.3} Cm={:+.3}",
+                c0.cd, c0.cl, c0.c_pitch, c22.cd, c22.cl, c22.l_over_d(), c22.c_pitch
+            );
         }
     }
 }

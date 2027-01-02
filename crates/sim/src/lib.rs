@@ -8,12 +8,15 @@
 //! - Headless tests only; no GPU / cockpit UI (Phase 3–4).
 
 pub mod actuators;
+pub mod aero;
 pub mod attitude_ctrl;
 pub mod config;
 pub mod constants;
 pub mod craft;
 pub mod crash;
 pub mod dynamics;
+pub mod earth_env;
+pub mod entry_recovery;
 pub mod ephemeris;
 pub mod flight_computer;
 pub mod frames;
@@ -86,3 +89,5 @@ pub use systems::{
 mod tests;
 #[cfg(test)]
 mod phase10_tests;
+#[cfg(test)]
+mod phase14b_tests;

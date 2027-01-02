@@ -183,7 +183,10 @@ impl VoiceLoopController {
 
     fn is_link_blocked(comms: &CommsState) -> bool {
         comms.earth_occulted
-            || matches!(comms.link_state, LinkState::Occulted | LinkState::NoPower)
+            || matches!(
+                comms.link_state,
+                LinkState::Occulted | LinkState::NoPower | LinkState::PlasmaBlackout
+            )
     }
 
     fn push_log(&mut self, rec: DeliveredCalloutRecord) {
@@ -204,7 +207,10 @@ impl VoiceLoopController {
         // 1. AOS / LOS link-state transition detection
         let now_blocked = Self::is_link_blocked(comms);
         if let Some(prev) = self.prev_link_state {
-            let was_blocked = matches!(prev, LinkState::Occulted | LinkState::NoPower);
+            let was_blocked = matches!(
+                prev,
+                LinkState::Occulted | LinkState::NoPower | LinkState::PlasmaBlackout
+            );
             if !was_blocked && now_blocked {
                 // Immediate LOS carrier drop + static squelch burst!
                 self.static_burst_count += 1;

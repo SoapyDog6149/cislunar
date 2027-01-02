@@ -1364,6 +1364,7 @@ fn draw_top_left_bar(
                             sim::systems::LinkState::Occulted => "OCC",
                             sim::systems::LinkState::NoPower => "OFF",
                             sim::systems::LinkState::Standby => "STBY",
+                            sim::systems::LinkState::PlasmaBlackout => "BLK",
                         };
                         let station_short = flight
                             .sim
@@ -3626,7 +3627,7 @@ fn draw_floating_windows(
         |ui| {
             let ap_s = crate::map_view::fmt_map_alt(elems.apoapsis_alt_m);
             let pe_s = crate::map_view::fmt_map_alt(elems.periapsis_alt_m);
-            let orb_sum = format!("AP {ap_s}  PE {pe_s}");
+            let orb_sum = format!("MOON  AP {ap_s}  PE {pe_s}");
             if crate::synoptics::draw_collapsible_section_header(
                 ui,
                 "ORBIT",
@@ -3634,6 +3635,7 @@ fn draw_floating_windows(
                 &mut hud.hmi.orbit_sec.orbit,
                 ACCENT_ICE,
             ) {
+                kv_row(ui, "Primary Body", "MOON", ACCENT_ICE);
                 kv_row(ui, "Orbital Speed", &format!("{:.1} m/s", elems.speed_mps), ACCENT_ICE);
                 kv_row(ui, "Apoapsis", &ap_s, ACCENT_ICE);
                 kv_row(
@@ -3693,6 +3695,21 @@ fn draw_floating_windows(
                     0.85,
                     0,
                 );
+            }
+            if crate::synoptics::draw_collapsible_section_header(
+                ui,
+                "ENTRY / ENV",
+                "VACUUM",
+                &mut hud.hmi.orbit_sec.entry_env,
+                TEXT_MID,
+            ) {
+                kv_row(ui, "EI gamma", "N/A (MOON)", TEXT_MID);
+                kv_row(ui, "q_dyn / q_heat", "0 Pa / 0 W/m2", TEXT_MID);
+                kv_row(ui, "Mach / Kn", "0.0 / >10", TEXT_MID);
+                kv_row(ui, "Alpha / L/D", "0.0° / 0.00", TEXT_MID);
+                kv_row(ui, "Avcoat / Chute", "NONE / STOWED", TEXT_MID);
+                kv_row(ui, "Van Allen L", "DEEP SPACE", TEXT_MID);
+                kv_row(ui, "RF Link", "NO BLACKOUT", ACCENT_OK);
             }
         },
     );

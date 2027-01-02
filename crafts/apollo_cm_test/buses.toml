@@ -1,0 +1,50 @@
+schema_version = 1
+
+[[buses]]
+id = "mil1553b_a"
+protocol = "mil_std1553_b"
+bitrate_bps = 1000000
+redundant_partner = "mil1553b_b"
+rt_count = 8
+rail_id = "rail_5v_agc"
+nodes = ["bc_agc", "rt1_imu", "rt2_dps", "rt3_rcs", "rt4_eps", "rt5_radar", "rt6_dsky", "bm_telem"]
+
+[[buses]]
+id = "mil1553b_b"
+protocol = "mil_std1553_b"
+bitrate_bps = 1000000
+redundant_partner = "mil1553b_a"
+rt_count = 8
+rail_id = "rail_5v_agc"
+nodes = ["bc_agc", "rt1_imu", "rt2_dps", "rt3_rcs", "rt4_eps", "rt5_radar", "rt6_dsky", "bm_telem"]
+
+[[buses]]
+id = "rs422_dsky"
+protocol = "rs422"
+bitrate_bps = 115200
+rail_id = "rail_5v_agc"
+nodes = ["bc_agc", "dsky_panel"]
+
+[[buses]]
+id = "i2c_lm_hk"
+protocol = "i2c"
+bitrate_bps = 100000
+rail_id = "rail_5v_agc"
+nodes = ["bc_agc", "lm_temp_mux"]
+
+[[harnesses]]
+id = "harn_lm_28v"
+awg = 10
+length_m = 3.2
+connector_r_ohm = 0.008
+source_id = "lm_batt_a"
+sink_id = "lm_eps_bus"
+thermal_node = "battery_pack"
+
+[[analog_lines]]
+id = "an_dps_throttle"
+kind = "v0_to10"
+nominal_val = 4.5
+shield_factor = 0.82
+source_id = "bc_agc"
+sink_id = "dps_throttle_act"

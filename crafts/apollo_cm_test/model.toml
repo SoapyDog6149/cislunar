@@ -1,0 +1,52 @@
+# Self-contained glTF model, PBR textures, and jettisonable apex cover config for Apollo CM Block II.
+model_file = "model.gltf"
+scale = [1.0, 1.0, 1.0]
+offset_m = [0.0, 0.0, 0.0]
+rotation_euler_deg = [0.0, 0.0, 0.0]
+handedness_flip_x = false
+
+discard_nodes = []
+discard_materials = []
+iva_hide_nodes = []
+lod_cull_distance_m = 5000.0
+
+[[materials]]
+name = "bluedog_Apollo_CM"
+albedo_texture = "textures/bluedog_Apollo_CM_albedo.png"
+normal_texture = "textures/bluedog_Apollo_CM_normal.png"
+metallic_factor = 0.35
+roughness_factor = 0.55
+
+[[materials]]
+name = "bluedog_Apollo_Heatshield"
+albedo_texture = "textures/bluedog_Apollo_Heatshield_albedo.png"
+normal_texture = "textures/bluedog_Apollo_Heatshield_normal.png"
+metallic_factor = 0.05
+roughness_factor = 0.82
+
+[[materials]]
+name = "bluedog_Apollo_ParachuteBay"
+albedo_texture = "textures/bluedog_Apollo_ParachuteBay_albedo.png"
+normal_texture = "textures/bluedog_Apollo_ParachuteBay_normal.png"
+metallic_factor = 0.25
+roughness_factor = 0.60
+
+[[debris_groups]]
+id = "apex_cover"
+label = "Forward Heat Shield / Apex Cover"
+kind = "bus_panel"
+gltf_node = "apex_cover"
+center_body_m = [0.0, 0.0, 1.25]
+half_extents_m = [1.01, 1.01, 0.35]
+mass_kg = 260.68
+model_bounds = [-1.01, 1.95, -1.01, 1.01, 2.64, 1.01]
+
+[[debris_groups]]
+id = "aft_heatshield"
+label = "Aft Avcoat Heatshield"
+kind = "bus_panel"
+gltf_node = "aft_heatshield"
+center_body_m = [0.0, 0.0, -0.78]
+half_extents_m = [1.97, 1.97, 0.27]
+mass_kg = 612.66
+model_bounds = [-1.97, 0.00, -1.97, 1.97, 0.53, 1.97]

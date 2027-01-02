@@ -145,6 +145,7 @@ impl CommSections {
 pub struct OrbitSections {
     pub orbit: bool,
     pub limits: bool,
+    pub entry_env: bool,
 }
 
 impl Default for OrbitSections {
@@ -152,6 +153,7 @@ impl Default for OrbitSections {
         Self {
             orbit: true,
             limits: true,
+            entry_env: false,
         }
     }
 }
@@ -164,6 +166,7 @@ impl OrbitSections {
         if compact {
             self.orbit = false;
             self.limits = true;
+            self.entry_env = false;
         } else {
             *self = Self::default();
         }

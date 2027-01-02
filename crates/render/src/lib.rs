@@ -10,6 +10,7 @@
 
 mod camera;
 mod earth;
+pub mod earth_volumetrics;
 mod gpu;
 pub mod horizon_map;
 pub mod pri_dust;

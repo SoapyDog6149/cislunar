@@ -886,4 +886,42 @@ impl HardwareGraphState {
             && ok(&self.rf_pyro.bank_energy_j)
             && ok(&self.transducers.routed_val)
     }
+
+    /// Couple dipole Van Allen radiation belt flux directly into existing `TID`/`SET`/`SEL` counters.
+    /// Zero heap allocations.
+    pub fn apply_van_allen_radiation(&mut self, sample: crate::earth_env::VanAllenSample, dt_s: f64) {
+        if dt_s <= 0.0 {
+            return;
+        }
+        let tid_delta = (sample.tid_krad_per_day / 86_400.0) * dt_s;
+        if tid_delta > 0.0 {
+            self.power.tid_krad += tid_delta;
+            self.power.tid_adc_offset_mv = 0.85 * self.power.tid_krad;
+            self.power.tid_mosfet_leak_ma = 0.12 * self.power.tid_krad;
+        }
+        // Deterministic LCG draw for SET/SEL elevated rate inside Van Allen belts
+        self.power.rad_rng_state = self
+            .power
+            .rad_rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u_set = ((self.power.rad_rng_state >> 11) as f64) / ((1u64 << 53) as f64);
+        let p_set = ((sample.set_rate_mult - 1.0).max(0.0) * 1.5e-5 * dt_s).min(0.25);
+        if u_set < p_set {
+            self.power.set_event_count = self.power.set_event_count.saturating_add(1);
+            self.power.set_glitch_active = true;
+            self.power.set_glitch_mv = 18.0;
+            self.power.set_glitch_rem_s = 0.025;
+        }
+        self.power.rad_rng_state = self
+            .power
+            .rad_rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u_sel = ((self.power.rad_rng_state >> 11) as f64) / ((1u64 << 53) as f64);
+        let p_sel = ((sample.sel_rate_mult - 1.0).max(0.0) * 3.0e-6 * dt_s).min(0.10);
+        if u_sel < p_sel {
+            self.power.sel_event_count = self.power.sel_event_count.saturating_add(1);
+        }
+    }
 }

@@ -61,6 +61,7 @@ pub enum LinkState {
     Occulted,
     NoPower,
     Standby,
+    PlasmaBlackout,
 }
 
 impl LinkState {
@@ -71,6 +72,7 @@ impl LinkState {
             LinkState::Occulted => "OCC",
             LinkState::NoPower => "LOS",
             LinkState::Standby => "STBY",
+            LinkState::PlasmaBlackout => "BLK",
         }
     }
 }
@@ -264,7 +266,10 @@ impl GroundCommandQueue {
 
         let blocked = matches!(
             link_state,
-            LinkState::Occulted | LinkState::NoPower | LinkState::Standby
+            LinkState::Occulted
+                | LinkState::NoPower
+                | LinkState::Standby
+                | LinkState::PlasmaBlackout
         );
         if blocked {
             self.blocked_count = self.blocked_count.saturating_add(1);
@@ -300,7 +305,10 @@ impl GroundCommandQueue {
         let occluded = !self.direct_local_override
             && matches!(
                 link_state,
-                LinkState::Occulted | LinkState::NoPower | LinkState::Standby
+                LinkState::Occulted
+                    | LinkState::NoPower
+                    | LinkState::Standby
+                    | LinkState::PlasmaBlackout
             );
         let queued = std::mem::take(&mut self.in_flight);
         for mut cmd in queued {

@@ -1,0 +1,38 @@
+# Compound rigid-body collision primitives for Apollo CM Block II (3.912 m OD, JSC-26098).
+schema_version = 1
+
+[[primitives]]
+part_id = "aft_heatshield"
+category = "bus"
+crush_threshold_mps = 12.0
+damage_threshold_mps = 18.0
+[primitives.shape]
+kind = "cylinder"
+center_body_m = [0.0, 0.0, -0.78]
+axis_body = [0.0, 0.0, 1.0]
+radius_m = 1.965
+half_height_m = 0.26
+
+[[primitives]]
+part_id = "cm_hull"
+category = "bus"
+crush_threshold_mps = 9.5
+damage_threshold_mps = 15.0
+[primitives.shape]
+kind = "cone_frustum"
+top_center_body_m = [0.0, 0.0, 1.05]
+bottom_center_body_m = [0.0, 0.0, -0.58]
+top_radius_m = 1.01
+bottom_radius_m = 1.956
+
+[[primitives]]
+part_id = "apex_cover"
+category = "appendage"
+crush_threshold_mps = 6.0
+damage_threshold_mps = 10.0
+[primitives.shape]
+kind = "cone_frustum"
+top_center_body_m = [0.0, 0.0, 1.59]
+bottom_center_body_m = [0.0, 0.0, 0.90]
+top_radius_m = 0.50
+bottom_radius_m = 1.01

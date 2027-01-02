@@ -2388,4 +2388,23 @@ impl PropulsionSystem {
             0.0
         }
     }
+
+    /// Evaluate VR900 main-engine thrust with Earth ambient backpressure (`P_a = 0` exact in lunar vacuum).
+    pub fn vr900_thrust_with_ambient_pressure(
+        &self,
+        f_vac_n: f64,
+        isp_vac_s: f64,
+        p_ambient_pa: f64,
+    ) -> crate::earth_env::NozzleBackpressureResult {
+        // VR900 exit radius = 0.208 m (crafts/nova_c/model.toml), high-area-ratio vacuum bell (P_e ≈ 2.2 kPa)
+        const VR900_EXIT_AREA_M2: f64 = core::f64::consts::PI * 0.208 * 0.208;
+        const VR900_EXIT_PRESSURE_PA: f64 = 2_200.0;
+        crate::earth_env::nozzle_thrust_with_backpressure(
+            f_vac_n,
+            isp_vac_s,
+            p_ambient_pa,
+            VR900_EXIT_AREA_M2,
+            VR900_EXIT_PRESSURE_PA,
+        )
+    }
 }

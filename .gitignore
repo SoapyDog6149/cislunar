@@ -42,3 +42,12 @@ phase11_rtx3060_bench/
 
 # Phase 14a aerospace HMI reference PDFs (tracked via docs/refs/hmi/SOURCES.md)
 docs/refs/hmi/*.pdf
+
+# Phase 14b upstream reference staging, bench outputs, and raw KSP formats
+docs/refs/earth/upstream/
+phase14b_rtx3060_bench/
+*.mu
+*.dds
+*.mbm
+__pycache__/
+*.pyc

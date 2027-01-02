@@ -418,3 +418,34 @@ pub fn signal_bars_from_margin(link_margin_db: f64, connected: bool) -> u8 {
         1
     }
 }
+
+/// Evaluate rotating WGS84 ECEF DSN station visibility, elevation, slant range, and line-of-sight Doppler.
+pub fn eval_station_wgs84_eci(
+    sta: &GroundStationDef,
+    jd_utc: f64,
+    sc_pos_eci_m: [f64; 3],
+    sc_vel_eci_mps: [f64; 3],
+    plasma_blackout: bool,
+) -> (bool, f64, f64, f64) {
+    use crate::earth_env::{ecef_to_eci, geodetic_to_ecef, wgs84_up_ecef, EARTH_OMEGA_RAD_S};
+    let lat = sta.lat_deg.to_radians();
+    let lon = sta.lon_deg.to_radians();
+    let sta_ecef = geodetic_to_ecef(lat, lon, 0.0);
+    let up_ecef = wgs84_up_ecef(lat, lon);
+    let sta_eci = ecef_to_eci(sta_ecef, jd_utc);
+    let up_eci = ecef_to_eci(up_ecef, jd_utc);
+    let sta_vel_eci = [-EARTH_OMEGA_RAD_S * sta_eci[1], EARTH_OMEGA_RAD_S * sta_eci[0], 0.0];
+
+    let dx = sc_pos_eci_m[0] - sta_eci[0];
+    let dy = sc_pos_eci_m[1] - sta_eci[1];
+    let dz = sc_pos_eci_m[2] - sta_eci[2];
+    let range_m = (dx * dx + dy * dy + dz * dz).sqrt().max(1.0);
+    let sin_el = ((dx * up_eci[0] + dy * up_eci[1] + dz * up_eci[2]) / range_m).clamp(-1.0, 1.0);
+    let el_deg = sin_el.asin().to_degrees();
+    let dvx = sc_vel_eci_mps[0] - sta_vel_eci[0];
+    let dvy = sc_vel_eci_mps[1] - sta_vel_eci[1];
+    let dvz = sc_vel_eci_mps[2] - sta_vel_eci[2];
+    let range_rate_mps = (dx * dvx + dy * dvy + dz * dvz) / range_m;
+    let visible = !plasma_blackout && el_deg >= sta.min_elevation_deg;
+    (visible, el_deg, range_m, range_rate_mps)
+}

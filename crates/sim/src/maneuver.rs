@@ -338,3 +338,196 @@ pub fn solve_tli_injection(leo_alt_m: f64, lunar_dist_m: f64) -> f64 {
     let v_trans = (mu_earth * (2.0 / r1 - 1.0 / a)).sqrt();
     v_trans - v_circ
 }
+
+// ---------------------------------------------------------------------------
+// Phase 14b: Multi-Body Earth–Moon TLI/TEI Maneuver Predictor
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EntryCorridorStatus {
+    None,
+    /// `γ_EI > -5.0°` — capsule risks skipping back out of the atmosphere.
+    SkipOut,
+    /// `γ_EI ∈ [-7.5°, -5.0°]` — nominal lunar-return Apollo entry corridor.
+    Nominal,
+    /// `γ_EI < -7.5°` — steep entry exceeding structural/thermal g-load limits.
+    SteepOverload,
+}
+
+impl EntryCorridorStatus {
+    pub const fn label(self) -> &'static str {
+        match self {
+            EntryCorridorStatus::None => "NONE",
+            EntryCorridorStatus::SkipOut => "SKIP-OUT",
+            EntryCorridorStatus::Nominal => "NOMINAL",
+            EntryCorridorStatus::SteepOverload => "STEEP",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CislunarManeuverPreview {
+    pub dv_mag_mps: f64,
+    pub soi_switched_to_moon: bool,
+    pub soi_switched_to_earth: bool,
+    pub min_moon_alt_m: Option<f64>,
+    pub b_plane_bt_km: Option<f64>,
+    pub b_plane_br_km: Option<f64>,
+    pub time_to_lunar_pe_s: Option<f64>,
+    pub reached_earth_ei: bool,
+    pub ei_time_s: Option<f64>,
+    pub ei_gamma_deg: Option<f64>,
+    pub predicted_earth_pe_km: Option<f64>,
+    pub corridor: EntryCorridorStatus,
+    pub est_splashdown_lat_deg: Option<f64>,
+    pub est_splashdown_lon_deg: Option<f64>,
+    pub trajectory_eci_m: Vec<[f64; 3]>,
+}
+
+/// Propagate a post-burn `CislunarState` across `EARTH ↔ MOON` SOI transitions to predict
+/// LEO→Moon TLI (`Periapsis` / B-plane) or LLO→Earth TEI (`EI = 121.92 km`, `γ_EI`, corridor, splashdown).
+pub fn evaluate_cislunar_maneuver(
+    initial: crate::earth_env::CislunarState,
+    dv_pnr_mps: [f64; 3],
+    max_duration_s: f64,
+    sample_stride: usize,
+) -> CislunarManeuverPreview {
+    use crate::earth_env::{
+        ecef_to_geodetic, eci_to_ecef, step_cislunar_rk4, EARTH_EI_ALT_M, EARTH_MU_M3_S2,
+        PrimaryBody, WGS84_A_M,
+    };
+
+    let mut st = initial;
+    let dv_vec = pnr_to_mci(st.pos_m, st.vel_mps, dv_pnr_mps);
+    let dv_mag_mps = (dv_vec[0] * dv_vec[0] + dv_vec[1] * dv_vec[1] + dv_vec[2] * dv_vec[2]).sqrt();
+    for k in 0..3 {
+        st.vel_mps[k] += dv_vec[k];
+    }
+
+    let mut switched_moon = false;
+    let mut switched_earth = false;
+    let mut min_moon_alt_m: Option<f64> = None;
+    let mut time_to_lunar_pe_s: Option<f64> = None;
+    let mut b_plane_bt_km: Option<f64> = None;
+    let mut b_plane_br_km: Option<f64> = None;
+    let mut reached_ei = false;
+    let mut ei_time_s = None;
+    let mut ei_gamma_deg = None;
+    let mut pred_pe_km = None;
+    let mut corridor = EntryCorridorStatus::None;
+    let mut est_lat = None;
+    let mut est_lon = None;
+
+    let mut traj = Vec::with_capacity(512);
+    let (r0_eci, _) = st.pos_vel_eci();
+    traj.push(r0_eci);
+
+    let t0 = st.t_s;
+    let mut step_idx = 0usize;
+    let stride = sample_stride.max(1);
+
+    while st.t_s - t0 < max_duration_s {
+        // Adaptive RK4 step: tight near Earth EI or lunar periapsis, larger in mid-cislunar coast
+        let r_e = st.earth_dist_m();
+        let r_m = st.moon_dist_m();
+        let dt: f64 = if r_e < WGS84_A_M + 2_500_000.0 || r_m < MOON_RADIUS_M + 1_500_000.0 {
+            15.0
+        } else if r_e < WGS84_A_M + 25_000_000.0 || r_m < 25_000_000.0 {
+            60.0
+        } else {
+            180.0
+        };
+        let dt = dt.min(max_duration_s - (st.t_s - t0)).max(1.0);
+        if let Some((_, new_body)) = step_cislunar_rk4(&mut st, dt, [0.0; 3]) {
+            match new_body {
+                PrimaryBody::Moon => switched_moon = true,
+                PrimaryBody::Earth => switched_earth = true,
+            }
+        }
+        step_idx += 1;
+
+        let (r_eci, v_eci) = st.pos_vel_eci();
+        if step_idx % stride == 0 {
+            traj.push(r_eci);
+        }
+
+        // Track closest lunar approach (TLI)
+        let moon_alt = st.moon_dist_m() - MOON_RADIUS_M;
+        if (st.primary == PrimaryBody::Moon || switched_moon)
+            && min_moon_alt_m.map_or(true, |prev| moon_alt < prev)
+        {
+            min_moon_alt_m = Some(moon_alt);
+            time_to_lunar_pe_s = Some(st.t_s - t0);
+            if st.primary == PrimaryBody::Moon {
+                let (rm, vm) = (st.pos_m, st.vel_mps);
+                // Simplified B-plane projection using orbital angular momentum vs radial distance
+                let v_n = (vm[0] * vm[0] + vm[1] * vm[1] + vm[2] * vm[2]).sqrt().max(1.0);
+                let s_hat = [vm[0] / v_n, vm[1] / v_n, vm[2] / v_n];
+                let t_hat = [s_hat[1], -s_hat[0], 0.0];
+                let tn = (t_hat[0] * t_hat[0] + t_hat[1] * t_hat[1]).sqrt().max(1e-6);
+                let t_u = [t_hat[0] / tn, t_hat[1] / tn, 0.0];
+                let r_u = [
+                    s_hat[1] * t_u[2] - s_hat[2] * t_u[1],
+                    s_hat[2] * t_u[0] - s_hat[0] * t_u[2],
+                    s_hat[0] * t_u[1] - s_hat[1] * t_u[0],
+                ];
+                b_plane_bt_km = Some((rm[0] * t_u[0] + rm[1] * t_u[1] + rm[2] * t_u[2]) * 1e-3);
+                b_plane_br_km = Some((rm[0] * r_u[0] + rm[1] * r_u[1] + rm[2] * r_u[2]) * 1e-3);
+            }
+        }
+
+        // Check Earth Entry Interface crossing (EI = 121.92 km)
+        let r_ecef = eci_to_ecef(r_eci, st.jd_utc);
+        let (lat, lon, alt_e) = ecef_to_geodetic(r_ecef);
+        let vr = (r_eci[0] * v_eci[0] + r_eci[1] * v_eci[1] + r_eci[2] * v_eci[2])
+            / (r_eci[0] * r_eci[0] + r_eci[1] * r_eci[1] + r_eci[2] * r_eci[2]).sqrt().max(1.0);
+        if alt_e <= EARTH_EI_ALT_M && vr < 0.0 && st.t_s - t0 > 300.0 {
+            reached_ei = true;
+            ei_time_s = Some(st.t_s - t0);
+            let v_mag = (v_eci[0] * v_eci[0] + v_eci[1] * v_eci[1] + v_eci[2] * v_eci[2]).sqrt().max(1.0);
+            let gamma_deg = (vr / v_mag).clamp(-1.0, 1.0).asin().to_degrees();
+            ei_gamma_deg = Some(gamma_deg);
+            corridor = if gamma_deg > -5.0 {
+                EntryCorridorStatus::SkipOut
+            } else if gamma_deg < -7.5 {
+                EntryCorridorStatus::SteepOverload
+            } else {
+                EntryCorridorStatus::Nominal
+            };
+            // Vacuum osculating periapsis altitude (km)
+            let r_mag = (r_eci[0] * r_eci[0] + r_eci[1] * r_eci[1] + r_eci[2] * r_eci[2]).sqrt();
+            let eps = 0.5 * v_mag * v_mag - EARTH_MU_M3_S2 / r_mag;
+            let hx = r_eci[1] * v_eci[2] - r_eci[2] * v_eci[1];
+            let hy = r_eci[2] * v_eci[0] - r_eci[0] * v_eci[2];
+            let hz = r_eci[0] * v_eci[1] - r_eci[1] * v_eci[0];
+            let h2 = hx * hx + hy * hy + hz * hz;
+            let ecc = (1.0 + 2.0 * eps * h2 / (EARTH_MU_M3_S2 * EARTH_MU_M3_S2)).max(0.0).sqrt();
+            let sma = -EARTH_MU_M3_S2 / (2.0 * eps.min(-1.0));
+            let r_pe = sma * (1.0 - ecc);
+            pred_pe_km = Some((r_pe - WGS84_A_M) * 1e-3);
+            // Approximate Apollo lifting entry downrange (~22 deg eastward along ground track)
+            est_lat = Some(lat.to_degrees());
+            est_lon = Some((lon.to_degrees() + 18.0 + 180.0).rem_euclid(360.0) - 180.0);
+            traj.push(r_eci);
+            break;
+        }
+    }
+
+    CislunarManeuverPreview {
+        dv_mag_mps,
+        soi_switched_to_moon: switched_moon,
+        soi_switched_to_earth: switched_earth,
+        min_moon_alt_m,
+        b_plane_bt_km,
+        b_plane_br_km,
+        time_to_lunar_pe_s,
+        reached_earth_ei: reached_ei,
+        ei_time_s,
+        ei_gamma_deg,
+        predicted_earth_pe_km: pred_pe_km,
+        corridor,
+        est_splashdown_lat_deg: est_lat,
+        est_splashdown_lon_deg: est_lon,
+        trajectory_eci_m: traj,
+    }
+}

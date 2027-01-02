@@ -1,0 +1,49 @@
+id = "apollo_cm_test"
+display_name = "Apollo CM Block II"
+agency = "NASA / North American Rockwell"
+vehicle_class = "Crewed Command Module"
+program = "Apollo (Phase 14b Earth Entry Test)"
+propulsion_label = "MMH / N2O4 (12x SECS RCS)"
+summary = "Apollo Block II Command Module (3.91 m OD, Avcoat 5026-39 aft heatshield, offset-CG lifting entry trim, 12x 411 N SECS RCS bank control, pyro apex cover, 2x drogue & 3x main ring-sail chutes)."
+hidden_dev_only = false
+has_virtual_cockpit = false
+
+# JSC-26098 / KSP-RO ROCapsules (commit 547e47b2) entry mass budget:
+# CM dry 3,778.24 + CM ablator 184.84 + Aft HS dry 191.0 + Aft Avcoat 421.66
+# + Fwd HS 260.68 + Drogue 57.47 + Mains 195.95 + Probe 112.26 + RCS prop 94.6 ≈ 5,297 kg (entry ~5,560 kg w/ crew & stowage)
+dry_mass_kg = 4953.0
+z_dry_m = -0.54
+payload_mass_kg = 512.0
+inertia_wet_kg_m2 = [6400.0, 6400.0, 7800.0]
+inertia_dry_kg_m2 = [5900.0, 5900.0, 7200.0]
+
+body_origin_y_m = 1.05
+hull_center_xy_body_m = [0.0, 0.0]
+hull_cylinder_radius_m = 1.956
+hull_z_min_m = -1.05
+hull_z_max_m = 1.60
+
+default_realism = "Realistic"
+model_path = "model/model.gltf"
+model_config_path = "model.toml"
+rigging_path = "rigging.toml"
+
+[[debris_groups]]
+id = "apex_cover"
+label = "Forward Heat Shield / Apex Cover"
+kind = "bus_panel"
+gltf_node = "apex_cover"
+center_body_m = [0.0, 0.0, 1.25]
+half_extents_m = [1.01, 1.01, 0.35]
+mass_kg = 260.68
+model_bounds = [-1.01, 1.95, -1.01, 1.01, 2.64, 1.01]
+
+[[debris_groups]]
+id = "aft_heatshield"
+label = "Aft Avcoat Heatshield"
+kind = "bus_panel"
+gltf_node = "aft_heatshield"
+center_body_m = [0.0, 0.0, -0.78]
+half_extents_m = [1.97, 1.97, 0.27]
+mass_kg = 612.66
+model_bounds = [-1.97, 0.00, -1.97, 1.97, 0.53, 1.97]

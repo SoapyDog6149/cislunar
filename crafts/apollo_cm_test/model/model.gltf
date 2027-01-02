@@ -1,0 +1,339 @@
+{
+  "asset": {
+    "version": "2.0",
+    "generator": "cislunar tools/extract_ksp_craft.py"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0,
+        1,
+        2
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "name": "cm_hull",
+      "mesh": 0
+    },
+    {
+      "name": "aft_heatshield",
+      "mesh": 1
+    },
+    {
+      "name": "apex_cover",
+      "mesh": 2
+    }
+  ],
+  "meshes": [
+    {
+      "name": "cm_hull",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2
+          },
+          "indices": 3,
+          "material": 0
+        }
+      ]
+    },
+    {
+      "name": "aft_heatshield",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 4,
+            "NORMAL": 5,
+            "TEXCOORD_0": 6
+          },
+          "indices": 7,
+          "material": 1
+        }
+      ]
+    },
+    {
+      "name": "apex_cover",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 8,
+            "NORMAL": 9,
+            "TEXCOORD_0": 10
+          },
+          "indices": 11,
+          "material": 2
+        }
+      ]
+    }
+  ],
+  "materials": [
+    {
+      "name": "bluedog_Apollo_CM",
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 0
+        },
+        "metallicFactor": 0.35,
+        "roughnessFactor": 0.55
+      },
+      "normalTexture": {
+        "index": 1
+      }
+    },
+    {
+      "name": "bluedog_Apollo_Heatshield",
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 2
+        },
+        "metallicFactor": 0.05,
+        "roughnessFactor": 0.82
+      },
+      "normalTexture": {
+        "index": 3
+      }
+    },
+    {
+      "name": "bluedog_Apollo_ParachuteBay",
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 4
+        },
+        "metallicFactor": 0.25,
+        "roughnessFactor": 0.6
+      },
+      "normalTexture": {
+        "index": 5
+      }
+    }
+  ],
+  "textures": [
+    {
+      "source": 0
+    },
+    {
+      "source": 1
+    },
+    {
+      "source": 2
+    },
+    {
+      "source": 3
+    },
+    {
+      "source": 4
+    },
+    {
+      "source": 5
+    }
+  ],
+  "images": [
+    {
+      "uri": "textures/bluedog_Apollo_CM_albedo.png"
+    },
+    {
+      "uri": "textures/bluedog_Apollo_CM_normal.png"
+    },
+    {
+      "uri": "textures/bluedog_Apollo_Heatshield_albedo.png"
+    },
+    {
+      "uri": "textures/bluedog_Apollo_Heatshield_normal.png"
+    },
+    {
+      "uri": "textures/bluedog_Apollo_ParachuteBay_albedo.png"
+    },
+    {
+      "uri": "textures/bluedog_Apollo_ParachuteBay_normal.png"
+    }
+  ],
+  "buffers": [
+    {
+      "uri": "model.bin",
+      "byteLength": 374432
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 77640,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 77640,
+      "byteLength": 77640,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 155280,
+      "byteLength": 51760,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 207040,
+      "byteLength": 77616,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 284656,
+      "byteLength": 10620,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 295276,
+      "byteLength": 10620,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 305896,
+      "byteLength": 7080,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 312976,
+      "byteLength": 11040,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 324016,
+      "byteLength": 13308,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 337324,
+      "byteLength": 13308,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 350632,
+      "byteLength": 8872,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 359504,
+      "byteLength": 14928,
+      "target": 34963
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5126,
+      "count": 6470,
+      "type": "VEC3",
+      "min": [
+        -1.9557485332610083,
+        0.43049563957408793,
+        -1.955748800249229
+      ],
+      "max": [
+        1.9557485332610083,
+        2.5459552319283856,
+        1.955748800249229
+      ]
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5126,
+      "count": 6470,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 2,
+      "componentType": 5126,
+      "count": 6470,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 3,
+      "componentType": 5125,
+      "count": 19404,
+      "type": "SCALAR"
+    },
+    {
+      "bufferView": 4,
+      "componentType": 5126,
+      "count": 885,
+      "type": "VEC3",
+      "min": [
+        -1.965477775490284,
+        0.0,
+        -1.9654771226882934
+      ],
+      "max": [
+        1.965477775490284,
+        0.532194639574088,
+        1.9654771226882934
+      ]
+    },
+    {
+      "bufferView": 5,
+      "componentType": 5126,
+      "count": 885,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 6,
+      "componentType": 5126,
+      "count": 885,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 7,
+      "componentType": 5125,
+      "count": 2760,
+      "type": "SCALAR"
+    },
+    {
+      "bufferView": 8,
+      "componentType": 5126,
+      "count": 1109,
+      "type": "VEC3",
+      "min": [
+        -1.0133241997480393,
+        1.9489070964589001,
+        -1.0133246660351753
+      ],
+      "max": [
+        1.0133241997480393,
+        2.6447884228958967,
+        1.0133246660351753
+      ]
+    },
+    {
+      "bufferView": 9,
+      "componentType": 5126,
+      "count": 1109,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 10,
+      "componentType": 5126,
+      "count": 1109,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 11,
+      "componentType": 5125,
+      "count": 3732,
+      "type": "SCALAR"
+    }
+  ]
+}

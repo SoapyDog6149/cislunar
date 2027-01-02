@@ -29,3 +29,7 @@ path = "src/bin/pack_earth_maps.rs"
 [[bin]]
 name = "pack_lroc_nac"
 path = "src/bin/pack_lroc_nac.rs"
+
+[[bin]]
+name = "pack_earth_tiles"
+path = "src/bin/pack_earth_tiles.rs"

@@ -1,0 +1,35 @@
+# Apollo CM Block II mass properties (JSC-26098 / KSP-RO ROCapsules commit 547e47b2).
+# Offset CG (y = +0.196 m = 0.050 * 3.912 m) produces natural lifting trim (alpha ~20-25 deg, L/D ~0.28-0.33).
+schema_version = 1
+use_live_inertia = true
+include_jet_damping = false
+include_housner_slosh = false
+rolses_enabled_default = false
+
+[[components]]
+id = "cm_pressure_vessel"
+label = "CM structure + crew + avionics + TPS"
+mass_kg = 4475.0
+centroid_body_m = [0.0, 0.196, -0.42]
+i_local = [4800.0, 4800.0, 5600.0]
+source = "JSC-26098 / ROCapsules 547e47b2"
+
+[[components]]
+id = "aft_avcoat_heatshield"
+label = "Aft Avcoat 5026-39 heatshield (191 kg dry + 421.66 kg ablator)"
+mass_kg = 612.66
+centroid_body_m = [0.0, 0.0, -0.82]
+i_local = [720.0, 720.0, 1280.0]
+source = "JSC-26098 / ApolloHSBDB.cfg"
+
+[[components]]
+id = "apex_cover_chutes"
+label = "Forward HS (260.68 kg) + drogues (57.47 kg) + mains (195.95 kg)"
+mass_kg = 514.10
+centroid_body_m = [0.0, 0.0, 1.12]
+i_local = [320.0, 320.0, 480.0]
+source = "JSC-26098 / ApolloForwardHSBDB.cfg"
+
+[slosh]
+a_bond_crit_m_s2 = 0.05
+x_max_m = 0.10
